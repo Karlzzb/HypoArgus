@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import os
 import threading
 from functools import partial
 from typing import Any, cast
@@ -94,6 +95,29 @@ def _get_worker_loop() -> asyncio.AbstractEventLoop:
 # --------------------------------------------------------------------------- #
 
 
+def _ensure_search_agent_llm_env() -> None:
+    """按节点规则解析检索子智能体（SearchAgent）共享 LLM，populate bare ``LLM_*`` 供 V12 读。
+
+    V12 vendored 包硬读 bare ``LLM_KEY``/``LLM_BASE_URL``/``LLM_MODEL``
+    （``OpenAICompatibleChatClient.from_env``）。本 helper 经
+    :func:`infra.llm_provider.resolve_node_llm` 按节点规则解析 ``SEARCH_AGENT_LLM_*``
+    （未配置则回退主智能体 DashScope 配置），再 populate bare ``LLM_*``。
+
+    bare ``LLM_*`` 仅为 V12 的内部管道变量、不再是用户配置口——节点规则下检索子智能体的
+    用户配置口是 ``SEARCH_AGENT_LLM_*``。三者皆空（无 ``SEARCH_AGENT_LLM_*``、无
+    ``DASHSCOPE_API_KEY``）→ ``LLM_KEY`` 落空串 → V12 ``from_env`` 返 None → 抛
+    :class:`SearchAgentConfigurationError`（Structured Intent 既启用、无任何 LLM 可用即应硬失败，
+    非掩盖）；gated 运行（e2e 闸门要求 ``DASHSCOPE_API_KEY``）不会触达此分支。
+    """
+
+    from infra.llm_provider import resolve_node_llm
+
+    cfg = resolve_node_llm("SEARCH_AGENT")
+    os.environ["LLM_KEY"] = cfg.api_key
+    os.environ["LLM_BASE_URL"] = cfg.base_url
+    os.environ["LLM_MODEL"] = cfg.model
+
+
 class _LazySearchAgentRuntime:
     """生产 :class:`RetrievalRuntime`：首 ``ainvoke`` 在 worker loop 上延迟建
     capability-split ``SearchAgentRuntime`` 单例、跨请求复用。
@@ -120,6 +144,8 @@ class _LazySearchAgentRuntime:
                 runtime = self._runtime
                 if runtime is None:
                     # 构造在 worker loop（本 ainvoke 即跑在 worker loop 上）。
+                    # 先解析子智能体 LLM 配置（未配置则回退主智能体 DashScope LLM）。
+                    _ensure_search_agent_llm_env()
                     runtime = SearchAgentRuntime.from_env(
                         structured_intent_llm_enabled=True,
                         evidence_judge_llm_enabled=False,

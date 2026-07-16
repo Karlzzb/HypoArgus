@@ -8,11 +8,18 @@ contract 层（parser / verification / hypothesis 的 ``*LlmClient`` Protocol）
 
 安全红线（见 CLAUDE.md）：API key **只**读环境变量 ``DASHSCOPE_API_KEY``——
 绝不硬编码、不进配置、不进日志、不进 commit。
+
+节点规则（子智能体 LLM）：每个带 LLM 的子智能体（parse / hypothesis / judgment /
+rewrite / search_agent）用 ``<NODE>_LLM_KEY/_LLM_BASE_URL/_LLM_MODEL`` 命名空间覆盖，
+任一项未配置则该项回退到主智能体 DashScope 配置——「子智能体未配置则用主智能体 LLM」。
+统一解析口 :func:`resolve_node_llm`；构造口 :func:`build_node_chat_model`（检索子智能体
+经 ``_ensure_search_agent_llm_env`` populate bare ``LLM_*`` 供 V12 vendored 包读，不经本构造口）。
 """
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +30,10 @@ from pydantic import SecretStr
 __all__ = [
     "DASHSCOPE_BASE_URL",
     "DEFAULT_MODEL",
+    "NodeLlmConfig",
+    "build_node_chat_model",
     "build_qwen_chat_model",
+    "resolve_node_llm",
 ]
 
 
@@ -88,6 +98,89 @@ def build_qwen_chat_model(
         "api_key": SecretStr(resolved_key),
         "temperature": temperature,
         "timeout": timeout,
+    }
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+    return ChatOpenAI(**kwargs)
+
+
+@dataclass(frozen=True)
+class NodeLlmConfig:
+    """子节点按「节点规则」解析后的 LLM 身份（api_key / base_url / model）。
+
+    由 :func:`resolve_node_llm` 产出；每个自带 LLM 的子节点拿它构造自己的客户端
+   （parse 节点直建 ``ChatOpenAI``；检索节点 populate bare ``LLM_*`` 供 V12 读）。
+    """
+
+    api_key: str
+    base_url: str
+    model: str
+
+
+def resolve_node_llm(node: str) -> NodeLlmConfig:
+    """按「节点规则」解析子节点 LLM：``<NODE>_LLM_KEY/_BASE_URL/_MODEL`` ∨ 主智能体 DashScope。
+
+    每个自带 LLM 的子节点用 ``<NODE>_LLM_*`` 命名空间覆盖（``node`` 大写，如 ``PARSE`` /
+    ``SEARCH_AGENT``，对应 ``PARSE_LLM_KEY`` / ``SEARCH_AGENT_LLM_BASE_URL`` 等）；任一项未
+    配置则该项回退到主智能体 DashScope 配置——
+
+        api_key   ← <NODE>_LLM_KEY      ∨ DASHSCOPE_API_KEY
+        base_url  ← <NODE>_LLM_BASE_URL ∨ DASHSCOPE_BASE_URL（常量）
+        model     ← <NODE>_LLM_MODEL    ∨ DASHSCOPE_MODEL ∨ DEFAULT_MODEL
+
+    即「子智能体未配置则用主智能体 LLM」。所有配置在根目录 ``.env``：先 ``_load_env_file``
+    加载（亦使 ``VOLCANO_*``/``BISHENG_*`` 等对 V12 ``from_env`` 可见）。
+
+    三者皆空（无节点覆盖、无 ``DASHSCOPE_API_KEY``）→ ``api_key=""``，由调用方决定是否硬失败
+    （parse 的 ``make_llm`` 抛；检索经 V12 ``from_env`` 返 None → ``SearchAgentConfigurationError``）。
+    """
+
+    _load_env_file(Path.cwd() / ".env")
+    prefix = node.upper()
+    return NodeLlmConfig(
+        api_key=os.environ.get(f"{prefix}_LLM_KEY") or os.environ.get("DASHSCOPE_API_KEY") or "",
+        base_url=os.environ.get(f"{prefix}_LLM_BASE_URL") or DASHSCOPE_BASE_URL,
+        model=os.environ.get(f"{prefix}_LLM_MODEL") or os.environ.get("DASHSCOPE_MODEL") or DEFAULT_MODEL,
+    )
+
+
+def build_node_chat_model(
+    node: str,
+    *,
+    temperature: float = 0.0,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    timeout: float | None = 120.0,
+    max_tokens: int | None = None,
+    max_retries: int = 2,
+) -> BaseChatModel:
+    """按节点规则建 :class:`ChatOpenAI`:``<NODE>_LLM_*`` ∨ 主智能体 DashScope。
+
+    五个带 LLM 的子智能体(parse / hypothesis / judgment / rewrite / search_agent)的统一构造口。
+    经 :func:`resolve_node_llm` 取 ``<NODE>_LLM_KEY/_BASE_URL/_MODEL``(未配置则回退
+    ``DASHSCOPE_API_KEY`` / DashScope 端点 / ``DASHSCOPE_MODEL``);显式 ``api_key``/``base_url``/
+    ``model`` 形参再覆盖一层(测试 / 一次性注入用)。``node`` 大小写不敏感。
+
+    三者皆空(无 ``<NODE>_LLM_*``、无 ``DASHSCOPE_API_KEY``)→ 抛 :class:`RuntimeError`(子智能体
+    无任何 LLM 可用即应硬失败、非掩盖)。检索子智能体(search_agent)不经本函数——V12 vendored
+    包硬读 bare ``LLM_*``,由 ``_ensure_search_agent_llm_env`` 经 ``resolve_node_llm`` populate。
+    """
+
+    cfg = resolve_node_llm(node)
+    resolved_key = api_key or cfg.api_key
+    if not resolved_key:
+        raise RuntimeError(
+            f"{node.upper()}_LLM_KEY / DASHSCOPE_API_KEY 均未设置,请检查 .env"
+            f"(子智能体 {node.upper()} 经 resolve_node_llm 回退主智能体 key)"
+        )
+    kwargs: dict[str, Any] = {
+        "model": model or cfg.model,
+        "base_url": base_url or cfg.base_url,
+        "api_key": SecretStr(resolved_key),
+        "temperature": temperature,
+        "timeout": timeout,
+        "max_retries": max_retries,
     }
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens

@@ -45,7 +45,7 @@ from infra.llm_adapters import (
     QwenParseLlmClient,
     QwenRewriteLlmClient,
 )
-from infra.llm_provider import build_qwen_chat_model
+from infra.llm_provider import build_node_chat_model, build_qwen_chat_model
 from infra.observability import build_langfuse_callback
 from runtime.checkpoint import build_async_checkpointer
 from runtime.cli_gates import CliHitl1Gate, CliHitl2Gate, owner_paragraph_id
@@ -87,6 +87,24 @@ def _build_session_config(session_id: str) -> dict[str, object]:
     }
 
 
+def _build_node_chats(
+    chat_model: BaseChatModel | None,
+) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel, BaseChatModel]:
+    """四个 LLM 子智能体各自的 chat：注入 ``chat_model`` 则四者共用(override 整条链路,
+    测试 / CLI ``--model`` 用);否则按节点规则各建 ``build_node_chat_model(<NODE>)``——
+    ``PARSE``/``HYPOTHESIS``/``JUDGMENT``/``REWRITE`` 命名空间未配置则回退主智能体 DashScope。
+    """
+
+    if chat_model is not None:
+        return chat_model, chat_model, chat_model, chat_model
+    return (
+        build_node_chat_model("PARSE"),
+        build_node_chat_model("HYPOTHESIS"),
+        build_node_chat_model("JUDGMENT"),
+        build_node_chat_model("REWRITE"),
+    )
+
+
 def run_real_pipeline(
     original_doc: bytes,
     *,
@@ -98,8 +116,10 @@ def run_real_pipeline(
 ) -> RunResult:
     """驱动「真实 LLM + 交互闸门」整条流水线。
 
-    默认：``chat_model`` 经 :func:`build_qwen_chat_model` 读 ``DASHSCOPE_API_KEY``；两闸门用
-    CLI 交互式。测试 / 程序化调用可注入 fake 替身。
+    默认：``chat_model`` 为 None 时四子智能体（parse/hypothesis/judgment/rewrite）各按节点规则
+    经 :func:`infra.llm_provider.build_node_chat_model` 解析 ``<NODE>_LLM_*``（未配置则回退
+    ``DASHSCOPE_*``）；注入 ``chat_model`` 则四者共用之（测试 / CLI ``--model`` override）。
+    两闸门用 CLI 交互式。
 
     ``session_context`` 缺省时由入口构造（``current_time=datetime.now()``，真实运行时刻由入口
     注入、非节点内取时，ADR-0017；``user_prompt`` 取 ``--prompt``，``session_id``/``user_id``
@@ -110,13 +130,13 @@ def run_real_pipeline(
     经 ``RunnableConfig.callbacks`` 线程贯穿整条 Agent 链路（ADR-0017）。
     """
 
-    chat = chat_model or build_qwen_chat_model()
+    parse_chat, hypo_chat, judge_chat, rewrite_chat = _build_node_chats(chat_model)
     agents = create_real_agents(
-        llm=QwenParseLlmClient(chat),
+        llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=hitl1_gate or CliHitl1Gate(),  # type: ignore[arg-type]
-        hypothesis_llm=QwenHypothesisLlmClient(chat),
-        judgment_llm=QwenJudgmentLlmClient(chat),
-        rewrite_llm=QwenRewriteLlmClient(chat),
+        hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
+        judgment_llm=QwenJudgmentLlmClient(judge_chat),
+        rewrite_llm=QwenRewriteLlmClient(rewrite_chat),
         hitl2_gate=hitl2_gate or CliHitl2Gate(),  # type: ignore[arg-type]
         retrieval_runtime=lazy_search_agent_runtime(),  # 真实检索后端（with_llm=False、进程级单例、daemon worker loop 承载）。
     )
@@ -317,18 +337,19 @@ async def arun_real_pipeline(
 ) -> RunResult:
     """异步 resume 循环入口：真实 LLM + InterruptHitl*Gate + AsyncPostgresSaver。
 
-    默认 ``chat_model`` 经 :func:`build_qwen_chat_model`；两闸门用 :class:`InterruptHitl1Gate`
-    / :class:`InterruptHitl2Gate`（``interrupt`` 暂停、本驱动 resume）。``input_fn`` /
-    ``out_fn`` 可注入供单测脚本化驱动。
+    默认 ``chat_model`` 为 None 时四子智能体各按节点规则解析 ``<NODE>_LLM_*``
+    （:func:`infra.llm_provider.build_node_chat_model`）；注入则四者共用。两闸门用
+    :class:`InterruptHitl1Gate` / :class:`InterruptHitl2Gate`（``interrupt`` 暂停、本驱动
+    resume）。``input_fn`` / ``out_fn`` 可注入供单测脚本化驱动。
     """
 
-    chat = chat_model or build_qwen_chat_model()
+    parse_chat, hypo_chat, judge_chat, rewrite_chat = _build_node_chats(chat_model)
     agents = create_real_agents(
-        llm=QwenParseLlmClient(chat),
+        llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=InterruptHitl1Gate(),
-        hypothesis_llm=QwenHypothesisLlmClient(chat),
-        judgment_llm=QwenJudgmentLlmClient(chat),
-        rewrite_llm=QwenRewriteLlmClient(chat),
+        hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
+        judgment_llm=QwenJudgmentLlmClient(judge_chat),
+        rewrite_llm=QwenRewriteLlmClient(rewrite_chat),
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=lazy_search_agent_runtime(),  # CLI 一次性路径同样可用真实检索（PRD story 14）。
     )
@@ -371,7 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--model",
         default=None,
-        help="DashScope 模型名（默认 qwen-max；可被 .env 的 DASHSCOPE_MODEL 覆盖）",
+        help="全局模型覆盖：设此项则全链四子智能体共用该模型（DashScope key/端点）；"
+        "不设则各子智能体按 .env 的 <NODE>_LLM_MODEL / DASHSCOPE_MODEL 节点规则各自解析",
     )
     parser.add_argument(
         "--prompt",
@@ -394,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
     report = asyncio.run(
         arun_real_pipeline(
             raw,
-            chat_model=build_qwen_chat_model(args.model),
+            chat_model=build_qwen_chat_model(args.model) if args.model else None,
             session_context=ctx,
             session_config=_build_session_config(session_id),
         )

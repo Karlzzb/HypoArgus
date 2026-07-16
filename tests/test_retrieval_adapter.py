@@ -17,6 +17,7 @@ seam 数 = 1（``RetrievalFn`` Protocol）；伪 runtime 在该 seam 注入。�
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from typing import Any
 
@@ -890,7 +891,12 @@ def test_real_adapter_runtime_exception_falls_back_to_empty_citations_and_logs()
 
 
 def _real_agents_with_retrieval(runtime: object) -> object:
-    """``create_real_agents`` + Fake parse LLM + skip HITL-1 + 注入 retrieval runtime。"""
+    """``create_real_agents`` + 占位 ``FakeLlmClient`` + skip HITL-1 + 注入 retrieval runtime。
+
+    parse 节点走 agentkit 自建 LLM（``config.make_llm``），注入的 ``llm`` seam 仅占位（满足必填
+    参、不被 parse 读）。仅用于验 manifest 接线 identity——**不**跑 graph（跑 graph 会触真实
+    LLM 且 citation key 随解析结果变，非本组离线契约的范畴）。
+    """
 
     return create_real_agents(
         llm=FakeLlmClient(),
@@ -901,50 +907,33 @@ def _real_agents_with_retrieval(runtime: object) -> object:
 
 def test_create_real_agents_with_retrieval_runtime_replaces_stub() -> None:
     """``retrieval_runtime`` 给出时 manifest ``real`` 工厂替换桩——retrieval 字段不再等于桩，
-    且经 Orchestrator 跑通后 ``citations`` channel 写入真实 runtime 产出的 Source。"""
+    且被绑为指向注入 runtime 的 ``real_retrieval`` partial（真适配器、非桩）。
 
-    fake = FakeSearchAgentRuntime(responder=_per_paragraph_responder())
+    仅验 manifest 接线 identity，**不**跑 graph：parse 节点走 agentkit 自建 LLM、注入的 ``llm``
+    seam 仅占位，跑 graph 会触真实 LLM 且 citation key 随解析结果变（旧断言 ``bg-p0001/2/3`` 系
+    pre-agentkit 影子节点、88c40a9 切 agentkit 后已失效）。「真适配器 + 伪 runtime 产 citation
+    落地」由 ``test_retrieval_node_writes_citations_channel_with_real_adapter`` 覆盖（stub parse、
+    确定性），真解析 + 真检索全链由 e2e（``test_real_llm_pipeline_e2e``）覆盖。
+    """
+
+    fake = FakeSearchAgentRuntime()
     stub_retrieval = create_stub_agents().retrieval
     agents = _real_agents_with_retrieval(fake)
     assert agents.retrieval is not stub_retrieval  # 桩被替换
-
-    orch = Orchestrator(agents=agents)  # type: ignore[arg-type]
-    sc = _session()
-    state = orch.graph.invoke({"original_doc": _DOC, "session_context": sc})
-    # real parse（FakeLlmClient 空）产 bg-p0001/2/3 background 影子节点。
-    assert set(state["citations"].keys()) == {"bg-p0001", "bg-p0002", "bg-p0003"}
-    assert fake.invoked_payloads  # 真实 runtime 经 manifest 工厂被装配并调用
+    # manifest real 工厂产 real_retrieval partial、绑到注入的 runtime（真适配器、非桩）
+    assert getattr(agents.retrieval, "func", None) is real_retrieval
+    assert getattr(agents.retrieval, "keywords", {}).get("runtime") is fake
 
 
 def test_create_real_agents_without_retrieval_runtime_keeps_stub() -> None:
-    """``retrieval_runtime`` 缺省（``None``）→ manifest ``real`` 工厂返 ``None``、保留桩。
-    retrieval 字段恒等于桩（identity）、产空 citations。"""
+    """``retrieval_runtime`` 缺省（``None``）→ manifest ``real`` 工厂返 ``None``、保留桩
+    （retrieval 字段恒等于桩 identity）。不跑 graph：接线本身不依赖 parse 输出
+    （见 ``..._replaces_stub`` 注）；「桩产空 citations」由 tracer-bullet 套件覆盖。
+    """
 
     stub_retrieval = create_stub_agents().retrieval
     agents = _real_agents_with_retrieval(runtime=None)
     assert agents.retrieval is stub_retrieval  # 未替换、桩保留
-
-    orch = Orchestrator(agents=agents)  # type: ignore[arg-type]
-    sc = _session()
-    state = orch.graph.invoke({"original_doc": _DOC, "session_context": sc})
-    assert state["citations"] == {}  # 桩产空 citations
-
-
-def test_create_real_agents_real_retrieval_degrades_to_empty_on_empty_runtime_output() -> None:
-    """真实 retrieval 装配 + runtime 返空输出 → 空 citations、终稿逐字节等于原文（tracer-bullet）。"""
-
-    fake = FakeSearchAgentRuntime()  # 默认返空
-    agents = _real_agents_with_retrieval(fake)
-    orch = Orchestrator(agents=agents)  # type: ignore[arg-type]
-    sc = _session()
-    report = orch.run_with_report(_DOC, session_context=sc)
-    assert report.final_document == _DOC
-    assert report.errors == []
-
-
-# --------------------------------------------------------------------------- #
-# daemon worker loop + 进程级单例（PRD §Q4 · Slice 2）
-# --------------------------------------------------------------------------- #
 
 
 def test_lazy_search_agent_runtime_is_process_singleton() -> None:
@@ -979,8 +968,57 @@ def test_lazy_proxy_builds_runtime_on_worker_loop_on_first_ainvoke() -> None:
     pytest.skip("lazy proxy 首调建 runtime 的行为由 Slice 3 real_llm 慢集成测试覆盖（真实 V12 子图触网）")
 
 
+# --------------------------------------------------------------------------- #
+# 子智能体 LLM 回退（PRD §Q：子智能体未配置 LLM 则回退主智能体 LLM）
+# --------------------------------------------------------------------------- #
 
 
+_DASHSCOPE_AND_LLM_ENV_KEYS = (
+    "LLM_KEY",
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "SEARCH_AGENT_LLM_KEY",
+    "SEARCH_AGENT_LLM_BASE_URL",
+    "SEARCH_AGENT_LLM_MODEL",
+    "DASHSCOPE_API_KEY",
+    "DASHSCOPE_MODEL",
+)
+
+
+def test_ensure_search_agent_llm_env_populates_bare_llm_for_v12(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    """``_ensure_search_agent_llm_env`` 桥接「节点规则」解析口到 V12 bare ``LLM_*``。
+
+    回归 d782f08：检索子智能体 LLM 未配置时 ``from_env`` 抛 ``SearchAgentConfigurationError``、
+    被 ``_guarded`` 计入 ``report.errors`` 致 e2e 硬失败。修复后该 helper 经
+    :func:`infra.llm_provider.resolve_node_llm` 按 ``SEARCH_AGENT_LLM_* ∨ DASHSCOPE_*`` 解析、
+    populate bare ``LLM_*``，使 V12 ``OpenAICompatibleChatClient.from_env`` 不再返 None。
+
+    解析规则本身的回归守卫见 ``tests/test_llm_provider.py``（parse + 检索、fallback + override +
+    解耦）；本测试只验「检索 helper → bare LLM_* → V12 from_env 非 None」这一桥接支点。
+    """
+
+    from agents.retrieval.agent import _ensure_search_agent_llm_env
+    from infra.llm_provider import DASHSCOPE_BASE_URL
+
+    monkeypatch.chdir(tmp_path)  # 无根 .env，避免加载真实凭证
+    for key in _DASHSCOPE_AND_LLM_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-dashscope-test")
+    monkeypatch.setenv("DASHSCOPE_MODEL", "qwen-test-model")
+
+    _ensure_search_agent_llm_env()
+
+    assert os.environ["LLM_KEY"] == "sk-dashscope-test"
+    assert os.environ["LLM_BASE_URL"] == DASHSCOPE_BASE_URL
+    assert os.environ["LLM_MODEL"] == "qwen-test-model"
+    # 修复的精确支点：from_env 不再返回 None（None 即触发 SearchAgentConfigurationError）。
+    from search_agent.evidence_retrieval.providers.openai_compatible_chat import (
+        OpenAICompatibleChatClient,
+    )
+
+    assert OpenAICompatibleChatClient.from_env(model=None) is not None
 
 
 

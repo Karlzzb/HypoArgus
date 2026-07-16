@@ -3,12 +3,15 @@
 本模块是 parse+partition 节点的 agentkit 实现（``agents.parser.deconstruct``）的配置层。
 
 改线说明（按用户要求）：
-- **LLM key 用 parser 的**：``make_llm`` 读 ``DASHSCOPE_API_KEY``（与
-  :mod:`infra.llm_provider.build_qwen_chat_model` 同源），指向 DashScope 的
-  OpenAI-compatible 端点。agentkit 原本的 ``LLM_API_KEY``/火山方舟默认已弃用。
-- **保留 agentkit 的 LLM 旋钮**：``LLM_MODEL``/``LLM_TEMPERATURE``/``LLM_TIMEOUT``/
-  ``LLM_MAX_RETRIES``/``LLM_MAX_TOKENS`` 仍读环境变量（默认 ``qwen-turbo``/0.3/180/2/8192），
-  以保留 agentkit 的调参与输出预算特性。
+- **按节点规则配 LLM**：parse 节点经 :func:`infra.llm_provider.resolve_node_llm` 读
+  ``PARSE_LLM_KEY``/``PARSE_LLM_BASE_URL``/``PARSE_LLM_MODEL``，未配置则回退主智能体
+  DashScope 配置（``DASHSCOPE_API_KEY`` / DashScope 端点 / ``DASHSCOPE_MODEL``）——
+  即「子智能体未配置则用主智能体 LLM」（model 缺省由 ``DASHSCOPE_MODEL`` 决定，非旧 qwen-turbo
+  默认；要 qwen-turbo 显式设 ``PARSE_LLM_MODEL=qwen-turbo``）。agentkit 原本的
+  ``LLM_API_KEY``/火山方舟默认已弃用。
+- **保留 agentkit 的 LLM 调参旋钮**：``PARSE_LLM_TEMPERATURE``/``PARSE_LLM_TIMEOUT``/
+  ``PARSE_LLM_MAX_RETRIES``/``PARSE_LLM_MAX_TOKENS`` 读环境变量（默认 0.3/180/2/8192），
+  按节点规则加 ``PARSE_`` 前缀，保留 agentkit 的调参与输出预算特性。
 - **langfuse 用 agentkit 的**：``make_langfuse_handler`` 保持 agentkit 原版（读
   ``LANGFUSE_*``），不接 :mod:`infra.observability`。
 - Bisheng / loop 参数原样保留（agentkit 全特性）。
@@ -32,15 +35,13 @@ BISHENG_KB_ID = os.environ.get("BISHENG_KB_ID", "")
 BISHENG_MODEL_ID = os.environ.get("BISHENG_MODEL_ID", "12")
 
 # ---------- LLM ----------
-# 改线：key 用 parser 的 DASHSCOPE_API_KEY；base_url 默认 DashScope（OpenAI 兼容）。
-DASHSCOPE_API_KEY = os.environ.get("DASHSCOPE_API_KEY", "")
-DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", DASHSCOPE_BASE_URL)
-LLM_MODEL = os.environ.get("LLM_MODEL", "qwen-turbo")  # agentkit 生效模型默认 qwen-turbo
-LLM_TEMPERATURE = float(os.environ.get("LLM_TEMPERATURE", "0.3"))
-LLM_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "180"))
-LLM_MAX_RETRIES = int(os.environ.get("LLM_MAX_RETRIES", "2"))
-LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "8192"))  # 单次最大输出 token；默认 4096 会截断大树的 JSON
+# 按节点规则（infra.llm_provider.resolve_node_llm）：PARSE_LLM_KEY/_BASE_URL/_MODEL 未配置
+# 则回退主智能体 DashScope 配置。make_llm 内 lazy 解析（避免 parser.config import 即拉起
+# langchain_openai）。parse 节点 LLM 调参旋钮（agentkit 全特性保留；按节点规则加 PARSE_ 前缀）：
+PARSE_LLM_TEMPERATURE = float(os.environ.get("PARSE_LLM_TEMPERATURE", "0.3"))
+PARSE_LLM_TIMEOUT = int(os.environ.get("PARSE_LLM_TIMEOUT", "180"))
+PARSE_LLM_MAX_RETRIES = int(os.environ.get("PARSE_LLM_MAX_RETRIES", "2"))
+PARSE_LLM_MAX_TOKENS = int(os.environ.get("PARSE_LLM_MAX_TOKENS", "8192"))  # 单次最大输出 token；默认 4096 会截断大树的 JSON
 
 # ---------- 解构 Agent loop 规则（ADR-0014）----------
 LOOP_MAX_ITERS = int(os.environ.get("LOOP_MAX_ITERS", "3"))
@@ -74,23 +75,19 @@ OVERLAP_CEIL = float(os.environ.get("OVERLAP_CEIL", "5.0"))        # overlap_avg
 def make_llm():
     """构造一个指向 DashScope 的 ChatOpenAI（OpenAI 兼容协议）。
 
-    改线：key 读 ``DASHSCOPE_API_KEY``（parser 的 key），base_url 默认 DashScope。
-    agentkit 的 model / temperature / timeout / max_retries / max_tokens 旋钮保留。
+    按节点规则：经 :func:`infra.llm_provider.build_node_chat_model` 解析 ``PARSE_LLM_*``，
+    未配置则回退主智能体 DashScope 配置（``DASHSCOPE_API_KEY`` / DashScope 端点 / ``DASHSCOPE_MODEL``）。
+    agentkit 的 temperature / timeout / max_retries / max_tokens 旋钮保留（``PARSE_LLM_*``）。
+    与 hypothesis / judgment / rewrite 三子智能体共用同一构造口（节点规则对等）。
     """
-    from langchain_openai import ChatOpenAI
+    from infra.llm_provider import build_node_chat_model
 
-    if not DASHSCOPE_API_KEY:
-        raise RuntimeError(
-            "DASHSCOPE_API_KEY 未设置，请检查 .env（agentkit 改线后用 parser 的 DashScope key）"
-        )
-    return ChatOpenAI(
-        api_key=DASHSCOPE_API_KEY,
-        base_url=LLM_BASE_URL,
-        model=LLM_MODEL,
-        temperature=LLM_TEMPERATURE,
-        timeout=LLM_TIMEOUT,
-        max_retries=LLM_MAX_RETRIES,
-        max_tokens=LLM_MAX_TOKENS,
+    return build_node_chat_model(
+        "PARSE",
+        temperature=PARSE_LLM_TEMPERATURE,
+        timeout=PARSE_LLM_TIMEOUT,
+        max_retries=PARSE_LLM_MAX_RETRIES,
+        max_tokens=PARSE_LLM_MAX_TOKENS,
     )
 
 

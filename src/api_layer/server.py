@@ -51,7 +51,7 @@ from infra.llm_adapters import (
     QwenParseLlmClient,
     QwenRewriteLlmClient,
 )
-from infra.llm_provider import build_qwen_chat_model
+from infra.llm_provider import build_node_chat_model
 from infra.observability import build_langfuse_callback
 from runtime.checkpoint import build_async_checkpointer, resolve_pg_dsn
 from runtime.gates import InterruptHitl1Gate, InterruptHitl2Gate
@@ -64,15 +64,19 @@ _logger = logging.getLogger(__name__)
 
 def _real_agents() -> Any:
     """真实四 LLM seam + ``InterruptHitl*Gate`` + 真实检索后端（与
-    :func:`runtime.run_real.arun_real_pipeline` 同源；retrieval runtime 进程级单例）。"""
+    :func:`runtime.run_real.arun_real_pipeline` 同源；retrieval runtime 进程级单例）。
 
-    chat = build_qwen_chat_model()
+    四子智能体（parse/hypothesis/judgment/rewrite）各按节点规则建 chat
+    (:func:`infra.llm_provider.build_node_chat_model`)：``<NODE>_LLM_*`` 未配置则回退主智能体
+    DashScope。spine 启动调一次、跨所有请求复用。
+    """
+
     return create_real_agents(
-        llm=QwenParseLlmClient(chat),
+        llm=QwenParseLlmClient(build_node_chat_model("PARSE")),
         hitl1_gate=InterruptHitl1Gate(),
-        hypothesis_llm=QwenHypothesisLlmClient(chat),
-        judgment_llm=QwenJudgmentLlmClient(chat),
-        rewrite_llm=QwenRewriteLlmClient(chat),
+        hypothesis_llm=QwenHypothesisLlmClient(build_node_chat_model("HYPOTHESIS")),
+        judgment_llm=QwenJudgmentLlmClient(build_node_chat_model("JUDGMENT")),
+        rewrite_llm=QwenRewriteLlmClient(build_node_chat_model("REWRITE")),
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=lazy_search_agent_runtime(),  # spine 进程级单例、daemon worker loop 承载、跨所有请求复用。
     )

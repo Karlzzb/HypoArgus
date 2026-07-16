@@ -7,21 +7,19 @@
   是子智能体 seam 入参，不进 outcome）。
 - **单写者 / 读者 + argument_tree 解耦**：rewrite_loop 只写 ``proposed_rewrites`` /
   ``errors``（无 ``argument_tree`` 通道）；调用前后 ``argument_tree`` 字节不变（不碰树）。
-- **adapter 换切 outcome 形状均合法**：新 adapter（Writer 派生 full loop）与 legacy adapter
-  （薄逐段形）注入同一 ``propose_rewrites``，产出同形合法 ``RewriteLoopOutcome``——回切不破坏
-  外层契约（结合 legacy 回切验证）；二者产出**内容**有别（新 adapter 带 ``[[source_id]]``
-  标记、legacy 薄形无标记）但 **outcome 形状**一致。
+- **adapter outcome 形状合法**：新 adapter（Writer 派生 full loop）注入 ``propose_rewrites``
+  产合法 ``RewriteLoopOutcome``（``proposed_rewrites`` 命中、带 ``[[source_id]]`` 标记、
+  ``errors`` 空）——outcome 两通道形状不变。
 - **顺序保真**：``proposed_rewrites`` 段序与 ``paragraph_list`` 规范段序一致。
 - **主图消费方不受影响**：manifest ``real`` 闭包 ``partial(propose_rewrites, llm=...)`` 以
   6 外层 state 参调用即产合法 outcome（链式承接 ``prev_paragraph_text`` 藏子智能体内部、
   不进闭包 / 不进主图）。
 
 provider-free、确定、不触真实网络：新 adapter 经鸭子类型 scripted chat 驱动其 draft / audit
-子链（``with_structured_output`` 按信封类型分派）；legacy adapter 经 scripted chat 驱动其薄
-信封链。与 ``test_rewrite_loop_seam``（Fake 驱动外层 seam S1–S3）、``test_rewrite_full_loop``
-（内部 full loop 控制流）、``test_rewrite_legacy_rollback``（legacy drop-in）互补——本测把
-「outcome 契约跨 adapter 不变」收口为单一回归闸门，主图消费方（writeback / real_llm_wiring /
-orchestrator_topology）的 outcome 层回归由各自测覆盖、本闸门做契约级最终守门。
+子链（``with_structured_output`` 按信封类型分派）。与 ``test_rewrite_loop_seam``（Fake 驱动外层
+seam S1–S3）、``test_rewrite_full_loop``（内部 full loop 控制流）互补——本测把「outcome 契约
+保真」收口为单一回归闸门，主图消费方（hitl2 / 终稿拼装）的 outcome 层回归由各集成测覆盖、
+本闸门做契约级最终守门。
 """
 
 from __future__ import annotations
@@ -48,7 +46,7 @@ from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
 
 # --------------------------------------------------------------------------- #
-# 构造小工具（与 test_rewrite_loop_seam / test_rewrite_legacy_rollback 同形）
+# 构造小工具（与 test_rewrite_loop_seam 同形）
 # --------------------------------------------------------------------------- #
 
 
@@ -166,7 +164,7 @@ def test_rewrite_loop_outcome_model_shape_unchanged_after_migration():
 
 
 # --------------------------------------------------------------------------- #
-# adapter 换切 outcome 形状均合法（新 full-loop adapter + legacy 薄形 adapter）
+# 新 adapter outcome 形状合法（Writer 派生 full loop adapter）
 # --------------------------------------------------------------------------- #
 
 
@@ -282,122 +280,6 @@ def test_new_adapter_injection_produces_legal_outcome_with_marker():
     assert "[[s1]]" in outcome.proposed_rewrites["p0002"]  # 标记核心在 outcome 落地
     assert outcome.errors == []
     assert [n.model_dump() for n in argument_tree] == snapshot  # 不碰 argument_tree
-
-
-def test_legacy_adapter_injection_produces_legal_outcome_thin_form():
-    """legacy ``LegacyQwenRewriteLlmClient``（薄逐段形）注入 ``propose_rewrites``：合法 outcome。
-
-    - outcome 形状合法（与新 adapter 同形：``proposed_rewrites`` 命中、``errors`` 空）。
-    - legacy 是迁移前薄逐段形：emit 脚本信封文本、无 ``[[source_id]]`` 标记 / 无风格闸门——
-      与新 adapter 的 full-loop 产出**内容**有别，但 **outcome 形状**一致（回切不破坏外层契约）。
-    - ``argument_tree`` 字节不变。
-
-    离线驱动：scripted chat 的薄信封链回 ``_LegacyRewriteEnvelope``（与新 adapter 不同信封类、
-    不同链数，但同经 ``propose_rewrites`` 外层编部署形）。
-    """
-
-    from infra.llm_adapters import LegacyQwenRewriteLlmClient, _LegacyRewriteEnvelope
-
-    store, argument_tree, citations, _source = _touched_tree_and_citations()
-    thin = "legacy 薄逐段重写段（无标记、无风格闸门）。"
-
-    class _LegacyChat:
-        """legacy 单链 scripted chat：``with_structured_output`` 回脚本信封链。"""
-
-        def __init__(self, envelope) -> None:  # noqa: ANN001
-            self._envelope = envelope
-            self.chain: _ScriptedChain | None = None
-
-        def with_structured_output(self, envelope_cls, *, method=None):  # noqa: ARG002
-            if self.chain is None:
-                self.chain = _ScriptedChain(self._envelope)
-            return self.chain
-
-    chat = _LegacyChat(_LegacyRewriteEnvelope(rewritten_text=thin))
-    client = LegacyQwenRewriteLlmClient(chat)
-    snapshot = [n.model_dump() for n in argument_tree]
-
-    outcome = propose_rewrites(
-        argument_tree,
-        citations=citations,
-        paragraph_list=_paragraph_list(store, argument_tree, {"p0002": "培养规格段。"}),
-        session_context=DEFAULT_SESSION_CONTEXT,
-        query_time_range=DEFAULT_QUERY_TIME_RANGE,
-        llm=client,
-    )
-
-    _assert_legal_outcome(outcome)
-    assert outcome.proposed_rewrites == {"p0002": thin}
-    assert "[[" not in outcome.proposed_rewrites["p0002"]  # legacy 薄形无标记（与新 adapter 有别）
-    assert outcome.errors == []
-    assert [n.model_dump() for n in argument_tree] == snapshot  # 不碰 argument_tree
-
-
-def test_new_and_legacy_adapter_outcome_shape_parity():
-    """新 / legacy adapter 注入同一 ``propose_rewrites``：outcome **形状**一致（adapter 可换切）。
-
-    回切契约的最终守门：换 adapter（``QwenRewriteLlmClient`` ↔ ``LegacyQwenRewriteLlmClient``）
-    不破坏外层 outcome 契约——两者 outcome 字段集合 / 字段类型相同、``errors`` 均空、
-    ``argument_tree`` 均不变。产出**内容**有别（新 adapter 带标记、legacy 薄形无标记），但形状
-    不变，故主图消费方（hitl2 / 终稿拼装）不因 adapter 换切而需改。
-    """
-
-    from agents.rewrite_loop.loop import AuditEnvelope, RewriteDraftEnvelope
-    from infra.llm_adapters import (
-        LegacyQwenRewriteLlmClient,
-        QwenRewriteLlmClient,
-        _LegacyRewriteEnvelope,
-    )
-
-    store, argument_tree, citations, _source = _touched_tree_and_citations()
-    paragraph_list = _paragraph_list(store, argument_tree, {"p0002": "培养规格段。"})
-
-    # 新 adapter：full loop、emit 带标记。
-    marked = "重写段含社会主义核心价值观与工匠精神。[[s1]]"
-    new_chat = _NewAdapterChat(
-        draft_env=RewriteDraftEnvelope(rewritten_text=marked),
-        audit_env=AuditEnvelope(),
-    )
-    new_outcome = propose_rewrites(
-        [a.model_copy() for a in argument_tree],
-        citations=citations,
-        paragraph_list=paragraph_list,
-        session_context=DEFAULT_SESSION_CONTEXT,
-        query_time_range=DEFAULT_QUERY_TIME_RANGE,
-        llm=QwenRewriteLlmClient(new_chat, max_attempts=1),
-    )
-
-    # legacy adapter：薄形、emit 无标记。
-    thin = "legacy 薄逐段重写段。"
-
-    class _LegacyChat:
-        def __init__(self, envelope) -> None:  # noqa: ANN001
-            self._envelope = envelope
-            self.chain: _ScriptedChain | None = None
-
-        def with_structured_output(self, envelope_cls, *, method=None):  # noqa: ARG002
-            if self.chain is None:
-                self.chain = _ScriptedChain(self._envelope)
-            return self.chain
-
-    legacy_chat = _LegacyChat(_LegacyRewriteEnvelope(rewritten_text=thin))
-    legacy_outcome = propose_rewrites(
-        [a.model_copy() for a in argument_tree],
-        citations=citations,
-        paragraph_list=paragraph_list,
-        session_context=DEFAULT_SESSION_CONTEXT,
-        query_time_range=DEFAULT_QUERY_TIME_RANGE,
-        llm=LegacyQwenRewriteLlmClient(legacy_chat),
-    )
-
-    # 形状一致：字段集合 / 类型 / errors 空。内容有别（标记 vs 薄形）。
-    _assert_legal_outcome(new_outcome)
-    _assert_legal_outcome(legacy_outcome)
-    assert set(new_outcome.proposed_rewrites) == set(legacy_outcome.proposed_rewrites) == {"p0002"}
-    assert new_outcome.errors == legacy_outcome.errors == []
-    assert new_outcome.proposed_rewrites["p0002"] != legacy_outcome.proposed_rewrites["p0002"]
-    assert "[[s1]]" in new_outcome.proposed_rewrites["p0002"]
-    assert "[[" not in legacy_outcome.proposed_rewrites["p0002"]
 
 
 # --------------------------------------------------------------------------- #

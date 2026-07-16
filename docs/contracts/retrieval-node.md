@@ -77,4 +77,4 @@
 - 接入期间 **state 侧契约保持不变**——上述输入 5 字段、输出 `citations` 单写者、`Source` schema、`_merge_dict` 按 key 替换语义均未动（硬约束）。
 - 真实后端不走 `infra/retrieval.py` 的 `RetrievalLayer`（route-through 已否）；`RetrievalLayer`/Mock 仅作接口层契约在 `tests/test_retrieval.py` 独立测，`redact_query` 被适配器复用作出网前 PII 脱敏。
 - `Source` 字段从 `CitationRecord` 映射（`snippet←content`、全 ACCEPTED+DEGRADED 映射、key=`item_id`：forward→`argument_id` / reverse→`hypothesis_id`）；映射细节见 ADR-0026 §Q6。
-- 默认装配未注入 `retrieval_runtime` 时退回桩（产空 `citations`、终稿逐字节等于原文）；真实联网全链走 `real_llm` 标记慢集成测试（`tests/test_real_retrieval_e2e.py`，默认 deselected）。
+- 默认装配未注入 `retrieval_runtime` 时退回桩（产空 `citations`、终稿逐字节等于原文）；真实联网全链走 `real_llm` 标记慢集成测试（`tests/test_real_llm_retrieval.py`，默认 deselected）。

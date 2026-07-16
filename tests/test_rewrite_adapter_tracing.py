@@ -2,7 +2,7 @@
 ``invoke``（**非** ``chat.bind(callbacks=...)``）。
 
 langfuse tracing 验证的离线、provider-free、确定性回归锁。端到端「真跑 generation 落 langfuse」
-由 ``scripts/verify_langfuse_rewrite.py`` 真网冒烟覆盖；本测只锁承载性接线
+由 ``tests/test_real_llm_rewrite.py::test_real_rewrite_lands_langfuse_generation`` 真网冒烟覆盖；本测只锁承载性接线
 「callbacks 经 config、非 bind」——防迁移后「promptfoo 绿但 langfuse 空」复发（根因曾为
 callback 经 ``chat.bind(callbacks=...)`` 绑到模型，langfuse v4 LangChain CallbackHandler 在
 ``with_structured_output().invoke()`` 时找不到 ``@observe`` span、GENERATION 被跳过）。

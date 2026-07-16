@@ -1,4 +1,4 @@
-"""rewrite 单段真跑 rubric 评分（从 Writer ``assert_rubric.py`` 移植，段级适配）。
+"""rewrite 单段真跑 rubric 评分辅助（从 ``scripts/assert_rubric_rewrite.py`` 移植）。
 
 rubric 是**风格一致性**评审（非内容忠实度）：给定「同源参照」（段原文 ``original_content``）
 与「待评段」（adapter 重写产出），判断待评段是否与原文**同一只手写的**——关注风格维度，
@@ -10,17 +10,12 @@ rubric 是**风格一致性**评审（非内容忠实度）：给定「同源参
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
+from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
+from langfuse import observe
 from pydantic import BaseModel
-
-REPO = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO / "src"))
-
-from langfuse import observe  # noqa: E402
 
 RUBRIC_THRESHOLD = 0.7
 
@@ -50,13 +45,13 @@ RUBRIC_SYSTEM = """\
 """
 
 
-@observe(name="smoke-rewrite-rubric")
+@observe(name="real-rewrite-rubric")
 def grade_rewrite(
     output: str,
     reference: str,
     chat_model: BaseChatModel,
     *,
-    callbacks: list | None = None,
+    callbacks: list[Any] | None = None,
 ) -> tuple[float, str]:
     """调 LLM 对 output vs reference 按 style 维度打分，返回 (score, reason)。
 
@@ -76,4 +71,5 @@ def grade_rewrite(
         [SystemMessage(content=RUBRIC_SYSTEM), HumanMessage(content=user)],
         config={"callbacks": callbacks or []},
     )
+    assert isinstance(env, RubricEnvelope)
     return float(env.score), str(env.reason).strip()

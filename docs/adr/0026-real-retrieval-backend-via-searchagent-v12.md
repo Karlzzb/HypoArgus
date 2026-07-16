@@ -156,7 +156,7 @@ state 里无 `trace_id` channel。
 - MANIFEST retrieval 条目从 `real=None` 变为 `real=_real_retrieval_factory`（与 judgment 同形），`RealDeps` 增 `retrieval_runtime` 字段（`assembly.py:774`）。
 - retrieval 节点产真实非空 `citations`（真实后端配置/触达时）；judgment 据真实证据判终态；rewrite_loop 据触达段提议重写。
 - tracer-bullet 不变：真实后端未配置 / 未触达任何段时终稿逐字节等于原文（`test_retrieval_adapter.py:846` 守此不变量）。
-- 默认质量门不含真实联网检索——V12 全链走 `real_llm` 标记慢集成测试（`tests/test_real_retrieval_e2e.py`，凭证键 `DASHSCOPE_API_KEY` + `VOLCANO_SEARCH_API_KEY` + `BISHENG_BASE_URL`，默认 deselected）。
+- 默认质量门不含真实联网检索——V12 全链走 `real_llm` 标记慢集成测试（`tests/test_real_llm_retrieval.py`，凭证键 `DASHSCOPE_API_KEY` + `VOLCANO_SEARCH_API_KEY` + `BISHENG_BASE_URL`，默认 deselected）。
 - 适配器代码（`src/agents/retrieval/`）全量进 `mypy --strict` / `ruff`；vendored 源码 carve-out 排除。
 - 子智能体自带依赖（langfuse / langgraph / volcano/bisheng 客户端等）已加进 `pyproject.toml`。
 - 文档同步：`CONTEXT.md` 增「检索子智能体 (SearchAgent)」术语条目；`docs/DEVELOPMENT.md` §2/§3/§4/§8.1 从 inline 桩描述改为 seam 子包 + vendor 目录；`docs/contracts/retrieval-node.md` + `docs/STATE.md` §3.1 「当前伪代码桩」标签翻为真实后端。

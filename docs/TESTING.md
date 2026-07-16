@@ -56,3 +56,23 @@ pytest tests/test_real_llm_judgment.py -q   # 单文件
 - **真跑**（`test_real_llm_pipeline_e2e.py`）：`markdown/` 真实论文跑整条 `run_real_pipeline`，保守 HITL 闸门下终稿逐字节等于原文、且无错误。
 
 新增端到端断言在 `test_orchestrator_e2e.py` 加：`create_real_agents(...)` 装配 + `replace(agents, X=wrapped_X)` 捕获中间态、断言字节级承诺 + 该 stage 语义落位。
+
+## 5. SearchAgent 无 LLM Judge 的 citation 测试
+
+先跑离线契约与回归：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_search_agent_candidate_passthrough.py tests\test_search_agent_prefetch_optimization.py tests\test_retrieval_adapter.py -rsv
+```
+
+再跑真实后端单调用：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_real_llm_retrieval.py -rsv
+```
+
+离线测试还必须证明 Web/KB 候选均能跨越 `CitationRecord → Source` 边界、内部 Judge
+调用次数为零，并且下游 Judgment prompt 能读到 citation id、原文片段和 locator。
+真实测试的通过标准是 `citations` 非空、至少一条映射后的 `Source.origin` 与
+`Source.locator` 非空，并由同一批 citations 驱动真实 HypoArgus Judgment LLM 产出至少
+一条 argument 或 hypothesis verdict。SearchAgent 不负责 `SUPPORT/REFUTE`（ADR-0029）。

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import json
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
@@ -153,6 +153,11 @@ class EvidenceRetrievalConfig(BaseModel):
     authoritative_structured_require_full_slot_coverage: bool = Field(default=True)
 
     # === V12 downstream citation admission gate ===
+    # ``candidate_passthrough`` is the HypoArgus integration mode: retrieval
+    # candidates are packaged as citations without any Evidence Judge call or
+    # SUPPORT/REFUTE/NEUTRAL decision.  The parent Judgment node is the sole
+    # adjudicator.  ``judged`` preserves standalone SearchAgent behaviour.
+    evidence_output_mode: Literal["judged", "candidate_passthrough"] = "judged"
     public_citation_min_confidence: float = Field(default=0.60, ge=0, le=1)
     public_citation_min_directness: float = Field(default=0.60, ge=0, le=1)
     public_supplement_min_confidence: float = Field(default=0.40, ge=0, le=1)

@@ -884,7 +884,7 @@ MANIFEST: tuple[AgentEntry, ...] = (
         label="检索",
         node_type="retrieval",
         color="#16A085",
-        desc="批量检索 citations（vendored SearchAgent V12 真实后端、with_llm=False、verdict 丢弃、judgment 重判）",
+        desc="批量检索 citations（SearchAgent V12、with_llm=False、候选直通且不跑内部 Judge、judgment 唯一裁决）",
     ),
     AgentEntry(
         name="judgment",

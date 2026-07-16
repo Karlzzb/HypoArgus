@@ -22,6 +22,7 @@ import uuid
 from typing import Any, Protocol, cast
 
 from search_agent.evidence_retrieval.public_contracts import (
+    CitationRecord,
     SearchAgentInputState,
     SearchAgentOutputState,
 )
@@ -82,6 +83,27 @@ SOURCE_TYPE_TO_KIND: dict[str, RetrievalKind] = {
 }
 
 
+def _citation_locator(citation: CitationRecord) -> str | None:
+    """Reuse ``Source.locator`` for every source type without adding fields."""
+    if citation.url:
+        return citation.url
+    if citation.source_type == "KNOWLEDGE_BASE":
+        parts = [
+            value for value in (
+                citation.knowledge_id,
+                citation.file_id,
+                citation.chunk_id,
+            ) if value
+        ]
+        return f"kb://{'/'.join(parts)}" if parts else None
+    if citation.source_type == "STRUCTURED_DATA":
+        dataset_id = citation.provenance.dataset_id
+        execution_id = citation.provenance.query_execution_id
+        parts = [value for value in (dataset_id, execution_id) if value]
+        return f"structured://{'/'.join(parts)}" if parts else None
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # 映射纯函数：SearchAgentOutputState → dict[str, list[Source]]
 # --------------------------------------------------------------------------- #
@@ -119,7 +141,7 @@ def map_citations(output: SearchAgentOutputState) -> dict[str, list[Source]]:
             origin=citation.source_name,
             title=citation.title,
             snippet=citation.content,
-            locator=citation.url,
+            locator=_citation_locator(citation),
         )
         for task_id in citation.task_ids:
             item_id = task_id_to_item_id.get(task_id)

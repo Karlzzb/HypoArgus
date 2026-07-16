@@ -80,6 +80,7 @@ class SearchAgentRuntime:
         with_llm: bool | None = None,
         structured_intent_llm_enabled: bool | None = None,
         evidence_judge_llm_enabled: bool | None = None,
+        evidence_output_mode: str | None = None,
         callbacks: list[Any] | None = None,
     ) -> "SearchAgentRuntime":
         """Create runtime with independently configurable LLM capabilities.
@@ -93,7 +94,10 @@ class SearchAgentRuntime:
         from .evidence_retrieval.providers.openai_compatible_chat import OpenAICompatibleChatClient
         from .tracing import get_langfuse_callback
 
-        config = EvidenceRetrievalConfig.from_env()
+        config = EvidenceRetrievalConfig.from_env(**(
+            {"evidence_output_mode": evidence_output_mode}
+            if evidence_output_mode is not None else {}
+        ))
         cb = list(callbacks or [])
         callback = get_langfuse_callback()
         if callback is not None:

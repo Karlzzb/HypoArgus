@@ -1,210 +1,313 @@
-"""解析 Agent 纯函数（PRD §4、issue #2）。
+"""解析 Agent 纯函数（PRD §4、issue #2）—— agentkit 实现接进 manifest 主流水线。
 
-在只读原文段落底座上**唯一语义解析入口**：识别论证节点、构建论证树、回填指针——
-无权新建、改写或重排段落。LLM 只做「识别」：按段返回节点提议（段归属、类型、父索引、
-权重）。解析器强制 LLM 不可信的所有结构硬约束（控制流落代码而非 prompt 散文，
-见 ``docs/DEVELOPMENT.md`` §11）：
+本模块是 ``parse+partition`` 节点 ``parse`` 语义的**第二实现**：以作者本人的
+agentkit 原型（``agents.parser.deconstruct``，全特性保留）为引擎，按 manifest 契约
+(:class:`ParseFn` = ``parse(original_paragraphs, llm) -> ParseOutput``) 接进主流水线。
 
-- ``paragraph_id`` 必须存在于只读表——不凭空造段、不跨段（ADR-0001）。
-- ``original_content`` 逐字节从只读表按 ``paragraph_id`` 拷回到段落聚合根
-  :class:`ParagraphRecord`——LLM 无权改写原文（by construction，节点文本永不来自 LLM 输出）。
-- ``argument_weight`` ∈ [0,100]（越界 clamp；影子恒 0）。
-- ``parent_index`` 解析为 ``argument_id``：拒绝越界/自指；环则断为根（绝不产出成环树）。
-- 覆盖软启发式：无核心节点提议的段落归为只读 ``background`` 影子节点，
-  **绝不硬造论点**（PRD §4「解析器不得为无论点的段落硬造论点」）。
-- 节点初始 ``unverified``；父子指针回填并通过 :func:`validate_tree` 自检。
+设计要点（agentkit 全特性保留 ↔ 进 state channel 时折损）：
 
-> 原文段落按段（``ParagraphView``）喂给 LLM，**不整篇 dump**：每个 view 只含一段
-> 原文加 ``paragraph_id``。解析器是唯一读取段落文本的环节；此后段落原文每段一份存于
-> ``ParagraphRecord.original_content``，论证节点（纯推理结构）在智能体间流转（ADR-0005）。
+- **agentkit 全特性在 deconstruct 包内完整运行**：``parse_tree → segment → align →
+  evaluate(decide loop) → post_process`` 自适应切分 loop、3 层论证树、Bisheng/本地切分、
+  LLM 时间识别、段落总结（``config.make_llm`` 改线读 parser 的 ``DASHSCOPE_API_KEY``、
+  langfuse 用 agentkit 自己的）——一字未改，原样驱动。
+- **进 state channel 时按 T-04 折损**（用户已确认接受）：agentkit 的
+  ``ArgumentationNode`` 富字段 ``content`` / ``text_anchor`` / ``depth`` / ``paragraph_id``
+  在翻译为扁平 :class:`domain.Argument` 时丢弃——``Argument`` 只存推理字段
+  (``argument_id`` / ``argument_type`` / ``parent_id`` / ``children_ids`` /
+  ``argument_weight`` / ``status``)。节点→段落归属由 agentkit 的 ``text_anchor``
+  在**字节级只读段落表**上重对齐（agentkit 自身的 chunk 分段是它内部的事，
+  不外溢——回写真相源仍是字节级 :class:`OriginalParagraphs`，由 build 闭包产出）。
+- **字节级不变式不动**：build 闭包 (:func:`agents.assembly._parse_partition_node`)
+  仍做 ``OriginalParagraphs.from_text`` + ``assert rebuilt == original_doc`` 硬停自检，
+  再调本 ``parse``；``parse`` 经 ``_guarded`` 兜底，异常时写空树 + 桩 ``query_time_range``
+  + 空 ``paragraph_list`` + 原文 ``original_paragraphs`` 单向向前（PRD §13）。
+- **注入的 ``llm`` seam 参数保留形状但不用**：agentkit 经 ``config.make_llm``
+  自建 DashScope ChatOpenAI（保留 agentkit 的 model/timeout/max_tokens 旋钮），
+  故 manifest 注入的 :class:`QwenParseLlmClient` 在 parse 路径不参与——agentkit
+  全特性保留的代价。注入参数仅维持 ``ParseFn`` seam 形状以不破 manifest 接线。
+
+agentkit 相关 import 全部延迟到 :func:`parse` 体内，避免 ``agents.parser.__init__``
+与 deconstruct 之间的循环导入（``__init__`` 在 import 期就要拿到本 ``parse``）。
 """
 
 from __future__ import annotations
 
-from agents.parser.contract import (
-    LlmClient,
-    ParagraphView,
-    ParsedNodeProposal,
-    ParseOutput,
-    ParseResult,
-    is_substantive,
-)
+import re
+import tempfile
+
+from agents.parser.contract import LlmClient, ParseOutput
 from domain import (
     DEFAULT_QUERY_TIME_RANGE,
     Argument,
     ArgumentStatus,
     ArgumentType,
     ParagraphRecord,
+    TimeRange,
 )
 from original_paragraphs import OriginalParagraphs
-from tree_invariants import rebuild_children, validate_tree
+from tree_invariants import (
+    rebuild_children,
+    validate_paragraph_consistency,
+    validate_tree,
+)
 
 __all__ = ["parse"]
 
 
 def _decode(paragraph_bytes: bytes) -> str:
-    """逐字节解码段落原文（与 stub 一致：surrogateescape 兜底非 UTF-8 字节）。"""
+    """逐字节解码（surrogateescape 兜底非 UTF-8 字节），与既有 parser 一致。"""
 
     return paragraph_bytes.decode("utf-8", errors="surrogateescape")
 
 
-def _clamp_weight(value: int, argument_type: ArgumentType) -> int:
-    """越界 clamp 到 [0,100]；影子节点恒 0（不参与传导，ADR-0013 rubric）。
+def _normalize(s: str) -> str:
+    """去全部空白，OCR/切分容错的子串匹配前提（与 postprocess._normalize 同义）。"""
 
-    真实 LLM 偶尔返回 101 或负数——pydantic 边界会整体崩溃，故提议层不加约束、
-    在此宽容 clamp。影子节点（background/evaluation）权重一律归零，无论 LLM 给何值。
-    """
+    return re.sub(r"\s+", "", s or "")
+
+
+def _clamp_weight(value: int, argument_type: ArgumentType) -> int:
+    """越界 clamp 到 [0,100]；影子节点恒 0（不参与传导，ADR-0013 rubric）。"""
 
     if argument_type.is_shadow:
         return 0
     return max(0, min(100, value))
 
 
-def _core_argument_id(index: int) -> str:
-    """LLM 提议列表中第 ``index`` 个核心节点的稳定 id（``parent_index`` 据此解析）。"""
+def _map_node_type(node_type) -> ArgumentType:
+    """agentkit ``NodeType`` → 领域 ``ArgumentType``（6 类同名同值）。"""
 
-    return f"n{index:04d}"
-
-
-def _shadow_argument_id(paragraph_id: str) -> str:
-    """覆盖软启发式为无提议段落生成的影子节点 id。"""
-
-    return f"bg-{paragraph_id}"
+    return ArgumentType(node_type.value)
 
 
-def _break_cycles(arguments: list[Argument]) -> None:
-    """就地断开父子环：若某节点的祖先链回到自身，把它的 parent 置 None。
+def _parse_date(raw: str):
+    """YYYY-MM-DD（或 ``/`` / ``年月日``，单/双数字均可）→ :class:`datetime.date`；失败 None。
 
-    保证解析器绝不产出成环树——这是 LLM 不可信、必须代码兜底的硬约束。
+    agentkit LLM 产出的时间串格式不保证 ISO、不保证零填充（如 ``2024/5/1``、
+    ``2024年5月1日``），故用正则提取年/月/日数字再构造，而非依赖 ``date.fromisoformat``
+    的严格零填充要求。
     """
 
-    by_id = {n.argument_id: n for n in arguments}
-    n = len(arguments)
-    for argument in arguments:
-        cur = argument.parent_id
-        steps = 0
-        while cur is not None and cur in by_id and steps <= n:
-            if cur == argument.argument_id:
-                argument.parent_id = None  # 断环
+    from datetime import date
+
+    s = (raw or "").strip()
+    if not s:
+        return None
+    m = re.match(r"\s*(\d{4})\D(\d{1,2})\D(\d{1,2})", s)
+    if not m:
+        return None
+    y, mo, d = (int(g) for g in m.groups())
+    try:
+        return date(y, mo, d)
+    except ValueError:
+        return None
+
+
+def _translate_query_time_range(qtr: dict | None) -> TimeRange:
+    """agentkit ``{start_time, end_time}``（YYYY-MM-DD 串）→ :class:`TimeRange`。
+
+    解析失败 / 缺失 → 桩 :data:`DEFAULT_QUERY_TIME_RANGE`（不阻断流程）。
+    """
+
+    if not qtr:
+        return DEFAULT_QUERY_TIME_RANGE.model_copy(deep=True)
+    start = _parse_date(qtr.get("start_time", ""))
+    end = _parse_date(qtr.get("end_time", ""))
+    if start is None or end is None:
+        return DEFAULT_QUERY_TIME_RANGE.model_copy(deep=True)
+    return TimeRange(start=start, end=end, rationale="agentkit LLM 识别自文档内容")
+
+
+def _translate_argument_tree(tree) -> list[Argument]:
+    """agentkit ``ArgumentationTree`` → 扁平 ``list[Argument]``（T-04：弃富字段）。
+
+    ``node_id`` → ``argument_id``、``node_type`` → ``argument_type``、``parent_id``
+    保留、``argument_weight`` clamp、``status`` 强制 ``UNVERIFIED``。``children_ids``
+    不在此填——由 :func:`tree_invariants.rebuild_children` 据 ``parent_id`` 重算。
+    ``content`` / ``text_anchor`` / ``depth`` / ``paragraph_id`` 丢弃。
+    """
+
+    if tree is None:
+        return []
+    arguments: list[Argument] = []
+    for n in tree.nodes:
+        atype = _map_node_type(n.node_type)
+        arguments.append(
+            Argument(
+                argument_id=n.node_id,
+                argument_type=atype,
+                parent_id=n.parent_id,
+                argument_weight=_clamp_weight(n.argument_weight, atype),
+                status=ArgumentStatus.UNVERIFIED,
+            )
+        )
+    return arguments
+
+
+def _build_paragraph_list(
+    original_paragraphs: OriginalParagraphs,
+    pids: list[str],
+    result: dict,
+    arguments: list[Argument],
+) -> list[ParagraphRecord]:
+    """把 agentkit 节点/摘要重对齐到**字节级段落**，产 ``list[ParagraphRecord]``。
+
+    - ``original_content``：逐字节取自只读表解码（LLM 永不撰写原文）。
+    - ``argument_tree_ids``：agentkit 节点按 ``text_anchor`` 在字节级段落里子串定位
+      （去空白）；anchor 落空则依次回落到「节点所在 agentkit chunk 文本」「节点
+      content」；仍落空则归首段（保证每个节点恰属一段，过 ``validate_paragraph_consistency``）。
+    - ``summary``：agentkit chunk 摘要按 chunk 文本↔字节级段落重叠映射；无映射则空。
+
+    agentkit 自身的分段（``original_paragraphs: list[dict]``）仅用于上述重对齐的桥梁，
+    不外溢为 state channel——回写真相源仍是字节级 ``OriginalParagraphs``。
+    """
+
+    para_texts: dict[str, str] = {pid: _decode(original_paragraphs.get(pid)) for pid in pids}
+    para_norm: dict[str, str] = {pid: _normalize(t) for pid, t in para_texts.items()}
+
+    tree = result.get("argument_tree")
+    nodes = list(tree.nodes) if tree is not None else []
+
+    # agentkit chunk 文本（重对齐回退桥）+ 摘要（summary 映射）
+    ak_segments: list[dict] = result.get("original_paragraphs", []) or []
+    chunk_norm: dict[str, str] = {
+        s.get("chunk_id"): _normalize(s.get("text", "")) for s in ak_segments
+    }
+    summaries: dict = result.get("paragraph_summaries", {}) or {}
+
+    # 节点 → 字节级段落
+    nodes_by_pid: dict[str, list[str]] = {pid: [] for pid in pids}
+    orphans: list[str] = []
+    for n in nodes:
+        target: str | None = None
+        anchor = _normalize(n.text_anchor)
+        if anchor:
+            for pid in pids:
+                if anchor in para_norm[pid]:
+                    target = pid
+                    break
+        if target is None:
+            cid = n.paragraph_id  # agentkit chunk_id（align 后回填）
+            ctext = chunk_norm.get(cid, "")
+            if ctext:
+                for pid in pids:
+                    nhay, nnee = para_norm[pid], ctext
+                    if nnee in nhay or nhay in nnee:
+                        target = pid
+                        break
+        if target is None:
+            content = _normalize(n.content)
+            if content:
+                for pid in pids:
+                    if content in para_norm[pid]:
+                        target = pid
+                        break
+        if target is None:
+            orphans.append(n.node_id)
+        else:
+            nodes_by_pid[target].append(n.node_id)
+
+    # 孤儿归首段（每个 argument_id 恰出现于一段——过 validate_paragraph_consistency）
+    if pids:
+        first = pids[0]
+        for nid in orphans:
+            nodes_by_pid[first].append(nid)
+
+    # chunk 摘要 → 字节级段落（按 chunk 文本↔段落文本重叠）
+    summary_by_pid: dict[str, str] = {pid: "" for pid in pids}
+    for cid, summ in summaries.items():
+        ctext = chunk_norm.get(cid, "")
+        if not ctext:
+            continue
+        for pid in pids:
+            nhay, nnee = para_norm[pid], ctext
+            if nnee in nhay or nhay in nnee:
+                if not summary_by_pid[pid]:
+                    summary_by_pid[pid] = summ
                 break
-            cur = by_id[cur].parent_id
-            steps += 1
+
+    return [
+        ParagraphRecord(
+            paragraph_id=pid,
+            summary=summary_by_pid.get(pid, ""),
+            original_content=para_texts[pid],
+            argument_tree_ids=nodes_by_pid[pid],
+        )
+        for pid in pids
+    ]
 
 
 def parse(original_paragraphs: OriginalParagraphs, llm: LlmClient) -> ParseOutput:
-    """在只读底座上构建初始论证树，并顺产时间范围（桩）与段落摘要。
+    """驱动 agentkit 解构图、翻译为 ``ParseOutput`` 写回 manifest 三 channel。
 
     流程：
-    1. 把**实质段落**（去空白）按段喂给 LLM → 结构化节点提议（``ParseResult``，含
-       ``paragraph_summaries``）。
-    2. 为每个提议铸造稳定 ``argument_id``、clamp 权重、
-       按 ``parent_index`` 解析 ``parent_id``（越界/自指 → 根）。
-    3. 断环、回填 ``children_ids``。
-    4. 覆盖软启发式：无提议段落一律生成只读 ``background`` 影子节点（绝不硬造论点）。
-    5. :func:`validate_tree` 自检结构不变式。
+    1. 从字节级只读表重建全文（bytes 拼接即 ``original_doc``），``to_markdown`` 规整
+       中文标记为 ``#`` 头（供 agentkit ``_local_split`` 切分），落临时 ``.md``。
+    2. ``build_graph().invoke({"doc_path": <tmp>})`` 跑完 agentkit 全特性 loop
+       （建树 / 切分 / 对齐 / 评分 / 后处理 / 时间识别）。
+    3. 翻译：``argument_tree`` → ``list[Argument]``（弃富字段）、``query_time_range``
+       → :class:`TimeRange`（真实，失败回落桩）、``paragraph_list`` 按字节级段落
+       （``original_content`` 逐字节、``argument_tree_ids`` 按 anchor 重对齐、
+       ``summary`` best-effort）。
+    4. ``rebuild_children`` + ``validate_tree`` + ``validate_paragraph_consistency`` 自检。
 
-    节点初始 ``unverified``；空白段落不喂 LLM、自动归影子。
-
-    ``query_time_range`` 当前为桩（``DEFAULT_QUERY_TIME_RANGE``，agent 注入、不真实调 LLM 识别，
-    真实时间识别属后续切片，PRD Out of Scope）；段落摘要顺产自 parse seam（``ParseResult``
-    的 ``paragraph_summaries``，真实 adapter 两阶段：树一次 + 摘要按 8 分块，见
-    ``infra/llm_adapters.py``），折叠进 ``paragraph_list.summary``（摘要的单一定义点）。
-    返回 :class:`ParseOutput` 供 ``parse+partition`` build 闭包写回三 channel
-    （``argument_tree`` / ``query_time_range`` / ``paragraph_list``）。
+    ``llm`` seam 参数保留形状但不用——agentkit 经 ``config.make_llm`` 自建 DashScope
+    ChatOpenAI（保留 agentkit 旋钮），全特性保留的代价。agentkit 任何异常由 build 闭包
+    的 ``_guarded`` 兜底为空 ``ParseOutput``（原文 ``original_paragraphs`` 仍写回）。
     """
 
-    paragraph_ids = list(original_paragraphs.paragraph_ids())
-    substantive = [
-        pid for pid in paragraph_ids if is_substantive(original_paragraphs.get(pid))
-    ]
+    # 延迟 import：避免 __init__ 与 deconstruct 之间循环导入（parse 仅运行时调用）。
+    from agents.parser.deconstruct.graph import build_graph
+    from agents.parser.deconstruct.nodes import to_markdown
 
-    views = [
-        ParagraphView(paragraph_id=pid, text=_decode(original_paragraphs.get(pid)))
-        for pid in substantive
-    ]
-    result: ParseResult = llm.parse(views)
+    # 注意：此处**不**另挂 langfuse handler。manifest 的 session_config callback（同样读
+    # ``LANGFUSE_*``，即 agentkit 的 langfuse 配置）经 LangChain contextvar 自动传播进本嵌套
+    # ``graph.invoke``——agentkit 的 LLM 调用会作为 manifest ``parse+partition`` 节点的子 span
+    # 落 trace（单一 trace 树）。若在此另挂 handler，内层图会被双观测，产生第二条名为
+    # ``parse+partition`` 的重复 trace。agentkit 独立 cli 路径自带 handler，不受影响。
+    pids = list(original_paragraphs.paragraph_ids())
+    # bytes 拼接即 original_doc（build 闭包 assert 保证），解码为全文。
+    doc_text = _decode(b"".join(original_paragraphs.get(pid) for pid in pids))
+    md_text = to_markdown(doc_text)
 
-    # 2. 铸造核心节点。
-    arguments: list[Argument] = []
-    covered: set[str] = set()
-    # paragraph_id 必须存在于只读表——先过滤凭空造段提议，保留幸存提议及其原始索引。
-    # n-id 按幸存顺序连续赋值（n0000、n0001、…）；原始索引→幸存序号映射，使
-    # parent_index 指向被丢弃提议时落空为根——而非悬空 parent_id 触发 validate_tree
-    # （真实 LLM 偶尔产凭空 paragraph_id 提议，旧实现按枚举索引赋 n-id 留空位，
-    # 后续提议 parent_index 指向空位即解析出不存在的 parent_id）。
-    surviving: list[tuple[int, ParsedNodeProposal]] = [
-        (i, prop)
-        for i, prop in enumerate(result.proposals)
-        if prop.paragraph_id in original_paragraphs
-    ]
-    orig_to_surviving: dict[int, int] = {
-        orig_i: surv_i for surv_i, (orig_i, _) in enumerate(surviving)
-    }
-    # 段落→节点 id 正向索引（T-04：Argument 无 paragraph_id，故在此随建树同步累积，
-    # 不再事后扫树按 argument.paragraph_id 反向 join）。
-    nodes_by_paragraph: dict[str, list[str]] = {pid: [] for pid in paragraph_ids}
-    for surv_i, (orig_i, prop) in enumerate(surviving):
-        # parent_index 指向 LLM 输出列表中的位置：自指 / 越界 / 指向被丢弃提议 → 根。
-        parent_id: str | None = None
-        if prop.parent_index is not None:
-            idx = prop.parent_index
-            if (
-                0 <= idx < len(result.proposals)
-                and idx != orig_i
-                and idx in orig_to_surviving
-            ):
-                parent_id = _core_argument_id(orig_to_surviving[idx])
-        nid = _core_argument_id(surv_i)
-        covered.add(prop.paragraph_id)
-        nodes_by_paragraph[prop.paragraph_id].append(nid)
-        arguments.append(
-            Argument(
-                argument_id=nid,
-                argument_type=prop.argument_type,
-                parent_id=parent_id,
-                argument_weight=_clamp_weight(prop.argument_weight, prop.argument_type),
-                status=ArgumentStatus.UNVERIFIED,
-            )
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            suffix=".md", delete=False, mode="w", encoding="utf-8"
+        ) as fh:
+            fh.write(md_text)
+            tmp_path = fh.name
+
+        graph = build_graph()
+        result: dict = graph.invoke(
+            {"doc_path": tmp_path},
+            config={
+                "configurable": {"thread_id": "parse-partition-1"},
+                "run_name": "agentkit.deconstruct",  # 内层图 span 名（区别于 manifest 的 parse+partition 节点）
+            },
         )
+    finally:
+        if tmp_path:
+            try:
+                import os as _os
 
-    # 3. 断环 + 回填 children。
-    _break_cycles(arguments)
-    rebuild_children(arguments)
+                _os.unlink(tmp_path)
+            except OSError:
+                pass
 
-    # 4. 覆盖软启发式：无提议段落 → 只读 background 影子节点（绝不硬造论点）。
-    for pid in paragraph_ids:
-        if pid in covered:
-            continue
-        shadow_id = _shadow_argument_id(pid)
-        nodes_by_paragraph[pid].append(shadow_id)
-        arguments.append(
-            Argument(
-                argument_id=shadow_id,
-                argument_type=ArgumentType.BACKGROUND,
-                parent_id=None,
-                argument_weight=0,
-                status=ArgumentStatus.UNVERIFIED,
-            )
-        )
+    argument_tree = _translate_argument_tree(result.get("argument_tree"))
+    query_time_range = _translate_query_time_range(result.get("query_time_range"))
+    paragraph_list = _build_paragraph_list(
+        original_paragraphs, pids, result, argument_tree
+    )
 
-    # 5. 结构不变式自检（LLM 不可信 → 代码兜底）。
-    validate_tree(arguments)
-    # LLM 面向 list[ParagraphSummary] → 下游面向 dict（ParseOutput 契约不变）。
-    summaries = {ps.paragraph_id: ps.summary for ps in result.paragraph_summaries}
-    # 6. 段落聚合根：按规范段序每段一条，正向拥有该段全部节点 id（核心 + background 影子），
-    #    段落原文每段唯一一份（取自只读表解码）。T-04：Argument 不再存 paragraph_id/content，
-    #    段落侧为原文与摘要的单一定义点。
-    paragraph_list = [
-        ParagraphRecord(
-            paragraph_id=pid,
-            summary=summaries.get(pid, ""),
-            original_content=_decode(original_paragraphs.get(pid)),
-            argument_tree_ids=nodes_by_paragraph[pid],
-        )
-        for pid in paragraph_ids
-    ]
+    # 结构不变式自检（agentkit 不可信 → 代码兜底）。
+    rebuild_children(argument_tree)
+    validate_tree(argument_tree)
+    validate_paragraph_consistency(argument_tree, paragraph_list)
+
     return ParseOutput(
-        argument_tree=arguments,
-        query_time_range=DEFAULT_QUERY_TIME_RANGE,
+        argument_tree=argument_tree,
+        query_time_range=query_time_range,
         paragraph_list=paragraph_list,
     )

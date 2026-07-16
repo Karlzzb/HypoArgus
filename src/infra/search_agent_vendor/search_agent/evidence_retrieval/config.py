@@ -81,6 +81,11 @@ class EvidenceRetrievalConfig(BaseModel):
 
     # === Structured 场景注册表、请求超时与重试 ===
     structured_scenarios_cache_ttl_seconds: int = Field(default=3600, ge=0)
+    structured_health_cache_ttl_seconds: float = Field(default=60.0, ge=0)
+    # A three-paragraph production run spans roughly 20 seconds between the
+    # first and third prefetch; 30 seconds collapses that repeated failure I/O
+    # while remaining short enough to recover promptly.
+    structured_health_failure_cache_ttl_seconds: float = Field(default=30.0, ge=0)
     structured_timeout_ms: int = Field(default=3000, ge=100)
     structured_retry_count: int = Field(default=1, ge=0, le=5)
 

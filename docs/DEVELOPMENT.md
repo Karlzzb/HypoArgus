@@ -94,8 +94,8 @@ START
 │           paragraph_list                                                      │
 │    默认桩：未注入 retrieval_runtime → 不联网、产空 citations（tracer bullet）   │
 │    真实后端：注入 lazy_search_agent_runtime() → vendored SearchAgent V12      │
-│      （Volcano 全网检索 + Bisheng KB + 结构化检索、with_llm=False、verdict     │
-│      丢弃），产非空可溯源 citations 供 judgment 重判                         │
+│      （Volcano 全网检索 + Bisheng KB + 结构化检索；Structured Intent 用 LLM、 │
+│      内部 Evidence Judge 确定性、verdict 丢弃），产 citations 供 judgment 重判 │
 │    失败降级 → 空 citations 向前                                              │
 │    writes: citations（dict[str, list[Source]]，partial channel）           │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -257,7 +257,7 @@ END
 | `judgment_llm`（可选） | 裁决桩 → 真实裁判（吃 citations 判终态 + 串联 merge/impact/consistency） |
 | `rewrite_llm`（可选） | 重写桩 → 真实逐段提议重写（产 `proposed_rewrites`） |
 | `hitl2_gate`（可选，缺省 `ConservativeHitl2Gate`） | HITL-2 桩 → 真实 confirm（终稿文本确认） |
-| `retrieval_runtime`（可选） | retrieval 桩 → 真实检索（vendored SearchAgent V12、`with_llm=False`、产非空 `citations` 供 judgment 重判；未注入则保留桩、产空 `citations`、终稿逐字节等于原文；ADR-0026，与 judgment 同形） |
+| `retrieval_runtime`（可选） | retrieval 桩 → 真实检索（vendored SearchAgent V12；Structured Intent LLM 开启、内部 Evidence Judge LLM 关闭；产非空 `citations` 供 judgment 重判；未注入则保留桩、产空 `citations`、终稿逐字节等于原文；ADR-0026 / ADR-0027，与 judgment 同形） |
 
 merge / impact / consistency 均为确定性纯函数、无 LLM / 检索依赖——桩路径与真实装配共用同一实现（由 judgment 串联调用），故字节级承诺在任一替换组合下都成立。
 `real` 工厂用 `functools.partial` 绑定依赖（恢复 IDE 跳转与签名可见性，比 lambda 闭包可读）。

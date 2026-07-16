@@ -122,6 +122,12 @@ def build_evidence_retrieval_graph(
     async def prefetch_shared_resources(state):
         scenarios: dict[str, Any] = {}
         structured_healthy = False
+        health_meta = {
+            "cache_hit": False,
+            "check_executed": False,
+            "ttl_seconds": 0.0,
+            "status": "unknown",
+        }
         errors = list(state.get("errors", []))
         request = SearchAgentBatchInput.model_validate(state["request"])
         async with trace.span("shared.prefetch", {"request_id": request.request_id, "document_id": request.document_id}) as span:
@@ -129,25 +135,46 @@ def build_evidence_retrieval_graph(
                 async def resolved(value):
                     return value
 
-                health_call = (
-                    deps.structured_client.healthy()
-                    if hasattr(deps.structured_client, "healthy")
-                    else resolved(True)
-                )
+                async def resolve_health():
+                    if hasattr(deps.structured_client, "healthy_with_meta"):
+                        return await deps.structured_client.healthy_with_meta()
+                    if hasattr(deps.structured_client, "healthy"):
+                        result = bool(await deps.structured_client.healthy())
+                        return result, {
+                            "cache_hit": False,
+                            "check_executed": True,
+                            "ttl_seconds": 0.0,
+                            "status": "healthy" if result else "unhealthy",
+                        }
+                    return True, {
+                        "cache_hit": False,
+                        "check_executed": False,
+                        "ttl_seconds": 0.0,
+                        "status": "unsupported",
+                    }
+
                 if hasattr(deps.structured_client, "detailed_scenarios"):
                     scenarios_call = deps.structured_client.detailed_scenarios()
                 elif hasattr(deps.structured_client, "scenarios"):
                     scenarios_call = deps.structured_client.scenarios()
                 else:
                     scenarios_call = resolved({})
-                structured_healthy, scenarios = await asyncio.gather(health_call, scenarios_call)
-                for scenario in scenarios.values():
-                    scenario.healthy = bool(getattr(scenario, "healthy", True)) and structured_healthy
+                health_result, scenarios = await asyncio.gather(resolve_health(), scenarios_call)
+                structured_healthy, health_meta = health_result
             except Exception:
+                health_meta["status"] = "error"
                 errors.append(ErrorDetail(code=ErrorCode.STRUCTURED_UNAVAILABLE.value, node="prefetch_shared_resources", tool="structured_query", retryable=True, reason="Structured registry unavailable; other sources remain usable.").model_dump(mode="json"))
             span["output"] = {
                 "structured_healthy": structured_healthy,
-                "scenario_count": len(scenarios), "error_codes": [x["code"] for x in errors],
+                "structured_scenario_count": len(scenarios),
+                "structured_health_cache_hit": bool(health_meta["cache_hit"]),
+                "structured_health_check_executed": bool(health_meta["check_executed"]),
+                "structured_health_cache_ttl_seconds": float(health_meta["ttl_seconds"]),
+                "structured_health_status": str(health_meta["status"]),
+                # Retain the old field for trace consumers while adding the
+                # explicit structured-prefixed observability contract.
+                "scenario_count": len(scenarios),
+                "error_codes": [x["code"] for x in errors],
             }
         return {"shared_resources": {"scenarios": scenarios, "structured_healthy": structured_healthy}, "errors": errors}
 
@@ -156,7 +183,12 @@ def build_evidence_retrieval_graph(
         scenarios = state.get("shared_resources", {}).get("scenarios", {})
         tasks = [RetrievalTask.model_validate(raw) for raw in state.get("tasks", [])]
         flow = ParallelSourcesFlow(config, deps, trace, parallel_shared_cache)
-        results, metrics = await flow.run(tasks, scenarios)
+        structured_healthy = bool(state.get("shared_resources", {}).get("structured_healthy", False))
+        results, metrics = await flow.run(
+            tasks,
+            scenarios,
+            structured_healthy=structured_healthy,
+        )
         return {"task_results": [result.model_dump(mode="json") for result in results], "flow_metrics": metrics}
 
     async def batch_finalize(state):

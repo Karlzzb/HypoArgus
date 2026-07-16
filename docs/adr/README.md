@@ -39,7 +39,8 @@
 
 ### 检索后端 / 子智能体迁入
 
-- [0026 — 迁入 SearchAgent V12 作为真实检索后端](0026-real-retrieval-backend-via-searchagent-v12.md) — 挂 retrieval seam、vendor + carve-out、daemon worker loop + `run_coroutine_threadsafe` 桥接、`with_llm=False` 丢 verdict、domain whitelist 作废（已记录 PRD §6 偏差）。
+- [0026 — 迁入 SearchAgent V12 作为真实检索后端](0026-real-retrieval-backend-via-searchagent-v12.md) — 挂 retrieval seam、vendor + carve-out、daemon worker loop + `run_coroutine_threadsafe` 桥接、丢 verdict、domain whitelist 作废（已记录 PRD §6 偏差）；统一 `with_llm=False` 部分由 ADR-0027 修订。
+- [0027 — 拆分 SearchAgent LLM 能力并缓存 Structured 健康检查](0027-split-searchagent-llm-capabilities-and-cache-structured-health.md) — Structured Intent LLM 开启、内部 Evidence Judge LLM 关闭；正/负 TTL + 并发单飞探活；场景注册状态与服务健康状态分离。
 
 ### 运行时控制面 / 可视化
 

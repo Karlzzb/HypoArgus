@@ -148,6 +148,8 @@ class StructuredLLMEvidenceJudge:
 class StructuredLLMBatchEvidenceJudge:
     """One structured LLM request for a direction's task/candidate groups."""
 
+    uses_llm = True
+
     def __init__(self, llm, config: EvidenceRetrievalConfig | None = None):
         self.model = llm
         self.config = config or EvidenceRetrievalConfig()
@@ -382,6 +384,8 @@ class StructuredLLMBatchEvidenceJudge:
 
 class SingleJudgeBatchAdapter:
     """Degraded/test adapter; preserves mapping but may make multiple calls."""
+
+    uses_llm = False
 
     def __init__(self, judge: EvidenceJudge):
         self.judge = judge

@@ -58,8 +58,8 @@ __all__ = [
 class RetrievalRuntime(Protocol):
     """真实检索后端的注入 seam（PRD §Q4）。
 
-    生产实现：vendored ``SearchAgentRuntime``（``with_llm=False``、确定性 judge、loop-affine
-    httpx client 由 daemon worker loop 承载）。``ainvoke`` 为 **async**——同步 ``RetrievalFn``
+    生产实现：vendored ``SearchAgentRuntime``（Structured Intent 用 LLM、Evidence Judge
+    确定性、loop-affine httpx/LLM client 由 daemon worker loop 承载）。``ainvoke`` 为 **async**——同步 ``RetrievalFn``
     经 :func:`asyncio.run_coroutine_threadsafe` 桥接、``NodeFn`` 同步签名不动。
 
     测试实现：:class:`FakeSearchAgentRuntime` 返回 canned 输出、不联网。seam 数 = 1

@@ -121,10 +121,13 @@ def _error_result(tool_call_id: str, tool_name: str, scenario_key: str, argument
 def build_structured_tool_registry(
     client: Any,
     organization_context: dict[str, Any] | None = None,
+    available_scenario_keys: set[str] | None = None,
 ) -> dict[str, StructuredToolDefinition]:
     organization_context = organization_context or {}
     registry: dict[str, StructuredToolDefinition] = {}
     for scenario_key, row in SCENARIO_REGISTRY.items():
+        if available_scenario_keys is not None and scenario_key not in available_scenario_keys:
+            continue
         args_schema = _args_model(scenario_key, row)
         tool_name = _TOOL_NAMES[scenario_key]
         return_columns = tuple(str(value) for value in row.get("return_columns", []))

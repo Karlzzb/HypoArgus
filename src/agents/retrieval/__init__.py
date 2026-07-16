@@ -8,8 +8,8 @@ ADR-0014 子包拆分：``contract.py`` 放注入 seam ``RetrievalRuntime`` Prot
 
 把 vendored SearchAgent V12 作真实检索 provider 接入 retrieval seam——填 manifest
 的 ``real=None`` 空位、与 judgment 同形管理（``real=`` 工厂 + ``RealDeps.retrieval_runtime``
-注入）。``with_llm=False`` 跑、丢弃 ``verdict``、judgment 重判（无双倍 LLM 成本）；loop-affine
-httpx client 由 daemon worker loop 承载、同步 ``NodeFn`` 经 ``run_coroutine_threadsafe`` 桥接
+注入）。Structured Intent 使用共享 LLM、内部 Evidence Judge 保持确定性；丢弃 ``verdict``
+后由 judgment 重判（无双倍 Evidence Judge LLM 成本）。loop-affine httpx/LLM client 由 daemon worker loop 承载、同步 ``NodeFn`` 经 ``run_coroutine_threadsafe`` 桥接
 （签名不动）。
 """
 

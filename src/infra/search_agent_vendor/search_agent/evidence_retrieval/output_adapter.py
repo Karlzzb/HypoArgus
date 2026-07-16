@@ -132,9 +132,62 @@ def _citation(
     claim_text_by_id: dict[str, str],
     config: EvidenceRetrievalConfig,
 ) -> CitationRecord | None:
+    content = " ".join(span.strip() for span in item.quoted_spans if span.strip())[:600]
+    if item.metadata.get("retrieval_candidate_passthrough") is True:
+        if not content:
+            return None
+        source_type = {
+            SourceType.WEB: "WEB",
+            SourceType.KNOWLEDGE_BASE: "KNOWLEDGE_BASE",
+            SourceType.STRUCTURED: "STRUCTURED_DATA",
+        }[item.source_type]
+        citation_id = f"cit-{stable_json_hash([item.evidence_id, 'CANDIDATE_PASSTHROUGH'])[:20]}"
+        retrieved_at = str(
+            item.metadata.get("retrieved_at")
+            or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        )
+        return CitationRecord(
+            citation_id=citation_id,
+            task_ids=[item.task_id],
+            content=content,
+            summary="未裁决的检索候选素材，交由上层 HypoArgus Judgment 判断。",
+            title=item.title or None,
+            source_type=source_type,
+            source_name=item.source_name,
+            url=item.source_ref.url,
+            document_id=_optional_str(item.metadata.get("document_id")),
+            knowledge_id=_optional_str(item.source_ref.knowledge_id),
+            file_id=_optional_str(item.source_ref.file_id),
+            chunk_id=_optional_str(item.source_ref.chunk_id),
+            page=_optional_int(item.metadata.get("page")),
+            # Compatibility-only public value. No relation was judged.
+            relation="SUPPLEMENT",
+            status="DEGRADED" if item.snippet_only else "ACCEPTED",
+            judgment=CitationJudgment(
+                confidence=0.0,
+                directness=0.0,
+                supported_claim_ids=[],
+                refuted_claim_ids=[],
+                reason="RETRIEVAL_CANDIDATE_PASSTHROUGH: unjudged material",
+                scope_compatible=True,
+                scope_mismatch_reasons=[],
+                quote_match_mode=_quote_mode(item),
+            ),
+            provenance=CitationProvenance(
+                query_ids=_query_ids(item),
+                tool_call_id=item.metadata.get("tool_call_id"),
+                scenario_key=item.metadata.get("scenario_key") or item.source_ref.scenario_name,
+                dataset_id=item.source_ref.dataset_id,
+                query_execution_id=item.source_ref.query_execution_id,
+                retrieved_at=retrieved_at,
+                published_at=item.metadata.get("published_at"),
+                content_fingerprint=item.content_fingerprint,
+                source_evidence_fingerprint=item.source_evidence_fingerprint,
+            ),
+        )
+
     if item.relation == EvidenceRelation.NEUTRAL:
         return None
-    content = " ".join(span.strip() for span in item.quoted_spans if span.strip())[:600]
     if not _complete_fact_sentence(content):
         return None
     if any(reason in _PUBLIC_CITATION_BLOCKERS for reason in item.scope_mismatch_reasons):

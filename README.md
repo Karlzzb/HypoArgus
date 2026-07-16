@@ -49,7 +49,7 @@ START → parse+partition → hitl1 → hypothesis_propose → retrieval
 ### 3.2 真实检索后端（SearchAgent V12 · ADR-0026）
 
 retrieval 节点从伪代码桩升级为真实检索后端：vendored SearchAgent V12（`src/infra/search_agent_vendor/`）经 `agents/retrieval/agent.py` 的 `real_retrieval` 适配器接入 retrieval seam。
-Structured Intent 使用共享 LLM 选择 Function Tools；SearchAgent 内部 Evidence Judge 继续使用确定性 `DeterministicEvidenceJudge`，其 `TaskDecision.verdict` 被丢弃——judgment 节点照旧吃 `citations` 经 `QwenJudgmentLlmClient` 重判终态，judgment 仍是唯一裁决者、无双倍 Evidence Judge LLM 成本（ADR-0027）。
+HypoArgus 的生产检索运行时固定 `with_llm=False` 并启用 `candidate_passthrough`：SearchAgent 对 Web/KB 合并、去重、排序后直接发布候选 citation，不调用内部 Evidence Judge，也不生成候选判定意见；`TaskDecision.verdict` 仍不跨适配器边界。下游 judgment 节点读取 `state.citations`，由 `QwenJudgmentLlmClient` 完成唯一事实裁决（ADR-0029）。
 
 真实后端能力：Volcano 全网检索 + Bisheng KB + 结构化检索。
 loop-affine httpx client 经适配器自持的 daemon worker event loop + 进程级单例 runtime + `run_coroutine_threadsafe` 桥接同步 `NodeFn`（零框架改动）。

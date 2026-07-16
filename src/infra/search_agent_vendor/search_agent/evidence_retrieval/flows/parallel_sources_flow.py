@@ -15,7 +15,7 @@ from ..evidence_quality import analyze_evidence_quality
 from ..providers.web_content_fetcher import FetchResult
 from ..retrievers.bm25_retriever import BM25Retriever, tokenize
 from ..schemas import (
-    ClaimJudgeResult, ErrorDetail, EvidenceCandidate, EvidenceItem, EvidenceQuality, EvidenceRelation, ExecutionStatus,
+    ClaimJudgeResult, ErrorDetail, EvidenceCandidate, EvidenceItem, EvidenceQuality, EvidenceRelation, EvidenceScores, ExecutionStatus,
     JudgeResult, LineType, PreparedContext, QueryItem, RetrievalTask, RetrievalTaskResult,
     SourceRef, SourceType, TerminationReason, ToolUsage, VerificationResult,
     VerificationVerdict, canonical_url, stable_json_hash,
@@ -565,6 +565,60 @@ def _relevant_window(query: str, content: str, max_chars: int = 800) -> str:
         if 0 <= neighbor < len(units) and len(selected) + len(units[neighbor]) <= max_chars:
             selected = units[neighbor] + selected if neighbor < index else selected + units[neighbor]
     return selected[:max_chars]
+
+
+def _candidate_passthrough_item(
+    task: RetrievalTask,
+    candidate: EvidenceCandidate,
+) -> EvidenceItem | None:
+    """Package one ranked retrieval candidate without judging its meaning.
+
+    ``EvidenceItem`` is retained only as the existing internal transport type
+    consumed by ``output_adapter``.  Its relation/confidence fields are fixed
+    compatibility values and MUST NOT be interpreted as a SearchAgent
+    judgment; ``metadata.retrieval_candidate_passthrough`` is the authoritative
+    marker.  No claim mapping, scope decision, or factual direction is made.
+    """
+    quote = _relevant_window(task.target_text, candidate.content, 600).strip()
+    if not quote:
+        return None
+    fingerprint = source_evidence_fingerprint(candidate)
+    evidence_key = stable_evidence_item_key(candidate, EvidenceRelation.SUPPLEMENT)
+    traceable = bool(
+        candidate.source_ref.url
+        or candidate.source_ref.knowledge_id
+        or candidate.source_ref.dataset_id
+        or candidate.source_ref.query_execution_id
+    )
+    return EvidenceItem(
+        evidence_id=f"ev-{evidence_key[:20]}",
+        task_id=task.task_id,
+        source_type=candidate.source_type,
+        source_name=candidate.source_name,
+        source_ref=candidate.source_ref,
+        title=candidate.title,
+        content=quote,
+        quoted_spans=[quote],
+        snippet_only=candidate.snippet_only,
+        # Compatibility-only value required by the existing transport model.
+        relation=EvidenceRelation.SUPPLEMENT,
+        judge_confidence=0.0,
+        scores=EvidenceScores(
+            relevance=max(0.0, min(1.0, candidate.rerank_score)),
+            directness=0.0,
+            traceability=1.0 if traceable else 0.0,
+        ),
+        reason="RETRIEVAL_CANDIDATE_PASSTHROUGH: unjudged material for parent Judgment",
+        content_fingerprint=fingerprint,
+        source_evidence_fingerprint=fingerprint,
+        metadata={
+            **candidate.metadata,
+            "retrieval_candidate_passthrough": True,
+            "candidate_id": candidate.candidate_id,
+            "candidate_rerank_score": candidate.rerank_score,
+        },
+        context_window=candidate.context_window,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1713,7 +1767,8 @@ class ParallelSourcesFlow:
             "request_id": task.request_id, "task_id": task.task_id, "item_id": task.item_id,
             "line_type": task.line_type.value,
             "input_candidate_count": len(candidates),
-            "judge_ready_candidate_count": len(candidates),
+            "ranked_candidate_input_count": len(candidates),
+            "evidence_output_mode": self.config.evidence_output_mode,
             "node_id": task.node_id,
             "hypothesis_id": task.hypothesis_id if task.line_type == LineType.REVERSE else None,
         }
@@ -1730,9 +1785,138 @@ class ParallelSourcesFlow:
             )
             self.metrics["stage_timings_ms"]["candidate_merge"] += int((time.monotonic() - started) * 1000)
             span["output"] = {"ranked_count": len(ranked), "final_candidate_count": len(ranked)}
-            for candidate in ranked:
-                self._increment_funnel(task.task_id, candidate, "judge_ready_count")
+            if self.config.evidence_output_mode == "judged":
+                for candidate in ranked:
+                    self._increment_funnel(task.task_id, candidate, "judge_ready_count")
             return ranked
+
+    async def _passthrough_direction(self, retrieved):
+        """Return ranked Web/KB/Structured materials without any Judge call."""
+        started = time.monotonic()
+        self.metrics["judge_timing_scope"] = "disabled_candidate_passthrough"
+        self.metrics["shared_batch_judge_ms"] = 0
+        self.metrics["stage_timings_ms"]["batch_judge"] = 0
+        results: list[RetrievalTaskResult] = []
+
+        for (
+            task, _query, candidates, errors, usage, selected_ok,
+            _structured_status, task_metrics, task_span,
+        ) in retrieved:
+            rank_started = time.monotonic()
+            ranked = await self._rank(task, candidates)
+            task_metrics.stage("rank", rank_started)
+            evidence = [
+                item
+                for candidate in ranked
+                if (item := _candidate_passthrough_item(task, candidate)) is not None
+            ]
+            evidence = deduplicate_evidence_items(evidence)
+            all_errors = deduplicate_errors(errors)
+            status, termination = derive_task_execution_state(
+                errors=all_errors,
+                deadline_reached=(
+                    self.metrics["deadline_reached"]
+                    or task.task_id in self.task_timeouts
+                ),
+                selected_ok=selected_ok,
+                has_usable_evidence=bool(evidence),
+            )
+            verification = VerificationResult(
+                verdict=VerificationVerdict.INCONCLUSIVE,
+                upstream_status="doubtful",
+                confidence=0.0,
+                reason=(
+                    "SearchAgent candidate passthrough mode: no evidence relation "
+                    "or verdict was produced; parent HypoArgus Judgment must decide."
+                ),
+                supplementary_evidence_ids=[item.evidence_id for item in evidence],
+                sufficiency_path="CANDIDATE_PASSTHROUGH",
+                override_applied=False,
+                claim_logic_operator=task.claim_logic_operator.value,
+                atomic_claim_verdicts={
+                    claim.claim_id: "INCONCLUSIVE" for claim in task.atomic_claims
+                },
+            )
+            source_fingerprints = {
+                item.source_evidence_fingerprint for item in evidence
+            }
+            quality = EvidenceQuality(
+                effective_evidence_count=len(evidence),
+                independent_source_count=len(source_fingerprints),
+                independent_document_count=len(source_fingerprints),
+                claim_coverage_score=0.0,
+                missing_slots=list(task.required_slots),
+                only_snippets=bool(evidence) and all(item.snippet_only for item in evidence),
+            )
+            elapsed_ms = task_metrics.finish()
+            task_snapshot = self.collector.tasks[task.task_id]
+            kb_task = self.metrics.get("kb_task", {}).get(task.task_id, {})
+            kb_candidates = [
+                candidate for candidate in ranked
+                if candidate.source_type == SourceType.KNOWLEDGE_BASE
+            ]
+            result = RetrievalTaskResult(
+                task_id=task.task_id,
+                item_id=task.item_id,
+                line_type=task.line_type,
+                node_id=task.node_id,
+                hypothesis_id=task.hypothesis_id,
+                target_text=task.target_text,
+                execution_status=status,
+                termination_reason=termination,
+                verification=verification,
+                evidence_items=evidence,
+                evidence_quality=quality,
+                tool_usage=usage,
+                evidence_gap=None,
+                errors=all_errors,
+                elapsed_ms=elapsed_ms,
+                node_timings_ms=dict(task_snapshot["stage_timings_ms"]),
+                judge_batches=[],
+                judge_candidate_total=0,
+                judge_candidate_completed=0,
+                judge_candidate_failed=0,
+                judge_completeness_ratio=1.0,
+                retrieved_candidate_count=len(ranked),
+                supplement_count=len(evidence),
+                missing_slots_before_gap_retrieval=list(task.required_slots),
+                missing_slots_after_gap_retrieval=list(task.required_slots),
+                gap_retrieval_triggered=False,
+                atomic_claim_count=len(task.atomic_claims),
+                kb_query_variant_count=int(kb_task.get("query_variant_count", 0)),
+                kb_query_result_count_by_query=dict(
+                    kb_task.get("query_result_count_by_query", {})
+                ),
+                kb_query_zero_hit_count=sum(
+                    int(value == 0)
+                    for value in kb_task.get("query_result_count_by_query", {}).values()
+                ),
+                kb_raw_candidate_count=int(kb_task.get("raw_candidate_count", 0)),
+                kb_adjacent_chunk_count=int(kb_task.get("adjacent_chunk_count", 0)),
+                kb_final_candidate_count=len(kb_candidates),
+            )
+            results.append(result)
+            await self.trace.end_span(
+                task_span,
+                output={
+                    "candidate_count": len(ranked),
+                    "citation_material_count": len(evidence),
+                    "evidence_output_mode": "candidate_passthrough",
+                    "verification": VerificationVerdict.INCONCLUSIVE.value,
+                    "execution_status": status.value,
+                    "error_count": len(all_errors),
+                },
+                final_metadata={
+                    "judge_disabled": True,
+                    "judge_candidate_total": 0,
+                    "candidate_passthrough_count": len(evidence),
+                },
+            )
+
+        self.metrics["stage_timings_ms"]["verification"] += int(
+            (time.monotonic() - started) * 1000
+        )
+        return results
 
     async def _judge_direction(self, retrieved):
         judge_started = time.monotonic()
@@ -2643,8 +2827,11 @@ class ParallelSourcesFlow:
             retrieved = await asyncio.gather(
                 *(self._retrieve_task(task, scenarios) for task in tasks)
             )
-            judged_results = await self._judge_direction(retrieved)
-            by_task = {row.task_id: row for row in judged_results}
+            if self.config.evidence_output_mode == "candidate_passthrough":
+                task_results = await self._passthrough_direction(retrieved)
+            else:
+                task_results = await self._judge_direction(retrieved)
+            by_task = {row.task_id: row for row in task_results}
             results = [by_task[task.task_id] for task in tasks]
             # Pair forward/reverse items within each paragraph for an explicit
             # consistency diagnostic.  The check never rewrites a verdict;

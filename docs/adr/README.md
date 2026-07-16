@@ -41,6 +41,8 @@
 
 - [0026 — 迁入 SearchAgent V12 作为真实检索后端](0026-real-retrieval-backend-via-searchagent-v12.md) — 挂 retrieval seam、vendor + carve-out、daemon worker loop + `run_coroutine_threadsafe` 桥接、丢 verdict、domain whitelist 作废（已记录 PRD §6 偏差）；统一 `with_llm=False` 部分由 ADR-0027 修订。
 - [0027 — 拆分 SearchAgent LLM 能力并缓存 Structured 健康检查](0027-split-searchagent-llm-capabilities-and-cache-structured-health.md) — Structured Intent LLM 开启、内部 Evidence Judge LLM 关闭；正/负 TTL + 并发单飞探活；场景注册状态与服务健康状态分离。
+- [0028 — 确定性 citation 准入与上层唯一裁决](0028-deterministic-citation-admission-for-parent-judgment.md) — 无 LLM 路径把相关候选显式映射为 claim-level `SUPPLEMENT` citation；禁止内部 SUPPORT/REFUTE，最终裁决仍只在 HypoArgus judgment。
+- [0029 — SearchAgent 候选 citation 直通与下游唯一裁决](0029-searchagent-candidate-passthrough.md) — HypoArgus 生产模式跳过 SearchAgent 的 LLM/确定性 Judge；Web/KB 候选合并去重排序后沿现有 citation schema 直通，下游 judgment 唯一裁决。**取代 ADR-0028 的生产路径**。
 
 ### 运行时控制面 / 可视化
 

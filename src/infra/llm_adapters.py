@@ -139,8 +139,10 @@ def _format_citations(citations: dict[str, list[Source]]) -> str:
     lines = []
     for key, sources in citations.items():
         for o in sources:
+            locator = f" | locator={o.locator}" if o.locator else ""
             lines.append(
-                f"- [素材 key={key} | {o.kind.value} | {o.origin}] "
+                f"- [素材 key={key} | citation_id={o.source_id} | "
+                f"{o.kind.value} | {o.origin}{locator}] "
                 f"{o.title or ''}\n  {o.snippet}"
             )
     return "\n".join(lines)

@@ -30,8 +30,9 @@ from _real_subagent_fixtures import (
 )
 from langchain_core.language_models import BaseChatModel
 
+from agents.judgment import JudgmentResult
 from agents.retrieval import lazy_search_agent_runtime, real_retrieval
-from domain import Argument, Hypothesis, ParagraphRecord, SessionContext, TimeRange
+from infra.llm_adapters import QwenJudgmentLlmClient
 from infra.llm_provider import build_qwen_chat_model
 from infra.retrieval import Source
 
@@ -58,8 +59,23 @@ def real_chat_model() -> Iterator[BaseChatModel]:
     yield model
 
 
+@pytest.fixture(scope="module")
+def real_retrieved_citations() -> dict[str, list[Source]]:
+    """Run SearchAgent once; both retrieval and downstream Judgment reuse it."""
+
+    return real_retrieval(
+        make_argument_tree(),
+        make_hypotheses(),
+        default_query_time_range(),
+        make_session_context(),
+        make_paragraph_list(),
+        runtime=lazy_search_agent_runtime(),
+    )
+
+
 def test_real_retrieval_produces_traceable_citations(
     real_chat_model: BaseChatModel,  # noqa: ARG001 — 同形保留，见 fixture 注释
+    real_retrieved_citations: dict[str, list[Source]],
 ) -> None:
     """真实检索子智能体单调用：产非空 citations、至少一条可溯源。
 
@@ -72,24 +88,11 @@ def test_real_retrieval_produces_traceable_citations(
     3. 至少一条可溯源（``origin`` 与 ``locator`` 非空）。
     """
 
-    runtime = lazy_search_agent_runtime()
-    argument_tree: list[Argument] = make_argument_tree()
-    hypotheses: dict[str, list[Hypothesis]] = make_hypotheses()
-    paragraph_list: list[ParagraphRecord] = make_paragraph_list()
-    session_context: SessionContext = make_session_context()
-    query_time_range: TimeRange = default_query_time_range()
-
-    # 单调用、不经 _guarded：任何异常原样抛出 → 测试硬失败（不吞错）。
-    citations: dict[str, list[Source]] = real_retrieval(
-        argument_tree,
-        hypotheses,
-        query_time_range,
-        session_context,
-        paragraph_list,
-        runtime=runtime,
-    )
-
-    all_sources: list[Source] = [s for sources in citations.values() for s in sources]
+    all_sources: list[Source] = [
+        source
+        for sources in real_retrieved_citations.values()
+        for source in sources
+    ]
     assert all_sources, (
         "真实检索产空 citations——后端未真接入 / 降级（一段实质章文 + EVIDENCE 节点应产结果）"
     )
@@ -100,4 +103,25 @@ def test_real_retrieval_produces_traceable_citations(
     assert traceable, (
         f"真实 citations 无一可溯源（origin + locator 非空），got {len(all_sources)} 条"
         "但无一兼具 origin 与 locator"
+    )
+
+
+def test_real_retrieval_citations_reach_hypoargus_judgment_llm(
+    real_chat_model: BaseChatModel,
+    real_retrieved_citations: dict[str, list[Source]],
+) -> None:
+    """Real passthrough materials are consumed by the real parent Judgment LLM."""
+
+    result = QwenJudgmentLlmClient(real_chat_model).judge(
+        make_argument_tree(),
+        make_hypotheses(),
+        real_retrieved_citations,
+        make_paragraph_list(),
+        make_session_context(),
+        default_query_time_range(),
+    )
+
+    assert isinstance(result, JudgmentResult)
+    assert result.argument_verdicts or result.hypothesis_verdicts, (
+        "真实 SearchAgent citations 已非空，但下游 Judgment LLM 未产生任何裁决"
     )

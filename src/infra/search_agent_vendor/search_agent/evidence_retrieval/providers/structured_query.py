@@ -7,7 +7,7 @@ import asyncio
 import time
 from urllib.parse import quote
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypedDict
 
 import httpx
 
@@ -18,6 +18,14 @@ from ..structured.contracts import StructuredQueryResponse
 
 
 _SQL_PATTERN = re.compile(r"\b(select|insert|update|delete|drop|alter|create|truncate|union)\b", re.I)
+_monotonic = time.monotonic
+
+
+class StructuredHealthCheckMeta(TypedDict):
+    cache_hit: bool
+    check_executed: bool
+    ttl_seconds: float
+    status: str
 
 
 @dataclass(slots=True)
@@ -40,6 +48,8 @@ class StructuredQueryClient:
         # real HTTP call instead of charging every full-chain CLI run.
         self.client = client
         self._scenario_cache: tuple[float, dict[str, StructuredScenario]] | None = None
+        self._health_cache: tuple[float, bool, float] | None = None
+        self._health_lock = asyncio.Lock()
 
     def _http(self) -> httpx.AsyncClient:
         if self.client is None:
@@ -56,7 +66,9 @@ class StructuredQueryClient:
 
     async def close(self):
         if self._owns_client and self.client is not None:
-            await self.client.aclose()
+            client = self.client
+            self.client = None
+            await client.aclose()
 
     async def _request_json(self, method: str, path: str, **kwargs) -> Any:
         last: Exception | None = None
@@ -85,9 +97,38 @@ class StructuredQueryClient:
             raise RetrievalError(ErrorCode.STRUCTURED_TIMEOUT, "structured request timed out", "structured_query", "structured_query", True) from last
         raise RetrievalError(ErrorCode.STRUCTURED_UNAVAILABLE, "structured request failed", "structured_query", "structured_query", True) from last
 
-    async def healthy(self) -> bool:
-        if not self.config.structured_base_url:
-            return False
+    @staticmethod
+    def _health_meta(
+        result: bool,
+        *,
+        cache_hit: bool,
+        check_executed: bool,
+        ttl_seconds: float,
+        status: str | None = None,
+    ) -> StructuredHealthCheckMeta:
+        return {
+            "cache_hit": cache_hit,
+            "check_executed": check_executed,
+            "ttl_seconds": ttl_seconds,
+            "status": status or ("healthy" if result else "unhealthy"),
+        }
+
+    def _cached_health(
+        self,
+        now: float,
+    ) -> tuple[bool, StructuredHealthCheckMeta] | None:
+        cache = self._health_cache
+        if cache is None or cache[0] <= now:
+            return None
+        _, result, ttl_seconds = cache
+        return result, self._health_meta(
+            result,
+            cache_hit=True,
+            check_executed=False,
+            ttl_seconds=ttl_seconds,
+        )
+
+    async def _actual_health_check(self) -> bool:
         try:
             payload = await self._request_json("GET", "/health")
             if isinstance(payload, dict):
@@ -95,10 +136,55 @@ class StructuredQueryClient:
                 return status in {"ok", "healthy", "up", "true", "1"}
             return True
         except RetrievalError:
+            # Keep the historical public health-probe contract: provider
+            # failures are represented as False while query() still raises.
             return False
 
+    async def healthy_with_meta(
+        self,
+        force: bool = False,
+    ) -> tuple[bool, StructuredHealthCheckMeta]:
+        """Return health plus per-call cache metadata without changing ``healthy()``."""
+        if not self.config.structured_base_url:
+            return False, self._health_meta(
+                False,
+                cache_hit=False,
+                check_executed=False,
+                ttl_seconds=0.0,
+                status="not_configured",
+            )
+
+        if not force:
+            cached = self._cached_health(_monotonic())
+            if cached is not None:
+                return cached
+
+        async with self._health_lock:
+            if not force:
+                cached = self._cached_health(_monotonic())
+                if cached is not None:
+                    return cached
+
+            result = await self._actual_health_check()
+            ttl_seconds = float(
+                self.config.structured_health_cache_ttl_seconds
+                if result
+                else self.config.structured_health_failure_cache_ttl_seconds
+            )
+            self._health_cache = (_monotonic() + ttl_seconds, result, ttl_seconds)
+            return result, self._health_meta(
+                result,
+                cache_hit=False,
+                check_executed=True,
+                ttl_seconds=ttl_seconds,
+            )
+
+    async def healthy(self, force: bool = False) -> bool:
+        result, _ = await self.healthy_with_meta(force=force)
+        return result
+
     async def scenarios(self, force: bool = False) -> dict[str, StructuredScenario]:
-        if not force and self._scenario_cache and self._scenario_cache[0] > time.monotonic():
+        if not force and self._scenario_cache and self._scenario_cache[0] > _monotonic():
             return self._scenario_cache[1]
         scenarios = {
             key: StructuredScenario(
@@ -111,7 +197,7 @@ class StructuredQueryClient:
             )
             for key, row in SCENARIO_REGISTRY.items()
         }
-        self._scenario_cache = (time.monotonic() + self.config.structured_scenarios_cache_ttl_seconds, scenarios)
+        self._scenario_cache = (_monotonic() + self.config.structured_scenarios_cache_ttl_seconds, scenarios)
         return scenarios
 
     async def scenario(self, name: str) -> StructuredScenario:

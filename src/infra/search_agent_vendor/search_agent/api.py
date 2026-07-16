@@ -13,6 +13,7 @@ Usage (one-shot):
 from __future__ import annotations
 
 from collections.abc import Mapping
+import os
 from typing import Any
 
 
@@ -26,6 +27,33 @@ class SearchAgentClosedError(RuntimeError):
 
 class SearchAgentConfigurationError(RuntimeError):
     """Raised when environment configuration is insufficient."""
+
+
+def _env_bool(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().casefold()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise SearchAgentConfigurationError(
+        f"{name} must be one of true/false, 1/0, yes/no, or on/off"
+    )
+
+
+def _resolve_capability(
+    explicit: bool | None,
+    legacy: bool | None,
+    env_name: str,
+) -> bool:
+    if explicit is not None:
+        return explicit
+    if legacy is not None:
+        return legacy
+    # Preserve the historical from_env() default when the new variables are absent.
+    return _env_bool(env_name, default=True)
 
 
 class SearchAgentRuntime:
@@ -49,10 +77,16 @@ class SearchAgentRuntime:
     def from_env(
         cls,
         *,
-        with_llm: bool = True,
+        with_llm: bool | None = None,
+        structured_intent_llm_enabled: bool | None = None,
+        evidence_judge_llm_enabled: bool | None = None,
         callbacks: list[Any] | None = None,
     ) -> "SearchAgentRuntime":
-        """Create runtime from environment configuration."""
+        """Create runtime with independently configurable LLM capabilities.
+
+        Explicit capability flags take precedence, then the legacy ``with_llm``
+        switch, then the two ``SEARCH_AGENT_*_LLM_ENABLED`` environment values.
+        """
         from .evidence_retrieval.config import EvidenceRetrievalConfig
         from .evidence_retrieval.dependencies import EvidenceRetrievalDependencies
         from .evidence_retrieval.search_agent_graph import build_search_agent_graph
@@ -65,17 +99,40 @@ class SearchAgentRuntime:
         if callback is not None:
             cb.append(callback)
 
-        if with_llm:
+        structured_intent_enabled = _resolve_capability(
+            structured_intent_llm_enabled,
+            with_llm,
+            "SEARCH_AGENT_STRUCTURED_INTENT_LLM_ENABLED",
+        )
+        evidence_judge_enabled = _resolve_capability(
+            evidence_judge_llm_enabled,
+            with_llm,
+            "SEARCH_AGENT_EVIDENCE_JUDGE_LLM_ENABLED",
+        )
+        if structured_intent_enabled or evidence_judge_enabled:
             llm = OpenAICompatibleChatClient.from_env(
                 model=config.judge_model,
                 timeout_seconds=config.parallel_batch_judge_timeout_ms / 1000,
             )
             if llm is None:
-                raise SearchAgentConfigurationError(
-                    "LLM_KEY / LLM_BASE_URL / LLM_MODEL is not configured. "
-                    "Set these in .env or pass with_llm=False."
+                capabilities = ", ".join(
+                    name
+                    for name, enabled in (
+                        ("Structured Intent", structured_intent_enabled),
+                        ("Evidence Judge", evidence_judge_enabled),
+                    )
+                    if enabled
                 )
-            dependencies = EvidenceRetrievalDependencies.with_llm(config, llm)
+                raise SearchAgentConfigurationError(
+                    f"{capabilities} requires the shared SearchAgent LLM client, but "
+                    "LLM_KEY / LLM_BASE_URL / LLM_MODEL is not configured."
+                )
+            dependencies = EvidenceRetrievalDependencies.with_capabilities(
+                config,
+                llm,
+                structured_intent_llm_enabled=structured_intent_enabled,
+                evidence_judge_llm_enabled=evidence_judge_enabled,
+            )
         else:
             dependencies = EvidenceRetrievalDependencies.defaults(config)
 
@@ -155,10 +212,16 @@ class SearchAgentRuntime:
 async def ainvoke_search_agent(
     payload: Mapping[str, Any] | Any,
     *,
-    with_llm: bool = True,
+    with_llm: bool | None = None,
+    structured_intent_llm_enabled: bool | None = None,
+    evidence_judge_llm_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """One-shot call. Creates a Runtime, invokes, and closes."""
-    async with SearchAgentRuntime.from_env(with_llm=with_llm) as runtime:
+    async with SearchAgentRuntime.from_env(
+        with_llm=with_llm,
+        structured_intent_llm_enabled=structured_intent_llm_enabled,
+        evidence_judge_llm_enabled=evidence_judge_llm_enabled,
+    ) as runtime:
         return await runtime.ainvoke(payload)
 
 

@@ -815,7 +815,7 @@ def build_parallel_query(task: RetrievalTask) -> QueryItem:
 
 def _metrics() -> dict[str, Any]:
     stages = ["validate", "prepare_tasks", "query_build", "web_search", "web_filter", "web_fetch", "web_bm25", "selected_kb_retrieve", "public_kb_retrieve", "structured_match", "structured_query", "candidate_merge", "batch_judge", "verification", "finalize"]
-    calls = ["llm_batch_evidence_judge", "llm_batch_judge_repair", "web_search", "web_fetch", "selected_kb_retrieve", "public_kb_retrieve", "structured_query"]
+    calls = ["llm_batch_evidence_judge", "deterministic_batch_evidence_judge", "llm_batch_judge_repair", "web_search", "web_fetch", "selected_kb_retrieve", "public_kb_retrieve", "structured_query"]
     return {
         "total_elapsed_ms": 0,
         "stage_timings_ms": {key: 0 for key in stages},
@@ -919,11 +919,68 @@ class ParallelSourcesFlow:
         self.structured_candidates_by_task: dict[str, list[EvidenceCandidate]] = {}
         self.structured_status_by_task: dict[str, str] = {}
 
-    async def _prepare_structured_tool_calling(self, tasks: list[RetrievalTask]) -> None:
+    def _batch_judge_uses_llm(self) -> bool:
+        """Return whether the injected batch judge performs a real LLM call."""
+        return bool(getattr(self.deps.batch_judge, "uses_llm", False))
+
+    def _record_batch_judge_call(self) -> None:
+        key = (
+            "llm_batch_evidence_judge"
+            if self._batch_judge_uses_llm()
+            else "deterministic_batch_evidence_judge"
+        )
+        self.metrics["call_counts"][key] += 1
+
+    def _batch_judge_observation(
+        self,
+        name: str,
+        metadata: dict[str, Any],
+        *,
+        parent_run_id: Any,
+    ):
+        """Trace an LLM judge as GENERATION and a deterministic judge as SPAN."""
+        if self._batch_judge_uses_llm():
+            return self.trace.generation(
+                name,
+                metadata,
+                model=self.config.judge_model or "unavailable",
+                provider="openai_compatible",
+                parent_run_id=parent_run_id,
+            )
+        return self.trace.span(
+            name,
+            {
+                **metadata,
+                "judge_mode": "deterministic",
+                "judge_implementation": type(self.deps.batch_judge).__name__,
+            },
+            parent_run_id=parent_run_id,
+        )
+
+    async def _prepare_structured_tool_calling(
+        self,
+        tasks: list[RetrievalTask],
+        scenarios: dict[str, Any],
+        *,
+        structured_healthy: bool,
+    ) -> None:
         """Run exactly one required Tool Calling intent pass per paragraph."""
         grouped: dict[str, list[RetrievalTask]] = defaultdict(list)
         for task in tasks:
             grouped[task.paragraph_id].append(task)
+        metrics = self.metrics["structured_tool_calling"]
+        metrics["paragraph_count"] = len(grouped)
+        if not structured_healthy:
+            metrics["warnings"].append("STRUCTURED_SERVICE_UNHEALTHY")
+            for task in tasks:
+                self.structured_status_by_task[task.task_id] = "structured_unavailable"
+            return
+
+        available_scenario_keys = {
+            key
+            for key, scenario in scenarios.items()
+            if bool(getattr(scenario, "healthy", True))
+        }
         subgraph = StructuredToolCallingSubgraph(
             self.deps.structured_intent_model,
             self.deps.structured_client,
@@ -938,14 +995,13 @@ class ParallelSourcesFlow:
                 paragraph_tasks[0].paragraph_text,
                 paragraph_tasks,
                 paragraph_tasks[0].organization_context,
+                available_scenario_keys=available_scenario_keys,
             )
 
         values = await asyncio.gather(*(
             run_paragraph(paragraph_id, paragraph_tasks)
             for paragraph_id, paragraph_tasks in grouped.items()
         ), return_exceptions=True)
-        metrics = self.metrics["structured_tool_calling"]
-        metrics["paragraph_count"] = len(grouped)
         for (paragraph_id, paragraph_tasks), value in zip(grouped.items(), values):
             if isinstance(value, BaseException):
                 metrics["warnings"].append(f"STRUCTURED_SUBGRAPH_ERROR:{paragraph_id}:{type(value).__name__}")
@@ -1738,13 +1794,13 @@ class ParallelSourcesFlow:
                     "timeout": False,
                     "repair_count": 0,
                 }
-                self.metrics["call_counts"]["llm_batch_evidence_judge"] += 1
+                self._record_batch_judge_call()
                 async with batch_semaphore:
                     provider_started = time.monotonic()
                     batch_record["queue_wait_ms"] = int(
                         (provider_started - batch_started) * 1000
                     )
-                    async with self.trace.generation(
+                    async with self._batch_judge_observation(
                         f"batch_judge.batch_{batch.batch_id.rsplit('-', 1)[-1]}",
                         {
                             "request_id": first_task.request_id,
@@ -1758,8 +1814,6 @@ class ParallelSourcesFlow:
                             "configured_timeout_ms": configured_timeout_ms,
                             "over_token_limit": batch.over_token_limit,
                         },
-                        model=self.config.judge_model or "unavailable",
-                        provider="openai_compatible",
                         parent_run_id=self.trace.run_id_for(first_task.request_id),
                     ) as judge_span:
                         try:
@@ -2370,16 +2424,15 @@ class ParallelSourcesFlow:
                 "status": "PENDING",
                 "round": 1,
             }
-            self.metrics["call_counts"]["llm_batch_evidence_judge"] += 1
+            self._record_batch_judge_call()
             async with self.gap_judge_semaphore:
                 provider_started = time.monotonic()
                 record["queue_wait_ms"] = int((provider_started - queued_at) * 1000)
-                async with self.trace.generation(
+                async with self._batch_judge_observation(
                     "gap.batch_judge",
                     {"request_id": task.request_id, "task_id": task.task_id, "batch_id": batch.batch_id,
                      "candidate_count": batch.candidate_count, "round": 1,
                      "estimated_input_tokens": batch.estimated_input_tokens},
-                    model=self.config.judge_model or "unavailable", provider="openai_compatible",
                     parent_run_id=self.trace.run_id_for(task.request_id),
                 ) as judge_span:
                     try:
@@ -2566,12 +2619,22 @@ class ParallelSourcesFlow:
             "gap_resolved": resolved,
         })
 
-    async def run(self, tasks: list[RetrievalTask], scenarios: dict[str, Any]) -> tuple[list[RetrievalTaskResult], dict[str, Any]]:
+    async def run(
+        self,
+        tasks: list[RetrievalTask],
+        scenarios: dict[str, Any],
+        *,
+        structured_healthy: bool = True,
+    ) -> tuple[list[RetrievalTaskResult], dict[str, Any]]:
         self.started = time.monotonic()
         execution_budget_ms = max(100, self.config.parallel_flow_timeout_ms - self.config.parallel_finalize_reserve_ms)
         self.deadline = self.started + execution_budget_ms / 1000
         try:
-            await self._prepare_structured_tool_calling(tasks)
+            await self._prepare_structured_tool_calling(
+                tasks,
+                scenarios,
+                structured_healthy=structured_healthy,
+            )
             # Forward and reverse retrieval tasks share the same concurrent
             # fan-out. Once all four sources return, one request-level Batch
             # Judge call handles both directions together. This preserves

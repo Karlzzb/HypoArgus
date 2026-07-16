@@ -239,8 +239,14 @@ class StructuredToolCallingSubgraph:
         paragraph_text: str,
         tasks: list[RetrievalTask],
         organization_context: dict[str, Any] | None = None,
+        *,
+        available_scenario_keys: set[str] | None = None,
     ):
-        registry = build_structured_tool_registry(self.client, organization_context)
+        registry = build_structured_tool_registry(
+            self.client,
+            organization_context,
+            available_scenario_keys=available_scenario_keys,
+        )
         graph = self._build_graph(registry)
         return await graph.ainvoke({
             "request_id": request_id,

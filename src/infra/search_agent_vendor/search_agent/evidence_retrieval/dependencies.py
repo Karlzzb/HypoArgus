@@ -50,27 +50,53 @@ class EvidenceRetrievalDependencies:
 
     @classmethod
     def defaults(cls, config: EvidenceRetrievalConfig) -> "EvidenceRetrievalDependencies":
-        return cls(
-            web_search=VolcanoWebSearchClient(config), web_fetcher=WebContentFetcher(config),
-            kb_client=BishengRetrieveClient(config), structured_client=StructuredQueryClient(config),
-            judge=DeterministicEvidenceJudge(),
+        return cls.with_capabilities(
+            config,
+            None,
+            structured_intent_llm_enabled=False,
+            evidence_judge_llm_enabled=False,
         )
 
     @classmethod
     def with_llm(cls, config: EvidenceRetrievalConfig, llm, **overrides) -> "EvidenceRetrievalDependencies":
+        """Compatibility factory: enable both historical LLM capabilities."""
+        return cls.with_capabilities(
+            config,
+            llm,
+            structured_intent_llm_enabled=True,
+            evidence_judge_llm_enabled=True,
+            **overrides,
+        )
+
+    @classmethod
+    def with_capabilities(
+        cls,
+        config: EvidenceRetrievalConfig,
+        llm: Any | None,
+        *,
+        structured_intent_llm_enabled: bool,
+        evidence_judge_llm_enabled: bool,
+        **overrides: Any,
+    ) -> "EvidenceRetrievalDependencies":
+        """Build one dependency graph while independently wiring both LLM capabilities."""
         from .evidence_judge import StructuredLLMEvidenceJudge, StructuredLLMBatchEvidenceJudge
+
+        if (structured_intent_llm_enabled or evidence_judge_llm_enabled) and llm is None:
+            raise ValueError("enabled SearchAgent LLM capabilities require one shared LLM client")
+
+        deterministic_judge = DeterministicEvidenceJudge()
         values = dict(
-            # The parallel V7 flow uses batch_judge.  Keep the single-item
-            # seam available for richer LangChain models without requiring a
-            # lightweight OpenAI-compatible client to emulate structured
-            # output APIs it never calls.
             judge=(
                 StructuredLLMEvidenceJudge(llm)
-                if hasattr(llm, "with_structured_output")
-                else DeterministicEvidenceJudge()
+                if evidence_judge_llm_enabled and hasattr(llm, "with_structured_output")
+                else deterministic_judge
             ),
-            batch_judge=StructuredLLMBatchEvidenceJudge(llm, config),
-            structured_intent_model=llm,
+            batch_judge=(
+                StructuredLLMBatchEvidenceJudge(llm, config)
+                if evidence_judge_llm_enabled
+                else SingleJudgeBatchAdapter(deterministic_judge)
+            ),
+            structured_intent_model=llm if structured_intent_llm_enabled else None,
         )
         values.update(overrides)
         return cls(**values).complete(config)
@@ -93,10 +119,15 @@ class EvidenceRetrievalDependencies:
     async def aclose(self) -> None:
         import inspect
         seen: set[int] = set()
-        for dependency in (
+        dependencies = [
             self.web_search, self.web_fetcher, self.kb_client,
-            self.structured_client, self.batch_judge,
-        ):
+            self.structured_client,
+        ]
+        batch_model = getattr(self.batch_judge, "model", None)
+        if self.structured_intent_model is not None and self.structured_intent_model is not batch_model:
+            dependencies.append(self.structured_intent_model)
+        dependencies.append(self.batch_judge)
+        for dependency in dependencies:
             if dependency is None or id(dependency) in seen:
                 continue
             seen.add(id(dependency))

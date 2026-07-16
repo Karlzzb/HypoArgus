@@ -96,13 +96,12 @@ def _get_worker_loop() -> asyncio.AbstractEventLoop:
 
 class _LazySearchAgentRuntime:
     """生产 :class:`RetrievalRuntime`：首 ``ainvoke`` 在 worker loop 上延迟建
-    ``SearchAgentRuntime.from_env(with_llm=False)`` 单例、跨请求复用。
+    capability-split ``SearchAgentRuntime`` 单例、跨请求复用。
 
-    ``from_env(with_llm=False)`` 走 ``EvidenceRetrievalDependencies.defaults``：构造四个
-    httpx client（首请求绑 worker loop）+ 确定性 ``DeterministicEvidenceJudge``、不调 LLM、
-    不需 VOLCANO/BISHENG 凭证即可构造（凭据校验在请求期才触发）。本 proxy 的 ``ainvoke``
-    经 :func:`run_coroutine_threadsafe` 在 worker loop 上执行——runtime 构造与首请求都在
-    worker loop、httpx client 绑之，无 loop-bind 炸点。
+    Structured Intent 使用共享 LLM 做 Function Tool 选择；SearchAgent 内部 Evidence Judge
+    保持确定性 ``DeterministicEvidenceJudge``，上层 Judgment 仍是唯一最终裁决者。四个
+    httpx client 与共享 LLM client 都在 worker loop 上构造并跨请求复用。本 proxy 的
+    ``ainvoke`` 经 :func:`run_coroutine_threadsafe` 在同一 loop 上执行，无 loop-bind 炸点。
 
     丢弃 ``TaskDecision.verdict``（Q1：judgment 重判、无双倍 LLM 成本）——``map_citations``
     不读 verdict。
@@ -121,7 +120,10 @@ class _LazySearchAgentRuntime:
                 runtime = self._runtime
                 if runtime is None:
                     # 构造在 worker loop（本 ainvoke 即跑在 worker loop 上）。
-                    runtime = SearchAgentRuntime.from_env(with_llm=False)
+                    runtime = SearchAgentRuntime.from_env(
+                        structured_intent_llm_enabled=True,
+                        evidence_judge_llm_enabled=False,
+                    )
                     self._runtime = runtime
         return cast(dict[str, Any], await runtime.ainvoke(payload))
 

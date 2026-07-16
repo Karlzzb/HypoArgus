@@ -18,6 +18,7 @@ T-02 取代原先每个节点各拷一份的 ``Argument.content``）+ 段内 ``A
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol
 
 from pydantic import BaseModel, Field
@@ -28,6 +29,7 @@ from infra.retrieval import Source
 __all__ = [
     "RewriteLlmClient",
     "FakeRewriteLlmClient",
+    "RewriteLlmCall",
     "RewriteLoopOutcome",
 ]
 
@@ -63,8 +65,14 @@ class RewriteLlmClient(Protocol):
     - :meth:`propose_rewrite`：吃单段输入（``paragraph_id`` + ``paragraph_summary`` +
       该段 ``original_content``（段落聚合根单份原文，T-02 取代逐节点 ``Argument.content``）+
       段内 ``Argument``（含 ``candidate_hypotheses``）+ 段聚合 ``citations`` + 贯穿背景
-      ``session_context`` / ``query_time_range``），产该段提议重写文本。返回 ``None`` /
+      ``session_context`` / ``query_time_range`` + 链式承接 ``prev_paragraph_text``），
+      产该段提议重写文本。返回 ``None`` /
       空串 = 该段不提议（hitl2 见无提议 → 逐字节拷回原文）。
+
+      ``prev_paragraph_text`` 为子智能体契约参数（主图不可见）：链式承接上一段在终稿里的
+      真实文本（上一触达段的重写产出 / 上一未触达段的 ``original_content``），首段为 ``None``
+      （S1 薄路径恒 ``None``；链式多段承接见 S2）。真实适配器据此构造连贯重写 prompt，
+      但参数本身不进主图 / manifest（``partial(propose_rewrites, llm=...)`` 闭包不感知）。
 
     真实适配器只把 ``paragraph_summary`` + 段 ``original_content`` + argument
     ``argument_type`` + 假说 ``text`` / ``relation`` + citation 片段 + 背景喂 LLM（输入压缩
@@ -82,7 +90,27 @@ class RewriteLlmClient(Protocol):
         citations: list[Source],
         session_context: SessionContext,
         query_time_range: TimeRange,
+        prev_paragraph_text: str | None,
     ) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class RewriteLlmCall:
+    """单次 ``propose_rewrite`` 调用的 spy 快照（``FakeRewriteLlmClient.calls`` 元素）。
+
+    逐字段记录 seam 收到的入参，供链式承接 / 触达判定回归断言（S1：``prev_paragraph_text
+    is None``；S2：``prev_paragraph_text`` == 上一段终稿文本）。``arguments`` / ``citations``
+    为调用方传入的快照引用（agent 端已 ``model_copy`` / ``list(...)`` 隔离，原样留存即可）。
+    """
+
+    paragraph_id: str
+    paragraph_summary: str
+    original_content: str
+    arguments: list[Argument]
+    citations: list[Source]
+    session_context: SessionContext
+    query_time_range: TimeRange
+    prev_paragraph_text: str | None
 
 
 class FakeRewriteLlmClient:
@@ -90,9 +118,12 @@ class FakeRewriteLlmClient:
 
     - ``propose_factory``：``callable(paragraph_id, paragraph_summary, original_content,
       arguments, citations, session_context, query_time_range) -> str | None``，可据段输入
-      动态决策（亦供 T-02 spy 断言「改写 seam 收到该段 original_content」回归锁）。
+      动态决策（亦供 T-02 spy 断言「改写 seam 收到该段 original_content」回归锁）。工厂
+      不收 ``prev_paragraph_text``——链式承接断言经 ``calls`` spy 落地，与返回值决策解耦。
     - 无 → 返回 ``None``（不提议；桩路径无触达段 → 永不被调 → ``proposed_rewrites={}``
       → 字节一致）。
+    - ``calls``：每次 ``propose_rewrite`` 收到的入参快照（含 ``prev_paragraph_text`` 与段
+      上下文），按调用顺序追加——供 S1/S2 spy 断言。无调用时为空。
     """
 
     def __init__(
@@ -105,6 +136,7 @@ class FakeRewriteLlmClient:
         | None = None,
     ) -> None:
         self._propose_factory = propose_factory
+        self.calls: list[RewriteLlmCall] = []
 
     def propose_rewrite(
         self,
@@ -115,7 +147,20 @@ class FakeRewriteLlmClient:
         citations: list[Source],
         session_context: SessionContext,
         query_time_range: TimeRange,
+        prev_paragraph_text: str | None,
     ) -> str | None:
+        self.calls.append(
+            RewriteLlmCall(
+                paragraph_id=paragraph_id,
+                paragraph_summary=paragraph_summary,
+                original_content=original_content,
+                arguments=arguments,
+                citations=citations,
+                session_context=session_context,
+                query_time_range=query_time_range,
+                prev_paragraph_text=prev_paragraph_text,
+            )
+        )
         if self._propose_factory is not None:
             return self._propose_factory(
                 paragraph_id,

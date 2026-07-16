@@ -91,9 +91,16 @@ def propose_rewrites(
 
     T-02：遍历 ``paragraph_list``（规范段序，与终稿拼装同序）、按 ``argument_tree_ids``
     正向解析段内节点（不再反向 join ``Argument.paragraph_id``）。每段：未触达 → 跳过
-    （不调 LLM）；触达 → 调 ``llm.propose_rewrite``（喂该段 ``original_content`` + ``summary``）：
+    （不调 LLM）；触达 → 调 ``llm.propose_rewrite``（喂该段 ``original_content`` + ``summary`` +
+    链式承接 ``prev_paragraph_text``）：
     返回非空串 → 入 ``proposed_rewrites``；返回 ``None`` / 空串 → 省略（非失败）；抛错 → 省略 +
     追加 ``[rewrite_loop] {pid}: ExcType: msg`` 到 ``errors``（per-段捕获、不杀全树）。
+
+    链式承接（``prev_paragraph_text``）：维护 running「上一段在终稿里的真实文本」——触达段
+    以其重写产出推进（省略 / 抛错段回退 ``original_content``），未触达段以其 ``original_content``
+    推进，首段前为 ``None``。故链式参考始终拿到承接段在终稿里的真实形态，消解「重写段与逐字节
+    原文段打架」的连贯风险。该参数为子智能体契约、主图不可见（manifest ``real`` 闭包
+    ``partial(propose_rewrites, llm=...)`` 不感知）。
 
     不修改 ``argument_tree``（只读用于触达判定 + LLM 输入）。
     """
@@ -105,6 +112,10 @@ def propose_rewrites(
 
     proposed_rewrites: dict[str, str] = {}
     errors: list[str] = []
+    # 链式承接 running 值：上一段在终稿里的真实文本（触达段取其重写产出、未触达段取其
+    # ``original_content``）。首段前无可承接段 → ``None``。该值只在子智能体内部维护，
+    # 主图 / manifest 不感知（``partial(propose_rewrites, llm=...)`` 闭包不绑此参数）。
+    prev_paragraph_text: str | None = None
     for record in paragraph_list:
         paragraph_id = record.paragraph_id
         arguments = [
@@ -113,6 +124,9 @@ def propose_rewrites(
             if aid in arguments_by_id
         ]
         if not _is_touched(arguments, citations):
+            # 未触达段不入 proposed_rewrites（→ hitl2 逐字节拷回原文），但其原文即该段在
+            # 终稿里的真实形态 → 推进 running，保证后续触达段承接的是终稿真实文本。
+            prev_paragraph_text = record.original_content
             continue
         paragraph_citations = _citations_for_paragraph(arguments, citations)
         try:
@@ -124,13 +138,21 @@ def propose_rewrites(
                 list(paragraph_citations),
                 session_context,
                 query_time_range,
+                prev_paragraph_text,  # 链式承接：上一段终稿真实文本
             )
         except Exception as exc:  # noqa: BLE001 - per-段捕获、记日志、不杀全树
             errors.append(
                 f"[rewrite_loop] {paragraph_id}: {type(exc).__name__}: {exc}"
             )
+            # 抛错段省略回退原文 → 终稿真实形态 = ``original_content``，推进 running。
+            prev_paragraph_text = record.original_content
             continue
         if text:
             proposed_rewrites[paragraph_id] = text
+            # 触达段重写产出即该段终稿形态 → 以重写产出推进 running。
+            prev_paragraph_text = text
+        else:
+            # ``None`` / 空串 = 选择不提议（省略、非失败）：回退原文，推进 running。
+            prev_paragraph_text = record.original_content
 
     return RewriteLoopOutcome(proposed_rewrites=proposed_rewrites, errors=errors)

@@ -13,6 +13,7 @@ ADR-0017：judgment 之后、hitl2 之前新增 ``rewrite_loop`` 节点——对
 from agents.rewrite_loop.agent import propose_rewrites
 from agents.rewrite_loop.contract import (
     FakeRewriteLlmClient,
+    RewriteLlmCall,
     RewriteLlmClient,
     RewriteLoopOutcome,
 )
@@ -20,6 +21,7 @@ from agents.rewrite_loop.contract import (
 __all__ = [
     "RewriteLlmClient",
     "FakeRewriteLlmClient",
+    "RewriteLlmCall",
     "RewriteLoopOutcome",
     "propose_rewrites",
 ]

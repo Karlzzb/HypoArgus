@@ -98,8 +98,9 @@ class _LazySearchAgentRuntime:
     """生产 :class:`RetrievalRuntime`：首 ``ainvoke`` 在 worker loop 上延迟建
     capability-split ``SearchAgentRuntime`` 单例、跨请求复用。
 
-    Structured Intent 使用共享 LLM 做 Function Tool 选择；SearchAgent 内部 Evidence Judge
-    保持确定性 ``DeterministicEvidenceJudge``，上层 Judgment 仍是唯一最终裁决者。四个
+    HypoArgus 集成固定 ``with_llm=False``，Structured 当前不可用时由 Web/KB 完成检索；
+    ``candidate_passthrough`` 模式直接把去重、排序后的候选装入 citation，完全跳过
+    SearchAgent Evidence Judge。上层 Judgment 是唯一最终裁决者。四个
     httpx client 与共享 LLM client 都在 worker loop 上构造并跨请求复用。本 proxy 的
     ``ainvoke`` 经 :func:`run_coroutine_threadsafe` 在同一 loop 上执行，无 loop-bind 炸点。
 
@@ -121,8 +122,8 @@ class _LazySearchAgentRuntime:
                 if runtime is None:
                     # 构造在 worker loop（本 ainvoke 即跑在 worker loop 上）。
                     runtime = SearchAgentRuntime.from_env(
-                        structured_intent_llm_enabled=True,
-                        evidence_judge_llm_enabled=False,
+                        with_llm=False,
+                        evidence_output_mode="candidate_passthrough",
                     )
                     self._runtime = runtime
         return cast(dict[str, Any], await runtime.ainvoke(payload))

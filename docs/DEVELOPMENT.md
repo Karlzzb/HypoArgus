@@ -94,8 +94,8 @@ START
 │           paragraph_list                                                      │
 │    默认桩：未注入 retrieval_runtime → 不联网、产空 citations（tracer bullet）   │
 │    真实后端：注入 lazy_search_agent_runtime() → vendored SearchAgent V12      │
-│      （Volcano 全网检索 + Bisheng KB + 结构化检索；Structured Intent 用 LLM、 │
-│      内部 Evidence Judge 确定性、verdict 丢弃），产 citations 供 judgment 重判 │
+│      （生产固定 with_llm=False + candidate_passthrough；当前使用 Web/KB）     │
+│      候选合并去重排序后直出 citations，不跑内部 Judge，供 judgment 唯一裁决   │
 │    失败降级 → 空 citations 向前                                              │
 │    writes: citations（dict[str, list[Source]]，partial channel）           │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -257,7 +257,7 @@ END
 | `judgment_llm`（可选） | 裁决桩 → 真实裁判（吃 citations 判终态 + 串联 merge/impact/consistency） |
 | `rewrite_llm`（可选） | 重写桩 → 真实逐段提议重写（产 `proposed_rewrites`） |
 | `hitl2_gate`（可选，缺省 `ConservativeHitl2Gate`） | HITL-2 桩 → 真实 confirm（终稿文本确认） |
-| `retrieval_runtime`（可选） | retrieval 桩 → 真实检索（vendored SearchAgent V12；Structured Intent LLM 开启、内部 Evidence Judge LLM 关闭；产非空 `citations` 供 judgment 重判；未注入则保留桩、产空 `citations`、终稿逐字节等于原文；ADR-0026 / ADR-0027，与 judgment 同形） |
+| `retrieval_runtime`（可选） | retrieval 桩 → 真实检索（vendored SearchAgent V12；生产固定 `with_llm=False` + `candidate_passthrough`，Web/KB 候选合并去重排序后直接发布 `citations`，不调用内部 Judge；未注入则保留桩、产空 `citations`、终稿逐字节等于原文；ADR-0026 / ADR-0029） |
 
 merge / impact / consistency 均为确定性纯函数、无 LLM / 检索依赖——桩路径与真实装配共用同一实现（由 judgment 串联调用），故字节级承诺在任一替换组合下都成立。
 `real` 工厂用 `functools.partial` 绑定依赖（恢复 IDE 跳转与签名可见性，比 lambda 闭包可读）。
@@ -308,7 +308,7 @@ HITL-2 采纳（`_apply_adopt`）与 orchestrator 兜底（`mark_argument_error`
 | `runtime/cli_gates.py` | `CliHitl1Gate` / `CliHitl2Gate`：交互式同步闸门（终端 `input()` 收决策）；非 tty 退化为保守决策（HITL-1 `SKIP`、HITL-2 有待决则全驳回、原文逐字节保留），守住「绝不替人拍板自动采纳」。 |
 | `runtime/run_real.py` | `run_real_pipeline(original_doc)` 组装上述全部 + `Orchestrator`；`python -m runtime.run_real [input] [-o output]`。retrieval 节点默认未注入 `retrieval_runtime` → 产空 `citations` → judgment 经 FakeJudgmentLlmClient 默认空裁决 → 全 KEEP → rewrite_loop 无触达段 → 终稿逐字节等于原文；注入 `retrieval_runtime=lazy_search_agent_runtime()` 后产真实非空 `citations`、judgment 据之判终态。 |
 
-检索真实后端已落地（ADR-0026）：vendored SearchAgent V12（`infra/search_agent_vendor/`）经 `agents/retrieval/agent.py` 的 `real_retrieval` 适配器接入 retrieval seam，`with_llm=False` 跑、verdict 丢弃、judgment 重判；loop-affine httpx client 由适配器自持的 daemon worker event loop + 进程级单例 runtime + `run_coroutine_threadsafe` 桥接（零框架改动）。`infra/retrieval.py` 的 `redact_query` 在出网前对 `target_text`/`paragraph_text` 做 PII 脱敏（domain whitelist 作废、作为已记录 PRD §6 偏差）。真实联网全链走 `real_llm` 标记慢集成测试（`tests/test_real_llm_retrieval.py`，默认 deselected）。
+检索真实后端已落地（ADR-0026 / ADR-0029）：vendored SearchAgent V12（`infra/search_agent_vendor/`）经 `agents/retrieval/agent.py` 的 `real_retrieval` 适配器接入 retrieval seam。生产运行时固定 `with_llm=False` + `candidate_passthrough`，Web/KB 候选合并、去重、排序后直接跨适配器写入 `state.citations`，SearchAgent 内部 Judge 不执行、verdict 丢弃，HypoArgus judgment 是唯一裁决者；loop-affine httpx client 由适配器自持的 daemon worker event loop + 进程级单例 runtime + `run_coroutine_threadsafe` 桥接（零框架改动）。`infra/retrieval.py` 的 `redact_query` 在出网前对 `target_text`/`paragraph_text` 做 PII 脱敏（domain whitelist 作废、作为已记录 PRD §6 偏差）。真实联网全链走 `real_llm` 标记慢集成测试（`tests/test_real_llm_retrieval.py`，默认 deselected）。
 
 API key 配置：复制 `.env.example` 为 `.env`（已被 `.gitignore` 忽略、不会提交）并填入 `DASHSCOPE_API_KEY`；`build_qwen_chat_model()` 启动时自动从 cwd 下 `.env` 加载（无依赖极简加载器，亦可改用环境变量）。`.env` 可选 `DASHSCOPE_MODEL` 覆盖默认 `qwen-max`。
 

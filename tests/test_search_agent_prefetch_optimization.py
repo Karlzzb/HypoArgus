@@ -137,7 +137,7 @@ def test_missing_llm_configuration_names_the_enabled_capability(
         )
 
 
-async def test_hypoargus_lazy_runtime_uses_intent_llm_and_deterministic_judge(
+async def test_hypoargus_lazy_runtime_uses_no_llm_candidate_passthrough(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from search_agent.api import SearchAgentRuntime
@@ -162,8 +162,8 @@ async def test_hypoargus_lazy_runtime_uses_intent_llm_and_deterministic_judge(
     assert await lazy.ainvoke({"request": 1}) == {"payload": {"request": 1}}
     assert await lazy.ainvoke({"request": 2}) == {"payload": {"request": 2}}
     assert calls == [{
-        "structured_intent_llm_enabled": True,
-        "evidence_judge_llm_enabled": False,
+        "with_llm": False,
+        "evidence_output_mode": "candidate_passthrough",
     }]
 
 

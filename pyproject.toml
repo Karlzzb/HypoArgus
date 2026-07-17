@@ -12,16 +12,16 @@ dependencies = [
     "langgraph>=1.2",
     "pydantic>=2.7",
     "langchain-core>=1.3",
-    "langchain>=1.3",
     "langchain-openai>=1.3",
-    "langchain-anthropic>=1.4",
     "langfuse>=4.14",
     "httpx>=0.27",
-    "jinja2",
     "requests",
-    "ddgs",
     "python-dotenv",
-    "sentence-transformers>=3,<4",
+    # vendored SearchAgent V12 真实检索路径（evidence_retrieval）的运行时依赖：
+    # pypdf 供 WebContentFetcher 解析 PDF；sqlalchemy+pymysql 为 DorisQueryClient
+    # 的模块级导入（import 期硬需）。遗留路径（EDRE reranker / subgraph consolidation /
+    # duckduckgo provider）的 sentence-transformers / jinja2 / ddgs / langchain-anthropic
+    # 均为惰性导入且真实后端不触达，不入依赖。
     "pypdf>=4",
     "pyyaml>=6.0",
     "sqlalchemy>=2.0,<3",
@@ -35,30 +35,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# dev 只含工具链；`pip install -e .[dev]` 自动携带上方 runtime 依赖，无需重复。
 dev = [
-    "langgraph>=1.2",
-    "pydantic>=2.7",
-    "langchain-core>=1.3",
-    "langchain>=1.3",
-    "langchain-openai>=1.3",
-    "langchain-anthropic>=1.4",
-    "langfuse>=4.14",
-    "httpx>=0.27",
-    "jinja2",
-    "requests",
-    "ddgs",
-    "python-dotenv",
-    "sentence-transformers>=3,<4",
-    "pypdf>=4",
-    "pyyaml>=6.0",
-    "sqlalchemy>=2.0,<3",
-    "pymysql>=1.1,<2",
-    "langgraph-checkpoint-postgres>=2.0",
-    "psycopg[binary]>=3.1",
-    "psycopg-pool>=3.1",
-    "fastapi>=0.110",
-    "uvicorn>=0.29",
     "pytest>=8.0",
+    "pytest-asyncio>=0.23",
     "ruff>=0.6",
     "mypy>=1.10",
     "types-PyYAML>=6.0",

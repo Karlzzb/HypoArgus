@@ -1,171 +1,154 @@
 # HypoArgus 安装部署文档
+## 一、系统简介
+HypoArgus 是一套论证驱动型文档修订多智能体系统。
+技术栈：后端 Python3.11 + FastAPI；前端 React+Vite；数据持久化 PostgreSQL。
+外部业务系统对接接口规范，查看项目内 `docs/API.md`。
 
-本文面向运维与集成人员,描述如何从零把 HypoArgus(论证驱动型文档修订多智能体系统)安装并运行起来。
-系统架构:Python 3.11 + FastAPI 后端(`src/api_layer/`)+ React/Vite 前端(`web/`),状态持久化依赖 PostgreSQL。
-与业务系统的 HTTP 对接契约见 [`docs/API.md`](API.md)。
+## 二、环境要求
+| 组件 | 版本要求 | 说明 |
+| ---- | ---- | ---- |
+| Python | ≥3.11 | 统一使用 conda 虚拟环境 `HypoArgus` 运行 |
+| conda | 任意新版 | 安装、启动、测试全部通过 `conda run -n HypoArgus` 执行 |
+| PostgreSQL | 可连通数据库实例 | 系统强依赖，模拟/真实后端都必须配置，用于存储流程状态、会话、运行事件 |
+| Node.js + pnpm | Node≥20（推荐v24）、安装pnpm | 仅前端页面编译、启动使用 |
+| DashScope API Key | 真实业务后端必填 | 内置4套模型能力：文本解析、假设生成、内容裁决、文稿重写，默认使用 qwen-max |
+| 检索服务凭证（可选） | Volcano搜索、毕昇知识库密钥 | 不配置也能正常启动，只是不会自动引用外部资料，修订内容基本和原文一致 |
+| Langfuse（可选） | 三组密钥+地址完整配置 | 三项参数全部填完才开启链路追踪，缺任意一项自动关闭，不影响系统运行 |
 
-## 1. 环境要求
-
-| 组件 | 要求 | 说明 |
-|---|---|---|
-| Python | ≥ 3.11 | `pyproject.toml` `requires-python`;项目约定统一在 conda 环境 `HypoArgus` 中运行 |
-| conda | 任意近期版本 | 所有安装/运行/测试用 `conda run -n HypoArgus ...` |
-| PostgreSQL | 可达实例 | LangGraph checkpointer + 控制面 side-meta 表 + `trace_events` 事件表;**两条后端路径(真实/fake)都是硬依赖** |
-| Node.js + pnpm | Node ≥ 20(实测 v24),pnpm | 仅前端需要;`web/` 为 Vite 5 + React 18 |
-| DashScope API key | 真实后端必需 | 四条 LLM seam(解析/开药/裁决/重写)默认走 DashScope `qwen-max` |
-| 检索凭证 | 可选(真实检索) | Volcano Web 搜索 + 毕昇知识库,缺失则检索降级为空 citations |
-| Langfuse | 可选 | 三变量齐全才启用;缺失自动降级、不阻塞 |
-
-## 2. 安装步骤
-
-### 2.1 后端
-
+## 三、完整安装步骤
+### 3.1 后端环境与依赖安装（国内网络加速方案1：临时pip国内源）
+1. 创建专属 conda 虚拟环境（锁定 Python3.11）
 ```bash
-# 1. 创建并进入 conda 环境(Python 3.11)
 conda create -n HypoArgus python=3.11 -y
+```
+2. 项目根目录执行安装，**追加清华pip源参数，解决国内网络下载慢、超时失败**
+```bash
+conda activate HypoArgus
+pip install -e ".[dev]" -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
+```
+> 项目代码结构说明：源码统一放在 src 目录，代码内可直接导入 domain/agents/infra/api_layer 等模块，内置检索工具包无需额外单独安装。
 
-# 2. 仓库根下可编辑安装(含开发工具链)
-conda run -n HypoArgus pip install -e ".[dev]"
+### 3.2 配置环境变量（密钥文件）
+1. 复制模板生成私有配置文件（配置文件已加入忽略清单，禁止上传密钥至代码仓库）
+```bash
+cp .env.example .env
+```
+2. 按照模板注释填写参数，核心配置区分必填/可选：
+- 必填：`HYPOARGUS_PG_DSN` 数据库连接地址；也可分开填写主机、端口、账号、密码、库名5个变量替代
+- 真实业务必填：`DASHSCOPE_API_KEY` 大模型密钥；可选 `DASHSCOPE_MODEL` 自定义模型
+- 细分模型配置（可选）：PARSE/HYPOTHESIS/JUDGMENT/REWRITE/SEARCH_AGENT 可单独配置专属密钥、接口地址、模型，未配置则统一复用主DashScope配置
+- Langfuse 链路追踪（可选）：`LANGFUSE_SECRET_KEY`、`LANGFUSE_PUBLIC_KEY`、`LANGFUSE_BASE_URL` 三项必须齐全才生效
+- 检索服务（可选）：火山搜索、毕昇知识库相关密钥，缺失则自动关闭外部检索能力
+
+3. 如需启用真实检索，额外配置检索子模块环境文件
+```bash
+cp src/infra/search_agent_vendor/search_agent.env.example src/infra/search_agent_vendor/search_agent/.env
 ```
 
-源码为扁平 src 布局(ADR-0014):`package-dir = {"" = "src"}`,顶层裸名导入 `domain` / `agents` / `infra` / `runtime` / `api_layer`。
-vendored 检索子智能体以 `search_agent` 顶层包一并被发现(`pyproject.toml:73`)。
+### 3.3 数据库初始化
+无需手动建表，系统启动时会自动执行幂等建表逻辑（表不存在才创建，重复启动无报错）：
+1. LangGraph AI流程断点状态存储表
+2. 会话管理、任务锁控制表
+3. 运行事件日志展示表
+仅需满足两个条件：数据库地址可正常连通、数据库账号拥有建表权限。
 
-### 2.2 环境变量(`.env`)
-
+### 3.4 前端依赖安装（国内网络优化）
+进入web目录，先切换pnpm淘宝镜像，再安装依赖，避免前端包下载超时
 ```bash
-cp .env.example .env   # 已 gitignore,切勿提交真实密钥
+cd web
+# 切换国内npm镜像
+pnpm config set registry https://registry.npmmirror.com
+# 安装前端依赖
+pnpm install
 ```
+> 踩坑提示：pnpm 11版本依赖校验容易卡住命令，代码检查、本地调试建议直接调用 `./node_modules/.bin/` 下原生命令，例如 `./node_modules/.bin/vite`
 
-按 `.env.example` 注释填写。关键变量:
-
-| 变量 | 必选性 | 含义 |
-|---|---|---|
-| `HYPOARGUS_PG_DSN` | **必选** | Postgres DSN,例 `postgresql://user:pass@host:5432/postgres?sslmode=prefer`;也可用 `HYPOARGUS_PG_HOST/_PORT/_USER/_PASSWORD/_DB` 分项组合(`src/runtime/checkpoint.py:182`) |
-| `DASHSCOPE_API_KEY` | 真实后端必选 | 主智能体 LLM 凭证 |
-| `DASHSCOPE_MODEL` | 可选 | 覆盖默认 `qwen-max` |
-| `<NODE>_LLM_KEY/_BASE_URL/_MODEL` | 可选 | 按节点(PARSE/HYPOTHESIS/JUDGMENT/REWRITE/SEARCH_AGENT)覆盖模型/网关,未配置回退主智能体 DashScope |
-| `LANGFUSE_SECRET_KEY` / `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_BASE_URL` | 可选 | 三者须同时齐全才启用可观测性;缺任一即不注入 trace callback |
-| `VOLCANO_SEARCH_API_KEY` / `BISHENG_BASE_URL` 等 | 可选 | 真实检索后端;完整键表见 `src/infra/search_agent_vendor/search_agent.env.example` |
-
-真实检索另需把检索子智能体的 env 文件就位:
-
+## 四、四种启动方式
+### 方式1：一键启动前后端（开发/演示首选）
+脚本自动完成环境校验、数据库预检、后端+前端统一启停，支持多种运行模式
 ```bash
-cp src/infra/search_agent_vendor/search_agent.env.example \
-   src/infra/search_agent_vendor/search_agent/.env    # *.env 已 gitignore
-```
-
-检索凭证缺失时系统不报错,检索降级为空 citations、judgment 空裁决、终稿逐字节等于原文。
-
-### 2.3 数据库初始化
-
-无需手工建表。
-启动时幂等建表(`CREATE TABLE IF NOT EXISTS`):
-
-- LangGraph `AsyncPostgresSaver.setup()` — 图状态 checkpoint 表;
-- `src/api_layer/schema.sql` — `pause_meta` / `session_owner` / `session_locks` 三张控制面 side-meta 表;
-- `src/api_layer/trace_events.sql` — `trace_events` 显示层事件表。
-
-只需保证 DSN 指向的库可连、账号有建表权限。
-
-### 2.4 前端
-
-```bash
-cd web && pnpm install
-```
-
-已知坑:pnpm 11 的 deps-check 会卡 `pnpm run`,前端质量门/E2E 请用 `./node_modules/.bin/*` 直调(如 `./node_modules/.bin/vite`、`./node_modules/.bin/eslint src`)。
-
-## 3. 启动方式
-
-### 3.1 一键启动(推荐,开发/演示)
-
-```bash
-scripts/dev-serve.sh            # 默认:真实 DashScope 后端(消耗 token),vite 绑 0.0.0.0
-scripts/dev-serve.sh --fake     # fake 后端(零 token、确定性),仅 UI/WS/HITL 通路冒烟
-scripts/dev-serve.sh --local    # vite 只绑 127.0.0.1,不暴露到 tailnet
+# 默认模式：调用真实大模型，消耗token，页面局域网可访问
+scripts/dev-serve.sh
+# 模拟模式：不调用大模型、零token消耗，仅验证页面交互与人机流程
+scripts/dev-serve.sh --fake
+# 本地模式：页面仅本机访问，局域网其他设备无法打开
+scripts/dev-serve.sh --local
+# 自定义前端端口
 scripts/dev-serve.sh --port 5173
 ```
+脚本执行流程：
+1. 前置校验 conda、配置文件、端口占用；
+2. 读取.env配置，提前检测Postgres连通性，数据库不通直接退出；
+3. 启动后端：真实模式监听 127.0.0.1:8000，模拟模式监听 127.0.0.1:8001，后端仅本机可访问；
+4. 轮询等待后端就绪，最长等待20秒；
+5. 启动前端Vite服务，自动代理接口 `/api`、实时通道 `/ws`，默认内置测试用户 `dev-user`；
+6. 打印本机/局域网访问地址，按下 Ctrl+C 可一次性关闭所有前后端进程。
 
-脚本行为(`scripts/dev-serve.sh`):
+网络约束说明：脚本仅读取内网信息，不会修改防火墙、路由、tailscale配置，无需管理员root权限。
 
-1. 前置检查 conda / tailscale(仅只读查询)/ `.env` / 端口占用;
-2. source `.env` 并对 Postgres 做 TCP 可达性预检,失败即退出;
-3. 启动后端:真实模式跑 `python -m api_layer.server`(端口 8000),fake 模式跑 `e2e/dev_server.py`(端口 8001);后端始终只绑 `127.0.0.1`;
-4. 轮询 `GET /api/agent/graph` 等后端就绪(~20s 超时);
-5. 启动 vite(默认 5173),代理 `/api` 与 `/ws` 到后端并自动注入 `X-User-Id: dev-user`;
-6. 打印本机 / tailnet 访问地址;Ctrl-C 优雅停止整棵进程树。
-
-**网络配置零改动是硬约束**:脚本对 tailscale 只做只读查询,不运行 `tailscale up/serve/funnel`,不改防火墙/路由,不需要 root。
-
-### 3.2 仅后端(供业务系统对接)
-
+### 方式2：仅启动后端服务（供业务系统对接）
+只启动API服务，不启动前端页面，用于第三方系统调用接口
 ```bash
-conda run -n HypoArgus python -m api_layer.server   # 监听 127.0.0.1:8000
+conda run -n HypoArgus python -m api_layer.server
 ```
+服务内置健康检测、Prometheus监控指标、WebSocket实时推送、后台定时清理任务。
+生产环境建议搭配Nginx反向代理，由Nginx传递用户身份请求头；如需修改监听地址、端口，需要自行封装启动入口。
 
-装配入口为 `src/api_layer/server.py:serve()`:真实四 LLM seam + 真实检索运行时 + Postgres checkpointer/session-cache/trace-store + WS-sender + `/health` `/metrics` 运维端点 + 后台 sweep 循环。
-生产形态预期置于 Nginx 之后,由 Nginx 注入 `X-User-Id` 头并反代 `/api` 与 `/ws`(鉴权模型见 API 文档 §2)。
-需要绑其他地址/端口时调用 `serve(host=..., port=...)` 封装自己的入口。
-
-### 3.3 CLI 单文档全流程(无 HTTP)
-
+### 方式3：纯命令行批量处理文档（无HTTP页面）
+直接读取本地文本文件，输出修订完成的文档，不启动Web服务
 ```bash
 conda run -n HypoArgus python -m runtime.run_real input.txt -o final.md
 ```
 
-### 3.4 前端生产构建
-
+### 方式4：前端生产打包（线上静态资源）
+编译前端生产静态文件，产物存放于 `web/dist`，由Nginx托管
 ```bash
-cd web && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build   # 产物在 web/dist/
+cd web
+./node_modules/.bin/tsc --noEmit
+./node_modules/.bin/vite build
 ```
+线上部署时，Nginx需将 `/api`、`/ws` 反向代理至后端服务地址。
 
-产物为纯静态文件,由 Nginx 等静态服务托管,并将 `/api`、`/ws` 反代到后端。
-
-## 4. 验证部署
-
+## 五、部署完成校验
+### 5.1 基础接口检测
 ```bash
-# 健康检查(server.py 入口挂载)
+# 健康检测，查看数据库、在线会话、WebSocket连接状态
 curl http://127.0.0.1:8000/health
-# → {"db": "ok", "active_sessions": 0, "active_locks": 0, "ws_connections": 0}
+# 输出示例：{"db": "ok", "active_sessions": 0, "active_locks": 0, "ws_connections": 0}
 
-# 图结构(就绪探针,两条后端路径都有)
+# 查看AI流程图，服务就绪才会返回数据
 curl http://127.0.0.1:8000/api/agent/graph
 
-# Prometheus 指标
+# 获取系统监控指标
 curl http://127.0.0.1:8000/metrics
 ```
 
-端到端冒烟:发起一次 fresh run(消耗 token;零 token 请用 `--fake` 后端):
-
+### 5.2 全链路冒烟测试
+发起一次文档修订任务，验证完整流程是否通畅
 ```bash
 curl -X POST http://127.0.0.1:8000/api/agent/run \
   -H 'X-User-Id: u1' -H 'Content-Type: application/json' \
   -d '{"session_id":"smoke-1","document":"这是一段待修订的测试文本。"}'
 ```
+正常返回：任务状态为 `NEED_HUMAN_INPUT`，流程暂停等待人工介入。
 
-预期返回 `status: "NEED_HUMAN_INPUT"`(hitl1 暂停)。
-
-## 5. 质量门(开发安装后自检)
-
+## 六、开发自测质量校验（安装完成后执行）
 ```bash
+# 代码规范检查
 conda run -n HypoArgus ruff check src tests
+# 严格类型校验
 conda run -n HypoArgus mypy --strict src
-conda run -n HypoArgus pytest -m "not real_llm" -q   # 离线门,~2min,需可达 PG
+# 离线单元测试（无需大模型密钥，需连通数据库，执行约2分钟）
+conda run -n HypoArgus pytest -m "not real_llm" -q
 ```
+说明：真实大模型相关测试用例需要完整DashScope密钥，按需单独执行；工具不会自动格式化、修改已有业务代码。
 
-注意:不强制 `ruff format`(不重排既有文件);真实 LLM 套件(`real_llm` 标记)需凭证、单独按需跑。
-
-## 6. 运维要点
-
-| 项 | 值 | 出处 |
-|---|---|---|
-| 单请求全局超时 | 1800s(`GRAPH_TIMEOUT` 兜底) | `src/api_layer/run.py:69` |
-| HITL 断点 TTL | 30min,超时 `PAUSE_EXPIRED` | `src/api_layer/errors.py:37` |
-| 执行锁 TTL | 900s(心跳续期),孤儿由后台 sweep 清扫 | `src/api_layer/schema.sql:35` |
-| 活跃会话上限 | 100,超限 `SESSION_LIMIT` | `src/api_layer/run.py:65` |
-| WS 心跳 | 30s 无数据帧发 `heartbeat` | `src/api_layer/ws.py:62` |
-| 可见性配置 | `config/visibility.yaml`,改文件即生效、不重启 | `config/visibility.yaml` |
-
-单实例部署(一期);跨实例扇出属二期,勿起多副本共享同一 PG 的 WS 推送。
-仓库当前无 Docker/systemd 等生产部署脚本;生产化需自行封装(建议 systemd unit 包 `conda run -n HypoArgus python -m api_layer.server` + Nginx 反代)。
+## 七、运维关键参数
+| 配置项 | 数值 | 作用说明 |
+| ---- | ---- | ---- |
+| 单次任务全局超时 | 1800秒（30分钟） | 单篇文档处理最长时限，超时自动终止任务 |
+| 人工介入断点有效期 | 30分钟 | 超时未处理，任务标记为过期 |
+| 任务执行锁有效期 | 900秒（15分钟） | 后台定时清理卡死、长期无操作任务 |
+| 最大并发会话上限 | 100个 | 超出上限后拒绝新建任务 |
+| WebSocket心跳间隔 | 30秒 | 无数据传输时自动发送心跳维持连接 |
+| 功能可见控制 | config/visibility.yaml | 修改文件立即生效，无需重启服务 |

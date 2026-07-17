@@ -318,6 +318,6 @@ celerybeat.pid
 # ============================================
 # Personal defined
 # ============================================
-.teach-loop
+.teach*
 markdown/
 standby_agents/

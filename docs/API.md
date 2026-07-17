@@ -1,12 +1,12 @@
 # HypoArgus API 对接接口文档
 
-本文面向业务 Java 服务端,描述与 HypoArgus 控制面(FastAPI,默认 `127.0.0.1:8000`)对接的 HTTP / WebSocket 契约。
-单一真相源为代码:`src/api_layer/app.py`(路由)、`src/api_layer/run.py`(run 模型)、`src/api_layer/errors.py`(错误码)、`src/api_layer/ws.py`(WS 信封)。
+本文面向业务 Java 服务端,描述与 HypoArgus 控制面(FastAPI,默认 `127.0.0.1:8000`)对接的 HTTP / WebSocket 接口约定。
+单一事实来源(SSoT)为代码:`src/api_layer/app.py`(路由)、`src/api_layer/run.py`(run 模型)、`src/api_layer/errors.py`(错误码)、`src/api_layer/ws.py`(WS envelope)。
 部署与启动见 [`docs/DEPLOYMENT.md`](DEPLOYMENT.md)。
 
 ## 1. 总览
 
-HypoArgus 把一次文档修订建模为一个**会话(session)内的图执行**,中途在两个人工闸门(HITL)暂停:
+HypoArgus 把一次文档修订建模为一个**会话(session)内的图执行**,中途在两个人工确认关卡(HITL)暂停:
 
 ```
 业务侧                            HypoArgus
@@ -44,7 +44,7 @@ HypoArgus 把一次文档修订建模为一个**会话(session)内的图执行**
 | `LOCK_EXIST` | 409 | 该会话已有进行中 run(重复提交),或有未处理断点却发 fresh | 等待前一请求返回;有断点则改发 resume |
 | `PAUSE_EXPIRED` | 410 | 断点超 30min 未 resume,已清理 | 以新 `session_id` 重新 fresh |
 | `SESSION_LIMIT` | 429 | 活跃会话数达上限 100 | 退避重试 |
-| `GRAPH_TIMEOUT` | 504 | 单请求超 1800s 兜底超时 | resume 场景可重试 resume(断点仍在);fresh 场景重新发起 |
+| `GRAPH_TIMEOUT` | 504 | 单请求超 1800s 降级超时 | resume 场景可重试 resume(断点仍在);fresh 场景重新发起 |
 
 非 `ApiError` 的未预期异常 → 裸 500。
 
@@ -68,8 +68,8 @@ fresh(发起)与 resume(回填人工决策)共用本端点,按字段二态分派
 
 | 暂停节点 | 合法 action | 语义 |
 |---|---|---|
-| `hitl1`(段落切分/论证树确认) | `skip` / `accept` / `edit` / `replay` | 跳过、接受、编辑(一期同 accept)、打回重跑解析(有界,最多 3 次) |
-| `hitl2`(终稿确认硬闸门) | `pass` / `decide` | `pass` 仅当无提议重写时合法(一键通过);`decide` 一期语义为全部驳回、原文逐字节保留 |
+| `hitl1`(段落切分/论证树确认) | `skip` / `accept` / `edit` / `replay` | 跳过、接受、编辑(一期同 accept)、驳回重跑解析(有限次,最多 3 次) |
+| `hitl2`(终稿确认,不可跳过的人工确认关卡) | `pass` / `decide` | `pass` 仅当无提议重写时合法(一键通过);`decide` 一期语义为全部驳回、原文逐字节保留 |
 
 非法 action → `PARAM_ERROR`,断点保留,可换 action 重发。
 
@@ -79,12 +79,12 @@ fresh(发起)与 resume(回填人工决策)共用本端点,按字段二态分派
 |---|---|---|
 | `status` | `"NEED_HUMAN_INPUT"` \| `"SUCCESS"` \| `"FAILED"` | 本次请求的终止态 |
 | `session_id` | string | 回显 |
-| `trace_id` | string | 服务端铸造的执行链路 id(同一 session 的多轮 resume 共用) |
+| `trace_id` | string | 服务端生成的执行链路 id(同一 session 的多轮 resume 共用) |
 | `node_id` | string \| null | 暂停节点(`hitl1` / `hitl2`);仅 NEED_HUMAN_INPUT |
 | `human_question` | string \| null | 给人看的问题文案;仅 NEED_HUMAN_INPUT |
 | `hint` | string \| null | 合法 action 提示文案;仅 NEED_HUMAN_INPUT |
 | `detail` | object \| null | interrupt payload 全量序列化(形状见 §4);仅 NEED_HUMAN_INPUT |
-| `final_document` | string \| null | 修订终稿全文;SUCCESS 必有,FAILED 可能有兜底 |
+| `final_document` | string \| null | 修订终稿全文;SUCCESS 必有,FAILED 可能有降级产出 |
 | `errors` | string[] | 失败原因列表;仅 FAILED 非空 |
 | `biz_trace_id` | string \| null | 回传 |
 
@@ -221,7 +221,7 @@ WS /ws/agent/stream?session_id=<sid>    +  X-User-Id 头
 同一 `session_id` 的新连接会顶掉旧连接。
 归属校验失败(缺头/跨用户)→ close code 4001。
 
-**消息信封**(每帧一条 JSON,`ws.py:222`):
+**消息 envelope**(每帧一条 JSON,`ws.py:222`):
 
 ```json
 {"session_id": "s-42", "trace_id": "9be0…", "event_seq": 7, "event_type": "node_start", "payload": { … }}
@@ -248,5 +248,5 @@ WS /ws/agent/stream?session_id=<sid>    +  X-User-Id 头
 - **超时**:run 请求读超时设 ≥ 1830s;或业务侧限短超时 + 捕获 504 `GRAPH_TIMEOUT` 后按 §2.1 重试策略处理。
 - **断点时限**:HITL 暂停 30min 内必须 resume,否则 `PAUSE_EXPIRED`(410),需以新会话重跑。若人工确认可能超时,业务侧应在 UI 层提示或自动代答(如 hitl1 `accept`)。
 - **幂等/重试**:fresh 重复提交同一 `session_id` 会得 409 `LOCK_EXIST`,可安全用作幂等屏障;resume 超时后断点仍在,重发同一 resume 即可。
-- **状态机**:业务侧只需依据 `status` × `node_id` 驱动,`hitl1`→`hitl2`→终态;`FAILED` 时读 `errors`,`final_document` 可能有原文兜底。
+- **状态机**:业务侧只需依据 `status` × `node_id` 驱动,`hitl1`→`hitl2`→终态;`FAILED` 时读 `errors`,`final_document` 可能有原文降级产出。
 - **不需要 WS 也能完成全流程**:HTTP 响应已含全部决策所需信息;WS 仅用于进度/思考流展示。

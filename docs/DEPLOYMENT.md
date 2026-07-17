@@ -2,7 +2,7 @@
 
 本文面向运维与集成人员,描述如何从零把 HypoArgus(论证驱动型文档修订多智能体系统)安装并运行起来。
 系统架构:Python 3.11 + FastAPI 后端(`src/api_layer/`)+ React/Vite 前端(`web/`),状态持久化依赖 PostgreSQL。
-与业务系统的 HTTP 对接契约见 [`docs/API.md`](API.md)。
+与业务系统的 HTTP 对接接口约定见 [`docs/API.md`](API.md)。
 
 ## 1. 环境要求
 
@@ -12,7 +12,7 @@
 | conda | 任意近期版本 | 所有安装/运行/测试用 `conda run -n HypoArgus ...` |
 | PostgreSQL | 可达实例 | LangGraph checkpointer + 控制面 side-meta 表 + `trace_events` 事件表;**两条后端路径(真实/fake)都是硬依赖** |
 | Node.js + pnpm | Node ≥ 20(实测 v24),pnpm | 仅前端需要;`web/` 为 Vite 5 + React 18 |
-| DashScope API key | 真实后端必需 | 四条 LLM seam(解析/开药/裁决/重写)默认走 DashScope `qwen-max` |
+| DashScope API key | 真实后端必需 | 四条 LLM 注入点(解析/假说生成/裁决/重写)默认走 DashScope `qwen-max` |
 | 检索凭证 | 可选(真实检索) | Volcano Web 搜索 + 毕昇知识库,缺失则检索降级为空 citations |
 | Langfuse | 可选 | 三变量齐全才启用;缺失自动降级、不阻塞 |
 
@@ -82,7 +82,7 @@ cd web && pnpm install
 
 ```bash
 scripts/dev-serve.sh            # 默认:真实 DashScope 后端(消耗 token),vite 绑 0.0.0.0
-scripts/dev-serve.sh --fake     # fake 后端(零 token、确定性),仅 UI/WS/HITL 通路冒烟
+scripts/dev-serve.sh --fake     # fake 后端(零 token、确定性),仅 UI/WS/HITL 通路最小化验证
 scripts/dev-serve.sh --local    # vite 只绑 127.0.0.1,不暴露到 tailnet
 scripts/dev-serve.sh --port 5173
 ```
@@ -104,7 +104,7 @@ scripts/dev-serve.sh --port 5173
 conda run -n HypoArgus python -m api_layer.server   # 监听 127.0.0.1:8000
 ```
 
-装配入口为 `src/api_layer/server.py:serve()`:真实四 LLM seam + 真实检索运行时 + Postgres checkpointer/session-cache/trace-store + WS-sender + `/health` `/metrics` 运维端点 + 后台 sweep 循环。
+组装入口为 `src/api_layer/server.py:serve()`:真实四 LLM 注入点(seam)+ 真实检索运行时 + Postgres checkpointer/session-cache/trace-store + WS-sender + `/health` `/metrics` 运维端点 + 后台 sweep 循环。
 生产形态预期置于 Nginx 之后,由 Nginx 注入 `X-User-Id` 头并反代 `/api` 与 `/ws`(鉴权模型见 API 文档 §2)。
 需要绑其他地址/端口时调用 `serve(host=..., port=...)` 封装自己的入口。
 
@@ -136,7 +136,7 @@ curl http://127.0.0.1:8000/api/agent/graph
 curl http://127.0.0.1:8000/metrics
 ```
 
-端到端冒烟:发起一次 fresh run(消耗 token;零 token 请用 `--fake` 后端):
+端到端联网自检(smoke test):发起一次 fresh run(消耗 token;零 token 请用 `--fake` 后端):
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/agent/run \
@@ -160,7 +160,7 @@ conda run -n HypoArgus pytest -m "not real_llm" -q   # 离线门,~2min,需可达
 
 | 项 | 值 | 出处 |
 |---|---|---|
-| 单请求全局超时 | 1800s(`GRAPH_TIMEOUT` 兜底) | `src/api_layer/run.py:69` |
+| 单请求全局超时 | 1800s(`GRAPH_TIMEOUT` 降级超时) | `src/api_layer/run.py:69` |
 | HITL 断点 TTL | 30min,超时 `PAUSE_EXPIRED` | `src/api_layer/errors.py:37` |
 | 执行锁 TTL | 900s(心跳续期),孤儿由后台 sweep 清扫 | `src/api_layer/schema.sql:35` |
 | 活跃会话上限 | 100,超限 `SESSION_LIMIT` | `src/api_layer/run.py:65` |

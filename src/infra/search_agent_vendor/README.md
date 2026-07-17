@@ -5,10 +5,9 @@
 
 ## 来源
 
-源码从 `standby_agents/SearchAgent_V12_Delivery_v2/dist/search_agent-0.3.0-py3-none-any.whl`
-解出（standby 源目录是 *不完整* 的抽取——缺 `base.py` / `retrieval.py` /
-`evidence_retrieval/semantic_validation.py` 等，故以 wheel 为准正典完整源码）。
-wheel 是纯 Python（`py3-none-any`），解出的 `.py` 即源码，可审计。
+来源:SearchAgent V12 wheel(权威来源,
+`standby_agents/SearchAgent_V12_Delivery_v2/dist/search_agent-0.3.0-py3-none-any.whl` 解出)。
+wheel 是纯 Python(`py3-none-any`),解出的 `.py` 即源码,可审计。
 
 ## 导入结构
 
@@ -18,19 +17,19 @@ V12 内部全用相对导入（`.` / `..` / `...`），无绝对 `from evidence_
 `where = ["src", "src/infra/search_agent_vendor"]` 让 `search_agent` 在本目录下被发现为
 顶层包。
 
-## 质量门 carve-out
+## 质量门 carve-out（整体豁免排除）
 
 vendored 源码**排除出** `ruff check` / `mypy --strict`（见 `pyproject.toml` 的
-`[tool.ruff] exclude` 与 `[tool.mypy] exclude`）。新增适配器代码（Slice 2，
-`src/agents/retrieval/`）才全量进严格门。
+`[tool.ruff] exclude` 与 `[tool.mypy] exclude`）。适配器代码
+（`src/agents/retrieval/`）全量进严格门。
 
-## 运行时契约要点（供 Slice 2 适配器）
+## 运行时接口约定要点（供 `src/agents/retrieval/` 适配器）
 
 - HypoArgus 使用 `structured_intent_llm_enabled=True`、`evidence_judge_llm_enabled=False`、
   `evidence_output_mode="candidate_passthrough"`：LLM 只选择结构化 Function Tool，SearchAgent
   不做证据裁决；Web/KB/Doris 候选统一交给下游 Judgment LLM。
 - Doris 通过 FE MySQL 协议直连，SQLAlchemy QueuePool 跨请求复用连接；12 个只读场景 YAML、
-  表白名单和返回字段契约均由 SearchAgent 自己维护，不再依赖 Structured HTTP/SSH 中转。
+  表白名单和返回字段接口约定均由 SearchAgent 自己维护，不再依赖 Structured HTTP/SSH 中转。
 - `ainvoke` 是 async；`aclose` 是 async。
 - `load_env()` 在 `search_agent/__init__.py` 导入期执行（读包内 `.env`；本仓不提交 `.env`，
   故为 no-op；进程环境变量优先）。
@@ -39,5 +38,5 @@ vendored 源码**排除出** `ruff check` / `mypy --strict`（见 `pyproject.tom
 
 ## 维护方式
 
-该目录最初来自 V12 wheel，目前已作为 HypoArgus 内置 SearchAgent 共同维护；对外契约仍由
-`src/agents/retrieval/contract.py` 收口，内部后端与 Function Tool 可以在此按项目规范演进。
+该目录源自 V12 wheel，作为 HypoArgus 内置 SearchAgent 共同维护；对外接口约定统一集中于
+`src/agents/retrieval/contract.py`，内部后端与 Function Tool 可以在此按项目规范演进。

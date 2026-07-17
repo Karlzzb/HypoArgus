@@ -6,7 +6,7 @@
 
 ## 1. 单个子智能体怎么测
 
-每个子智能体一个 `tests/test_<agent>.py`，直接 import 其纯函数 + 注入 `Fake*` seam，手建 `Argument` 树，断言契约——不经编排层、不触网。
+每个子智能体一个 `tests/test_<agent>.py`，直接 import 其纯函数 + 注入 `Fake*` 占位实现（stub），手建 `Argument` 树，断言接口约定——不经编排层、不触网。
 
 覆盖：`test_parser` / `test_hypothesis` / `test_retrieval` / `test_retrieval_adapter` / `test_merge` / `test_consistency` / `test_impact` / `test_hitl1` / `test_hitl2` / `test_rewrite_*`。
 
@@ -36,10 +36,10 @@ pytest -m real_llm -q                # 全量真实 LLM（~40min+、需凭证 + 
 pytest tests/test_real_llm_judgment.py -q   # 单文件
 ```
 
-- **单调用**：`test_real_llm_parse` / `_hypothesis` / `_judgment` / `_retrieval` / `_rewrite`——直接调各子智能体 LLM seam（薄 adapter、无 `_guarded` 兜底），provider 失败原样抛出 → 硬失败。
-- **整条管线**：`test_real_llm_pipeline_e2e`——保守闸门 → 终稿逐字节还原原文 + `report.errors == []` 硬失败。
+- **单调用**：`test_real_llm_parse` / `_hypothesis` / `_judgment` / `_retrieval` / `_rewrite`——直接调各子智能体 LLM 可替换注入点（seam，薄 adapter、无 `_guarded` 降级处理），provider 失败原样抛出 → 硬失败。
+- **整条管线**：`test_real_llm_pipeline_e2e`——保守人工确认关卡 → 终稿逐字节还原原文 + `report.errors == []` 硬失败。
 
-凭证：`DASHSCOPE_API_KEY`（解析/开药/裁决/重写）；检索另需 `VOLCANO_SEARCH_API_KEY` + `BISHENG_BASE_URL`。检索后端 `.env` 由 `src/infra/search_agent_vendor/search_agent.env.example` 复制为 `search_agent/.env`（gitignored）。
+凭证：`DASHSCOPE_API_KEY`（解析/假说生成/裁决/重写）；检索另需 `VOLCANO_SEARCH_API_KEY` + `BISHENG_BASE_URL`。检索后端 `.env` 由 `src/infra/search_agent_vendor/search_agent.env.example` 复制为 `search_agent/.env`（gitignored）。
 
 ## 3. 怎么传入数据
 
@@ -52,23 +52,23 @@ pytest tests/test_real_llm_judgment.py -q   # 单文件
 
 ## 4. 全量主智能体怎么测
 
-- **离线**（`test_orchestrator_e2e.py`）：黑盒 `assert orch.run(doc) == doc`——默认桩全链终稿逐字节还原原文、各 stage 单向推进无打回；逐个换桩→真实（解析/开药/裁决/重写）仍逐字节还原。
-- **真跑**（`test_real_llm_pipeline_e2e.py`）：`markdown/` 真实论文跑整条 `run_real_pipeline`，保守 HITL 闸门下终稿逐字节等于原文、且无错误。
+- **离线**（`test_orchestrator_e2e.py`）：黑盒 `assert orch.run(doc) == doc`——默认占位实现全链终稿逐字节还原原文、各 stage 单向推进无驳回重跑；逐个换占位实现→真实（解析/假说生成/裁决/重写）仍逐字节还原。
+- **真跑**（`test_real_llm_pipeline_e2e.py`）：`markdown/` 真实论文跑整条 `run_real_pipeline`，保守 HITL 人工确认关卡下终稿逐字节等于原文、且无错误。
 
-新增端到端断言在 `test_orchestrator_e2e.py` 加：`create_real_agents(...)` 装配 + `replace(agents, X=wrapped_X)` 捕获中间态、断言字节级承诺 + 该 stage 语义落位。
+新增端到端断言在 `test_orchestrator_e2e.py` 加：`create_real_agents(...)` 组装 + `replace(agents, X=wrapped_X)` 捕获中间态、断言字节级承诺 + 该 stage 语义落位。
 
 ## 5. SearchAgent 无 LLM Judge 的 citation 测试
 
-先跑离线契约与回归：
+先跑离线接口约定与回归：
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_search_agent_candidate_passthrough.py tests\test_search_agent_prefetch_optimization.py tests\test_retrieval_adapter.py -rsv
+```bash
+conda run -n HypoArgus python -m pytest tests/test_search_agent_candidate_passthrough.py tests/test_search_agent_prefetch_optimization.py tests/test_retrieval_adapter.py -rsv
 ```
 
 再跑真实后端单调用：
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_real_llm_retrieval.py -rsv
+```bash
+conda run -n HypoArgus python -m pytest tests/test_real_llm_retrieval.py -rsv
 ```
 
 离线测试还必须证明 Web/KB 候选均能跨越 `CitationRecord → Source` 边界、内部 Judge
@@ -79,10 +79,10 @@ pytest tests/test_real_llm_judgment.py -q   # 单文件
 
 ## 6. SearchAgent Doris Function Tool 测试
 
-离线先验证 12 个场景 YAML、只读 SQL/表白名单、参数与返回字段契约、连接池执行边界：
+离线先验证 12 个场景 YAML、只读 SQL/表白名单、参数与返回字段接口约定、连接池执行边界：
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_search_agent_doris_structured.py -rsv
+```bash
+conda run -n HypoArgus python -m pytest tests/test_search_agent_doris_structured.py -rsv
 ```
 
 真实检索使用根目录 `.env` 的 `DORIS_HOST` / `DORIS_PORT` / `DORIS_DATABASE` /
@@ -92,14 +92,14 @@ pytest tests/test_real_llm_judgment.py -q   # 单文件
 
 单 Agent 完整测试：
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_search_agent_doris_structured.py tests\test_search_agent_candidate_passthrough.py tests\test_search_agent_prefetch_optimization.py tests\test_retrieval_adapter.py -rsv
-.\.venv\Scripts\python.exe -m pytest tests\test_real_llm_retrieval.py -rsv
+```bash
+conda run -n HypoArgus python -m pytest tests/test_search_agent_doris_structured.py tests/test_search_agent_candidate_passthrough.py tests/test_search_agent_prefetch_optimization.py tests/test_retrieval_adapter.py -rsv
+conda run -n HypoArgus python -m pytest tests/test_real_llm_retrieval.py -rsv
 ```
 
 总 Agent 测试：
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest tests\test_orchestrator_e2e.py -rsv
-.\.venv\Scripts\python.exe -m pytest tests\test_real_llm_pipeline_e2e.py -rsv
+```bash
+conda run -n HypoArgus python -m pytest tests/test_orchestrator_e2e.py -rsv
+conda run -n HypoArgus python -m pytest tests/test_real_llm_pipeline_e2e.py -rsv
 ```

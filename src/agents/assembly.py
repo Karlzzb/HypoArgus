@@ -170,17 +170,17 @@ class HypothesisProposeFn(Protocol):
 
 
 class RetrievalFn(Protocol):
-    """批量检索（PRD §8 / ADR-0017  · 当前伪代码桩）。
+    """批量检索（PRD §8 / ADR-0017 / ADR-0026）。
 
     紧随 hypothesis_propose：批量接收 ``argument_tree`` + ``hypotheses``（含假说文本，作
     查询输入）+ ``query_time_range`` + ``session_context`` + ``paragraph_list``，统一返回 citations
-    （key 为 ``argument_id`` 如 ``n0001`` / ``bg-...`` 或 ``hypothesis_id`` 如 ``h-...``，
-    两套 id 不冲突）。当前桩不真实检索、产空 citations（``infra.retrieval`` 接口层
-    的白名单 / 权限 / 模板契约不动，真实后端后续切片接入）。读 ``session_context`` /
-    ``query_time_range`` / ``paragraph_list`` 不触发联网——仅穿背景供真实后端就位。
+    （key 为 ``argument_id``——真实解析路径沿用 agentkit ``node_001`` 式 id、占位实现
+    路径为 ``n-{paragraph_id}``——或 ``hypothesis_id`` 如 ``h-...``，两套 id 不冲突）。
+    真实后端由 SearchAgent V12 适配器提供（``agents.retrieval``，见 ADR-0026）；
+    占位实现（stub）不联网、产空 citations。
     ``paragraph_list`` 是 PRD §Q2 最小放宽：补回段原文通道（``Argument`` 无文本字段，
     ADR-0025 代价），forward ``target_text`` 取段 ``original_content`` 属适配器侧构造，
-    本 Protocol 只穿下去；与 judgment / hypothesis_propose / rewrite_loop 同 family。
+    本 Protocol 只透传；与 judgment / hypothesis_propose / rewrite_loop 同 family。
     """
 
     def __call__(
@@ -303,8 +303,8 @@ def _stub_hitl1(
     """HITL-1 桩：partition 确认闸门保守继续（不打回）。
 
     恒返回 CONTINUE、计数不变、不 exhausted——桩路径下不触发打回循环、parse+partition
-    仅运行一次，「无触达段终稿逐字节等于原文」承诺由此成立。真实闸门（真实 ``interrupt`` +
-    ``Command(resume)``）属后续切片；partition prompt 驱动重切（ADR-0017）亦为后续切片。
+    仅运行一次，「无触达段终稿逐字节等于原文」承诺由此成立。真实闸门为
+    :class:`runtime.gates.InterruptHitl1Gate`（``interrupt`` + ``Command(resume)``，ADR-0022）。
     """
 
     return Hitl1Outcome(
@@ -378,8 +378,8 @@ def _stub_hitl2(
     """HITL-2 桩（委托保守默认闸门 :class:`ConservativeHitl2Gate`）。
 
     无提议重写时一键通过（PASS）；桩路径下 rewrite_loop 产空 ``proposed_rewrites``
-    （无触达段）→ 一律 PASS、无人确认 → 终稿逐字节等于原文。真实人判
-    ``interrupt`` + checkpointer 属后续切片。
+    （无触达段）→ 一律 PASS、无人确认 → 终稿逐字节等于原文。真实人判为
+    :class:`runtime.gates.InterruptHitl2Gate`（``interrupt`` + checkpointer，ADR-0022）。
     """
 
     return hitl2_confirm(original_paragraphs, proposed_rewrites, ConservativeHitl2Gate())
@@ -489,11 +489,12 @@ def _parse_partition_node(agents: Agents) -> NodeFn:
     def parse_partition_node(state: PipelineState) -> dict[str, object]:
         """parse+partition 合并节点（PRD §1 / ADR-0017 / ）。
 
-        partition 纯代码切分 + 字节级自检（硬停，不兜底），parse 建树 + 顺产
-        query_time_range（桩）/ paragraph_list（异常 → 记日志 + 空树向前，PRD §13）。
-        partition 不变式自检失败即正确性 bug、应硬停（与原 ``_partition_node`` 一致）；
-        parse 部分经 ``_guarded`` 兜底，异常时仍写回 ``original_paragraphs``、
-        产空 argument_tree + 桩 query_time_range + 空 summaries 向前推进。
+        partition 纯代码切分 + 字节级自检（立即中止，不降级），parse 建树 + 顺产
+        query_time_range（真实 LLM 识别、失败回落默认值）/ paragraph_list（异常 → 记日志 +
+        空树向前，PRD §13）。
+        partition 不变式自检失败即正确性 bug、应立即中止（与原 ``_partition_node`` 一致）；
+        parse 部分经 ``_guarded`` 降级处理，异常时仍写回 ``original_paragraphs``、
+        产空 argument_tree + 默认 query_time_range + 空 paragraph_list 向前推进。
         """
 
         original_doc: bytes = state["original_doc"]
@@ -639,14 +640,14 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
 
 def _retrieval_node(agents: Agents) -> NodeFn:
     def retrieval_node(state: PipelineState) -> dict[str, object]:
-        """批量检索节点（PRD §8 / ADR-0017  · 当前伪代码桩）。异常 → 降级空
+        """批量检索节点（PRD §8 / ADR-0017 / ADR-0026）。异常 → 降级空
         citations + 日志、单向向前（PRD §13）。
 
         读 ``argument_tree`` + ``hypotheses`` + ``query_time_range`` + ``session_context`` +
         ``paragraph_list``，调 ``agents.retrieval`` 批量检索、统一写回 ``citations`` channel
-        （单写者=retrieval、reducer=_merge_dict）。当前桩不真实检索、返回空 citations（真实后端
-        后续切片接入，``infra.retrieval`` 接口层不变）。``session_context`` / ``query_time_range`` /
-        ``paragraph_list`` 被读取但不触发联网——仅穿背景供真实后端就位。检索 fn 异常即「本轮
+        （单写者=retrieval、reducer=_merge_dict）。占位实现（``_stub_retrieval``）不联网、
+        返回空 citations；注入 ``retrieval_runtime`` 后为 vendored SearchAgent V12 真实后端
+        （``infra.retrieval`` 接口层不变）。检索 fn 异常即「本轮
         无 citations」——不卡死，记日志、空 citations 向前，下游见无素材、不触达任何段，
         终稿逐字节等于原文。
         """

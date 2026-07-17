@@ -21,12 +21,15 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # 用法
 # ─────────────────────────────────────────────────────────────────────────────
-#   scripts/dev-serve.sh            # 默认：fake 后端（零 token、确定性），vite 绑 0.0.0.0
-#   scripts/dev-serve.sh --real     # 真实 DashScope 后端（消耗 token），vite 代理到 8000
+#   scripts/dev-serve.sh            # 默认：真实 DashScope 后端（消耗 token），vite 绑 0.0.0.0
+#   scripts/dev-serve.sh --fake     # fake 后端（StreamingFakeChat，零 token、确定性）——UI/WS/HITL 通路冒烟
 #   scripts/dev-serve.sh --local    # vite 只绑 127.0.0.1（不暴露到 tailnet，仅本机访问）
-#   scripts/dev-serve.sh --port 5173 --real --local
+#   scripts/dev-serve.sh --port 5173 --fake --local
 #   scripts/dev-serve.sh --help
 #
+# 默认走真实后端以与 ``pytest tests/test_real_llm_pipeline_e2e.py`` 一致（真实 LLM + 真实检索）；
+# ``--fake`` 仅作零 token 的 UI/WS/HITL 通路冒烟，其 parse 树为空（StreamingFakeChat 吐
+# schema 默认 JSON）、不是真实修订质量。
 # 两条后端路径都依赖 Postgres（.env 的 HYPOARGUS_PG_DSN，建表靠 setup() 幂等）。
 # 真实后端额外需要 DASHSCOPE_API_KEY；Langfuse 三变量缺失则自动降级（不阻塞）。
 
@@ -37,7 +40,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WEB_DIR="$REPO_ROOT/web"
 VITE_PORT=5173
 VITE_HOST="0.0.0.0"      # 默认暴露到 tailnet；--local 改为 127.0.0.1
-USE_REAL=0
+USE_REAL=1               # 默认真实 DashScope 后端（与 pytest e2e 一致）；--fake 切零 token 冒烟
 CONDA_ENV="HypoArgus"
 
 usage() {
@@ -48,7 +51,7 @@ usage() {
 # ── 参数解析 ──────────────────────────────────────────────────────────────────
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --real)  USE_REAL=1; shift ;;
+    --fake)  USE_REAL=0; shift ;;
     --local) VITE_HOST="127.0.0.1"; shift ;;
     --port)  VITE_PORT="$2"; shift 2 ;;
     --help|-h) usage 0 ;;
@@ -109,7 +112,7 @@ case "$PG_PREFLIGHT" in
 esac
 
 if [[ "$USE_REAL" -eq 1 ]]; then
-  [[ -n "${DASHSCOPE_API_KEY:-}" ]] || { echo "✗ --real 需要 DASHSCOPE_API_KEY（.env 未配置）" >&2; exit 1; }
+  [[ -n "${DASHSCOPE_API_KEY:-}" ]] || { echo "✗ 真实后端需要 DASHSCOPE_API_KEY（.env 未配置）；零 token 冒烟请用 --fake" >&2; exit 1; }
   BACKEND_PORT=8000
   BACKEND_LABEL="真实 DashScope 后端（消耗 token）"
 else
@@ -225,9 +228,11 @@ echo "════════════════════════�
 echo
 echo "  X-User-Id 由 vite 代理自动注入为 dev-user，无需认证。"
 if [[ "$USE_REAL" -eq 0 ]]; then
-  echo "  注意：fake 后端的“修订”是平凡的（空 proposals→全 background→终稿≈原文），"
-  echo "        用于验证 UI/WS/HITL 通路，不是真实修订质量。"
-  echo "        想体验真实 Qwen 修订：$0 --real"
+  echo "  注意：--fake 后端的 parse 树为空（StreamingFakeChat 吐 schema 默认 JSON），"
+  echo "        仅用于验证 UI/WS/HITL 通路，不是真实修订质量。"
+  echo "        想体验真实 Qwen 修订：去掉 --fake（默认即真实后端，与 pytest e2e 一致）。"
+else
+  echo "  注意：真实后端消耗 DashScope token；零 token 冒烟请加 --fake。"
 fi
 echo
 

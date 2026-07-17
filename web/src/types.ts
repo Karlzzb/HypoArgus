@@ -120,9 +120,29 @@ export interface StreamAbortPayload {
 // HITL detail 形状（human_pause.payload.detail / RunResponse.detail）
 // --------------------------------------------------------------------------- //
 
+/** hitl1 中断 payload（Hitl1Question）的展示子集。 */
+export interface Hitl1ArgumentView {
+  argument_id: string;
+  /** main_claim | sub_claim | evidence | qualification | background | evaluation。 */
+  argument_type: string;
+  parent_id: string | null;
+  argument_weight: number;
+  /** ArgumentStatus：unverified/credible/doubtful/error/…。 */
+  status: string;
+}
+
+/** hitl1 中断 payload 中 ParagraphRecord 的展示子集。 */
+export interface Hitl1ParagraphView {
+  paragraph_id: string;
+  original_content: string;
+  summary: string;
+  argument_tree_ids: string[];
+}
+
 /** hitl1 中断 payload（Hitl1Question）。 */
 export interface Hitl1QuestionDetail {
-  argument_tree: unknown[];
+  argument_tree: Hitl1ArgumentView[];
+  paragraph_list: Hitl1ParagraphView[];
 }
 
 /** hitl2 中断 payload（Hitl2Question）。 */
@@ -205,7 +225,7 @@ export interface DocumentContent {
 //   - rewrite_loop.output.proposed_rewrites: dict[paragraph_id, str]
 // --------------------------------------------------------------------------- //
 
-export type ChildKind = "citation" | "argument" | "paragraph";
+export type ChildKind = "citation" | "argument" | "paragraph" | "hypothesis";
 
 /** retrieval 节点 citations 派生的信源子节点详情（US #8：域名/摘要/可跳转链接）。 */
 export interface CitationDetail {
@@ -249,17 +269,27 @@ export interface ParagraphDetail {
   /** 段落原文（取自 parse+partition 的 paragraph_list.original_content；未就绪则空串）。 */
   originalText: string;
   proposedText: string;
+  /** 提议文本内联 `[[cit-<source_id>]]` 标记提取出的 source_id（去重、保序）。 */
+  citationIds: string[];
+  /** 按 citationIds 解析到的信源（与 retrieval 派生的 CitationDetail 同源；未匹配省略）。 */
+  citations: CitationDetail[];
+}
+
+/** hypothesis_propose 节点 hypotheses 派生的假说子节点详情（按 argument_id 聚合）。 */
+export interface HypothesisDetail {
+  argumentId: string;
+  hypotheses: HypothesisView[];
 }
 
 /** 父节点 node_end.output 纯派生的子节点（reducer seam 的派生产物，S3）。 */
 export interface ChildNode {
   /** 合成 id：`${parentId}#${kind}#${index}`（确定性，reducer 派生时定序）。 */
   id: string;
-  /** 父流水线节点 id（retrieval / judgment / rewrite_loop）。 */
+  /** 父流水线节点 id（retrieval / judgment / rewrite_loop / hypothesis_propose）。 */
   parentId: string;
   kind: ChildKind;
   label: string;
-  detail: CitationDetail | ArgumentDetail | ParagraphDetail;
+  detail: CitationDetail | ArgumentDetail | ParagraphDetail | HypothesisDetail;
 }
 
 /** S4 弹窗选中目标：顶层流水线节点 或 派生子节点（store 持有，UI 读写，事件流不感知）。 */

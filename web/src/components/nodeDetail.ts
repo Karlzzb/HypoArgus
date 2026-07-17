@@ -17,6 +17,7 @@ import type {
   CitationDetail,
   ChildNode,
   GraphView,
+  HypothesisDetail,
   NodeStatus,
   ParagraphDetail,
 } from "../types";
@@ -35,7 +36,8 @@ export interface ModalState {
 export type ChildModalContent =
   | { kind: "citation"; label: string; detail: CitationDetail }
   | { kind: "argument"; label: string; detail: ArgumentDetail }
-  | { kind: "paragraph"; label: string; detail: ParagraphDetail };
+  | { kind: "paragraph"; label: string; detail: ParagraphDetail }
+  | { kind: "hypothesis"; label: string; detail: HypothesisDetail };
 
 /** 顶层流水线节点弹窗内容：Thought + 工具调用 + 输出 patch + 信源（US #13）。 */
 export interface PipelineModalContent {
@@ -52,6 +54,9 @@ export interface PipelineModalContent {
   finalOutput: unknown;
   /** 信源（仅 retrieval 有；取派生 citation 子节点详情）。 */
   citations: CitationDetail[];
+  /** 该节点派生的全部子节点（retrieval→citation / judgment→argument /
+   * rewrite_loop→paragraph / hypothesis_propose→hypothesis），弹窗据此铺人类可读产出。 */
+  children: ChildNode[];
 }
 
 /** HITL 节点弹窗内容（复用 human_pause.detail；hitl2=paragraphs、hitl1=argument_tree）。
@@ -154,6 +159,8 @@ export function resolveModalContent(
         return { kind: "argument", label: child.label, detail: child.detail as ArgumentDetail };
       case "paragraph":
         return { kind: "paragraph", label: child.label, detail: child.detail as ParagraphDetail };
+      case "hypothesis":
+        return { kind: "hypothesis", label: child.label, detail: child.detail as HypothesisDetail };
     }
   }
 
@@ -185,5 +192,6 @@ export function resolveModalContent(
     hasToolCalls: toolCalls.length > 0,
     finalOutput: rt?.finalOutput,
     citations,
+    children: state.children.filter((c) => c.parentId === nodeId),
   };
 }

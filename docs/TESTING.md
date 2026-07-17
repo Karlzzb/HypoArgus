@@ -76,3 +76,30 @@ pytest tests/test_real_llm_judgment.py -q   # 单文件
 真实测试的通过标准是 `citations` 非空、至少一条映射后的 `Source.origin` 与
 `Source.locator` 非空，并由同一批 citations 驱动真实 HypoArgus Judgment LLM 产出至少
 一条 argument 或 hypothesis verdict。SearchAgent 不负责 `SUPPORT/REFUTE`（ADR-0029）。
+
+## 6. SearchAgent Doris Function Tool 测试
+
+离线先验证 12 个场景 YAML、只读 SQL/表白名单、参数与返回字段契约、连接池执行边界：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_search_agent_doris_structured.py -rsv
+```
+
+真实检索使用根目录 `.env` 的 `DORIS_HOST` / `DORIS_PORT` / `DORIS_DATABASE` /
+`DORIS_USERNAME` / `DORIS_PASSWORD`，不使用 SSH，也不依赖外部 Structured HTTP 服务。
+`tests/test_real_llm_retrieval.py` 同时硬检查 Web、KB、Structured 三类 citation，并逐一执行
+12 个 Doris 场景；任一正常后端报错、Web/KB 空结果或结构化最少调用未兑现都直接失败。
+
+单 Agent 完整测试：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_search_agent_doris_structured.py tests\test_search_agent_candidate_passthrough.py tests\test_search_agent_prefetch_optimization.py tests\test_retrieval_adapter.py -rsv
+.\.venv\Scripts\python.exe -m pytest tests\test_real_llm_retrieval.py -rsv
+```
+
+总 Agent 测试：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_orchestrator_e2e.py -rsv
+.\.venv\Scripts\python.exe -m pytest tests\test_real_llm_pipeline_e2e.py -rsv
+```

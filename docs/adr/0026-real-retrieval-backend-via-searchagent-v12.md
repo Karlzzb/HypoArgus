@@ -4,6 +4,8 @@
 
 已接受（2026-07-16）。
 本 ADR 捕获「把已存在的事实核验子智能体 SearchAgent V12 迁入主智能体作真实检索后端」的全部架构决议。
+后续 ADR-0027 曾拆分 `with_llm` 能力；ADR-0029 最终确定 HypoArgus 生产运行时固定
+`with_llm=False` + `candidate_passthrough`，跳过 SearchAgent 全部 Judge。本文其余接入决策保持有效。
 字段流向见 `docs/STATE.md` §3.1（retrieval 行 / `citations` 行）；术语见 `CONTEXT.md`「智能体角色」。
 取代关系：无；承接 ADR-0025 既成代价（`Argument` 无文本字段）的下游消费面，并为 ADR-0014 的 retrieval 子包补齐。
 

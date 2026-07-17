@@ -138,7 +138,7 @@ def run_real_pipeline(
         judgment_llm=QwenJudgmentLlmClient(judge_chat),
         rewrite_llm=QwenRewriteLlmClient(rewrite_chat),
         hitl2_gate=hitl2_gate or CliHitl2Gate(),  # type: ignore[arg-type]
-        retrieval_runtime=lazy_search_agent_runtime(),  # 真实检索后端（with_llm=False、进程级单例、daemon worker loop 承载）。
+        retrieval_runtime=lazy_search_agent_runtime(),  # Structured Intent LLM 开、内部 Judge 关；进程级单例。
     )
     ctx = session_context or SessionContext(
         session_id=os.environ.get("HYPOARGUS_SESSION_ID", ""),

@@ -2,8 +2,8 @@
 
 与 ``test_real_llm_parse.py``（只验解析层）互补——本测试驱动**整条真实装配**：
 真实解析（两阶段）→ 真实开药 → 真实检索 → 真实裁决 → 真实重写提议 → 保守 HITL-2。
-Slice 2 起 ``run_real_pipeline`` 装配 ``lazy_search_agent_runtime``（Volcano 全网检索、
-``with_llm=False``），故检索阶段产**真实 citations**（可能非空）；但保守闸门全驳回一切
+Slice 2 起 ``run_real_pipeline`` 装配 ``lazy_search_agent_runtime``（Volcano/KB/Doris 检索，
+Structured Intent LLM 开、SearchAgent Judge 关），故检索阶段产**真实 citations**；但保守闸门全驳回一切
 重写 → 无论 citations 空或非空均无触达段改动 → 终稿逐字节等于原文。
 
 这是 tracer bullet 在真实数据规模上的兑现：即使真实 LLM 调用偶发抖动，各 stage

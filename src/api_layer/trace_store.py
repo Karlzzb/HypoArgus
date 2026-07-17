@@ -38,6 +38,24 @@ from typing import Any
 
 _logger = logging.getLogger(__name__)
 
+
+def _sanitize_payload(obj: Any) -> Any:
+    """递归剥离字符串中的 NUL (``\\u0000``)——PG JSON 拒绝之（``UntranslatableCharacter``）。
+
+    LLM 输出偶发注入控制字符（如 ``雅思 等考试的高\\u0000``），源文档无 NUL 但下游检索/总结
+    文本可能携带。``trace_events`` 是 WS-sender 的 durable 回放源：一行 append 失败 → 该事件
+    永不入库 → WS 尾随永不投递 → 前端出现「节点 end 丢失、卡 running」的可见性空洞（曾表现为
+    「检索还在跑却跳到裁决」）。此处剥 NUL 保落库 + WS 投递恒成立，不反查 NUL 出处。
+    """
+
+    if isinstance(obj, str):
+        return obj.replace("\x00", "")
+    if isinstance(obj, dict):
+        return {_sanitize_payload(k): _sanitize_payload(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_payload(v) for v in obj]
+    return obj
+
 __all__ = [
     "EventType",
     "TraceEvent",
@@ -320,7 +338,7 @@ class PostgresTraceEventStore(TraceEventStoreBase):
                     event.trace_id,
                     event.event_seq,
                     event.event_type.value,
-                    self._Json(event.payload),
+                    self._Json(_sanitize_payload(event.payload)),
                     event.ts,
                 ),
             )

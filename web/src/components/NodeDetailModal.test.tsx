@@ -48,7 +48,13 @@ const argument: ModalContent = {
 const paragraph: ModalContent = {
   kind: "paragraph",
   label: "p0",
-  detail: { paragraphId: "p0", originalText: "原文片段", proposedText: "提议重写片段" },
+  detail: {
+    paragraphId: "p0",
+    originalText: "原文片段",
+    proposedText: "提议重写片段",
+    citationIds: [],
+    citations: [],
+  },
 };
 
 const pipeline: ModalContent = {
@@ -62,6 +68,7 @@ const pipeline: ModalContent = {
   hasToolCalls: true,
   finalOutput: { citations: {} },
   citations: [citation.detail],
+  children: [],
 };
 
 const hitl2: ModalContent = {

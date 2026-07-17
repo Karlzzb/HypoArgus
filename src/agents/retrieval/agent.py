@@ -122,9 +122,9 @@ class _LazySearchAgentRuntime:
     """生产 :class:`RetrievalRuntime`：首 ``ainvoke`` 在 worker loop 上延迟建
     capability-split ``SearchAgentRuntime`` 单例、跨请求复用。
 
-    HypoArgus 集成固定 ``with_llm=False``，Structured 当前不可用时由 Web/KB 完成检索；
-    ``candidate_passthrough`` 模式直接把去重、排序后的候选装入 citation，完全跳过
-    SearchAgent Evidence Judge。上层 Judgment 是唯一最终裁决者。四个
+    HypoArgus 集成只启用 Structured Intent LLM 来选择 Function Tool，明确关闭
+    SearchAgent Evidence Judge；``candidate_passthrough`` 模式直接把去重、排序后的
+    候选装入 citation。上层 Judgment 是唯一最终裁决者。四个
     httpx client 与共享 LLM client 都在 worker loop 上构造并跨请求复用。本 proxy 的
     ``ainvoke`` 经 :func:`run_coroutine_threadsafe` 在同一 loop 上执行，无 loop-bind 炸点。
 
@@ -148,11 +148,27 @@ class _LazySearchAgentRuntime:
                     # 先解析子智能体 LLM 配置（未配置则回退主智能体 DashScope LLM）。
                     _ensure_search_agent_llm_env()
                     runtime = SearchAgentRuntime.from_env(
-                        with_llm=False,
+                        structured_intent_llm_enabled=True,
+                        evidence_judge_llm_enabled=False,
                         evidence_output_mode="candidate_passthrough",
                     )
                     self._runtime = runtime
-        return cast(dict[str, Any], await runtime.ainvoke(payload))
+        # PRD §Q4 收尾：vendored 检索子图是 stateless/one-shot，绝不可继承主图 orchestrator
+        # 的 checkpointer。但 ``run_coroutine_threadsafe`` 会把调用方（主图 threadpool worker、
+        # ``var_child_runnable_config`` 已装主图含 AsyncPostgresSaver 的 config）的 contextvar
+        # 拷进 worker loop；子图 ``self._graph.ainvoke({"input": ...})`` 无显式 config 时经
+        # ``ensure_config`` 取该 leaked config → ``_defaults`` 解析出主图 saver（loop-affine、
+        # 绑 uvicorn loop）→ worker loop 上 ``aget_tuple`` 取其 ``asyncio.Lock`` →
+        # ``bound to a different event loop``（web-only：CLI/pytest 单 loop 不触发）。
+        # 复位为 None 使子图以空 config 起跑 → ``CONFIG_KEY_CHECKPOINTER`` 不在 config →
+        # ``checkpointer=None`` → ``aget_tuple`` 跳过。复位 token scope 内、不污染主图 context。
+        from langchain_core.runnables.config import var_child_runnable_config
+
+        token = var_child_runnable_config.set(None)
+        try:
+            return cast(dict[str, Any], await runtime.ainvoke(payload))
+        finally:
+            var_child_runnable_config.reset(token)
 
     async def aclose(self) -> None:
         runtime = self._runtime

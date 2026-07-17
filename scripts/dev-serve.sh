@@ -61,9 +61,9 @@ done
 
 # ── 前置检查 ──────────────────────────────────────────────────────────────────
 command -v conda >/dev/null 2>&1 || { echo "✗ 未找到 conda（需要 conda 环境 $CONDA_ENV）" >&2; exit 1; }
-command -v tailscale >/dev/null 2>&1 || { echo "✗ 未找到 tailscale（tailnet 地址探测需要它，只读使用）" >&2; exit 1; }
-[[ -f "$REPO_ROOT/.env" ]] || { echo "✗ 缺少 $REPO_ROOT/.env（需 HYPOARGUS_PG_DSN 等）" >&2; exit 1; }
-[[ -f "$REPO_ROOT/e2e/dev_server.py" ]] || { echo "✗ 缺少 e2e/dev_server.py" >&2; exit 1; }
+#command -v tailscale >/dev/null 2>&1 || { echo "✗ 未找到 tailscale（tailnet 地址探测需要它，只读使用）" >&2; exit 1; }
+#[[ -f "$REPO_ROOT/.env" ]] || { echo "✗ 缺少 $REPO_ROOT/.env（需 HYPOARGUS_PG_DSN 等）" >&2; exit 1; }
+#[[ -f "$REPO_ROOT/e2e/dev_server.py" ]] || { echo "✗ 缺少 e2e/dev_server.py" >&2; exit 1; }
 
 # 端口占用预检
 port_busy() { ss -tln 2>/dev/null | awk '{print $4}' | grep -qE ":$1$"; }
@@ -207,9 +207,9 @@ done
 echo "  ✓ 前端就绪"
 
 # ── 打印访问地址 ──────────────────────────────────────────────────────────────
-TS_IP="$(tailscale ip -4 2>/dev/null || true)"
-TS_HOST="$(tailscale status --self --json 2>/dev/null \
-  | python3 -c "import sys,json;print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))" 2>/dev/null || true)"
+#TS_IP="$(tailscale ip -4 2>/dev/null || true)"
+#TS_HOST="$(tailscale status --self --json 2>/dev/null \
+#  | python3 -c "import sys,json;print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))" 2>/dev/null || true)"
 
 echo
 echo "════════════════════════════════════════════════════════════════"

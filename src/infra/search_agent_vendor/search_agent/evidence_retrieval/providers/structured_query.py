@@ -1,3 +1,4 @@
+
 """Scenario-only structured query client. There is intentionally no SQL API."""
 
 from __future__ import annotations

@@ -12,7 +12,7 @@ SCENARIO_REGISTRY: dict[str, dict[str, Any]] = {
         "description": "按标签类型筛选合作企业，输出企业名称、统一社会信用代码、登记状态、标签清单、成立年限及经营异常红牌标记",
         "keywords": ["企业资质", "合作企业", "资质背景", "背景审查", "社会信用代码", "红牌", "经营异常"],
         "params": {
-            "label_type": {"type": "string", "required": False, "default": "", "wildcard": "like",
+            "label_type": {"type": "string", "required": False, "default": "",
                            "description": "企业标签类型过滤，如'产教融合型企业'/'上市企业'/'高新技术企业'"}
         },
         "return_columns": ["ent_name", "credit_code", "ent_status", "ent_type_value", "ent_size", "province_name",
@@ -37,7 +37,7 @@ SCENARIO_REGISTRY: dict[str, dict[str, Any]] = {
         "description": "对比命中指定企业标签（默认'高新技术企业'）与未命中企业发布的实习岗位薪资分布，输出双组薪资统计",
         "keywords": ["薪资差异", "高新技术企业", "薪资对比", "薪资分布", "中位数", "分位数"],
         "params": {
-            "label_type": {"type": "string", "required": False, "default": "高新技术企业", "wildcard": "like",
+            "label_type": {"type": "string", "required": False, "default": "高新技术企业",
                            "description": "目标组企业标签类型，默认'高新技术企业'"}
         },
         "return_columns": ["group_label", "sample_count", "company_count", "avg_salary", "median_salary", "p25_salary",

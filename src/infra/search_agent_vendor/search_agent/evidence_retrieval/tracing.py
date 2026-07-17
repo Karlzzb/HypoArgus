@@ -28,7 +28,7 @@ def redact(value: Any, config: EvidenceRetrievalConfig, key: str = "") -> Any:
         return [redact(v, config, key) for v in value[:50]]
     if isinstance(value, str):
         value = _BEARER.sub("Bearer [REDACTED]", value)
-        for secret in (config.volcano_api_key, config.bisheng_token, config.structured_token):
+        for secret in (config.volcano_api_key, config.bisheng_token, config.doris_password):
             if secret is not None:
                 raw = secret.get_secret_value()
                 if raw:

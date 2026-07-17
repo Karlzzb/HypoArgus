@@ -9,7 +9,7 @@ from typing import Any
 from .config import EvidenceRetrievalConfig
 from .evidence_judge import DeterministicEvidenceJudge, EvidenceJudge, SingleJudgeBatchAdapter
 from .providers.bisheng_retrieve import BishengRetrieveClient
-from .providers.structured_query import StructuredQueryClient
+from .providers.doris_query import DorisQueryClient
 from .providers.volcano_web import VolcanoWebSearchClient
 from .providers.web_content_fetcher import WebContentFetcher
 from .schemas import PreparedContext, RetrievalTask
@@ -109,7 +109,7 @@ class EvidenceRetrievalDependencies:
         if self.kb_client is None:
             self.kb_client = BishengRetrieveClient(config)
         if self.structured_client is None:
-            self.structured_client = StructuredQueryClient(config)
+            self.structured_client = DorisQueryClient(config)
         if self.judge is None:
             self.judge = DeterministicEvidenceJudge()
         if self.batch_judge is None:

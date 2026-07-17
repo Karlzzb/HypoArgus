@@ -36,6 +36,10 @@ class StructuredToolDefinition:
     tool: BaseTool
     args_schema: type[BaseModel]
     return_columns: tuple[str, ...]
+    scenario_name: str = ""
+    description: str = ""
+    keywords: tuple[str, ...] = ()
+    fallback_safe: bool = False
     permission: str = "READ_ONLY"
     result_mapper: str = "map_structured_tool_result"
 
@@ -184,6 +188,14 @@ def build_structured_tool_registry(
             tool=tool,
             args_schema=args_schema,
             return_columns=return_columns,
+            scenario_name=str(row.get("scenario_name") or scenario_key),
+            description=str(row.get("description") or ""),
+            keywords=tuple(str(value) for value in row.get("keywords", [])),
+            fallback_safe=not any(
+                bool(rule.get("required")) and "default" not in rule
+                for rule in (row.get("params") or {}).values()
+                if isinstance(rule, dict)
+            ),
         )
 
     async def no_structured_query(

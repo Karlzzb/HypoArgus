@@ -960,7 +960,7 @@ def test_worker_loop_is_running_daemon_and_singleton() -> None:
 
 
 def test_lazy_proxy_builds_runtime_on_worker_loop_on_first_ainvoke() -> None:
-    """延迟 proxy 首 ``ainvoke`` 在 worker loop 上建 ``SearchAgentRuntime.from_env(with_llm=False)``
+    """延迟 proxy 首 ``ainvoke`` 在 worker loop 上建 capability-split ``SearchAgentRuntime``
     单例、第二次复用同 runtime（不重建）——loop-affine client 首请求即绑 worker loop。
 
     离线可构造（Slice 0 守护）；构造不发请求、不需 VOLCANO/BISHENG 凭证。仅验单例复用性、
@@ -1019,6 +1019,5 @@ def test_ensure_search_agent_llm_env_populates_bare_llm_for_v12(
     )
 
     assert OpenAICompatibleChatClient.from_env(model=None) is not None
-
 
 

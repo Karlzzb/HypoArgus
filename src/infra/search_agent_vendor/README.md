@@ -26,15 +26,18 @@ vendored 源码**排除出** `ruff check` / `mypy --strict`（见 `pyproject.tom
 
 ## 运行时契约要点（供 Slice 2 适配器）
 
-- `SearchAgentRuntime.from_env(with_llm=False)` → `EvidenceRetrievalDependencies.defaults`：
-  构造 4 个 httpx client（loop 在首请求时才绑，loop-affine）+ 确定性 judge，不调 LLM、不发请求、
-  不需 VOLCANO/BISHENG 凭证。凭据校验在请求期才触发。
+- HypoArgus 使用 `structured_intent_llm_enabled=True`、`evidence_judge_llm_enabled=False`、
+  `evidence_output_mode="candidate_passthrough"`：LLM 只选择结构化 Function Tool，SearchAgent
+  不做证据裁决；Web/KB/Doris 候选统一交给下游 Judgment LLM。
+- Doris 通过 FE MySQL 协议直连，SQLAlchemy QueuePool 跨请求复用连接；12 个只读场景 YAML、
+  表白名单和返回字段契约均由 SearchAgent 自己维护，不再依赖 Structured HTTP/SSH 中转。
 - `ainvoke` 是 async；`aclose` 是 async。
 - `load_env()` 在 `search_agent/__init__.py` 导入期执行（读包内 `.env`；本仓不提交 `.env`，
   故为 no-op；进程环境变量优先）。
-- 环境变量见 `search_agent.env.example`（`LLM_*` / `VOLCANO_*` / `BISHENG_*` / `LANGFUSE_*` /
+- 环境变量见 `search_agent.env.example`（`LLM_*` / `VOLCANO_*` / `BISHENG_*` / `DORIS_*` / `LANGFUSE_*` /
   `EVIDENCE_RETRIEVAL_*` 调参），与主仓 `DASHSCOPE_API_KEY` 不冲突。
 
-## 不改 V12 源码
+## 维护方式
 
-PRD 硬约束：vendor 源码原样，不改 V12 内部逻辑。脱敏 / 审计 / 映射在 Slice 2 适配器侧承载。
+该目录最初来自 V12 wheel，目前已作为 HypoArgus 内置 SearchAgent 共同维护；对外契约仍由
+`src/agents/retrieval/contract.py` 收口，内部后端与 Function Tool 可以在此按项目规范演进。

@@ -187,7 +187,7 @@ def print_safe_config(config: EvidenceRetrievalConfig) -> None:
     print(f"Volcano Web（火山网络检索） : {bool(config.volcano_api_key)}")
     print(f"Bisheng KB（毕昇知识库）    : {bool(config.bisheng_base_url)}")
     print(f"Public KB IDs（公共知识库） : {config.public_knowledge_ids}")
-    print(f"Structured（结构化服务）    : {bool(config.structured_base_url)}")
+    print(f"Structured（Doris 直连）    : {bool(config.doris_host)}")
     print()
 
 

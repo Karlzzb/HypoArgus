@@ -34,6 +34,80 @@ class StructuredIntentAgent:
             arguments={"reason": reason, "evaluated_task_ids": task_ids},
         )]
 
+    def _minimum_fallback(
+        self,
+        paragraph_text: str,
+        tasks: list[Any],
+        organization_context: dict[str, Any] | None,
+        existing_tool_names: set[str] | None = None,
+    ) -> list[RequestedToolCall]:
+        """Deterministically fill the configured minimum with parameter-safe tools.
+
+        This is deliberately a routing fallback, not an evidence judgment.  Only
+        scenarios whose business parameters all have defaults are eligible, so
+        the fallback can always execute a valid read-only query without inventing
+        an enterprise, major, date or school identifier.
+        """
+        task_ids = [task.task_id for task in tasks]
+        missing = max(0, self.min_tool_calls - len(existing_tool_names or set()))
+        if missing == 0 or not task_ids:
+            return []
+        haystack = " ".join(
+            [paragraph_text]
+            + [
+                " ".join(
+                    [
+                        str(getattr(task, "target_text", "")),
+                        *[str(value) for value in getattr(task, "required_slots", [])],
+                    ]
+                )
+                for task in tasks
+            ]
+        )
+        existing = existing_tool_names or set()
+        eligible = [
+            definition
+            for definition in self.registry.values()
+            if definition.scenario_key != "no_structured_query"
+            and definition.fallback_safe
+            and definition.tool.name not in existing
+        ]
+        eligible.sort(
+            key=lambda definition: (
+                -sum(
+                    (3 if keyword in haystack else 0)
+                    for keyword in (
+                        definition.scenario_name,
+                        *definition.keywords,
+                    )
+                    if keyword
+                ),
+                int(definition.scenario_key.rsplit("_", 1)[-1]),
+            )
+        )
+        calls: list[RequestedToolCall] = []
+        organization = organization_context or {}
+        for definition in eligible[:missing]:
+            arguments: dict[str, Any] = {"target_task_ids": task_ids}
+            fields = definition.args_schema.model_fields
+            if "school_id" in fields and organization.get("school_id"):
+                arguments["school_id"] = organization["school_id"]
+            if "my_school_id" in fields and organization.get("school_id"):
+                arguments["my_school_id"] = organization["school_id"]
+            validated = definition.args_schema.model_validate(arguments).model_dump(exclude_none=True)
+            calls.append(
+                RequestedToolCall(
+                    tool_call_id=f"structured-fallback-{uuid.uuid4().hex}",
+                    tool_name=definition.tool.name,
+                    arguments=validated,
+                )
+            )
+        if len(calls) < missing:
+            raise RuntimeError(
+                "structured_min_tool_calls exceeds the deterministic parameter-safe scenario capacity"
+            )
+        return calls
+
     @staticmethod
     def build_prompt(paragraph_text: str, tasks: list[Any], organization_context: dict[str, Any] | None = None, min_tool_calls: int = 1, max_tool_calls: int = 5) -> str:
         task_payload = [{
@@ -66,7 +140,17 @@ class StructuredIntentAgent:
     ) -> tuple[list[RequestedToolCall], list[str]]:
         task_ids = [task.task_id for task in tasks]
         if self.model is None or not hasattr(self.model, "bind_tools"):
-            return self._fallback(task_ids, "Structured Tool Calling model is unavailable"), ["STRUCTURED_INTENT_MODEL_UNAVAILABLE"]
+            forced = self._minimum_fallback(
+                paragraph_text, tasks, organization_context
+            )
+            if forced:
+                return forced, [
+                    "STRUCTURED_INTENT_MODEL_UNAVAILABLE",
+                    "STRUCTURED_MINIMUM_FALLBACK",
+                ]
+            return self._fallback(
+                task_ids, "Structured Tool Calling model is unavailable"
+            ), ["STRUCTURED_INTENT_MODEL_UNAVAILABLE"]
         bound = self.model.bind_tools(
             tools_from_registry(self.registry),
             parallel_tool_calls=True,
@@ -82,6 +166,7 @@ class StructuredIntentAgent:
                 f"不要重复无效调用：{feedback}"
             )
         warnings: list[str] = []
+        best_real_calls: list[RequestedToolCall] = []
         for attempt in range(self.repair_count + 1):
             response = await bound.ainvoke(prompt)
             raw_calls = list(getattr(response, "tool_calls", []) or [])
@@ -108,17 +193,42 @@ class StructuredIntentAgent:
                     invalid.append(f"{name}: {exc.errors(include_url=False)}")
                     continue
                 targets = validated.get("target_task_ids") or validated.get("evaluated_task_ids") or []
-                if any(task_id not in task_ids for task_id in targets):
+                if not targets or any(task_id not in task_ids for task_id in targets):
                     invalid.append(f"{name}: target_task_ids outside paragraph")
                     continue
                 calls.append(RequestedToolCall(call_id, name, validated))
-            if calls and not invalid:
-                return calls, warnings
-            if attempt == 0:
+            if len(calls) > self.max_tool_calls:
+                invalid.append(
+                    f"tool call count {len(calls)} exceeds maximum {self.max_tool_calls}"
+                )
+            real_calls = [call for call in calls if call.tool_name != "no_structured_query"]
+            if len(real_calls) > len(best_real_calls):
+                best_real_calls = real_calls
+            if calls and not invalid and len(real_calls) >= self.min_tool_calls:
+                return real_calls, warnings
+            if len(real_calls) < self.min_tool_calls:
+                invalid.append(
+                    f"real structured tool count {len(real_calls)} is below required minimum "
+                    f"{self.min_tool_calls}"
+                )
+            if attempt < self.repair_count:
                 warnings.append("STRUCTURED_ARGUMENT_REPAIR")
-                prompt += "\n上次 Tool Call 无效，请仅修正一次：" + "; ".join(invalid or ["模型未返回 Tool Call"])
+                prompt += (
+                    "\n上次 Tool Call 无效。请重新选择并确保真实场景调用达到最少次数："
+                    + "; ".join(invalid or ["模型未返回 Tool Call"])
+                )
+        existing_names = {call.tool_name for call in best_real_calls}
+        forced = self._minimum_fallback(
+            paragraph_text,
+            tasks,
+            organization_context,
+            existing_tool_names=existing_names,
+        )
+        if best_real_calls or forced:
+            warnings.extend(["STRUCTURED_INVALID_ARGUMENT", "STRUCTURED_MINIMUM_FALLBACK"])
+            return [*best_real_calls, *forced], list(dict.fromkeys(warnings))
         warnings.append("STRUCTURED_INVALID_ARGUMENT")
-        return self._fallback(task_ids, "No valid structured tool call after one repair"), warnings
+        return self._fallback(task_ids, "No valid structured tool call after repair"), warnings
 
 
 __all__ = ["RequestedToolCall", "StructuredIntentAgent"]

@@ -54,6 +54,7 @@ const KIND_LABEL: Record<ChildKind, string> = {
   citation: "信源",
   argument: "论点",
   paragraph: "段落",
+  hypothesis: "假说",
 };
 
 function GraphNode({ data }: NodeProps) {

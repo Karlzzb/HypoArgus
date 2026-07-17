@@ -2,7 +2,7 @@
 
 :class:`RunService` 把 T-03 的 ``interrupt + AsyncPostgresSaver`` 图从 CLI resume 循环换成
 HTTP resume 驱动：一个请求 ``ainvoke`` 一步，阻塞到终止态（``NEED_HUMAN_INPUT`` /
-``SUCCESS`` / ``FAILED``）或 120s 超时（``GRAPH_TIMEOUT``）即返回。
+``SUCCESS`` / ``FAILED``）或全局超时（``GRAPH_TIMEOUT``，默认 1800s）即返回。
 
 fresh（``query`` 非空、无活跃 ``pause_meta``）→ mint 新 ``trace_id``、获 ``session_locks`` 行、
 喂 ``original_doc`` + ``session_context`` 至首个 interrupt 或终态。
@@ -66,8 +66,12 @@ DEFAULT_SESSION_LIMIT: int = 100
 """活跃会话数上限（PRD §9.7）。``session_owner.last_seen`` 近 30min 计数达此值且无法淘汰
 → ``SESSION_LIMIT``。"""
 
-DEFAULT_GRAPH_TIMEOUT_SECONDS: float = 120.0
-"""单请求全局超时（PRD §9.2）。``asyncio.wait_for`` 兜底 → ``GRAPH_TIMEOUT``。"""
+DEFAULT_GRAPH_TIMEOUT_SECONDS: float = 1800.0
+"""单请求全局超时（PRD §9.2）。``asyncio.wait_for`` 兜底 → ``GRAPH_TIMEOUT``。
+
+真实后端（DashScope + 真实检索）单文档全流程（parse→hitl1→retrieval→judgment→hitl2→
+rewrite）实测可达数分钟；120s 会误杀正常长跑。放宽到 30min 覆盖最长单文档运行，
+异常 hang 仍由本兜底兜住。"""
 
 
 # --------------------------------------------------------------------------- #

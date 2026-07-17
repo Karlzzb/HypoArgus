@@ -17,6 +17,7 @@
 
 import type {
   ChildNode,
+  CitationDetail,
   GraphView,
   GraphStaticPayload,
   HumanPausePayload,
@@ -104,6 +105,16 @@ export interface DisplayState {
   finalDocument: string | null;
   /** 失败原因列表（FAILED 时由 HTTP RunResponse 落，reducer 不写）。 */
   errors: string[];
+  /** 段落原文 ``pid → original_content``（ADR-0025：原文只在 ``ParagraphRecord.original_content``）。
+   *
+   * 两路解析、``trace_start`` 重置、跨 resume 段持久（resume 段不发 ``trace_start``）：
+   * - ``parse+partition`` node_end.output.paragraph_list（dev / parse 可见模式）；
+   * - ``hitl1`` human_pause detail.paragraph_list（real 模式 parse 被 ``config/visibility.yaml``
+   *   隐藏、其 node_end 不达前端时，interrupt 强制可见的 hitl1 detail 是原文唯一来源）。
+   *
+   * ``rewrite_loop`` 派生 paragraph 子节点的 ``originalText`` 据此表，故 real 模式下
+   * 切分结果不因 parse 被藏而丢失原文。 */
+  paragraphOriginals: Map<string, string>;
 }
 
 export function initialDisplayState(): DisplayState {
@@ -119,6 +130,7 @@ export function initialDisplayState(): DisplayState {
     abortReason: null,
     finalDocument: null,
     errors: [],
+    paragraphOriginals: new Map(),
   };
 }
 
@@ -170,30 +182,37 @@ function emptyNode(instance: number, triggerCount: number): NodeRuntime {
 // 由 parse+partition 的 paragraph_list 跨节点解析（reducer 持有全部节点输出，同态可读）。
 // --------------------------------------------------------------------------- //
 
+/** 派生上下文：段落原文表 + 信源表（供 rewrite_loop 解析内联 `[[cit-<id>]]` 引用）。 */
+interface DeriveCtx {
+  originals: Map<string, string>;
+  citations: Map<string, CitationDetail>;
+}
+
 /** 派生父节点 → 派生纯函数表（单一编码点：新增派生父只在此加一行）。 */
 const DERIVATORS: Record<
   string,
-  (output: unknown, originals: Map<string, string>) => ChildNode[]
+  (output: unknown, ctx: DeriveCtx) => ChildNode[]
 > = {
   retrieval: (o) => deriveCitations(o),
   judgment: (o) => deriveArguments(o),
-  rewrite_loop: (_o, originals) => deriveParagraphs(_o, originals),
+  hypothesis_propose: (o) => deriveHypotheses(o),
+  rewrite_loop: (o, ctx) => deriveParagraphs(o, ctx),
 };
 
 const EMPTY_ORIGINALS = new Map<string, string>();
+const EMPTY_CITATIONS = new Map<string, CitationDetail>();
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** 从 parse+partition 的 finalOutput.paragraph_list 解析 paragraph_id→original_content 映射。 */
-function resolveParagraphOriginals(
-  nodes: Record<string, NodeRuntime>,
-): Map<string, string> {
+/** 从 ``paragraph_list``（``parse+partition`` node_end.output 或 ``hitl1`` human_pause detail）
+ * 解析 ``paragraph_id → original_content`` 映射。
+ *
+ * real 模式 ``parse+partition`` 被 ``config/visibility.yaml`` 隐藏、其 node_end 不达前端 →
+ * hitl1 detail（interrupt 强制可见）是原文唯一来源；dev / parse 可见模式两路都收。 */
+function extractParagraphOriginals(list: unknown): Map<string, string> {
   const out = new Map<string, string>();
-  const parseOut = nodes["parse+partition"]?.finalOutput;
-  if (!isRecord(parseOut)) return out;
-  const list = parseOut["paragraph_list"];
   if (!Array.isArray(list)) return out;
   for (const rec of list) {
     if (!isRecord(rec)) continue;
@@ -202,6 +221,27 @@ function resolveParagraphOriginals(
     if (typeof pid === "string" && typeof content === "string") out.set(pid, content);
   }
   return out;
+}
+
+/** 合并新解析的原文进既有 map（后到者胜——hitl1 与 parse 互为冗余、不丢既有段）。 */
+function mergeOriginals(
+  prev: Map<string, string>,
+  incoming: Map<string, string>,
+): Map<string, string> {
+  const out = new Map(prev);
+  for (const [k, v] of incoming) out.set(k, v);
+  return out;
+}
+
+/** 从已派生的 citation 子节点建 `source_id → CitationDetail` 索引，供 rewrite_loop 解析内联引用。 */
+function citationIndex(children: ChildNode[]): Map<string, CitationDetail> {
+  const m = new Map<string, CitationDetail>();
+  for (const c of children) {
+    if (c.kind !== "citation") continue;
+    const d = c.detail as CitationDetail;
+    if (d.sourceId) m.set(d.sourceId, d);
+  }
+  return m;
 }
 
 function readHypotheses(v: unknown): HypothesisView[] {
@@ -306,11 +346,26 @@ function deriveArguments(output: unknown): ChildNode[] {
   return children;
 }
 
-/** rewrite_loop 输出 proposed_rewrites → paragraph 子节点（原文跨节点解析自 parse+partition）。 */
-function deriveParagraphs(
-  output: unknown,
-  originals: Map<string, string>,
-): ChildNode[] {
+/** rewrite_loop 输出 proposed_rewrites → paragraph 子节点（原文跨节点解析自 parse+partition；
+ * 内联 `[[<source_id>]]` 引用按 source_id 解析自 retrieval 已派生的 citation 子节点）。
+ * 标记即 ``[[Source.source_id]]``（loop.py：内联 source_id 标记），故捕获括号内整体作 source_id。 */
+const CITATION_MARKER = /\[\[([^\]]+)\]\]/g;
+
+/** 从重写文本提取内联 `[[<source_id>]]` 标记的 source_id（去重、保序）。 */
+function extractCitationIds(text: string): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const m of text.matchAll(CITATION_MARKER)) {
+    const id = m[1];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function deriveParagraphs(output: unknown, ctx: DeriveCtx): ChildNode[] {
   if (!isRecord(output)) return [];
   const pr = output["proposed_rewrites"];
   if (!isRecord(pr)) return [];
@@ -320,6 +375,10 @@ function deriveParagraphs(
     .forEach((pid, idx) => {
       const proposed = (pr as Record<string, unknown>)[pid];
       if (typeof proposed !== "string") return;
+      const citationIds = extractCitationIds(proposed);
+      const citations = citationIds
+        .map((id) => ctx.citations.get(id))
+        .filter((c): c is CitationDetail => c !== undefined);
       children.push({
         id: `rewrite_loop#paragraph#${idx}`,
         parentId: "rewrite_loop",
@@ -327,11 +386,33 @@ function deriveParagraphs(
         label: pid,
         detail: {
           paragraphId: pid,
-          originalText: originals.get(pid) ?? "",
+          originalText: ctx.originals.get(pid) ?? "",
           proposedText: proposed,
+          citationIds,
+          citations,
         },
       });
     });
+  return children;
+}
+
+/** hypothesis_propose 输出 hypotheses（dict[argument_id, Hypothesis[]]）→ 假说子节点。 */
+function deriveHypotheses(output: unknown): ChildNode[] {
+  if (!isRecord(output)) return [];
+  const hypotheses = output["hypotheses"];
+  if (!isRecord(hypotheses)) return [];
+  const children: ChildNode[] = [];
+  let idx = 0;
+  for (const argId of Object.keys(hypotheses).sort()) {
+    const list = readHypotheses((hypotheses as Record<string, unknown>)[argId]);
+    children.push({
+      id: `hypothesis_propose#hypothesis#${idx++}`,
+      parentId: "hypothesis_propose",
+      kind: "hypothesis",
+      label: argId,
+      detail: { argumentId: argId, hypotheses: list },
+    });
+  }
   return children;
 }
 
@@ -343,9 +424,10 @@ export function deriveChildren(
   nodeId: string,
   finalOutput: unknown,
   originals: Map<string, string>,
+  citations: Map<string, CitationDetail> = EMPTY_CITATIONS,
 ): ChildNode[] {
   const derive = DERIVATORS[nodeId];
-  return derive ? derive(finalOutput, originals) : [];
+  return derive ? derive(finalOutput, { originals, citations }) : [];
 }
 
 // --------------------------------------------------------------------------- //
@@ -364,6 +446,8 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
       return state;
     case "trace_start": {
       // 清空动态数据、只处理当前 trace；记录当前最大 event_seq。
+      // paragraphOriginals 随 trace 重置（resume 段不发 trace_start，故跨段保留——
+      // hitl1 在 fresh 段落 original，rewrite_loop 在 resume 段读）。
       return {
         ...state,
         phase: "running",
@@ -376,6 +460,7 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
         abortReason: null,
         finalDocument: null,
         errors: [],
+        paragraphOriginals: new Map(),
       };
     }
   }
@@ -433,19 +518,31 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
         ? { ...s.nodes, [p.node_id]: { ...prev, status: "done", finalOutput: p.output } }
         : { ...s.nodes, [p.node_id]: { ...emptyNode(p.node_instance, 1), status: "done", finalOutput: p.output } };
       // S3：父节点完成时一次性派生子节点（§4.3，非逐个渐进）。仅替换该父的子节点，
-      // 其他父的子节点保留。段落原文跨节点解析自 parse+partition（rewrite_loop 输出无原文）。
+      // 其他父的子节点保留。段落原文跨节点解析自 parse+partition node_end 或 hitl1
+      // human_pause detail（real 模式 parse 被可见性隐藏 → hitl1 detail 为原文唯一来源），
+      // 持久于 paragraphOriginals、跨 resume 段保留。
+      let paragraphOriginals = s.paragraphOriginals;
+      if (p.node_id === "parse+partition") {
+        const list = isRecord(p.output) ? p.output["paragraph_list"] : undefined;
+        paragraphOriginals = mergeOriginals(
+          paragraphOriginals,
+          extractParagraphOriginals(list),
+        );
+      }
       const derive = DERIVATORS[p.node_id];
       if (derive) {
-        const originals =
-          p.node_id === "rewrite_loop" ? resolveParagraphOriginals(s.nodes) : EMPTY_ORIGINALS;
-        const derived = derive(p.output, originals);
+        const ctx: DeriveCtx =
+          p.node_id === "rewrite_loop"
+            ? { originals: paragraphOriginals, citations: citationIndex(s.children) }
+            : { originals: EMPTY_ORIGINALS, citations: EMPTY_CITATIONS };
+        const derived = derive(p.output, ctx);
         const children = [
           ...s.children.filter((c) => c.parentId !== p.node_id),
           ...derived,
         ];
-        return { ...s, nodes, cotGroups: cotGroupsNext, children };
+        return { ...s, nodes, cotGroups: cotGroupsNext, paragraphOriginals, children };
       }
-      return { ...s, nodes, cotGroups: cotGroupsNext };
+      return { ...s, nodes, cotGroups: cotGroupsNext, paragraphOriginals };
     }
     case "llm_thinking": {
       // llm_thinking payload 仅含 node_id（无 node_instance）——按该节点最新 node_start
@@ -473,11 +570,24 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
     }
     case "human_pause": {
       const p = msg.payload as unknown as HumanPausePayload;
-      return {
+      const next: DisplayState = {
         ...s,
         phase: "awaiting_input",
         hitl: { nodeId: p.node_id, question: p.question, hint: p.hint, detail: p.detail },
       };
+      // hitl1 detail 携 paragraph_list——real 模式 parse+partition 被可见性隐藏、其 node_end
+      // 不达前端，故段落原文（rewrite 子节点 originalText 所需）改自此 detail 解析（ADR-0025）。
+      if (p.node_id === "hitl1") {
+        const list = isRecord(p.detail) ? p.detail["paragraph_list"] : undefined;
+        return {
+          ...next,
+          paragraphOriginals: mergeOriginals(
+            s.paragraphOriginals,
+            extractParagraphOriginals(list),
+          ),
+        };
+      }
+      return next;
     }
     case "stream_finish": {
       return { ...s, phase: "done", hitl: null };

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import asyncio
+import threading
 import time
 from urllib.parse import quote
 from dataclasses import dataclass, field
@@ -49,7 +50,18 @@ class StructuredQueryClient:
         self.client = client
         self._scenario_cache: tuple[float, dict[str, StructuredScenario]] | None = None
         self._health_cache: tuple[float, bool, float] | None = None
-        self._health_lock = asyncio.Lock()
+        # Loop-agnostic guard: protects the TTL health cache snapshot only, and is
+        # *never* held across the HTTP await in ``_actual_health_check``. An
+        # ``asyncio.Lock`` held across that await would bind to whichever event loop
+        # first contended for it; HypoArgus drives retrieval via a dedicated daemon
+        # worker loop, but if the runtime is ever touched from a second loop (worker
+        # loop closed+recreated, or a non-bridge ``await``), a loop-bound lock raises
+        # ``... is bound to a different event loop``. ``threading.Lock`` is not
+        # loop-affine and (held only microseconds around sync cache I/O) cannot
+        # deadlock the single-loop async scheduler. Cost: on a cold cache, concurrent
+        # callers may each probe once (thundering herd) — health checks are idempotent
+        # and TTL-cached, so duplicates are harmless.
+        self._health_lock = threading.Lock()
 
     def _http(self) -> httpx.AsyncClient:
         if self.client is None:
@@ -159,25 +171,28 @@ class StructuredQueryClient:
             if cached is not None:
                 return cached
 
-        async with self._health_lock:
+        # Double-checked cache under the (loop-agnostic) thread lock. The lock is
+        # released before the HTTP await below on purpose — see ``_health_lock`` notes.
+        with self._health_lock:
             if not force:
                 cached = self._cached_health(_monotonic())
                 if cached is not None:
                     return cached
 
-            result = await self._actual_health_check()
-            ttl_seconds = float(
-                self.config.structured_health_cache_ttl_seconds
-                if result
-                else self.config.structured_health_failure_cache_ttl_seconds
-            )
+        result = await self._actual_health_check()
+        ttl_seconds = float(
+            self.config.structured_health_cache_ttl_seconds
+            if result
+            else self.config.structured_health_failure_cache_ttl_seconds
+        )
+        with self._health_lock:
             self._health_cache = (_monotonic() + ttl_seconds, result, ttl_seconds)
-            return result, self._health_meta(
-                result,
-                cache_hit=False,
-                check_executed=True,
-                ttl_seconds=ttl_seconds,
-            )
+        return result, self._health_meta(
+            result,
+            cache_hit=False,
+            check_executed=True,
+            ttl_seconds=ttl_seconds,
+        )
 
     async def healthy(self, force: bool = False) -> bool:
         result, _ = await self.healthy_with_meta(force=force)

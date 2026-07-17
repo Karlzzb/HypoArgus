@@ -16,6 +16,7 @@ import { argumentStatusLabel, argumentTone } from "./statusBadge";
 import type {
   ArgumentDetail,
   CitationDetail,
+  HypothesisDetail,
   HypothesisView,
   ParagraphDetail,
 } from "../types";
@@ -237,14 +238,77 @@ function ParagraphBlock({
   detail: ParagraphDetail;
   expandAll: boolean;
 }) {
+  const unresolved = detail.citationIds.filter(
+    (id) => !detail.citations.some((c) => c.sourceId === id),
+  );
   return (
-    <ParagraphColumns
-      leftHead="原文"
-      leftText={detail.originalText}
-      rightHead="提议重写"
-      rightText={detail.proposedText}
-      expandAll={expandAll}
-    />
+    <div className="modal-item">
+      <ParagraphColumns
+        leftHead="原文"
+        leftText={detail.originalText}
+        rightHead="提议重写"
+        rightText={detail.proposedText}
+        expandAll={expandAll}
+      />
+      {(detail.citations.length > 0 || unresolved.length > 0) && (
+        <div className="modal-cit-chips">
+          <span className="modal-k">引用信源</span>
+          {detail.citations.map((c) => (
+            <CitationChip key={c.sourceId} detail={c} />
+          ))}
+          {unresolved.map((id) => (
+            <span key={id} className="modal-cit-chip modal-cit-chip--unresolved">
+              cit-{id}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 信源 chip：有链接可跳转，否则只显 origin/title/sourceId。 */
+function CitationChip({ detail }: { detail: CitationDetail }) {
+  const label = detail.origin || detail.title || detail.sourceId;
+  if (detail.locator) {
+    return (
+      <a
+        className="modal-cit-chip"
+        href={detail.locator}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        {label}
+      </a>
+    );
+  }
+  return <span className="modal-cit-chip modal-cit-chip--nolink">{label}</span>;
+}
+
+/** hypothesis_propose 派生的假说子节点（按 argument_id 聚合，复用 HypothesisRow）。 */
+function HypothesisBlock({
+  detail,
+  expandAll,
+}: {
+  detail: HypothesisDetail;
+  expandAll: boolean;
+}) {
+  return (
+    <div className="modal-item">
+      <div className="modal-row">
+        <span className="modal-k">论点</span>
+        <span>{detail.argumentId}</span>
+      </div>
+      <Section title={`假设（${detail.hypotheses.length}）`}>
+        {detail.hypotheses.length === 0 ? (
+          <div className="modal-empty">无</div>
+        ) : (
+          detail.hypotheses.map((h) => (
+            <HypothesisRow key={h.hypothesisId} h={h} expandAll={expandAll} />
+          ))
+        )}
+      </Section>
+    </div>
   );
 }
 
@@ -284,6 +348,41 @@ function PipelineBody({
           <div className="modal-empty">无信源</div>
         )}
       </Section>
+      {(() => {
+        // 派生产出：retrieval 的 citation 子节点已在「信源」铺，此处只铺其余三类
+        // （argument / paragraph / hypothesis），避免重复。
+        const kids = content.children.filter((c) => c.kind !== "citation");
+        if (kids.length === 0) return null;
+        return (
+          <Section title={`派生产出（${kids.length}）`}>
+            {kids.map((c, i) => {
+              if (c.kind === "argument")
+                return (
+                  <ArgumentBlock
+                    key={i}
+                    detail={c.detail as ArgumentDetail}
+                    expandAll={expandAll}
+                  />
+                );
+              if (c.kind === "hypothesis")
+                return (
+                  <HypothesisBlock
+                    key={i}
+                    detail={c.detail as HypothesisDetail}
+                    expandAll={expandAll}
+                  />
+                );
+              return (
+                <ParagraphBlock
+                  key={i}
+                  detail={c.detail as ParagraphDetail}
+                  expandAll={expandAll}
+                />
+              );
+            })}
+          </Section>
+        );
+      })()}
     </>
   );
 }
@@ -327,7 +426,7 @@ function ChildBody({
   content,
   expandAll,
 }: {
-  content: Extract<ModalContent, { kind: "citation" | "argument" | "paragraph" }>;
+  content: Extract<ModalContent, { kind: "citation" | "argument" | "paragraph" | "hypothesis" }>;
   expandAll: boolean;
 }) {
   if (content.kind === "citation") {
@@ -335,6 +434,9 @@ function ChildBody({
   }
   if (content.kind === "argument") {
     return <ArgumentBlock detail={content.detail} expandAll={expandAll} />;
+  }
+  if (content.kind === "hypothesis") {
+    return <HypothesisBlock detail={content.detail} expandAll={expandAll} />;
   }
   return <ParagraphBlock detail={content.detail} expandAll={expandAll} />;
 }

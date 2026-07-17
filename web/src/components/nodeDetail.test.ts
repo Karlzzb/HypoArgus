@@ -55,7 +55,13 @@ const paragraphChild: ChildNode = {
   parentId: "rewrite_loop",
   kind: "paragraph",
   label: "p0",
-  detail: { paragraphId: "p0", originalText: "orig0", proposedText: "revised0" },
+  detail: {
+    paragraphId: "p0",
+    originalText: "orig0",
+    proposedText: "revised0",
+    citationIds: [],
+    citations: [],
+  },
 };
 
 describe("resolveModalContent: 空与未知", () => {

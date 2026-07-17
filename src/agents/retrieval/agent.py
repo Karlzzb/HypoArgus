@@ -152,7 +152,22 @@ class _LazySearchAgentRuntime:
                         evidence_output_mode="candidate_passthrough",
                     )
                     self._runtime = runtime
-        return cast(dict[str, Any], await runtime.ainvoke(payload))
+        # PRD §Q4 收尾：vendored 检索子图是 stateless/one-shot，绝不可继承主图 orchestrator
+        # 的 checkpointer。但 ``run_coroutine_threadsafe`` 会把调用方（主图 threadpool worker、
+        # ``var_child_runnable_config`` 已装主图含 AsyncPostgresSaver 的 config）的 contextvar
+        # 拷进 worker loop；子图 ``self._graph.ainvoke({"input": ...})`` 无显式 config 时经
+        # ``ensure_config`` 取该 leaked config → ``_defaults`` 解析出主图 saver（loop-affine、
+        # 绑 uvicorn loop）→ worker loop 上 ``aget_tuple`` 取其 ``asyncio.Lock`` →
+        # ``bound to a different event loop``（web-only：CLI/pytest 单 loop 不触发）。
+        # 复位为 None 使子图以空 config 起跑 → ``CONFIG_KEY_CHECKPOINTER`` 不在 config →
+        # ``checkpointer=None`` → ``aget_tuple`` 跳过。复位 token scope 内、不污染主图 context。
+        from langchain_core.runnables.config import var_child_runnable_config
+
+        token = var_child_runnable_config.set(None)
+        try:
+            return cast(dict[str, Any], await runtime.ainvoke(payload))
+        finally:
+            var_child_runnable_config.reset(token)
 
     async def aclose(self) -> None:
         runtime = self._runtime

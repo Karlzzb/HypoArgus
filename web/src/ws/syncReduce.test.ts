@@ -271,6 +271,29 @@ describe("syncReduce: human_pause / stream_finish / stream_abort / heartbeat", (
     });
   });
 
+  it("human_pause(hitl1) 解析 detail.paragraph_list 为 paragraphOriginals（real 模式原文来源）", () => {
+    // real 模式 parse+partition 被 visibility 隐藏、其 node_end 不达前端 → hitl1 detail
+    // 是段落原文唯一来源（interrupt 强制可见）。
+    const next = syncReduce(
+      inTrace(),
+      msg("human_pause", {
+        node_id: "hitl1",
+        question: "请确认段落切分是否合理。",
+        hint: "skip/accept/edit/replay",
+        detail: {
+          argument_tree: [{ argument_id: "a-0", argument_type: "main_claim", parent_id: null, argument_weight: 70, status: "unverified" }],
+          paragraph_list: [
+            { paragraph_id: "p0", summary: "", original_content: "orig0", argument_tree_ids: ["a-0"] },
+            { paragraph_id: "p1", summary: "", original_content: "orig1", argument_tree_ids: [] },
+          ],
+        },
+      }, { ...T1, event_seq: 2 }),
+    );
+    expect(next.paragraphOriginals.get("p0")).toBe("orig0");
+    expect(next.paragraphOriginals.get("p1")).toBe("orig1");
+    expect(next.hitl?.nodeId).toBe("hitl1");
+  });
+
   it("stream_finish ends the run (phase done, card cleared)", () => {
     const paused = syncReduce(inTrace(), msg("human_pause", {
       node_id: "hitl1", question: "q", hint: "h", detail: {},
@@ -506,12 +529,69 @@ describe("syncReduce: 子节点派生 rewrite_loop→paragraph", () => {
     expect(next.children).toHaveLength(2);
     expect(next.children.every((c) => c.detail && typeof (c.detail as { originalText: string }).originalText === "string" && (c.detail as { originalText: string }).originalText === "")).toBe(true);
   });
+
+  it("real 模式：parse 被隐藏（无 parse node_end）时，原文改走 hitl1 detail → rewrite 子节点带原文", () => {
+    // 复刻 real 模式：parse+partition 被 config/visibility.yaml 隐藏、translator 丢其 node_end，
+    // 仅 hitl1 human_pause detail 携 paragraph_list。rewrite 子节点 originalText 应自此解析。
+    let s = inTraceSeq(0);
+    s = syncReduce(s, msg("human_pause", {
+      node_id: "hitl1",
+      question: "请确认段落切分是否合理。",
+      hint: "skip/accept/edit/replay",
+      detail: {
+        argument_tree: [],
+        paragraph_list: [
+          { paragraph_id: "p0", summary: "", original_content: "orig0", argument_tree_ids: [] },
+          { paragraph_id: "p1", summary: "", original_content: "orig1", argument_tree_ids: [] },
+        ],
+      },
+    }, { trace_id: "t1", event_seq: 1 }));
+    // resume 段（不发 trace_start）→ paragraphOriginals 跨段保留。
+    s = nodeEnd(s, "rewrite_loop", rewriteOutput, 2);
+    const p0 = s.children.find((c) => c.id === "rewrite_loop#paragraph#0");
+    const p1 = s.children.find((c) => c.id === "rewrite_loop#paragraph#1");
+    expect(p0?.detail).toMatchObject({ paragraphId: "p0", originalText: "orig0", proposedText: "revised0" });
+    expect(p1?.detail).toMatchObject({ paragraphId: "p1", originalText: "orig1", proposedText: "revised1" });
+  });
 });
 
 describe("syncReduce: 子节点派生不变量", () => {
-  it("非派生父节点（hypothesis_propose）node_end 不产子节点", () => {
-    const next = nodeEnd(inTraceSeq(0), "hypothesis_propose", { hypotheses: { "a-0": [] } }, 1);
-    expect(next.children).toEqual([]);
+  it("hypothesis_propose node_end 派生 hypothesis 子节点（按 argument_id 聚合、排序）", () => {
+    const next = nodeEnd(inTraceSeq(0), "hypothesis_propose", {
+      hypotheses: {
+        "a-1": [{ hypothesis_id: "h1", text: "假说1", relation: "oppose", status: "pending", confidence: 0.5 }],
+        "a-0": [{ hypothesis_id: "h0", text: "假说0", relation: "advance", status: "pending", confidence: 0.4 }],
+      },
+    }, 1);
+    expect(next.children.map((c) => c.id)).toEqual([
+      "hypothesis_propose#hypothesis#0",
+      "hypothesis_propose#hypothesis#1",
+    ]);
+    expect(next.children[0].detail).toMatchObject({
+      argumentId: "a-0",
+      hypotheses: [{ hypothesisId: "h0" }],
+    });
+    expect(next.children[1].detail).toMatchObject({
+      argumentId: "a-1",
+      hypotheses: [{ hypothesisId: "h1" }],
+    });
+  });
+
+  it("rewrite_loop 内联 [[cit-<source_id>]] 引用被提取并按 source_id 解析自 retrieval citation", () => {
+    let s = inTraceSeq(0);
+    // retrieval 先落 citation 子节点（source_id = cit-abc）。
+    s = nodeEnd(s, "retrieval", {
+      citations: {
+        "a-0": [{ source_id: "cit-abc", kind: "network", origin: "ex.com", title: "T", snippet: "S", locator: "https://ex.com/a" }],
+      },
+    }, 1);
+    s = nodeEnd(s, "rewrite_loop", { proposed_rewrites: { p0: "重写文本[[cit-abc]]尾[[cit-xyz]]" } }, 2);
+    const p0 = s.children.find((c) => c.id === "rewrite_loop#paragraph#0");
+    const det = p0?.detail as { citationIds: string[]; citations: { sourceId: string }[] };
+    // 两个内联标记都被提取（去重保序）。
+    expect(det.citationIds).toEqual(["cit-abc", "cit-xyz"]);
+    // cit-abc 命中 retrieval 已派生 citation；cit-xyz 未匹配 → 不进 citations、留 citationIds。
+    expect(det.citations.map((c) => c.sourceId)).toEqual(["cit-abc"]);
   });
 
   it("trace_start 清空已派生子节点", () => {

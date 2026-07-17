@@ -122,7 +122,7 @@ describe("cardsForGroup", () => {
 
   it("非评分、非派生父的产出不产卡片", () => {
     const c = cardsForGroup(
-      group({ nodeId: "hypothesis_propose", done: true, outputs: [{ unrelated: "x" }] }),
+      group({ nodeId: "hitl1", done: true, outputs: [{ unrelated: "x" }] }),
       ctx(),
     );
     expect(c).toEqual([]);

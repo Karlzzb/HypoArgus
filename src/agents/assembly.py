@@ -27,6 +27,10 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
+import logging
+
+_logger = logging.getLogger(__name__)
+
 from langgraph.errors import GraphBubbleUp
 
 from agents.hitl1 import Hitl1Gate
@@ -470,6 +474,9 @@ def _guarded(
     except (Hitl2GateError, GraphBubbleUp):
         raise
     except Exception as exc:
+        # 完整 traceback 落日志——stage 异常兜底不可静默（PRD §13 / e2e 不吞错），
+        # 仅响应里塞一行摘要（``_log_error_patch``），但服务端日志必须保留根因可溯。
+        _logger.exception("[retrieval-diag] stage=%s 兜底降级", stage, exc_info=exc)
         return {**_log_error_patch(stage, exc), **fallback()}
 
 

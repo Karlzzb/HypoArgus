@@ -5,6 +5,7 @@
 import type {
   ArgumentDetail,
   CitationDetail,
+  HypothesisDetail,
   HypothesisView,
   ParagraphDetail,
 } from "../types";
@@ -85,6 +86,9 @@ function CitationCard({ detail }: { detail: CitationDetail }) {
 }
 
 function ParagraphCard({ detail }: { detail: ParagraphDetail }) {
+  const unresolved = detail.citationIds.filter(
+    (id) => !detail.citations.some((c) => c.sourceId === id),
+  );
   return (
     <div className="cot-card cot-card--paragraph">
       <div className="cot-card-head">
@@ -102,6 +106,49 @@ function ParagraphCard({ detail }: { detail: ParagraphDetail }) {
           <div className="cot-card-section-title">提议</div>
           <div className="cot-card-body">{detail.proposedText}</div>
         </div>
+      )}
+      {(detail.citations.length > 0 || unresolved.length > 0) && (
+        <div className="cot-cit-chips">
+          <span className="cot-card-section-title">引用信源</span>
+          {detail.citations.map((c) =>
+            c.locator ? (
+              <a
+                key={c.sourceId}
+                className="cot-cit-chip"
+                href={c.locator}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {c.origin || c.title || c.sourceId}
+              </a>
+            ) : (
+              <span key={c.sourceId} className="cot-cit-chip cot-cit-chip--nolink">
+                {c.origin || c.title || c.sourceId}
+              </span>
+            ),
+          )}
+          {unresolved.map((id) => (
+            <span key={id} className="cot-cit-chip cot-cit-chip--unresolved">
+              cit-{id}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HypothesisCard({ detail }: { detail: HypothesisDetail }) {
+  return (
+    <div className="cot-card cot-card--hypothesis">
+      <div className="cot-card-head">
+        <span className="cot-card-title">{detail.argumentId}</span>
+        <span className="cot-card-sub">假说（{detail.hypotheses.length}）</span>
+      </div>
+      {detail.hypotheses.length === 0 ? (
+        <div className="cot-card-body">无</div>
+      ) : (
+        detail.hypotheses.map((h) => <HypothesisLine key={h.hypothesisId} h={h} />)
       )}
     </div>
   );
@@ -145,6 +192,8 @@ export function ReasoningCards({ cards }: { cards: ReasoningCard[] }) {
           return <ArgumentCard key={`a-${i}`} detail={c.detail as ArgumentDetail} />;
         if (c.kind === "citation")
           return <CitationCard key={`c-${i}`} detail={c.detail as CitationDetail} />;
+        if (c.kind === "hypothesis")
+          return <HypothesisCard key={`h-${i}`} detail={c.detail as HypothesisDetail} />;
         return <ParagraphCard key={`p-${i}`} detail={c.detail as ParagraphDetail} />;
       })}
     </div>

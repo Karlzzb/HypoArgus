@@ -30,6 +30,7 @@ class ErrorCode(StrEnum):
     PARAM_ERROR = "PARAM_ERROR"
     FORBIDDEN = "FORBIDDEN"
     SESSION_LIMIT = "SESSION_LIMIT"
+    NOT_FOUND = "NOT_FOUND"
 
 
 #: 断点 TTL：``pause_meta`` 超 30min 视为过期（PRD §9.3）。
@@ -40,6 +41,7 @@ PAUSE_TTL_SECONDS: int = 30 * 60
 ERROR_HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.PARAM_ERROR: 400,
     ErrorCode.FORBIDDEN: 403,
+    ErrorCode.NOT_FOUND: 404,
     ErrorCode.LOCK_EXIST: 409,
     ErrorCode.PAUSE_EXPIRED: 410,
     ErrorCode.SESSION_LIMIT: 429,

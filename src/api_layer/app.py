@@ -26,7 +26,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from agents.assembly import MANIFEST
-from api_layer.errors import ERROR_HTTP_STATUS, ApiError
+from api_layer.documents import DocumentContent, DocumentSummary, list_documents, read_document
+from api_layer.errors import ERROR_HTTP_STATUS, ApiError, ErrorCode
 from api_layer.graph_view import (
     GraphView,
     VisibilityConfig,
@@ -39,13 +40,23 @@ from api_layer.ws import WSSenderService
 if TYPE_CHECKING:
     from api_layer.ops import OpsService
 
-__all__ = ["GraphResponse", "create_app", "default_visibility_path"]
+__all__ = ["GraphResponse", "create_app", "default_documents_dir", "default_visibility_path"]
 
 
 def default_visibility_path() -> Path:
     """``config/visibility.yaml`` 的仓根相对路径（``src/api_layer`` 上溯两级）。"""
 
     return Path(__file__).resolve().parents[2] / "config" / "visibility.yaml"
+
+
+def default_documents_dir() -> Path:
+    """``markdown/`` 用户文档库的仓根相对路径（``src/api_layer`` 上溯两级）。
+
+    S1 复用既有真实 LLM 测试夹具库作演示文档源（PRD §7.4）；日后分离用户内容时迁
+    ``documents/``，端点改源即可（端点屏蔽路径细节）。
+    """
+
+    return Path(__file__).resolve().parents[2] / "markdown"
 
 
 # --------------------------------------------------------------------------- #
@@ -79,11 +90,12 @@ class GraphResponse(BaseModel):
 
 @dataclass(frozen=True)
 class _AppDeps:
-    """装配应用所需依赖（图驱动服务 + WS-sender + 可见性配置路径 + 运维服务）。"""
+    """装配应用所需依赖（图驱动服务 + WS-sender + 可见性配置路径 + 文档库目录 + 运维服务）。"""
 
     run_service: RunService
     ws_service: WSSenderService | None
     visibility_path: Path | None
+    documents_dir: Path | None
     ops_service: OpsService | None
 
 
@@ -118,6 +130,7 @@ def create_app(
     *,
     ws_service: WSSenderService | None = None,
     visibility_path: Path | None = None,
+    documents_dir: Path | None = None,
     ops_service: OpsService | None = None,
 ) -> FastAPI:
     """装配 FastAPI 应用。
@@ -128,6 +141,8 @@ def create_app(
     ``trace_events``，WS 断开不中止 run）；缺省 ``None`` 不挂 WS 路由（T-06 前的离线态）。
     ``visibility_path`` 缺省 ``None`` → 全可见（``VisibilityConfig()``），故 ``hitl1→parse+partition``
     回放边出现（PRD §5.4）；传入路径则按部署 override 隐藏节点（文件缺失 → 全可见，不抛）。
+    ``documents_dir`` 缺省 ``None`` → 列仓库根 ``markdown/``（:func:`default_documents_dir`），
+    供前端文档选择器（S1·PRD §4.9）；传入路径则改源（日后迁 ``documents/`` 即可）。
     ``ops_service`` 注入则挂 ``GET /health`` + ``GET /metrics``（T-08·PRD §11）；缺省不挂。
     """
 
@@ -135,6 +150,7 @@ def create_app(
         run_service=run_service,
         ws_service=ws_service,
         visibility_path=visibility_path,
+        documents_dir=documents_dir,
         ops_service=ops_service,
     )
     app = FastAPI(title="HypoArgus 控制面", version="0.1.0")
@@ -158,6 +174,30 @@ def create_app(
         )
         gv = build_graph_view(MANIFEST, vis)
         return _graph_view_to_response(gv)
+
+    @app.get("/api/agent/documents", response_model=list[DocumentSummary])
+    async def list_documents_endpoint() -> list[DocumentSummary]:
+        """列 ``markdown/*.md`` 供前端选择器（S1·PRD §4.9）：id / 文件名 / 大小 / 首行预览。
+
+        ``documents_dir`` 为 ``None`` 时回退仓根 ``markdown/``（缺失 → 空列表）。
+        """
+
+        doc_dir = deps.documents_dir
+        if doc_dir is None:
+            doc_dir = default_documents_dir()
+        return list_documents(doc_dir)
+
+    @app.get("/api/agent/documents/{doc_id}", response_model=DocumentContent)
+    async def get_document_endpoint(doc_id: str) -> DocumentContent:
+        """按 id 取文档全文（S1·PRD §4.9）；未知 id → ``404 NOT_FOUND``。"""
+
+        doc_dir = deps.documents_dir
+        if doc_dir is None:
+            doc_dir = default_documents_dir()
+        content = read_document(doc_dir, doc_id)
+        if content is None:
+            raise ApiError(ErrorCode.NOT_FOUND, f"文档不存在：{doc_id}")
+        return content
 
     @app.post("/api/agent/run", response_model=RunResponse)
     async def post_run(

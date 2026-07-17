@@ -99,7 +99,8 @@ class RunRequest(BaseModel):
     """``/api/agent/run`` 入参。
 
     ``session_id`` 必填（外部生成，Python 仅登记校验，CONTEXT「会话」）；``query`` 与
-    ``human_response`` 互斥（违例 → ``PARAM_ERROR``）；``document`` 为 fresh-run 文档本体
+    ``human_response`` 互斥（同真 → ``PARAM_ERROR``）；S1 起 ``query`` 选填（fresh 可空跑纯
+    分析，``user_prompt`` 默认空，流水线容忍）；``document`` 为 fresh-run 文档本体
     （ADR-0024：orchestrator 要求 ``original_doc``，故 fresh 路径必填、resume 忽略）；
     ``biz_trace_id`` 透传供外部链路关联。
     """
@@ -245,13 +246,13 @@ class RunService:
         if not sid:
             raise ApiError(ErrorCode.PARAM_ERROR, "session_id 必填")
 
-        # query XOR human_response（互斥）。
+        # query 与 human_response 互斥（S1：query 选填——同真才违例，皆空合法走 fresh）。
         has_query = request.query is not None and request.query != ""
         has_reply = request.human_response is not None
-        if has_query == has_reply:  # 同真（都给）或同假（都不给）→ PARAM_ERROR
+        if has_query and has_reply:  # 同真（都给）→ PARAM_ERROR；皆空则走 fresh（document 门兜底）
             raise ApiError(
                 ErrorCode.PARAM_ERROR,
-                "query 与 human_response 必须恰一（互斥）：fresh 用 query、resume 用 human_response",
+                "query 与 human_response 互斥：fresh 用 query（可选）/ resume 用 human_response",
             )
 
         await self._enforce_ownership(sid, user_id)
@@ -264,9 +265,10 @@ class RunService:
             if task is not None:
                 self._in_progress[sid] = task
             try:
-                if has_query:
-                    return await self._run_fresh(request, user_id=user_id)
-                return await self._run_resume(request, user_id=user_id)
+                # S1：fresh 不再要求 query 非空——判据改为「有 human_response 即 resume，否则 fresh」。
+                if has_reply:
+                    return await self._run_resume(request, user_id=user_id)
+                return await self._run_fresh(request, user_id=user_id)
             finally:
                 if task is not None:
                     self._in_progress.pop(sid, None)
@@ -316,11 +318,10 @@ class RunService:
 
     async def _run_fresh(self, request: RunRequest, *, user_id: str) -> RunResponse:
         sid = request.session_id
-        assert request.query is not None  # 由 run() 保证
         if not request.document:
             raise ApiError(
                 ErrorCode.PARAM_ERROR,
-                "fresh run（query）需提供 document（待修订文档本体）",
+                "fresh run 需提供 document（待修订文档本体）；query 选填",
             )
 
         # 活跃 pause_meta 存在 → 未处理断点 / 过期。
@@ -348,7 +349,7 @@ class RunService:
             session_id=sid,
             user_id=user_id,
             current_time=self._clock(),
-            user_prompt=request.query,
+            user_prompt=request.query or "",
         )
         translator = await self._new_translator(sid, trace_id)
         drive_config = self._drive_config(sid, trace_id, user_id)

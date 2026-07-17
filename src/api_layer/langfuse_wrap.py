@@ -13,7 +13,6 @@ handler 之外再加一层显式计数：任一 ``on_*`` 回调异常 → counte
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from typing import Any
 
 from api_layer.metrics import OpsMetrics
@@ -30,11 +29,16 @@ class _CountingCallbackProxy:
         self._handler = handler
         self._metrics = metrics
 
-    def __getattr__(self, name: str) -> Callable[..., Any]:
-        """``on_*`` 名 → 委托包装器；其余属性查找失败即 AttributeError。"""
+    def __getattr__(self, name: str) -> Any:
+        """``on_*`` 名 → 计数委托包装器；其余属性透传被包 handler。
+
+        langchain 回调管理器在 ``astream_events`` 路径上会读 ``run_inline`` 等非 ``on_*``
+        属性（``BaseCallbackHandler`` 子类均定义之）。原实现对其抛 ``AttributeError`` 会
+        令 ``astream_events`` 整体 500、阻断真实运行；此处透传给被包 handler 解析。
+        """
 
         if not name.startswith("on_"):
-            raise AttributeError(name)
+            return getattr(self._handler, name)
         method = getattr(self._handler, name, None)
         metrics = self._metrics
         handler_name = type(self._handler).__name__

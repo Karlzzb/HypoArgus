@@ -178,6 +178,95 @@ export interface ApiErrorBody {
   message: string;
 }
 
+/** 文档列表项（GET /api/agent/documents）。 */
+export interface DocumentSummary {
+  id: string;
+  name: string;
+  size: number;
+  preview: string;
+}
+
+/** 文档详情（GET /api/agent/documents/{id}）。 */
+export interface DocumentContent {
+  id: string;
+  name: string;
+  content: string;
+}
+
+// --------------------------------------------------------------------------- //
+// 前端派生：子节点（从父节点 node_end.output 纯派生，PRD §4.3 / S3）
+//
+// 子节点在父节点 node_end.output 到达时由前端 reducer 一次性派生（非逐个渐进，
+// §4.3 取舍）；不新增 EventType、不改 translator/drainer/WS/重放。
+// 三类父节点各自派生：retrieval→citation / judgment→argument / rewrite_loop→paragraph。
+// 字段镜像后端 model_dump(mode="json")（见 src/api_layer/translator._json_safe）：
+//   - retrieval.output.citations: dict[item_id, Source[]]（src/infra/retrieval.Source）
+//   - judgment.output.argument_tree: Argument[] + hypotheses: dict[argument_id, Hypothesis[]]
+//   - rewrite_loop.output.proposed_rewrites: dict[paragraph_id, str]
+// --------------------------------------------------------------------------- //
+
+export type ChildKind = "citation" | "argument" | "paragraph";
+
+/** retrieval 节点 citations 派生的信源子节点详情（US #8：域名/摘要/可跳转链接）。 */
+export interface CitationDetail {
+  sourceId: string;
+  /** network | knowledge_base | structured（Source.kind）。 */
+  kind: string;
+  /** 来源域名（Source.origin）。 */
+  origin: string;
+  title: string | null;
+  snippet: string;
+  /** 来源链接（Source.locator，url）；null 时不可跳转。 */
+  locator: string | null;
+}
+
+/** argument 子节点承载的假设视图（domain.Hypothesis 的展示子集）。 */
+export interface HypothesisView {
+  hypothesisId: string;
+  text: string;
+  /** oppose | advance | expand。 */
+  relation: string;
+  /** pending | supported | doubtful | refuted。 */
+  status: string;
+  confidence: number;
+}
+
+/** judgment 节点 argument_tree 派生的论点子节点详情（US #9：hypotheses+merge+status）。 */
+export interface ArgumentDetail {
+  argumentId: string;
+  argumentType: string;
+  /** ArgumentStatus：credible/doubtful/error/…。 */
+  status: string;
+  /** MergeAction | null（keep/replace/rewrite/…；未裁决 null）。 */
+  mergeAction: string | null;
+  mergeActivatedHypothesisIds: string[];
+  hypotheses: HypothesisView[];
+}
+
+/** rewrite_loop 节点 proposed_rewrites 派生的段落重写子节点详情（US #12：原文×提议）。 */
+export interface ParagraphDetail {
+  paragraphId: string;
+  /** 段落原文（取自 parse+partition 的 paragraph_list.original_content；未就绪则空串）。 */
+  originalText: string;
+  proposedText: string;
+}
+
+/** 父节点 node_end.output 纯派生的子节点（reducer seam 的派生产物，S3）。 */
+export interface ChildNode {
+  /** 合成 id：`${parentId}#${kind}#${index}`（确定性，reducer 派生时定序）。 */
+  id: string;
+  /** 父流水线节点 id（retrieval / judgment / rewrite_loop）。 */
+  parentId: string;
+  kind: ChildKind;
+  label: string;
+  detail: CitationDetail | ArgumentDetail | ParagraphDetail;
+}
+
+/** S4 弹窗选中目标：顶层流水线节点 或 派生子节点（store 持有，UI 读写，事件流不感知）。 */
+export type ModalSelection =
+  | { kind: "node"; id: string }
+  | { kind: "child"; id: string };
+
 // --------------------------------------------------------------------------- //
 // 前端派生：节点显示状态机
 // --------------------------------------------------------------------------- //
@@ -198,4 +287,5 @@ export type PromptKey =
   | "permission_denied" // 权限拒绝（FORBIDDEN 403）
   | "live_thinking_unavailable" // 实时思考暂不可用（背压极端）
   | "stream_aborted" // 执行中断（stream_abort）
-  | "param_error"; // 参数错误（PARAM_ERROR 400）
+  | "param_error" // 参数错误（PARAM_ERROR 400）
+  | "document_not_found"; // 文档不存在（NOT_FOUND 404，选择器本地处理）

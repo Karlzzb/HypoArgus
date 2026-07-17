@@ -11,4 +11,5 @@ export const PROMPTS: Record<PromptKey, string> = {
   live_thinking_unavailable: "实时思考暂不可用（服务端背压），请等待或刷新重连。",
   stream_aborted: "执行中断：本次修订已停止。",
   param_error: "请求参数有误，请检查输入。",
+  document_not_found: "所选文档不存在，请重新选择。",
 };

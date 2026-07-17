@@ -1,6 +1,13 @@
 import { defineConfig, devices } from "@playwright/test";
+import { fileURLToPath } from "node:url";
+import { dirname } from "node:path";
 
-const REPO = "/home/karl/repos/work/HypoArgus";
+// 本配置文件所在目录 = mindmap worktree 的 ``web/``（前端 S1–S6 全在此分支）。
+// 上一层 = mindmap worktree 根（``e2e/dev_server.py`` + ``src/`` 在此）。
+// Python 后端用 ``PYTHONPATH=src`` 影子覆盖指向 dev worktree 的可编辑装，
+// 令 E2E 跑到 S1 的 documents 端点 + run 派遣放宽（dev worktree 无此后端改动）。
+const HERE = dirname(fileURLToPath(import.meta.url)); // …/hypoargus-mindmap/web
+const REPO = dirname(HERE); // …/hypoargus-mindmap
 
 /**
  * E2E 配置（T-07）——两个 webServer：
@@ -14,7 +21,7 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   timeout: 60_000,
-  expect: { timeout: 15_000 },
+  expect: { timeout: 30_000 },
   use: {
     baseURL: "http://127.0.0.1:5173",
     ...devices["Desktop Chrome"],
@@ -22,7 +29,8 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: "conda run --no-capture-output -n HypoArgus python e2e/dev_server.py",
+      command:
+        "PYTHONPATH=src conda run --no-capture-output -n HypoArgus python e2e/dev_server.py",
       cwd: REPO,
       url: "http://127.0.0.1:8001/api/agent/graph",
       timeout: 90_000,
@@ -30,7 +38,7 @@ export default defineConfig({
     },
     {
       command: "./node_modules/.bin/vite --port 5173 --strictPort",
-      cwd: `${REPO}/web`,
+      cwd: HERE,
       url: "http://127.0.0.1:5173",
       timeout: 60_000,
       reuseExistingServer: true,

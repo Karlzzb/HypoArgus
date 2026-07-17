@@ -1,8 +1,10 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   Background,
   Controls,
   Handle,
+  MiniMap,
+  Panel,
   Position,
   ReactFlow,
   type Edge,
@@ -10,85 +12,65 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import type { GraphView } from "../types";
+import type { ArgumentDetail, ChildKind, ChildNode, GraphView, NodeStatus } from "../types";
 import type { NodeRuntime, Phase } from "../ws/syncReduce";
+import { layout, positionChildren } from "./layout";
+import { deriveDegraded } from "./degradation";
+import { isArgumentIncomplete, nodeBadge } from "./statusBadge";
 
 interface FlowGraphProps {
   graph: GraphView | null;
   nodes: Record<string, NodeRuntime>;
   phase: Phase;
   hitlNodeId: string | null;
+  /** S1：根节点（__start__）承载的「文档名 +（若有）提示词」；null 时回退 graph 静态 label。 */
+  documentTitle: string | null;
+  /** S3：从父节点 node_end.output 纯派生的子节点（citation/argument/paragraph）。 */
+  children: ChildNode[];
+  /** S4：点击顶层流水线节点 → 打开类型适配详情弹窗。 */
+  onSelectNode?: (nodeId: string) => void;
+  /** S4：点击派生子节点 → 打开类型适配详情弹窗。 */
+  onSelectChild?: (childId: string) => void;
 }
 
 interface GraphNodeData {
   label: string;
   nodeType: string;
-  status: string;
+  status: NodeStatus;
   triggerCount: number;
   awaiting: boolean;
 }
 
-const STATUS_CLASS: Record<string, string> = {
-  idle: "",
-  running: "running",
-  done: "done",
-  awaiting_input: "awaiting",
-  aborted: "aborted",
-};
-
-/** 拓扑分层布局：BFS 自 __start__（忽略 cond=replay 回放边），按深度横向排布。 */
-function layout(graph: GraphView): Map<string, { x: number; y: number }> {
-  const pos = new Map<string, { x: number; y: number }>();
-  const forward = new Map<string, string[]>();
-  for (const n of graph.nodes) forward.set(n.id, []);
-  for (const e of graph.edges) {
-    if (e.cond === "replay") continue; // 回放边不参与分层
-    if (!forward.has(e.source)) forward.set(e.source, []);
-    forward.get(e.source)!.push(e.target);
-  }
-  const depth = new Map<string, number>();
-  depth.set("__start__", 0);
-  const queue = ["__start__"];
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    const d = depth.get(cur)!;
-    for (const nxt of forward.get(cur) ?? []) {
-      if (!depth.has(nxt)) {
-        depth.set(nxt, d + 1);
-        queue.push(nxt);
-      }
-    }
-  }
-  let maxDepth = 0;
-  for (const d of depth.values()) maxDepth = Math.max(maxDepth, d);
-  for (const n of graph.nodes) {
-    if (!depth.has(n.id)) depth.set(n.id, (maxDepth += 1));
-  }
-  const layers = new Map<number, string[]>();
-  for (const n of graph.nodes) {
-    const d = depth.get(n.id)!;
-    if (!layers.has(d)) layers.set(d, []);
-    layers.get(d)!.push(n.id);
-  }
-  for (const [d, ids] of layers) {
-    ids.forEach((id, i) => {
-      const y = (i - (ids.length - 1) / 2) * 110;
-      pos.set(id, { x: d * 240, y });
-    });
-  }
-  return pos;
+interface ChildGraphNodeData {
+  kind: ChildKind;
+  label: string;
+  /** argument 子节点状态（ArgumentStatus），用于紫色「待完善」判定（doubtful/refuted）；他类 undefined。 */
+  argStatus?: string;
+  /** S6：>50 轻量降级——子节点仅留标题 + 状态，隐藏类型 chip。 */
+  degraded: boolean;
 }
+
+const KIND_LABEL: Record<ChildKind, string> = {
+  citation: "信源",
+  argument: "论点",
+  paragraph: "段落",
+};
 
 function GraphNode({ data }: NodeProps) {
   const d = data as unknown as GraphNodeData;
-  const statusClass = STATUS_CLASS[d.status] ?? "";
+  const badge = nodeBadge(d.status, d.awaiting);
   const typeClass = d.nodeType;
+  // 边框着色 = 徽章色调（running/done/aborted/awaiting；idle 无）；awaiting 标志优先。
+  const borderClass = badge ? badge.tone : "";
   return (
-    <div
-      className={`flow-node ${typeClass} ${statusClass} ${d.awaiting ? "awaiting" : ""}`}
-    >
+    <div className={`flow-node ${typeClass} ${borderClass}`}>
       <Handle type="target" position={Position.Left} />
-      {d.label}
+      <span className="flow-node-label">{d.label}</span>
+      {badge && (
+        <span className={`node-badge ${badge.className}`}>
+          {badge.label}
+        </span>
+      )}
       {d.triggerCount > 1 && (
         <span className="badge">×{d.triggerCount}</span>
       )}
@@ -97,19 +79,41 @@ function GraphNode({ data }: NodeProps) {
   );
 }
 
-const NODE_TYPES = { custom: GraphNode };
+function ChildGraphNode({ data }: NodeProps) {
+  const d = data as unknown as ChildGraphNodeData;
+  const incomplete =
+    d.kind === "argument" && !!d.argStatus && isArgumentIncomplete(d.argStatus);
+  // S6：降级态子节点仅留标题 + 状态（隐藏类型 chip，关闭淡入由 CSS .degraded 接管）。
+  return (
+    <div
+      className={`flow-child ${d.kind} ${incomplete ? "incomplete" : ""} ${d.degraded ? "degraded" : ""}`}
+      title={d.label}
+    >
+      <Handle type="target" position={Position.Left} />
+      {!d.degraded && <span className="flow-child-kind">{KIND_LABEL[d.kind]}</span>}
+      <span className="flow-child-label">{d.label}</span>
+      {incomplete && <span className="flow-child-flag">待完善</span>}
+      <Handle type="source" position={Position.Right} />
+    </div>
+  );
+}
 
-export function FlowGraph({ graph, nodes, phase, hitlNodeId }: FlowGraphProps) {
+const NODE_TYPES = { custom: GraphNode, child: ChildGraphNode };
+
+export function FlowGraph({ graph, nodes, phase, hitlNodeId, documentTitle, children, onSelectNode, onSelectChild }: FlowGraphProps) {
+  const [collapseDone, setCollapseDone] = useState(false);
+  // S6：节点总数 > 50 → 轻量降级（折叠已完成、子节点仅标题+状态、关闭动画），纯派生、无新状态。
+  const degraded = deriveDegraded({ graph, nodes, children, phase });
   const { rfNodes, rfEdges } = useMemo(() => {
     if (!graph) return { rfNodes: [] as Node[], rfEdges: [] as Edge[] };
     const pos = layout(graph);
-    const rfNodes: Node[] = graph.nodes.map((n) => {
+    const staticNodes: Node[] = graph.nodes.map((n) => {
       const rt = nodes[n.id];
       const status = rt?.status ?? "idle";
       const awaiting =
         phase === "awaiting_input" && hitlNodeId === n.id;
       const data: GraphNodeData = {
-        label: n.label,
+        label: n.id === "__start__" && documentTitle ? documentTitle : n.label,
         nodeType: n.type,
         status,
         triggerCount: rt?.triggerCount ?? 1,
@@ -120,17 +124,52 @@ export function FlowGraph({ graph, nodes, phase, hitlNodeId }: FlowGraphProps) {
         type: "custom",
         position: pos.get(n.id) ?? { x: 0, y: 0 },
         data: data as unknown as Record<string, unknown>,
+        // S6：降级态自动折叠已完成分支（与手动 collapseDone 叠加；父隐藏→子亦隐藏由 positionChildren 接管）。
+        hidden: (collapseDone || degraded) && status === "done",
       };
     });
-    const rfEdges: Edge[] = graph.edges.map((e, i) => ({
+    const hiddenIds = new Set(
+      staticNodes.filter((n) => n.hidden).map((n) => n.id),
+    );
+    const staticEdges: Edge[] = graph.edges.map((e, i) => ({
       id: `e${i}-${e.source}-${e.target}`,
       source: e.source,
       target: e.target,
       label: e.cond ?? undefined,
       animated: e.cond === "replay",
+      hidden: hiddenIds.has(e.source) || hiddenIds.has(e.target),
     }));
-    return { rfNodes, rfEdges };
-  }, [graph, nodes, phase, hitlNodeId]);
+
+    // S3：派生子节点定位由 layout.positionChildren 纯函数算（父右侧成列、父隐藏则子亦隐藏）。
+    const childrenById = new Map(children.map((c) => [c.id, c]));
+    const placements = positionChildren(children, pos, hiddenIds);
+    const childNodes: Node[] = placements.map((p) => {
+      const c = childrenById.get(p.id)!;
+      const data: ChildGraphNodeData = { kind: c.kind, label: c.label, degraded };
+      // argument 子节点携带 status 供紫色「待完善」边框判定（doubtful/refuted）。
+      if (c.kind === "argument") {
+        data.argStatus = (c.detail as ArgumentDetail).status;
+      }
+      return {
+        id: p.id,
+        type: "child",
+        position: p.position,
+        data: data as unknown as Record<string, unknown>,
+        hidden: p.hidden,
+      };
+    });
+    const childEdges: Edge[] = placements.map((p) => ({
+      id: `ec-${p.id}`,
+      source: p.parentId,
+      target: p.id,
+      hidden: p.hidden,
+    }));
+
+    return {
+      rfNodes: [...staticNodes, ...childNodes],
+      rfEdges: [...staticEdges, ...childEdges],
+    };
+  }, [graph, nodes, phase, hitlNodeId, documentTitle, children, collapseDone, degraded]);
 
   if (!graph) {
     return (
@@ -138,7 +177,7 @@ export function FlowGraph({ graph, nodes, phase, hitlNodeId }: FlowGraphProps) {
     );
   }
   return (
-    <div className="graph-wrap" style={{ height: "100%" }}>
+    <div className={`graph-wrap${degraded ? " flow-degraded" : ""}`} style={{ height: "100%" }}>
       <ReactFlow
         nodes={rfNodes}
         edges={rfEdges}
@@ -146,11 +185,35 @@ export function FlowGraph({ graph, nodes, phase, hitlNodeId }: FlowGraphProps) {
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable={false}
+        minZoom={0.5}
+        maxZoom={2}
         fitView
         proOptions={{ hideAttribution: true }}
+        onNodeClick={(_event, node) => {
+          // S4：子节点 → 子详情；顶层流水线节点（非 system）→ 节点详情；start/end 不下钻。
+          if (node.type === "child") {
+            onSelectChild?.(node.id);
+            return;
+          }
+          const d = node.data as unknown as GraphNodeData | undefined;
+          if (d && d.nodeType !== "system") onSelectNode?.(node.id);
+        }}
       >
         <Background />
         <Controls showInteractive={false} />
+        <MiniMap position="bottom-right" pannable zoomable />
+        <Panel position="top-left">
+          <button
+            type="button"
+            className="collapse-toggle"
+            onClick={() => setCollapseDone((v) => !v)}
+            aria-pressed={collapseDone}
+            disabled={degraded}
+            title={degraded ? "轻量降级中：已完成分支已自动折叠" : undefined}
+          >
+            {degraded ? "轻量模式" : collapseDone ? "展开已完成" : "折叠已完成"}
+          </button>
+        </Panel>
       </ReactFlow>
     </div>
   );

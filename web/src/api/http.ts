@@ -1,13 +1,21 @@
 // HTTP 控制面客户端（相对路径：开发经 Vite 代理、生产经 Nginx）。
-// 端点：GET /api/agent/graph、POST /api/agent/run（fresh/resume 二态）。
+// 端点：GET /api/agent/graph、GET /api/agent/documents[/{id}]、POST /api/agent/run（fresh/resume 二态）。
 // 错误响应统一 {error, message}（app.py:_api_error_handler），映射 HTTP 状态。
 
-import type { ApiErrorBody, GraphView, RunRequest, RunResponse } from "../types";
+import type {
+  ApiErrorBody,
+  DocumentContent,
+  DocumentSummary,
+  GraphView,
+  RunRequest,
+  RunResponse,
+} from "../types";
 
 /** 一期错误码（errors.py:ErrorCode），前端据 code 渲染 §14.2 文案。 */
 export type ErrorCode =
   | "PARAM_ERROR"
   | "FORBIDDEN"
+  | "NOT_FOUND"
   | "LOCK_EXIST"
   | "PAUSE_EXPIRED"
   | "SESSION_LIMIT"
@@ -37,6 +45,20 @@ export async function getGraph(signal?: AbortSignal): Promise<GraphView> {
   const res = await fetch("/api/agent/graph", { signal });
   if (!res.ok) throw await toApiError(res);
   return (await res.json()) as GraphView;
+}
+
+/** 列 markdown/*.md 供选择器（S1·PRD §4.9）。 */
+export async function getDocuments(signal?: AbortSignal): Promise<DocumentSummary[]> {
+  const res = await fetch("/api/agent/documents", { signal });
+  if (!res.ok) throw await toApiError(res);
+  return (await res.json()) as DocumentSummary[];
+}
+
+/** 按 id 取文档全文（未知 id 抛 NOT_FOUND）。 */
+export async function getDocument(id: string, signal?: AbortSignal): Promise<DocumentContent> {
+  const res = await fetch(`/api/agent/documents/${encodeURIComponent(id)}`, { signal });
+  if (!res.ok) throw await toApiError(res);
+  return (await res.json()) as DocumentContent;
 }
 
 export async function postRun(req: RunRequest, signal?: AbortSignal): Promise<RunResponse> {

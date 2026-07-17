@@ -19,7 +19,7 @@ import {
   upsertSession,
   type SessionSummary,
 } from "../sessions";
-import type { GraphView, PromptKey, RunResponse } from "../types";
+import type { ChildNode, GraphView, ModalSelection, PromptKey, RunResponse } from "../types";
 import { WsClient } from "./wsClient";
 import {
   type CotGroup,
@@ -42,6 +42,8 @@ export interface WorkbenchState {
   nodes: Record<string, NodeRuntime>;
   cotGroups: CotGroup[];
   hitl: HitlCard | null;
+  /** S3：从父节点 node_end.output 纯派生的子节点（retrieval→citation / judgment→argument / rewrite_loop→paragraph）。 */
+  children: ChildNode[];
   abortReason: string | null;
   finalDocument: string | null;
   errors: string[];
@@ -51,17 +53,27 @@ export interface WorkbenchState {
   toasts: Toast[];
   connected: boolean;
   submitting: boolean;
+  /** S1：根节点承载的「文档名 +（若有）提示词」——选择器提交时由控制器落（WS 不携带）。 */
+  documentTitle: string | null;
+  /** S4：详情弹窗选中目标（顶层节点 / 子节点）；UI 态，事件流不感知，控制器持有。 */
+  modalSelection: ModalSelection | null;
 }
 
 export interface WorkbenchActions {
   newSession: () => void;
+  /** 入口可达性：挂载时若无活动会话则建一个（幂等，StrictMode 安全）。 */
+  ensureSession: () => void;
   switchSession: (id: string) => void;
-  submitQuery: (query: string, document: string) => void;
+  submitQuery: (query: string, document: string, documentTitle: string | null) => void;
   submitHumanResponse: (action: string, text: string) => void;
   switchTab: (tab: "live" | "replay") => void;
   /** 历史回放：断开并重连 WS → 后端按 event_seq 重放 trace_events（复用同一 reducer 路径）。 */
   replay: () => void;
   dismissToast: (id: string) => void;
+  /** S4：打开节点详情弹窗（顶层节点 / 子节点）。 */
+  openModal: (selection: ModalSelection) => void;
+  /** S4：关闭节点详情弹窗。 */
+  closeModal: () => void;
 }
 
 export interface Workbench {
@@ -72,6 +84,7 @@ export interface Workbench {
 const ERROR_TO_PROMPT: Record<ErrorCode, PromptKey> = {
   PARAM_ERROR: "param_error",
   FORBIDDEN: "permission_denied",
+  NOT_FOUND: "document_not_found",
   LOCK_EXIST: "duplicate_submit",
   PAUSE_EXPIRED: "hitl_timeout",
   SESSION_LIMIT: "session_limit",
@@ -96,6 +109,8 @@ class WorkbenchController {
   private toasts: Toast[] = [];
   private connected = false;
   private submitting = false;
+  private documentTitle: string | null = null;
+  private modalSelection: ModalSelection | null = null;
   private ws: WsClient | null = null;
   private readonly listeners = new Set<() => void>();
   private snapshot: WorkbenchState;
@@ -105,12 +120,15 @@ class WorkbenchController {
     this.snapshot = this.buildSnapshot();
     this.actions = {
       newSession: this.newSession,
+      ensureSession: this.ensureSession,
       switchSession: this.switchSession,
       submitQuery: this.submitQuery,
       submitHumanResponse: this.submitHumanResponse,
       switchTab: this.switchTab,
       replay: this.replay,
       dismissToast: this.dismissToast,
+      openModal: this.openModal,
+      closeModal: this.closeModal,
     };
   }
 
@@ -138,6 +156,7 @@ class WorkbenchController {
       nodes: this.display.nodes,
       cotGroups: this.display.cotGroups,
       hitl: this.display.hitl,
+      children: this.display.children,
       abortReason: this.display.abortReason,
       finalDocument: this.display.finalDocument,
       errors: this.display.errors,
@@ -147,6 +166,8 @@ class WorkbenchController {
       toasts: this.toasts,
       connected: this.connected,
       submitting: this.submitting,
+      documentTitle: this.documentTitle,
+      modalSelection: this.modalSelection,
     };
   }
 
@@ -161,11 +182,30 @@ class WorkbenchController {
     this.emit();
   };
 
+  // ---- S4 节点详情弹窗（UI 态，事件流不感知）---- //
+
+  openModal = (selection: ModalSelection): void => {
+    this.modalSelection = selection;
+    this.emit();
+  };
+
+  closeModal = (): void => {
+    this.modalSelection = null;
+    this.emit();
+  };
+
   // ---- 会话 ---- //
 
   newSession = (): void => {
     const id = newSessionId();
     this.activateSession(id);
+  };
+
+  /** 入口可达性：若无活动会话则建一个。读取控制器 live 字段而非快照闭包，
+   * 故在 React StrictMode 双调用下幂等（第二次见 currentSessionId 已置即跳过），
+   * 不会重复建会话。供 App 挂载时调用，令「选文档 → 发送」首次即生效。 */
+  ensureSession = (): void => {
+    if (!this.currentSessionId) this.newSession();
   };
 
   switchSession = (id: string): void => {
@@ -180,6 +220,8 @@ class WorkbenchController {
     this.tab = "live";
     this.toasts = [];
     this.connected = false;
+    this.documentTitle = null;
+    this.modalSelection = null;
     this.connectWs(id);
     this.emit();
   }
@@ -195,6 +237,7 @@ class WorkbenchController {
     if (!this.currentSessionId) return;
     this.display = initialDisplayState();
     this.toasts = [];
+    this.modalSelection = null;
     this.connectWs(this.currentSessionId);
     this.emit();
   };
@@ -228,11 +271,16 @@ class WorkbenchController {
 
   // ---- HTTP ---- //
 
-  submitQuery = async (query: string, document: string): Promise<void> => {
+  submitQuery = async (
+    query: string,
+    document: string,
+    documentTitle: string | null,
+  ): Promise<void> => {
     if (!this.currentSessionId) return;
     // 空闲 / 已完成 / 中断才可发；执行中 / 待输入锁定。
     if (this.display.phase === "running" || this.display.phase === "awaiting_input") return;
     this.submitting = true;
+    this.documentTitle = documentTitle;
     this.display = {
       ...this.display,
       phase: "running",
@@ -245,7 +293,7 @@ class WorkbenchController {
     try {
       const res = await postRun({
         session_id: this.currentSessionId,
-        query,
+        query: query || null,
         document,
       });
       this.applyRunResponse(res);
@@ -334,6 +382,7 @@ class WorkbenchController {
     this.toasts = [];
     this.connected = false;
     this.submitting = false;
+    this.modalSelection = null;
     this.emit();
   }
 

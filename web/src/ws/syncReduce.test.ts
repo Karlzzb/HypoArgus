@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { initialDisplayState, syncReduce } from "./syncReduce";
+import { initialDisplayState, syncReduce, type DisplayState } from "./syncReduce";
 import type { GraphStaticPayload, WsMessage } from "../types";
 
 function msg(
@@ -322,3 +322,226 @@ describe("syncReduce: reconnect replay (refresh / switch session)", () => {
     expect(rebuilt.nodes["hitl1"].status).toBe("running");
   });
 });
+
+// --------------------------------------------------------------------------- //
+// S3：子节点派生（reducer 唯一 seam）——父节点 node_end.output 纯派生子节点。
+// 不新增 EventType；子节点在父节点完成时一次性出现（非逐个渐进，§4.3 取舍）。
+// --------------------------------------------------------------------------- //
+
+/** 已进入 trace 并（可选）预置 parse+partition 终态的初始态。 */
+function inTraceSeq(seq: number) {
+  return syncReduce(initialDisplayState(), msg("trace_start", {}, { trace_id: "t1", event_seq: seq }));
+}
+
+/** 发一条 node_end，把 output 落为该节点 finalOutput 并触发派生。 */
+function nodeEnd(state: DisplayState, nodeId: string, output: unknown, seq: number): DisplayState {
+  return syncReduce(state, msg("node_end", { node_id: nodeId, node_instance: 0, output }, { trace_id: "t1", event_seq: seq }));
+}
+
+describe("syncReduce: 子节点派生 retrieval→citation", () => {
+  const retrievalOutput = {
+    citations: {
+      "arg-001": [
+        { source_id: "src-A", kind: "network", origin: "pubmed.ncbi.nlm.nih.gov", title: "tA", snippet: "snipA", locator: "https://a.example/0" },
+        { source_id: "src-B", kind: "knowledge_base", origin: "internal-kb", title: "tB", snippet: "snipB", locator: "kb://x" },
+      ],
+      "hyp-0042": [
+        // src-A 跨 item 共享 → 去重，仅一份子节点。
+        { source_id: "src-A", kind: "network", origin: "pubmed.ncbi.nlm.nih.gov", title: "tA", snippet: "snipA", locator: "https://a.example/0" },
+        { source_id: "src-C", kind: "structured", origin: "data.gov", title: null, snippet: "snipC", locator: null },
+      ],
+    },
+  };
+
+  it("retrieval node_end 派生 citation 子节点（跨 item 扁平、按 source_id 去重）", () => {
+    const next = nodeEnd(inTraceSeq(0), "retrieval", retrievalOutput, 1);
+    // src-A 去重 → 3 个唯一信源子节点。
+    expect(next.children).toHaveLength(3);
+    expect(next.children.every((c) => c.parentId === "retrieval" && c.kind === "citation")).toBe(true);
+    // 确定性 id 按排序+出现序：src-A(0)、src-B(1)、src-C(2)。
+    expect(next.children.map((c) => c.id)).toEqual([
+      "retrieval#citation#0",
+      "retrieval#citation#1",
+      "retrieval#citation#2",
+    ]);
+  });
+
+  it("citation 子节点详情承载来源/域名/摘要/链接（US #8）", () => {
+    const next = nodeEnd(inTraceSeq(0), "retrieval", retrievalOutput, 1);
+    const a = next.children[0];
+    // label 取 origin（域名）。
+    expect(a.label).toBe("pubmed.ncbi.nlm.nih.gov");
+    expect(a.detail).toMatchObject({
+      sourceId: "src-A",
+      kind: "network",
+      origin: "pubmed.ncbi.nlm.nih.gov",
+      title: "tA",
+      snippet: "snipA",
+      locator: "https://a.example/0",
+    });
+    // 无 origin 的回退 title；title 亦 null 时回退 sourceId。
+    const c = next.children[2];
+    expect(c.label).toBe("data.gov");
+    expect(c.detail).toMatchObject({ locator: null, title: null });
+  });
+
+  it("node_output（中间产出）不派生子节点——仅 node_end 一次性出现", () => {
+    let s = inTraceSeq(0);
+    s = syncReduce(s, msg("node_output", { node_id: "retrieval", node_instance: 0, output: retrievalOutput }, { trace_id: "t1", event_seq: 1 }));
+    expect(s.children).toEqual([]);
+    s = nodeEnd(s, "retrieval", retrievalOutput, 2);
+    expect(s.children).toHaveLength(3);
+  });
+});
+
+describe("syncReduce: 子节点派生 judgment→argument", () => {
+  const judgmentOutput = {
+    argument_tree: [
+      {
+        argument_id: "n-p0-0",
+        argument_type: "main_claim",
+        parent_id: null,
+        children_ids: ["n-p1-0"],
+        argument_weight: 72,
+        status: "credible",
+        issue_tags: [],
+        // 节点内嵌候选假设 status=pending（propose 期）；hypotheses channel 为终态 supported。
+        candidate_hypotheses: [{ hypothesis_id: "h1", text: "X", relation: "oppose", status: "pending", confidence: 0.5 }],
+        merge_decision: { action: "replace", activated_hypothesis_ids: ["h1"] },
+        adopted_hypothesis_id: null,
+      },
+      {
+        argument_id: "n-p1-0",
+        argument_type: "evidence",
+        status: "doubtful",
+        candidate_hypotheses: [],
+        merge_decision: null,
+      },
+    ],
+    hypotheses: {
+      "n-p0-0": [{ hypothesis_id: "h1", text: "X", relation: "oppose", status: "supported", confidence: 0.82 }],
+    },
+  };
+
+  it("judgment node_end 派生 argument 子节点（数量/类型）", () => {
+    const next = nodeEnd(inTraceSeq(0), "judgment", judgmentOutput, 1);
+    expect(next.children).toHaveLength(2);
+    expect(next.children.every((c) => c.parentId === "judgment" && c.kind === "argument")).toBe(true);
+    expect(next.children.map((c) => c.id)).toEqual(["judgment#argument#0", "judgment#argument#1"]);
+  });
+
+  it("argument 子节点承载 hypotheses（终态优先）+ merge 裁决 + status（US #9）", () => {
+    const next = nodeEnd(inTraceSeq(0), "judgment", judgmentOutput, 1);
+    const first = next.children[0];
+    expect(first.label).toBe("n-p0-0");
+    expect(first.detail).toMatchObject({
+      argumentId: "n-p0-0",
+      argumentType: "main_claim",
+      status: "credible",
+      mergeAction: "replace",
+      mergeActivatedHypothesisIds: ["h1"],
+    });
+    // 假设取 hypotheses channel 的终态 status=supported（非节点内嵌 pending）。
+    expect((first.detail as { hypotheses: unknown[] }).hypotheses).toEqual([
+      { hypothesisId: "h1", text: "X", relation: "oppose", status: "supported", confidence: 0.82 },
+    ]);
+    // 第二个论点无 merge、无假设、status=doubtful。
+    const second = next.children[1];
+    expect(second.detail).toMatchObject({
+      argumentId: "n-p1-0",
+      status: "doubtful",
+      mergeAction: null,
+      mergeActivatedHypothesisIds: [],
+    });
+    expect((second.detail as { hypotheses: unknown[] }).hypotheses).toEqual([]);
+  });
+
+  it("judgment fallback（无 hypotheses channel）回退节点内嵌 candidate_hypotheses", () => {
+    const fallbackOutput = {
+      errors: ["[judgment] boom"],
+      argument_tree: [
+        {
+          argument_id: "x-0",
+          argument_type: "sub_claim",
+          status: "error",
+          candidate_hypotheses: [{ hypothesis_id: "h9", text: "Y", relation: "advance", status: "doubtful", confidence: 0.1 }],
+          merge_decision: null,
+        },
+      ],
+    };
+    const next = nodeEnd(inTraceSeq(0), "judgment", fallbackOutput, 1);
+    expect(next.children).toHaveLength(1);
+    expect((next.children[0].detail as { hypotheses: unknown[] }).hypotheses).toEqual([
+      { hypothesisId: "h9", text: "Y", relation: "advance", status: "doubtful", confidence: 0.1 },
+    ]);
+  });
+});
+
+describe("syncReduce: 子节点派生 rewrite_loop→paragraph", () => {
+  const parseOutput = {
+    argument_tree: [],
+    query_time_range: { start: null, end: null, rationale: "" },
+    paragraph_list: [
+      { paragraph_id: "p0", summary: "", original_content: "orig0", argument_tree_ids: [] },
+      { paragraph_id: "p1", summary: "", original_content: "orig1", argument_tree_ids: [] },
+    ],
+  };
+  const rewriteOutput = { proposed_rewrites: { p1: "revised1", p0: "revised0" } };
+
+  it("rewrite_loop node_end 派生 paragraph 子节点（原文×提议，US #12）", () => {
+    let s = inTraceSeq(0);
+    // 先落 parse+partition 终态（段落原文来源）。
+    s = nodeEnd(s, "parse+partition", parseOutput, 1);
+    s = nodeEnd(s, "rewrite_loop", rewriteOutput, 2);
+    // 按 paragraph_id 排序定序：p0(0)、p1(1)。
+    expect(s.children.map((c) => c.id)).toEqual(["rewrite_loop#paragraph#0", "rewrite_loop#paragraph#1"]);
+    const p0 = s.children[0];
+    expect(p0.detail).toMatchObject({ paragraphId: "p0", originalText: "orig0", proposedText: "revised0" });
+    const p1 = s.children[1];
+    expect(p1.detail).toMatchObject({ paragraphId: "p1", originalText: "orig1", proposedText: "revised1" });
+  });
+
+  it("段落原文未就绪（parse+partition 未完成）时 originalText 回退空串", () => {
+    const next = nodeEnd(inTraceSeq(0), "rewrite_loop", rewriteOutput, 1);
+    expect(next.children).toHaveLength(2);
+    expect(next.children.every((c) => c.detail && typeof (c.detail as { originalText: string }).originalText === "string" && (c.detail as { originalText: string }).originalText === "")).toBe(true);
+  });
+});
+
+describe("syncReduce: 子节点派生不变量", () => {
+  it("非派生父节点（hypothesis_propose）node_end 不产子节点", () => {
+    const next = nodeEnd(inTraceSeq(0), "hypothesis_propose", { hypotheses: { "a-0": [] } }, 1);
+    expect(next.children).toEqual([]);
+  });
+
+  it("trace_start 清空已派生子节点", () => {
+    let s = nodeEnd(inTraceSeq(0), "retrieval", { citations: { "a-0": [{ source_id: "s1", kind: "network", origin: "o", title: null, snippet: "", locator: null }] } }, 1);
+    expect(s.children).toHaveLength(1);
+    s = syncReduce(s, msg("trace_start", {}, { trace_id: "t1", event_seq: 2 }));
+    expect(s.children).toEqual([]);
+  });
+
+  it("同父再次 node_end（重放）替换该父子节点，不影响他父", () => {
+    let s = inTraceSeq(0);
+    s = nodeEnd(s, "retrieval", { citations: { "a-0": [{ source_id: "s1", kind: "network", origin: "o1", title: null, snippet: "", locator: null }] } }, 1);
+    s = nodeEnd(s, "judgment", { argument_tree: [{ argument_id: "j-0", argument_type: "main_claim", status: "credible", candidate_hypotheses: [], merge_decision: null }], hypotheses: {} }, 2);
+    // retrieval 1 + judgment 1。
+    expect(s.children).toHaveLength(2);
+    // retrieval 重放：替换为不同信源。
+    s = nodeEnd(s, "retrieval", { citations: { "a-0": [{ source_id: "s2", kind: "network", origin: "o2", title: null, snippet: "", locator: null }] } }, 3);
+    const retrievalKids = s.children.filter((c) => c.parentId === "retrieval");
+    const judgmentKids = s.children.filter((c) => c.parentId === "judgment");
+    expect(retrievalKids).toHaveLength(1);
+    expect(retrievalKids[0].detail).toMatchObject({ sourceId: "s2" });
+    expect(judgmentKids).toHaveLength(1);
+  });
+
+  it("畸形 output（非对象 / 缺字段）安全降级为空子节点，不抛", () => {
+    expect(nodeEnd(inTraceSeq(0), "retrieval", null, 1).children).toEqual([]);
+    expect(nodeEnd(inTraceSeq(0), "retrieval", "not-an-object", 1).children).toEqual([]);
+    expect(nodeEnd(inTraceSeq(0), "retrieval", { citations: "wrong" }, 1).children).toEqual([]);
+    expect(nodeEnd(inTraceSeq(0), "judgment", { argument_tree: "nope" }, 1).children).toEqual([]);
+    expect(nodeEnd(inTraceSeq(0), "rewrite_loop", { proposed_rewrites: 42 }, 1).children).toEqual([]);
+  });
+});
+

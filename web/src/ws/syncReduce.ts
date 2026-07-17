@@ -16,9 +16,11 @@
 //   - 切换会话 / 刷新：由 store 层断连重连后，重连回放仍走本 reducer（trace_start 重置）。
 
 import type {
+  ChildNode,
   GraphView,
   GraphStaticPayload,
   HumanPausePayload,
+  HypothesisView,
   LlmThinkingPayload,
   NodeEndPayload,
   NodeOutputPayload,
@@ -94,6 +96,8 @@ export interface DisplayState {
   cotGroups: CotGroup[];
   /** 当前嵌入式 HITL 卡片（无则 null）。 */
   hitl: HitlCard | null;
+  /** 从父节点 node_end.output 纯派生的子节点（retrieval→citation / judgment→argument / rewrite_loop→paragraph）。 */
+  children: ChildNode[];
   /** stream_abort 原因（无则 null）。 */
   abortReason: string | null;
   /** 终稿文本（SUCCESS 时由 HTTP RunResponse 落，reducer 不写）。 */
@@ -111,6 +115,7 @@ export function initialDisplayState(): DisplayState {
     nodes: {},
     cotGroups: [],
     hitl: null,
+    children: [],
     abortReason: null,
     finalDocument: null,
     errors: [],
@@ -156,6 +161,194 @@ function emptyNode(instance: number, triggerCount: number): NodeRuntime {
 }
 
 // --------------------------------------------------------------------------- //
+// 子节点派生（PRD §4.3 / S3）——纯函数，最高 seam：给定父节点 node_end.output
+// （即 reducer 的 finalOutput）一次性派生子节点。不新增 EventType、不改后端。
+//   retrieval  → citations（dict[item_id, Source[]]）→ citation 子节点（去重 by source_id）
+//   judgment   → argument_tree（Argument[]）+ hypotheses → argument 子节点
+//   rewrite_loop → proposed_rewrites（dict[paragraph_id, str]）→ paragraph 子节点
+// 段落原文不在 rewrite_loop 输出内（ADR-0025：原文只在 ParagraphRecord.original_content），
+// 由 parse+partition 的 paragraph_list 跨节点解析（reducer 持有全部节点输出，同态可读）。
+// --------------------------------------------------------------------------- //
+
+/** 派生父节点 → 派生纯函数表（单一编码点：新增派生父只在此加一行）。 */
+const DERIVATORS: Record<
+  string,
+  (output: unknown, originals: Map<string, string>) => ChildNode[]
+> = {
+  retrieval: (o) => deriveCitations(o),
+  judgment: (o) => deriveArguments(o),
+  rewrite_loop: (_o, originals) => deriveParagraphs(_o, originals),
+};
+
+const EMPTY_ORIGINALS = new Map<string, string>();
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** 从 parse+partition 的 finalOutput.paragraph_list 解析 paragraph_id→original_content 映射。 */
+function resolveParagraphOriginals(
+  nodes: Record<string, NodeRuntime>,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  const parseOut = nodes["parse+partition"]?.finalOutput;
+  if (!isRecord(parseOut)) return out;
+  const list = parseOut["paragraph_list"];
+  if (!Array.isArray(list)) return out;
+  for (const rec of list) {
+    if (!isRecord(rec)) continue;
+    const pid = rec["paragraph_id"];
+    const content = rec["original_content"];
+    if (typeof pid === "string" && typeof content === "string") out.set(pid, content);
+  }
+  return out;
+}
+
+function readHypotheses(v: unknown): HypothesisView[] {
+  if (!Array.isArray(v)) return [];
+  const out: HypothesisView[] = [];
+  for (const h of v) {
+    if (!isRecord(h)) continue;
+    const hypothesisId = h["hypothesis_id"];
+    const text = h["text"];
+    const relation = h["relation"];
+    const status = h["status"];
+    const confidence = h["confidence"];
+    if (typeof hypothesisId !== "string") continue;
+    out.push({
+      hypothesisId,
+      text: typeof text === "string" ? text : "",
+      relation: typeof relation === "string" ? relation : "",
+      status: typeof status === "string" ? status : "",
+      confidence: typeof confidence === "number" ? confidence : 0,
+    });
+  }
+  return out;
+}
+
+/** retrieval 输出 citations → citation 子节点（跨 item_id 扁平、按 source_id 去重）。 */
+function deriveCitations(output: unknown): ChildNode[] {
+  if (!isRecord(output)) return [];
+  const citations = output["citations"];
+  if (!isRecord(citations)) return [];
+  const children: ChildNode[] = [];
+  const seen = new Set<string>();
+  let idx = 0;
+  for (const key of Object.keys(citations).sort()) {
+    const sources = (citations as Record<string, unknown>)[key];
+    if (!Array.isArray(sources)) continue;
+    for (const s of sources) {
+      if (!isRecord(s)) continue;
+      const sourceId = typeof s["source_id"] === "string" ? s["source_id"] : "";
+      if (!sourceId || seen.has(sourceId)) continue;
+      seen.add(sourceId);
+      const origin = typeof s["origin"] === "string" ? s["origin"] : "";
+      const title = typeof s["title"] === "string" ? s["title"] : null;
+      children.push({
+        id: `retrieval#citation#${idx++}`,
+        parentId: "retrieval",
+        kind: "citation",
+        label: origin || title || sourceId,
+        detail: {
+          sourceId,
+          kind: typeof s["kind"] === "string" ? s["kind"] : "",
+          origin,
+          title,
+          snippet: typeof s["snippet"] === "string" ? s["snippet"] : "",
+          locator: typeof s["locator"] === "string" ? s["locator"] : null,
+        },
+      });
+    }
+  }
+  return children;
+}
+
+/** judgment 输出 argument_tree + hypotheses → argument 子节点。 */
+function deriveArguments(output: unknown): ChildNode[] {
+  if (!isRecord(output)) return [];
+  const tree = output["argument_tree"];
+  if (!Array.isArray(tree)) return [];
+  const hypMap = isRecord(output["hypotheses"])
+    ? (output["hypotheses"] as Record<string, unknown>)
+    : {};
+  const children: ChildNode[] = [];
+  tree.forEach((arg, idx) => {
+    if (!isRecord(arg)) return;
+    const argumentId = typeof arg["argument_id"] === "string" ? arg["argument_id"] : `arg-${idx}`;
+    // 假设优先取 judgment 终态化后的 hypotheses channel（按 argument_id），回退节点内嵌候选。
+    const fromChannel = readHypotheses(hypMap[argumentId]);
+    const hypotheses = fromChannel.length ? fromChannel : readHypotheses(arg["candidate_hypotheses"]);
+    const md = arg["merge_decision"];
+    let mergeAction: string | null = null;
+    let mergeActivatedHypothesisIds: string[] = [];
+    if (isRecord(md)) {
+      mergeAction = typeof md["action"] === "string" ? md["action"] : null;
+      const act = md["activated_hypothesis_ids"];
+      mergeActivatedHypothesisIds = Array.isArray(act)
+        ? act.filter((x): x is string => typeof x === "string")
+        : [];
+    }
+    children.push({
+      id: `judgment#argument#${idx}`,
+      parentId: "judgment",
+      kind: "argument",
+      label: argumentId,
+      detail: {
+        argumentId,
+        argumentType: typeof arg["argument_type"] === "string" ? arg["argument_type"] : "",
+        status: typeof arg["status"] === "string" ? arg["status"] : "",
+        mergeAction,
+        mergeActivatedHypothesisIds,
+        hypotheses,
+      },
+    });
+  });
+  return children;
+}
+
+/** rewrite_loop 输出 proposed_rewrites → paragraph 子节点（原文跨节点解析自 parse+partition）。 */
+function deriveParagraphs(
+  output: unknown,
+  originals: Map<string, string>,
+): ChildNode[] {
+  if (!isRecord(output)) return [];
+  const pr = output["proposed_rewrites"];
+  if (!isRecord(pr)) return [];
+  const children: ChildNode[] = [];
+  Object.keys(pr)
+    .sort()
+    .forEach((pid, idx) => {
+      const proposed = (pr as Record<string, unknown>)[pid];
+      if (typeof proposed !== "string") return;
+      children.push({
+        id: `rewrite_loop#paragraph#${idx}`,
+        parentId: "rewrite_loop",
+        kind: "paragraph",
+        label: pid,
+        detail: {
+          paragraphId: pid,
+          originalText: originals.get(pid) ?? "",
+          proposedText: proposed,
+        },
+      });
+    });
+  return children;
+}
+
+/**
+ * 纯派生入口（reducer 内部由 DERIVATORS 直接驱动；外部行为经 syncReduce(node_end) 覆盖，
+ * PRD §5.1「只测外部行为」）。保留为命名 seam 供 S4/S5 直接派生复用。
+ */
+export function deriveChildren(
+  nodeId: string,
+  finalOutput: unknown,
+  originals: Map<string, string>,
+): ChildNode[] {
+  const derive = DERIVATORS[nodeId];
+  return derive ? derive(finalOutput, originals) : [];
+}
+
+// --------------------------------------------------------------------------- //
 // reducer
 // --------------------------------------------------------------------------- //
 
@@ -179,6 +372,7 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
         nodes: {},
         cotGroups: [],
         hitl: null,
+        children: [],
         abortReason: null,
         finalDocument: null,
         errors: [],
@@ -238,6 +432,19 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
       const nodes: Record<string, NodeRuntime> = prev
         ? { ...s.nodes, [p.node_id]: { ...prev, status: "done", finalOutput: p.output } }
         : { ...s.nodes, [p.node_id]: { ...emptyNode(p.node_instance, 1), status: "done", finalOutput: p.output } };
+      // S3：父节点完成时一次性派生子节点（§4.3，非逐个渐进）。仅替换该父的子节点，
+      // 其他父的子节点保留。段落原文跨节点解析自 parse+partition（rewrite_loop 输出无原文）。
+      const derive = DERIVATORS[p.node_id];
+      if (derive) {
+        const originals =
+          p.node_id === "rewrite_loop" ? resolveParagraphOriginals(s.nodes) : EMPTY_ORIGINALS;
+        const derived = derive(p.output, originals);
+        const children = [
+          ...s.children.filter((c) => c.parentId !== p.node_id),
+          ...derived,
+        ];
+        return { ...s, nodes, cotGroups: cotGroupsNext, children };
+      }
       return { ...s, nodes, cotGroups: cotGroupsNext };
     }
     case "llm_thinking": {

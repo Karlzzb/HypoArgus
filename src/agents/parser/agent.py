@@ -9,7 +9,8 @@ agentkit 原型（``agents.parser.deconstruct``，全特性保留）为引擎，
 - **agentkit 全特性在 deconstruct 包内完整运行**：``parse_tree → segment → align →
   evaluate(decide loop) → post_process`` 自适应切分 loop、3 层论证树、Bisheng/本地切分、
   LLM 时间识别、段落总结（``config.make_llm`` 改线读 parser 的 ``DASHSCOPE_API_KEY``、
-  langfuse 用 agentkit 自己的）——一字未改，原样驱动。
+  langfuse 用 agentkit 自己的）。deconstruct 内对 ``parse_tree`` prompt、``_local_split``、
+  ``ChunkScores``、``planner`` 等做了多处源头质量加固（见各文件 docstring），其余原样驱动。
 - **进 state channel 时按 T-04 折损**（用户已确认接受）：agentkit 的
   ``ArgumentationNode`` 富字段 ``content`` / ``text_anchor`` / ``depth`` / ``paragraph_id``
   在翻译为扁平 :class:`domain.Argument` 时丢弃——``Argument`` 只存推理字段

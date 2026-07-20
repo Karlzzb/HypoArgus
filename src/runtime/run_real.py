@@ -399,8 +399,16 @@ def main(argv: list[str] | None = None) -> int:
 
     from dotenv import load_dotenv
 
-    load_dotenv()  # 加载 .env（DASHSCOPE_API_KEY / HYPOARGUS_PG_DSN 等）
+    load_dotenv()  # 加载 .env（DASHSCOPE_API_KEY / HYPOARGUS_PG_DSN / DOC_PARSE_BASE_URL 等）
     raw = _read_input(args.input)
+    # PDF → markdown：parser 只吃 markdown/text bytes（partition_sections 按 # 标题切节段），
+    # PDF 经外部 POST /api/parse 转成 markdown 再进流水线。非 PDF（txt/md/docx 走原字节）。
+    if args.input and args.input != "-" and args.input.lower().endswith(".pdf"):
+        from infra.doc_parse import parse_pdf_to_markdown
+
+        md = parse_pdf_to_markdown(raw, filename=os.path.basename(args.input))
+        raw = md.encode("utf-8")
+        print(f"📥 PDF→markdown：{len(raw)} 字节，经 {os.environ.get('DOC_PARSE_BASE_URL', '默认')} /api/parse", file=sys.stderr)
     session_id = os.environ.get("HYPOARGUS_SESSION_ID") or str(uuid.uuid4())
     ctx = SessionContext(
         session_id=session_id,

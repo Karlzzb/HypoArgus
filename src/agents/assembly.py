@@ -490,7 +490,7 @@ def _parse_partition_node(agents: Agents) -> NodeFn:
         """
 
         original_doc: bytes = state["original_doc"]
-        original_paragraphs = OriginalParagraphs.from_text(original_doc)
+        original_paragraphs = OriginalParagraphs.from_sections(original_doc)
         # original_paragraphs 自检：分区不变式（字节级还原是代码级确定的，不依赖任何模型）。
         rebuilt = b"".join(
             original_paragraphs.get(pid) for pid in original_paragraphs.paragraph_ids()

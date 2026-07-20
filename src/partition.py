@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-__all__ = ["Paragraph", "partition", "assert_partition_invariant"]
+__all__ = ["Paragraph", "partition", "partition_sections", "assert_partition_invariant"]
 
 
 # ATX 标题（CommonMark 块级元素）：1–6 个 ``#`` 后接空格或行尾。``## 标题`` / ``# `` 命中；
@@ -29,6 +29,20 @@ def _is_atx_heading(stripped: bytes) -> bool:
     """
 
     return _ATX_HEADING.match(stripped) is not None
+
+
+def _heading_level(stripped: bytes) -> int | None:
+    """若为 ATX 标题行，返回层级（1-6，即 ``#`` 数）；否则 None。
+
+    层级 = 行首连续 ``#`` 数（``## `` → 2、``### `` → 3）——用作节段层级 id 的依据。
+    """
+
+    if _ATX_HEADING.match(stripped) is None:
+        return None
+    n = 0
+    while n < len(stripped) and stripped[n : n + 1] == b"#":
+        n += 1
+    return n  # 1-6
 
 
 @dataclass(frozen=True)
@@ -133,6 +147,101 @@ def partition(text: bytes) -> list[Paragraph]:
         Paragraph(paragraph_id=f"p{idx:04d}", content=chunk)
         for idx, chunk in enumerate(chunks, start=1)
     ]
+
+
+def partition_sections(text: bytes) -> list[Paragraph]:
+    """按 markdown ATX 标题切成**有层级的节段**，``paragraph_id`` 用点号大纲式反映 h1/h2/h3。
+
+    与 :func:`partition`（细字节级、扁平 ``p000X``）不同：本函数按标题边界切粗节段，
+    ``paragraph_id`` 反映层级——**以 ``##``（h2）为大纲顶层**（贴合培养方案类文档：
+    ``#`` 是文档标题/前言、``##`` 才是真正的大节、``###`` 是子节）：
+
+    - 第一个 ``##`` 之前的全部内容（含若干 ``#`` 标题行/目录）= 前言，归 ``"0"``（合并、
+      不碎成多段）。
+    - 从第一个 ``##`` 起：``##`` → ``"1"``/``"2"``…（顶层）、``###`` → ``"1.1"``/``"1.2"``…
+      （子节）、``####`` → ``"1.1.1"``…（outline_level = 标题层级 - 1）。
+    - ``#`` 出现在 ``##`` 之后（罕见表格式）→ 当顶层 ``"N"``（fallback，不当前言）。
+    - 字节级无损：节段按原文标题行边界切、连续覆盖全文，拼接 == 原文（见
+      :func:`assert_partition_invariant`）。代码栅栏内的 ``#`` 不当标题。
+    """
+
+    if not isinstance(text, (bytes, bytearray)):
+        raise TypeError(f"partition_sections 要求 bytes 输入，收到 {type(text).__name__}")
+    text = bytes(text)
+
+    lines = text.splitlines(keepends=True)
+
+    # ---- Step A: 找第一个 h2（## ），带 fence 状态 ----
+    first_h2: int | None = None
+    in_fence = False
+    fence_marker: bytes | None = None
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not in_fence:
+            m = _fence_char(stripped)
+            if m is not None:
+                in_fence = True
+                fence_marker = m
+                continue
+        else:
+            if fence_marker is not None and _is_fence_close(stripped, fence_marker):
+                in_fence = False
+                fence_marker = None
+            continue
+        lvl = _heading_level(stripped)
+        if lvl == 2:  # 第一个 h2 → 大纲起点
+            first_h2 = i
+            break
+        # h1 / 内容 在第一个 h2 前 → 前言，继续扫
+
+    paragraphs: list[Paragraph] = []
+
+    # ---- Step B: 前言（第一个 h2 之前）→ "0" ----
+    if first_h2 is None:
+        # 无 h2 → 全文当前言 "0"（无大纲）
+        chunk = b"".join(lines)
+        if chunk.strip():
+            paragraphs.append(Paragraph(paragraph_id="0", content=chunk))
+        return paragraphs
+    front = b"".join(lines[:first_h2])
+    if front.strip():
+        paragraphs.append(Paragraph(paragraph_id="0", content=front))
+
+    # ---- Step C: 从第一个 h2 起，按标题边界切节段（fence 状态承接 Step A）----
+    section_starts: list[int] = [first_h2]
+    heading_levels: list[int] = [2]  # 第一个 h2
+    for i in range(first_h2 + 1, len(lines)):
+        stripped = lines[i].strip()
+        if not in_fence:
+            m = _fence_char(stripped)
+            if m is not None:
+                in_fence = True
+                fence_marker = m
+                continue
+        else:
+            if fence_marker is not None and _is_fence_close(stripped, fence_marker):
+                in_fence = False
+                fence_marker = None
+            continue
+        lvl = _heading_level(stripped)
+        if lvl is not None:
+            section_starts.append(i)
+            heading_levels.append(lvl)
+    section_starts.append(len(lines))  # 末边界
+
+    # ---- Step D: 赋层级 id（outline_level = max(1, 标题层级 - 1)）----
+    counters: list[int] = []
+    for si in range(len(section_starts) - 1):
+        chunk = b"".join(lines[section_starts[si] : section_starts[si + 1]])
+        h = heading_levels[si]
+        lvl = max(1, h - 1)  # h2→1、h3→2、h4→3；h1(罕见表)→1（fallback 顶层）
+        counters = counters[:lvl]  # 截到 lvl 层（清更深）
+        while len(counters) < lvl:
+            counters.append(0)  # 补缺失中间层（跳级）
+        counters[lvl - 1] += 1
+        pid = ".".join(str(c) for c in counters)
+        paragraphs.append(Paragraph(paragraph_id=pid, content=chunk))
+    return paragraphs
 
 
 def assert_partition_invariant(text: bytes, paragraphs: list[Paragraph]) -> None:

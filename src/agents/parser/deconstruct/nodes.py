@@ -173,17 +173,29 @@ def _extract_query_time_range(doc_text: str, llm) -> dict:
 
 # ============ 节点 2：segment（本地 # 层级切分，不依赖 Bisheng）============
 _HEADER_RE = re.compile(r"^#{1,3}\s")
-# 大节标题（# / ##，不含 ###）——层级尊重：大节边界不并入上一段。
-_MAJOR_HEADER_RE = re.compile(r"^#{1,2}\s")
+# 大节标题（仅 ##，不含 # 与 ###）——层级尊重：## 大节边界不并入上一段。
+# # 是文档标题/前言（可并）、### 是子节（可并）、## 是真正的大节（强制起新 chunk）。
+_MAJOR_HEADER_RE = re.compile(r"^##\s")
+# ## 节内容少于此 → 视为微型节/裸标题，允许并入上一段（避免一堆碎 chunk）。
+# 大节（如 ## 七、课程设置，内容多）仍起新段；微型节（如 ## 二、入学要求: 中职毕业生）
+# 与裸标题（如 ## 五、职业面向，内容在子节里）并入——减少碎片。
+_MIN_SECTION_CHARS = 300
 
 
 def _is_major_header(segment_text: str) -> bool:
-    """段是否以大节标题（# / ##）开头——大节边界起新 chunk，避免揉多节。
+    """``##`` 大节且内容 substantial → 强制起新 chunk；``##`` 微型节/裸标题 → 允许并入。
 
-    ``###`` 是子节、允许并入上一段；``#``/``##`` 是大节、强制起新 chunk。
+    - ``##`` + 内容 > ``_MIN_SECTION_CHARS``（大节，如 ``## 七、课程设置``）→ 起新 chunk，
+      不揉进上一段（保留「大节不混」）。
+    - ``##`` + 内容 ≤ ``_MIN_SECTION_CHARS``（微型节/裸标题，如 ``## 二、入学要求``、
+      ``## 五、职业面向``）→ 允许并入上一段，避免碎 chunk。
+    - 非 ``##``（``#`` 标题/``###`` 子节）→ 一律可并。
     """
 
-    return _MAJOR_HEADER_RE.match(segment_text.lstrip()) is not None
+    s = segment_text.lstrip()
+    if not _MAJOR_HEADER_RE.match(s):
+        return False
+    return len(s) > _MIN_SECTION_CHARS
 
 
 def _local_split(md_text: str, chunk_size: int) -> list[dict]:
@@ -238,6 +250,8 @@ def _local_split(md_text: str, chunk_size: int) -> list[dict]:
             if buf:
                 final.append(buf)
 
+    # 末尾滤掉空/纯空白 chunk（step 3 按 \n\n 切可能产空段），并重编 chunk_id 连续
+    final = [c for c in final if c.strip()]
     return [{"chunk_id": str(i), "text": c} for i, c in enumerate(final)]
 
 

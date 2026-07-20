@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from types import MappingProxyType
 
-from partition import Paragraph, partition
+from partition import Paragraph, partition, partition_sections
 
 __all__ = ["OriginalParagraphs"]
 
@@ -39,6 +39,17 @@ class OriginalParagraphs:
         """从原始文本构造：先切分（纯代码、无损），再固化。"""
 
         return cls(partition(text))
+
+    @classmethod
+    def from_sections(cls, text: bytes) -> OriginalParagraphs:
+        """按 markdown 标题节段构造：``##`` 为大纲顶层、``paragraph_id`` 点号层级（h1/h2/h3）。
+
+        与 :func:`from_text`（细字节级 ``p000X``、扁平）不同：节段粒度、id 自带层级
+        （``"1"``=``## 一、``、``"1.1"``=``### （一）``…），供改写智能体按节段改写。
+        仍字节级无损（节段拼接 == 原文）。切分逻辑见 :func:`partition.partition_sections`。
+        """
+
+        return cls(partition_sections(text))
 
     def has(self, paragraph_id: str) -> bool:
         return paragraph_id in self._entries

@@ -577,6 +577,32 @@ describe("syncReduce: 子节点派生不变量", () => {
     });
   });
 
+  it("hypothesis 子节点携带论点内容（issue #2：hitl1 argument_tree → argumentContent）", () => {
+    let s = inTraceSeq(0);
+    // hitl1 human_pause detail 携 argument_tree（含 content），跨节点缓存到 argumentContents。
+    s = syncReduce(s, msg("human_pause", {
+      node_id: "hitl1",
+      question: "请确认论证树。",
+      hint: "accept",
+      detail: {
+        argument_tree: [
+          { argument_id: "a-0", argument_type: "main_claim", content: "论点 A 的推理内容", status: "credible" },
+        ],
+        paragraph_list: [],
+      },
+    }, { trace_id: "t1", event_seq: 1 }));
+    // resume 段：hypothesis_propose 派生假说子节点，应回填该论点内容。
+    s = nodeEnd(s, "hypothesis_propose", {
+      hypotheses: {
+        "a-0": [{ hypothesis_id: "h0", text: "假说0", relation: "advance", status: "pending", confidence: 0.4 }],
+      },
+    }, 2);
+    expect(s.children[0].detail).toMatchObject({
+      argumentId: "a-0",
+      argumentContent: "论点 A 的推理内容",
+    });
+  });
+
   it("rewrite_loop 内联 [[cit-<source_id>]] 引用被提取并按 source_id 解析自 retrieval citation", () => {
     let s = inTraceSeq(0);
     // retrieval 先落 citation 子节点（source_id = cit-abc）。

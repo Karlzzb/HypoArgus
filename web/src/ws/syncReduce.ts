@@ -115,6 +115,15 @@ export interface DisplayState {
    * ``rewrite_loop`` 派生 paragraph 子节点的 ``originalText`` 据此表，故 real 模式下
    * 切分结果不因 parse 被藏而丢失原文。 */
   paragraphOriginals: Map<string, string>;
+  /** 论点推理内容 ``argument_id → Argument.content``。
+   *
+   * 两路解析、``trace_start`` 重置、跨 resume 段持久：
+   * - ``hitl1`` human_pause detail.argument_tree（real 模式下先于 hypothesis_propose 到达）；
+   * - ``judgment`` node_end.output.argument_tree（整树写回、含终态 content）。
+   *
+   * ``hypothesis_propose`` 派生假说子节点先于 judgment，故其「所针对论点内容」据此表
+   * 从 hitl1 detail 取；judgment 后以整树 content 覆盖补全。 */
+  argumentContents: Map<string, string>;
 }
 
 export function initialDisplayState(): DisplayState {
@@ -131,6 +140,7 @@ export function initialDisplayState(): DisplayState {
     finalDocument: null,
     errors: [],
     paragraphOriginals: new Map(),
+    argumentContents: new Map(),
   };
 }
 
@@ -182,10 +192,12 @@ function emptyNode(instance: number, triggerCount: number): NodeRuntime {
 // 由 parse+partition 的 paragraph_list 跨节点解析（reducer 持有全部节点输出，同态可读）。
 // --------------------------------------------------------------------------- //
 
-/** 派生上下文：段落原文表 + 信源表（供 rewrite_loop 解析内联 `[[cit-<id>]]` 引用）。 */
+/** 派生上下文：段落原文表 + 信源表（供 rewrite_loop 解析内联 `[[cit-<id>]]` 引用）
+ * + 论点内容表（供 hypothesis_propose 展示所针对论点的推理内容）。 */
 interface DeriveCtx {
   originals: Map<string, string>;
   citations: Map<string, CitationDetail>;
+  argumentContents: Map<string, string>;
 }
 
 /** 派生父节点 → 派生纯函数表（单一编码点：新增派生父只在此加一行）。 */
@@ -195,12 +207,13 @@ const DERIVATORS: Record<
 > = {
   retrieval: (o) => deriveCitations(o),
   judgment: (o) => deriveArguments(o),
-  hypothesis_propose: (o) => deriveHypotheses(o),
+  hypothesis_propose: (o, ctx) => deriveHypotheses(o, ctx),
   rewrite_loop: (o, ctx) => deriveParagraphs(o, ctx),
 };
 
 const EMPTY_ORIGINALS = new Map<string, string>();
 const EMPTY_CITATIONS = new Map<string, CitationDetail>();
+const EMPTY_ARG_CONTENTS = new Map<string, string>();
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -219,6 +232,22 @@ function extractParagraphOriginals(list: unknown): Map<string, string> {
     const pid = rec["paragraph_id"];
     const content = rec["original_content"];
     if (typeof pid === "string" && typeof content === "string") out.set(pid, content);
+  }
+  return out;
+}
+
+/** 从 ``argument_tree``（``hitl1`` human_pause detail 或 ``judgment`` node_end.output）
+ * 解析 ``argument_id → content`` 映射。空 content / 缺字段跳过（不覆盖既有非空值）。 */
+function extractArgumentContents(tree: unknown): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!Array.isArray(tree)) return out;
+  for (const arg of tree) {
+    if (!isRecord(arg)) continue;
+    const aid = arg["argument_id"];
+    const content = arg["content"];
+    if (typeof aid === "string" && typeof content === "string" && content) {
+      out.set(aid, content);
+    }
   }
   return out;
 }
@@ -328,13 +357,16 @@ function deriveArguments(output: unknown): ChildNode[] {
         ? act.filter((x): x is string => typeof x === "string")
         : [];
     }
+    const content = typeof arg["content"] === "string" ? arg["content"] : "";
     children.push({
       id: `judgment#argument#${idx}`,
       parentId: "judgment",
       kind: "argument",
-      label: argumentId,
+      // 标签优先展示论点内容（截断），回退 argument_id（content 为空时）。
+      label: content || argumentId,
       detail: {
         argumentId,
+        content,
         argumentType: typeof arg["argument_type"] === "string" ? arg["argument_type"] : "",
         status: typeof arg["status"] === "string" ? arg["status"] : "",
         mergeAction,
@@ -396,8 +428,9 @@ function deriveParagraphs(output: unknown, ctx: DeriveCtx): ChildNode[] {
   return children;
 }
 
-/** hypothesis_propose 输出 hypotheses（dict[argument_id, Hypothesis[]]）→ 假说子节点。 */
-function deriveHypotheses(output: unknown): ChildNode[] {
+/** hypothesis_propose 输出 hypotheses（dict[argument_id, Hypothesis[]]）→ 假说子节点。
+ * 所针对论点内容从 ``ctx.argumentContents`` 取（hitl1 detail 已解析，先于本节点到达）。 */
+function deriveHypotheses(output: unknown, ctx: DeriveCtx): ChildNode[] {
   if (!isRecord(output)) return [];
   const hypotheses = output["hypotheses"];
   if (!isRecord(hypotheses)) return [];
@@ -405,12 +438,14 @@ function deriveHypotheses(output: unknown): ChildNode[] {
   let idx = 0;
   for (const argId of Object.keys(hypotheses).sort()) {
     const list = readHypotheses((hypotheses as Record<string, unknown>)[argId]);
+    const argumentContent = ctx.argumentContents.get(argId) ?? "";
     children.push({
       id: `hypothesis_propose#hypothesis#${idx++}`,
       parentId: "hypothesis_propose",
       kind: "hypothesis",
-      label: argId,
-      detail: { argumentId: argId, hypotheses: list },
+      // 标签优先展示论点内容（截断），回退 argument_id。
+      label: argumentContent || argId,
+      detail: { argumentId: argId, argumentContent, hypotheses: list },
     });
   }
   return children;
@@ -425,9 +460,10 @@ export function deriveChildren(
   finalOutput: unknown,
   originals: Map<string, string>,
   citations: Map<string, CitationDetail> = EMPTY_CITATIONS,
+  argumentContents: Map<string, string> = EMPTY_ARG_CONTENTS,
 ): ChildNode[] {
   const derive = DERIVATORS[nodeId];
-  return derive ? derive(finalOutput, { originals, citations }) : [];
+  return derive ? derive(finalOutput, { originals, citations, argumentContents }) : [];
 }
 
 // --------------------------------------------------------------------------- //
@@ -461,6 +497,7 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
         finalDocument: null,
         errors: [],
         paragraphOriginals: new Map(),
+        argumentContents: new Map(),
       };
     }
   }
@@ -529,20 +566,44 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
           extractParagraphOriginals(list),
         );
       }
+      // judgment 整树写回携带终态 content → 补全/覆盖论点内容表（hitl1 已先落一份）。
+      let argumentContents = s.argumentContents;
+      if (p.node_id === "judgment") {
+        const tree = isRecord(p.output) ? p.output["argument_tree"] : undefined;
+        argumentContents = mergeOriginals(
+          argumentContents,
+          extractArgumentContents(tree),
+        );
+      }
       const derive = DERIVATORS[p.node_id];
       if (derive) {
         const ctx: DeriveCtx =
           p.node_id === "rewrite_loop"
-            ? { originals: paragraphOriginals, citations: citationIndex(s.children) }
-            : { originals: EMPTY_ORIGINALS, citations: EMPTY_CITATIONS };
+            ? {
+                originals: paragraphOriginals,
+                citations: citationIndex(s.children),
+                argumentContents,
+              }
+            : {
+                originals: EMPTY_ORIGINALS,
+                citations: EMPTY_CITATIONS,
+                argumentContents,
+              };
         const derived = derive(p.output, ctx);
         const children = [
           ...s.children.filter((c) => c.parentId !== p.node_id),
           ...derived,
         ];
-        return { ...s, nodes, cotGroups: cotGroupsNext, paragraphOriginals, children };
+        return {
+          ...s,
+          nodes,
+          cotGroups: cotGroupsNext,
+          paragraphOriginals,
+          argumentContents,
+          children,
+        };
       }
-      return { ...s, nodes, cotGroups: cotGroupsNext, paragraphOriginals };
+      return { ...s, nodes, cotGroups: cotGroupsNext, paragraphOriginals, argumentContents };
     }
     case "llm_thinking": {
       // llm_thinking payload 仅含 node_id（无 node_instance）——按该节点最新 node_start
@@ -579,11 +640,18 @@ export function syncReduce(state: DisplayState, msg: WsMessage): DisplayState {
       // 不达前端，故段落原文（rewrite 子节点 originalText 所需）改自此 detail 解析（ADR-0025）。
       if (p.node_id === "hitl1") {
         const list = isRecord(p.detail) ? p.detail["paragraph_list"] : undefined;
+        const tree = isRecord(p.detail) ? p.detail["argument_tree"] : undefined;
         return {
           ...next,
           paragraphOriginals: mergeOriginals(
             s.paragraphOriginals,
             extractParagraphOriginals(list),
+          ),
+          // hitl1 detail 携 argument_tree（含 content）→ 落论点内容表，供随后
+          // hypothesis_propose 派生假说子节点展示所针对论点内容（judgment 前唯一来源）。
+          argumentContents: mergeOriginals(
+            s.argumentContents,
+            extractArgumentContents(tree),
           ),
         };
       }

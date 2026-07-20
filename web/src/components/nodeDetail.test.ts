@@ -40,6 +40,7 @@ const argumentChild: ChildNode = {
   label: "n-p0-0",
   detail: {
     argumentId: "n-p0-0",
+    content: "论点内容",
     argumentType: "main_claim",
     status: "credible",
     mergeAction: "replace",

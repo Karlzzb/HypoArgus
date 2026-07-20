@@ -207,9 +207,14 @@ done
 echo "  ✓ 前端就绪"
 
 # ── 打印访问地址 ──────────────────────────────────────────────────────────────
-#TS_IP="$(tailscale ip -4 2>/dev/null || true)"
-#TS_HOST="$(tailscale status --self --json 2>/dev/null \
-#  | python3 -c "import sys,json;print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))" 2>/dev/null || true)"
+# 只读探测 tailnet 地址（不改任何网络配置）；tailscale 未装/未 up 时降级为空。
+TS_IP=""
+TS_HOST=""
+if command -v tailscale >/dev/null 2>&1; then
+  TS_IP="$(tailscale ip -4 2>/dev/null || true)"
+  TS_HOST="$(tailscale status --self --json 2>/dev/null \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))" 2>/dev/null || true)"
+fi
 
 echo
 echo "════════════════════════════════════════════════════════════════"

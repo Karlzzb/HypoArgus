@@ -34,12 +34,13 @@ function ArgumentCard({ detail }: { detail: ArgumentDetail }) {
   return (
     <div className={`cot-card cot-card--argument${incomplete ? " cot-card--incomplete" : ""}`}>
       <div className="cot-card-head">
-        <span className="cot-card-title">{detail.argumentId}</span>
+        <span className="cot-card-title">{detail.content || detail.argumentId}</span>
         <span className={`cot-status arg-${argumentTone(detail.status)}`}>
           {argumentStatusLabel(detail.status)}
         </span>
         {detail.argumentType && <span className="cot-card-sub">{detail.argumentType}</span>}
       </div>
+      {detail.content && <div className="cot-card-sub">{detail.argumentId}</div>}
       {detail.mergeAction && (
         <div className="cot-card-row">
           <span className="cot-k">合并裁决</span>
@@ -142,9 +143,10 @@ function HypothesisCard({ detail }: { detail: HypothesisDetail }) {
   return (
     <div className="cot-card cot-card--hypothesis">
       <div className="cot-card-head">
-        <span className="cot-card-title">{detail.argumentId}</span>
+        <span className="cot-card-title">{detail.argumentContent || detail.argumentId}</span>
         <span className="cot-card-sub">假说（{detail.hypotheses.length}）</span>
       </div>
+      {detail.argumentContent && <div className="cot-card-sub">{detail.argumentId}</div>}
       {detail.hypotheses.length === 0 ? (
         <div className="cot-card-body">无</div>
       ) : (

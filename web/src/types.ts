@@ -129,6 +129,8 @@ export interface Hitl1ArgumentView {
   argument_weight: number;
   /** ArgumentStatus：unverified/credible/doubtful/error/…。 */
   status: string;
+  /** 节点推理内容（解析器抽取的论点/论据文本；T-04 移除后于检索改造重新回归）。 */
+  content: string | null;
 }
 
 /** hitl1 中断 payload 中 ParagraphRecord 的展示子集。 */
@@ -254,6 +256,8 @@ export interface HypothesisView {
 /** judgment 节点 argument_tree 派生的论点子节点详情（US #9：hypotheses+merge+status）。 */
 export interface ArgumentDetail {
   argumentId: string;
+  /** 节点推理内容（Argument.content；解析器抽取的论点/论据文本，可能为空串）。 */
+  content: string;
   argumentType: string;
   /** ArgumentStatus：credible/doubtful/error/…。 */
   status: string;
@@ -278,6 +282,8 @@ export interface ParagraphDetail {
 /** hypothesis_propose 节点 hypotheses 派生的假说子节点详情（按 argument_id 聚合）。 */
 export interface HypothesisDetail {
   argumentId: string;
+  /** 该假说所针对论点的推理内容（跨节点解析自 hitl1 detail / judgment 输出；未就绪则空串）。 */
+  argumentContent: string;
   hypotheses: HypothesisView[];
 }
 

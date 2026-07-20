@@ -25,6 +25,7 @@ function argChild(id: string): ChildNode {
     label: id,
     detail: {
       argumentId: id,
+      content: "",
       argumentType: "main_claim",
       status: "credible",
       mergeAction: null,

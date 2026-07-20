@@ -35,6 +35,7 @@ const argument: ModalContent = {
   label: "n-p0-0",
   detail: {
     argumentId: "n-p0-0",
+    content: "论点推理内容文本",
     argumentType: "main_claim",
     status: "credible",
     mergeAction: "replace",
@@ -110,6 +111,8 @@ describe("NodeDetailModal: argument 子节点", () => {
     expect(screen.getByText(/激活：h1/)).toBeInTheDocument();
     // 自身 status（S5：映射为中文标签「可信」）。
     expect(screen.getByText("可信")).toBeInTheDocument();
+    // 论点推理内容（issue：论证树只显示 id 不显示内容 → 现渲染 content）。
+    expect(screen.getByText("论点推理内容文本")).toBeInTheDocument();
   });
 });
 

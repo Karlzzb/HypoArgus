@@ -165,6 +165,10 @@ function ArgumentBlock({
         <span className="modal-k">论点</span>
         <span>{detail.argumentId}</span>
       </div>
+      <div className="modal-row">
+        <span className="modal-k">内容</span>
+      </div>
+      <LongText text={detail.content} forceExpand={expandAll} />
       {detail.argumentType && (
         <div className="modal-row">
           <span className="modal-k">类型</span>
@@ -299,6 +303,14 @@ function HypothesisBlock({
         <span className="modal-k">论点</span>
         <span>{detail.argumentId}</span>
       </div>
+      {detail.argumentContent && (
+        <>
+          <div className="modal-row">
+            <span className="modal-k">论点内容</span>
+          </div>
+          <LongText text={detail.argumentContent} forceExpand={expandAll} />
+        </>
+      )}
       <Section title={`假设（${detail.hypotheses.length}）`}>
         {detail.hypotheses.length === 0 ? (
           <div className="modal-empty">无</div>

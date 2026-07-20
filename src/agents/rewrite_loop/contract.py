@@ -91,6 +91,7 @@ class RewriteLlmClient(Protocol):
         session_context: SessionContext,
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
+        decision_reasons: dict[str, str] | None = None,
     ) -> str | None: ...
 
 
@@ -111,6 +112,7 @@ class RewriteLlmCall:
     session_context: SessionContext
     query_time_range: TimeRange
     prev_paragraph_text: str | None
+    decision_reasons: dict[str, str]
 
 
 class FakeRewriteLlmClient:
@@ -148,7 +150,9 @@ class FakeRewriteLlmClient:
         session_context: SessionContext,
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
+        decision_reasons: dict[str, str] | None = None,
     ) -> str | None:
+        decision_reasons = dict(decision_reasons or {})
         self.calls.append(
             RewriteLlmCall(
                 paragraph_id=paragraph_id,
@@ -159,6 +163,7 @@ class FakeRewriteLlmClient:
                 session_context=session_context,
                 query_time_range=query_time_range,
                 prev_paragraph_text=prev_paragraph_text,
+                decision_reasons=decision_reasons,
             )
         )
         if self._propose_factory is not None:

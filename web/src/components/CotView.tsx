@@ -1,5 +1,5 @@
 import type { CotGroup } from "../ws/syncReduce";
-import type { ReasoningCard } from "./reasoningCards";
+import type { ReasoningCard } from "./reasoningCardsModel";
 import { ReasoningCards } from "./ReasoningCards";
 
 interface CotViewProps {

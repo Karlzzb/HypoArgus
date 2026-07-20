@@ -18,9 +18,11 @@ seam（填 manifest 的 ``real=None`` 空位，与 judgment 同形管理）。�
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from typing import Any, Protocol, cast
 
+from pydantic import BaseModel, Field
 from search_agent.evidence_retrieval.public_contracts import (
     CitationRecord,
     SearchAgentInputState,
@@ -34,6 +36,9 @@ from search_agent.evidence_retrieval.schemas import (
 
 from domain import (
     Argument,
+    EvidenceAtomicClaimDecision,
+    EvidenceDecision,
+    EvidenceVerdict,
     Hypothesis,
     HypothesisRelation,
     ParagraphRecord,
@@ -45,7 +50,11 @@ from infra.retrieval import RetrievalKind, Source, redact_query
 __all__ = [
     "RetrievalRuntime",
     "FakeSearchAgentRuntime",
+    "RetrievalDiagnostics",
+    "RetrievalOutcome",
     "map_citations",
+    "map_decisions",
+    "map_retrieval_diagnostics",
     "build_search_agent_payload",
     "SOURCE_TYPE_TO_KIND",
 ]
@@ -69,7 +78,49 @@ class RetrievalRuntime(Protocol):
 
     async def ainvoke(self, payload: Any) -> dict[str, Any]: ...
 
+    async def ainvoke_batch(self, payloads: list[Any]) -> dict[str, Any]: ...
+
     async def aclose(self) -> None: ...
+
+
+class RetrievalDiagnostics(BaseModel):
+    """一次报告级 SearchAgent Batch 的精简可观测数据。"""
+
+    active_paragraph_count: int = 0
+    task_count: int = 0
+    web_search_call_count: int = 0
+    web_fetch_call_count: int = 0
+    kb_call_count: int = 0
+    structured_intent_call_count: int = 0
+    structured_tool_call_count: int = 0
+    judge_batch_count: int = 0
+    gap_retrieval_count: int = 0
+    gap_retrieval_reasons: list[str] = Field(default_factory=list)
+    web_candidate_count: int = 0
+    kb_candidate_count: int = 0
+    structured_candidate_count: int = 0
+    candidate_count_before_dedup: int = 0
+    candidate_count_after_dedup: int = 0
+    candidate_count_before_judge: int = 0
+    accepted_citation_count: int = 0
+    stage_timings_ms: dict[str, int | float] = Field(default_factory=dict)
+    source_timings_ms: dict[str, int | float] = Field(default_factory=dict)
+    paragraph_timings_ms: dict[str, Any] = Field(default_factory=dict)
+    task_timings_ms: dict[str, Any] = Field(default_factory=dict)
+    cache_hit_count: int = 0
+    singleflight_hit_count: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    structured_selected_scenarios: list[str] = Field(default_factory=list)
+    structured_fallback_reason: str | None = None
+
+
+class RetrievalOutcome(BaseModel):
+    """Retrieval 写入主图的三条独立通道。"""
+
+    citations: dict[str, list[Source]] = Field(default_factory=dict)
+    decisions: dict[str, EvidenceDecision] = Field(default_factory=dict)
+    diagnostics: RetrievalDiagnostics = Field(default_factory=RetrievalDiagnostics)
 
 
 # --------------------------------------------------------------------------- #
@@ -153,6 +204,176 @@ def map_citations(output: SearchAgentOutputState) -> dict[str, list[Source]]:
     return out
 
 
+def map_decisions(output: SearchAgentOutputState) -> dict[str, EvidenceDecision]:
+    """把 SearchAgent ``TaskDecision`` 无损投影到领域证据决策。"""
+
+    mapped: dict[str, EvidenceDecision] = {}
+    for decision in output.results:
+        gap = decision.evidence_gap
+        verdict_val = EvidenceVerdict(decision.verdict.casefold())
+        mapped[decision.item_id] = EvidenceDecision(
+            item_id=decision.item_id,
+            verdict=verdict_val,
+            raw_verdict=verdict_val,
+            effective_verdict=verdict_val,
+            confidence=decision.confidence,
+            citation_ids=list(dict.fromkeys(decision.citation_ids)),
+            supporting_citation_ids=list(
+                dict.fromkeys(decision.supporting_citation_ids)
+            ),
+            refuting_citation_ids=list(dict.fromkeys(decision.refuting_citation_ids)),
+            supplementary_citation_ids=list(
+                dict.fromkeys(decision.supplementary_citation_ids)
+            ),
+            atomic_claim_results=[
+                EvidenceAtomicClaimDecision(
+                    claim_id=row.claim_id,
+                    claim_text=row.claim_text,
+                    verdict=EvidenceVerdict(row.verdict.casefold()),
+                    citation_ids=list(dict.fromkeys(row.citation_ids)),
+                    missing_slots=list(dict.fromkeys(row.missing_slots)),
+                    reason=row.reason,
+                )
+                for row in decision.atomic_claim_results
+            ],
+            evidence_gap=bool(gap and not gap.resolved),
+            missing_slots=list(dict.fromkeys(gap.missing_slots if gap else [])),
+            warnings=list(dict.fromkeys(decision.warnings)),
+            reason=decision.conclusion_summary,
+        )
+    return mapped
+
+
+def map_retrieval_diagnostics(
+    diagnostic: dict[str, Any],
+    outputs: list[SearchAgentOutputState],
+    *,
+    active_paragraph_count: int,
+) -> RetrievalDiagnostics:
+    """把内部大诊断信封压成主图和 Langfuse 可直接审计的固定字段。"""
+
+    metrics = dict(diagnostic.get("flow_metrics") or {})
+    calls = dict(metrics.get("call_counts") or {})
+    source_counts = dict(metrics.get("source_candidate_counts") or {})
+    cache = dict(metrics.get("cache") or {})
+    structured = dict(metrics.get("structured_tool_calling") or {})
+    judge_integrity = dict(metrics.get("judge_integrity") or {})
+    funnel = dict(metrics.get("candidate_funnel") or {})
+
+    before_dedup = sum(
+        int(dict(row or {}).get("retrieved_count", 0)) for row in funnel.values()
+    )
+    after_dedup = sum(
+        int(dict(row or {}).get("deduplicated_count", 0)) for row in funnel.values()
+    )
+    if after_dedup == 0:
+        after_dedup = sum(source_counts.values())
+
+    scenarios = [
+        str(row.get("scenario_key"))
+        for row in structured.get("calls", [])
+        if isinstance(row, dict)
+        and row.get("scenario_key")
+        and row.get("scenario_key") != "no_structured_query"
+    ]
+    structured_warnings = [str(value) for value in structured.get("warnings", [])]
+    fallback = next(
+        (
+            value
+            for value in structured_warnings
+            if "FALLBACK" in value or "NO_MATCH" in value or "NO_STRUCTURED" in value
+        ),
+        None,
+    )
+    warnings = [
+        warning.message
+        for output in outputs
+        for warning in output.warnings
+    ]
+    errors = [
+        str(row.get("reason") or row.get("code") or row)
+        for row in diagnostic.get("errors", [])
+        if isinstance(row, dict)
+    ] + [str(value) for value in metrics.get("errors", [])]
+    citations = {
+        citation.citation_id
+        for output in outputs
+        for citation in output.citations
+    }
+    stage_timings = dict(metrics.get("stage_timings_ms") or {})
+    stage_timings["retrieval_total"] = int(metrics.get("total_elapsed_ms", 0))
+    stage_timings["critical_path"] = int(metrics.get("critical_path_ms", 0))
+    task_timings = dict(metrics.get("task_metrics") or {})
+
+    def max_task_stage(*names: str) -> int:
+        return max(
+            (
+                sum(
+                    int(dict(row.get("stage_timings_ms") or {}).get(name, 0))
+                    for name in names
+                )
+                for row in task_timings.values()
+                if isinstance(row, dict)
+            ),
+            default=0,
+        )
+
+    source_timings = {
+        "web": max_task_stage("web"),
+        "knowledge_base": max_task_stage("public_kb", "selected_kb"),
+        "structured": max_task_stage("structured"),
+        "evidence_judge": int(metrics.get("shared_batch_judge_ms", 0)),
+    }
+    return RetrievalDiagnostics(
+        active_paragraph_count=active_paragraph_count,
+        task_count=sum(len(output.results) for output in outputs),
+        web_search_call_count=int(calls.get("web_search", 0)),
+        web_fetch_call_count=int(calls.get("web_fetch", 0)),
+        kb_call_count=int(calls.get("public_kb_retrieve", 0))
+        + int(calls.get("selected_kb_retrieve", 0)),
+        structured_intent_call_count=int(
+            structured.get("structured_intent_call_count", 0)
+        ),
+        structured_tool_call_count=int(structured.get("tool_call_count", 0)),
+        judge_batch_count=len(metrics.get("judge_batches", [])),
+        gap_retrieval_count=int(
+            dict(metrics.get("gap_retrieval") or {}).get("triggered_count", 0)
+        ),
+        gap_retrieval_reasons=list(
+            dict.fromkeys(
+                str(value)
+                for value in dict(metrics.get("gap_retrieval") or {}).get(
+                    "reasons", []
+                )
+            )
+        ),
+        web_candidate_count=int(source_counts.get("web", 0)),
+        kb_candidate_count=int(source_counts.get("public_kb", 0))
+        + int(source_counts.get("selected_kb", 0)),
+        structured_candidate_count=int(source_counts.get("structured", 0)),
+        candidate_count_before_dedup=before_dedup,
+        candidate_count_after_dedup=after_dedup,
+        candidate_count_before_judge=int(
+            judge_integrity.get("judge_input_candidate_count", 0)
+        ),
+        accepted_citation_count=len(citations),
+        stage_timings_ms=stage_timings,
+        source_timings_ms=source_timings,
+        paragraph_timings_ms=dict(structured.get("timings_ms") or {}),
+        task_timings_ms=task_timings,
+        cache_hit_count=sum(
+            int(value) for key, value in cache.items() if "cache_hit" in key
+        ),
+        singleflight_hit_count=sum(
+            int(value) for key, value in cache.items() if "singleflight" in key
+        ),
+        warnings=list(dict.fromkeys([*warnings, *structured_warnings])),
+        errors=list(dict.fromkeys(errors)),
+        structured_selected_scenarios=list(dict.fromkeys(scenarios)),
+        structured_fallback_reason=fallback,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # payload 构造纯函数（PRD §Q2/Q5/Q7/Q8/Q9）
 # --------------------------------------------------------------------------- #
@@ -178,11 +399,85 @@ def _document_fingerprint(paragraph_list: list[ParagraphRecord]) -> str:
     return f"doc-{digest}"
 
 
+_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?:年|级)?(?!\d)")
+_REGION_RE = re.compile(r"[\u4e00-\u9fff]{2,12}(?:省|市|区|县|州|自治区)")
+_ORGANIZATION_RE = re.compile(
+    r"[\u4e00-\u9fffA-Za-z0-9·]{2,32}(?:大学|学院|学校|研究院|公司|集团|企业)"
+)
+_METRIC_WORDS = (
+    "数量",
+    "比例",
+    "占比",
+    "增速",
+    "增长率",
+    "薪资",
+    "工资",
+    "市场规模",
+    "就业率",
+    "出货量",
+    "人数",
+)
+# Number+unit PAIR: number NOT preceded by digit or ASCII letter, directly
+# followed by a unit. This avoids false positives like:
+# - "2025级" → year (handled by _YEAR_RE, "级" not a unit)
+# - "OAuth2" → version number ("2" preceded by "h")
+# - "第1章" → chapter number ("章" not a unit)
+# - "专业负责人" → no number before "人" → no match
+# Added education-domain units: 学分/学时/小时/周/门/项/平方米/分/月
+_METRIC_PAIR_RE = re.compile(
+    r"(?<!\d)(?<![A-Za-z])"
+    r"(\d+(?:\.\d+)?)"
+    r"\s*"
+    r"(%|％|人|家|所|个|元|万元|亿元|美元|倍|个百分点|学分|学时|小时|周|门|项|平方米|分|月)"
+)
+
+
+def _required_slots(text: str) -> list[str]:
+    """无额外 LLM 的轻量事实槽识别，供 Query/Judge/Gap Retrieval 共用。
+
+    只在有真实「数字+单位配对」时产「数值」「单位」槽——避免独立检测数字/单位
+    造成的假阳性(如"2025级"→数值、"专业负责人"→单位、"OAuth2"→数值)。
+    """
+
+    slots: list[str] = []
+    if _ORGANIZATION_RE.search(text):
+        slots.append("主体")
+    if _YEAR_RE.search(text):
+        slots.append("时间")
+    if _REGION_RE.search(text):
+        slots.append("地域")
+    if any(word in text for word in _METRIC_WORDS):
+        slots.append("指标")
+    if _METRIC_PAIR_RE.search(text):
+        slots.append("数值")
+        slots.append("单位")
+    return slots
+
+
+def _organization_name(paragraph_list: list[ParagraphRecord]) -> str | None:
+    joined = "\n".join(record.original_content for record in paragraph_list[:12])
+    match = _ORGANIZATION_RE.search(joined)
+    return match.group(0) if match else None
+
+
+def _time_boundary(query_time_range: TimeRange | None) -> str | None:
+    if query_time_range is None:
+        return None
+    parts = [
+        f"起始日期={query_time_range.start.isoformat()}" if query_time_range.start else "",
+        f"结束日期={query_time_range.end.isoformat()}" if query_time_range.end else "",
+        query_time_range.rationale,
+    ]
+    value = "；".join(part for part in parts if part)
+    return value or None
+
+
 def build_search_agent_payload(
     argument_tree: list[Argument],
     hypotheses: dict[str, list[Hypothesis]],
     session_context: SessionContext,
     paragraph_list: list[ParagraphRecord],
+    query_time_range: TimeRange | None = None,
 ) -> list[SearchAgentInputState]:
     """构造 per-段 V12 ``SearchAgentInputState`` 列表（PRD §Q2/Q5/Q7/Q8/Q9）。
 
@@ -216,6 +511,8 @@ def build_search_agent_payload(
     }
 
     payloads: list[SearchAgentInputState] = []
+    organization_name = _organization_name(paragraph_list)
+    boundary = _time_boundary(query_time_range)
     for record in paragraph_list:
         redacted_para = redact_query(record.original_content)
         forward_items: list[ForwardItem] = []
@@ -227,8 +524,15 @@ def build_search_agent_payload(
             forward_items.append(
                 ForwardItem(
                     item_id=argument.argument_id,
-                    target_text=redacted_para,
-                    required_slots=[],
+                    item_type=(
+                        "evidence"
+                        if argument.argument_type.value == "evidence"
+                        else "claim"
+                    ),
+                    target_text=redact_query(argument.content) if argument.content else redacted_para,
+                    required_slots=_required_slots(
+                        redact_query(argument.content) if argument.content else redacted_para
+                    ),
                 )
             )
             for hypothesis in hypotheses.get(argument.argument_id, []):
@@ -239,9 +543,23 @@ def build_search_agent_payload(
                         relation_to_original=_HYPOTHESIS_RELATION_TO_REVERSE[
                             hypothesis.relation
                         ],
-                        required_slots=[],
+                        required_slots=_required_slots(hypothesis.text),
                     )
                 )
+        if not forward_items and not reverse_items:
+            continue
+        context_path = [
+            {
+                "level": 1,
+                "node_id": argument_id,
+                "text": (
+                    f"{argument_ids_by_para[argument_id].argument_type.value}: "
+                    f"{record.summary or redacted_para[:180]}"
+                ),
+            }
+            for argument_id in record.argument_tree_ids
+            if argument_id in argument_ids_by_para
+        ][:3]
         payloads.append(
             SearchAgentInputState(
                 request_id=request_id,
@@ -252,7 +570,26 @@ def build_search_agent_payload(
                     "paragraph_text": redacted_para,
                     "forward_items": forward_items,
                     "reverse_items": reverse_items,
-                    "argument_context": ArgumentContext(),
+                    "argument_context": ArgumentContext(
+                        argument_path=context_path,
+                        boundary=boundary,
+                    ),
+                },
+                organization_context=(
+                    {"organization_name": organization_name}
+                    if organization_name
+                    else None
+                ),
+                retrieval_policy={
+                    "query_time_range": (
+                        query_time_range.model_dump(mode="json")
+                        if query_time_range is not None
+                        else None
+                    ),
+                    "document_metadata": {
+                        "paragraph_count": len(paragraph_list),
+                        "document_fingerprint": document_id,
+                    },
                 },
             )
         )
@@ -288,6 +625,19 @@ class FakeSearchAgentRuntime:
         if isinstance(result, dict):
             return result
         return cast(dict[str, Any], result.model_dump(mode="json"))
+
+    async def ainvoke_batch(self, payloads: list[Any]) -> dict[str, Any]:
+        outputs = [await self.ainvoke(payload) for payload in payloads]
+        return {
+            "request_id": _payload_request_id(payloads[0]) if payloads else "req",
+            "document_id": _payload_document_id(payloads[0]) if payloads else "doc",
+            "outputs": outputs,
+            "diagnostic_output": {
+                "paragraph_results": [],
+                "flow_metrics": {},
+                "errors": [],
+            },
+        }
 
     async def aclose(self) -> None:
         self.aclose_calls += 1

@@ -6,16 +6,17 @@ prompt 散文（见 ``docs/DEVELOPMENT.md`` §11）。数据在子环节间经 s
 （``hitl1 → parse+partition``，max retries 默认 3，超限向前 + 贴 ``partition_retry_exhausted``，
 ADR-0017），其余 stage 绝不打回。
 
-``parse+partition →〖HITL-1〗→ hypothesis_propose → retrieval → judgment
+``parse+partition →〖HITL-1〗→ hypothesis_propose → retrieval → decision_apply
 → rewrite_loop →〖HITL-2〗→ END``（HITL-1 打回边：``hitl1 --REPLAY--> parse+partition``）
 
-重构后，judgment 之后的终稿产出由 ``writeback``（确定性纯函数回写）改为
+重构后，``decision_apply`` 之后的终稿产出由 ``writeback``（确定性纯函数回写）改为
 ``rewrite_loop``（逐段 LLM 提议重写）+ ``hitl2``（终稿文本确认闸门）：rewrite_loop 对被触达段
-（supported 假说 / 命中 citations）产 ``proposed_rewrites``、未触达段省略；hitl2 逐段确认 /
+（明确证据裁决 + 可修改动作 + 已准入 citations）产 ``proposed_rewrites``、未触达段省略；hitl2 逐段确认 /
 编辑 / 驳回 ``proposed_rewrites`` 后拼装 ``final_document``（确认→提议文本、驳回 / 未触达→
 逐字节原文）。``writeback`` 节点裁撤；未触达段逐字节忠实不变。hypothesis_propose / retrieval
-各自把 partial 更新写入**专用 channel**（``hypotheses`` / ``citations``），由 ``judgment_node``
-读之判终态后整树写回 ``argument_tree``——避免多线路整节点 upsert 互相覆盖、丢 ``status``
+各自把 partial 更新写入**专用 channel**（``hypotheses`` / ``citations`` /
+``evidence_decisions``），由 ``decision_apply`` 以纯代码映射终态后整树写回
+``argument_tree``——避免多线路整节点 upsert 互相覆盖、丢 ``status``
 或 ``candidate_hypotheses``（DEVELOPMENT.md §11 铁律：共享可变状态换成带 reducer 的 channel）。
 
 本切片 HITL 仍为同步注入闸门（不打断、不接 checkpointer）；真实 ``interrupt`` +
@@ -32,7 +33,7 @@ ADR-0017），其余 stage 绝不打回。
 **拓扑 seam（PipelineSpec）**：流水线拓扑由数据驱动的 :class:`StageSpec` 序列描述、
 由 :meth:`Orchestrator._build_graph` 据此布线。默认 :func:`default_pipeline` 遍历
 :data:`agents.assembly.MANIFEST` 复刻上述固定拓扑；调用方可传入另一种 spec（如省略
-``hypothesis_propose`` / ``judgment``）以表达不同拓扑——这是该 seam 的「第二种 adapter」，使其
+``hypothesis_propose`` / ``decision_apply``）以表达不同拓扑——这是该 seam 的「第二种 adapter」，使其
 成为真 seam 而非假 seam（deep-module 原则：two adapters means a real seam）。各 stage 的
 *实现* 仍由 :class:`Agents` 逐个注入、可独立插拔（adapter 层 seam）；manifest 把 agent 身份
 （stub/real）与 stage 拓扑（deps/build）收口为单一数据源（ADR-0014）。
@@ -51,6 +52,7 @@ from agents.hitl2 import assemble_final_document
 from domain import (
     DEFAULT_SESSION_CONTEXT,
     Argument,
+    EvidenceDecision,
     Hypothesis,
     ParagraphRecord,
     SessionContext,
@@ -77,9 +79,10 @@ def merge_argument_tree(
 ) -> list[Argument]:
     """``argument_tree`` channel 的 reducer：按 ``argument_id`` upsert 整树写入，保持首见顺序。
 
-    ``argument_tree`` 只承载**整树**写入（parse / judgment / hitl2 各返回一棵完整树）：
+    ``argument_tree`` 只承载**整树**写入（parse / decision_apply / hitl2 各返回一棵完整树）：
     同 id 覆盖、新 id 追加。hypothesis_propose / retrieval 的 partial 更新走各自的专用
-    channel（``hypotheses`` / ``citations``），由 ``judgment_node`` 读之判终态、再按序调
+    channel（``hypotheses`` / ``citations`` / ``evidence_decisions``），由
+    ``decision_apply`` 读之判终态、再按序调
     merge/impact/consistency 纯函数后**整树写回** ``argument_tree``（单写者，故裁撤
     ``argument_credibility`` partial channel）——避免多线路整节点 upsert 互相覆盖、丢
     ``status`` 或 ``candidate_hypotheses``（DEVELOPMENT.md §11 铁律：共享可变状态换成带 reducer
@@ -141,9 +144,9 @@ class PipelineState(TypedDict, total=False):
 
     ``original_doc`` 为原始输入；``original_paragraphs`` 为只读原文段落表（旁路贯穿全程，
     回写拷回的真相源，Agent 不整篇加载）；``argument_tree`` 为论证树（带 reducer 合并
-    整树写入，单写者=judgment 整树写回故裁撤 ``argument_credibility`` partial channel）；
+    整树写入，单写者=decision_apply 整树写回故裁撤 ``argument_credibility`` partial channel）；
     ``hypotheses`` / ``citations`` 为 partial 更新 channel（hypothesis_propose / retrieval
-    各为单写者，judgment 读之判终态后整树写回 ``argument_tree``）；``final_document`` 为
+    各为单写者，decision_apply 读之判终态后整树写回 ``argument_tree``）；``final_document`` 为
     终稿 bytes；``errors`` 记录异常兜底日志（#11 接入）。
     """
 
@@ -155,6 +158,8 @@ class PipelineState(TypedDict, total=False):
     argument_tree: Annotated[list[Argument], merge_argument_tree]
     hypotheses: Annotated[dict[str, list[Hypothesis]], _merge_dict]
     citations: Annotated[dict[str, list[Source]], _merge_dict]
+    evidence_decisions: Annotated[dict[str, EvidenceDecision], _merge_dict]
+    retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]
     proposed_rewrites: Annotated[dict[str, str], _merge_dict]
     partition_retry_count: int
     hitl1_route: str
@@ -215,15 +220,13 @@ def default_pipeline() -> tuple[StageSpec, ...]:
     """默认流水线拓扑：遍历 :data:`agents.assembly.MANIFEST` 复刻 PRD §13 固定顺序的
     7 个 stage。
 
-    parse+partition → hitl1 → hypothesis_propose → retrieval → judgment → rewrite_loop
+    parse+partition → hitl1 → hypothesis_propose → retrieval → decision_apply → rewrite_loop
     → hitl2 → END（重构后，writeback 裁撤、终稿改由 rewrite_loop 提议 + hitl2 确认拼接
     落地）。manifest 是 agent 身份（stub/real）与 stage 拓扑（deps/build）的单一数据源
     （ADR-0014）——加 Agent 只需新增子包 + ``Agents`` 字段 + manifest 条目（触点 3）。
     """
 
-    return tuple(
-        StageSpec(e.name, e.build, e.deps, e.route, e.max_replays) for e in MANIFEST
-    )
+    return tuple(StageSpec(e.name, e.build, e.deps, e.route, e.max_replays) for e in MANIFEST)
 
 
 class Orchestrator:
@@ -231,7 +234,7 @@ class Orchestrator:
 
     注入一组 :class:`Agents`（默认全套桩）与一条 :data:`StageSpec` 序列（默认
     :func:`default_pipeline`）。后续切片用真实子智能体替换对应桩、其余不变；亦可传入
-    另一种 spec 表达不同拓扑（如省略 ``hypothesis_propose`` / ``judgment``）。中枢本身不再
+    另一种 spec 表达不同拓扑（如省略 ``hypothesis_propose`` / ``decision_apply``）。中枢本身不再
     随切片重写。
     """
 

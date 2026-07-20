@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from dataclasses import replace
 from typing import Any
 
@@ -25,8 +26,7 @@ from _fakes import StreamingFakeChat, set_canned_override
 from dotenv import load_dotenv
 
 from agents.assembly import MANIFEST, create_real_agents
-from agents.judgment.agent import judge_and_adjudicate
-from agents.judgment.contract import JudgmentOutcome, JudgmentResult
+from agents.retrieval import RetrievalDiagnostics, RetrievalOutcome
 from api_layer.app import create_app
 from api_layer.graph_view import VisibilityConfig
 from api_layer.run import RunService, RunServiceConfig
@@ -36,6 +36,8 @@ from api_layer.ws import WSSenderService
 from domain import (
     Argument,
     ArgumentStatus,
+    EvidenceDecision,
+    EvidenceVerdict,
     Hypothesis,
     ParagraphRecord,
     SessionContext,
@@ -43,7 +45,6 @@ from domain import (
 )
 from infra.llm_adapters import (
     QwenHypothesisLlmClient,
-    QwenJudgmentLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
     # 私有信封（模块下划线）：E2E 夹具需按 schema 类型注册 canned 覆盖，故直接引用其类对象；
@@ -75,7 +76,7 @@ def _fake_retrieval(
     query_time_range: TimeRange,
     session_context: SessionContext,
     paragraph_list: list[ParagraphRecord],
-) -> dict[str, list[Source]]:
+) -> RetrievalOutcome:
     """S7 确定性检索夹具：每论点产 ``per`` 条 citation，令前端派生 citation 子节点。
 
     ``per = ceil(len(paragraph_list) / len(argument_tree))``——按段落数缩放每论点信源数，
@@ -92,6 +93,7 @@ def _fake_retrieval(
     # 整数 ceil（避免 math 导入）；n_args==0 时退化为 1 条/论点。
     per = max(1, -(-n_paras // n_args)) if n_args else 1
     out: dict[str, list[Source]] = {}
+    decisions: dict[str, EvidenceDecision] = {}
     for idx, arg in enumerate(argument_tree):
         srcs: list[Source] = []
         for j in range(per):
@@ -107,59 +109,36 @@ def _fake_retrieval(
                 )
             )
         out[arg.argument_id] = srcs
-    return out
-
-
-class _FakeJudgmentLlm:
-    """S7 确定性裁决夹具 LLM：空 verdict（与桩同）。
-
-    doubtful 终态由 ``_fake_judgment`` 在串联后直接落地，不依赖 LLM verdict。
-    """
-
-    def judge(
-        self,
-        argument_tree: list[Argument],
-        hypotheses: dict[str, list[Hypothesis]],
-        citations: dict[str, list[Source]],
-        paragraph_list: list[ParagraphRecord],
-        session_context: SessionContext,
-        query_time_range: TimeRange,
-    ) -> JudgmentResult:
-        del argument_tree, hypotheses, citations, paragraph_list, session_context, query_time_range
-        return JudgmentResult()
-
-
-def _fake_judgment(
-    argument_tree: list[Argument],
-    hypotheses: dict[str, list[Hypothesis]],
-    citations: dict[str, list[Source]],
-    paragraph_list: list[ParagraphRecord],
-    session_context: SessionContext,
-    query_time_range: TimeRange,
-) -> JudgmentOutcome:
-    """S7 确定性裁决夹具：调既有 ``judge_and_adjudicate`` 串联，再直接落地 doubtful 状态。
-
-    merge / impact / consistency 仍走既有纯函数串联（逻辑不在此重写）；串联后对每三条
-    论点（``idx % 3 == 1``）强制 ``status=DOUBTFUL``——不依赖 merge 是否对 background
-    影子节点传播 verdict，保证前端紫色「待完善」确定性可见（S5 延后到 S7 的视觉实证）。
-    """
-
-    outcome = judge_and_adjudicate(
-        argument_tree,
-        hypotheses,
-        citations,
-        paragraph_list,
-        session_context,
-        query_time_range,
-        llm=_FakeJudgmentLlm(),
+        verdict = (
+            EvidenceVerdict.CONFLICT
+            if idx % _DOUBTFUL_EVERY == _DOUBTFUL_OFFSET
+            else EvidenceVerdict.SUPPORTED
+        )
+        source_ids = [source.source_id for source in srcs]
+        decisions[arg.argument_id] = EvidenceDecision(
+            item_id=arg.argument_id,
+            verdict=verdict,
+            confidence=0.9,
+            citation_ids=source_ids,
+            supporting_citation_ids=source_ids,
+            refuting_citation_ids=source_ids if verdict is EvidenceVerdict.CONFLICT else [],
+            reason="确定性 E2E Evidence Judge 夹具",
+        )
+        for hypothesis in hypotheses.get(arg.argument_id, []):
+            out[hypothesis.hypothesis_id] = list(srcs)
+            decisions[hypothesis.hypothesis_id] = EvidenceDecision(
+                item_id=hypothesis.hypothesis_id,
+                verdict=EvidenceVerdict.SUPPORTED,
+                confidence=0.9,
+                citation_ids=source_ids,
+                supporting_citation_ids=source_ids,
+                reason="确定性 E2E Evidence Judge 夹具",
+            )
+    return RetrievalOutcome(
+        citations=out,
+        decisions=decisions,
+        diagnostics=RetrievalDiagnostics(active_paragraph_count=len(paragraph_list)),
     )
-    forced = [
-        a.model_copy(update={"status": ArgumentStatus.DOUBTFUL})
-        if idx % _DOUBTFUL_EVERY == _DOUBTFUL_OFFSET
-        else a
-        for idx, a in enumerate(outcome.argument_tree)
-    ]
-    return JudgmentOutcome(argument_tree=forced, hypotheses=outcome.hypotheses)
 
 
 def _fake_agents() -> Any:
@@ -181,11 +160,10 @@ def _fake_agents() -> Any:
         llm=QwenParseLlmClient(fake),
         hitl1_gate=InterruptHitl1Gate(),
         hypothesis_llm=QwenHypothesisLlmClient(fake),
-        judgment_llm=QwenJudgmentLlmClient(fake),
         rewrite_llm=QwenRewriteLlmClient(fake),
         hitl2_gate=InterruptHitl2Gate(),
     )
-    return replace(agents, retrieval=_fake_retrieval, judgment=_fake_judgment)
+    return replace(agents, retrieval=_fake_retrieval)
 
 
 async def serve(host: str = "127.0.0.1", port: int = 8001) -> None:
@@ -223,6 +201,11 @@ async def serve(host: str = "127.0.0.1", port: int = 8001) -> None:
 def main() -> None:
     port = int(os.environ.get("HYPOARGUS_E2E_PORT", "8001"))
     host = os.environ.get("HYPOARGUS_E2E_HOST", "127.0.0.1")
+    # Windows 上 Python 默认用 ProactorEventLoop,但 psycopg async 模式跟它不兼容
+    # (AsyncPostgresSaver 的 connection.connect() 会抛 InterfaceError)。
+    # 切到 SelectorEventLoop,见 https://www.psycopg.org/psycopg3/docs/advanced/async.html
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     asyncio.run(serve(host=host, port=port))
 
 

@@ -13,7 +13,7 @@
 - **两个实现**（ADR-0026）：
   - 占位实现（stub）`_stub_retrieval` @ `assembly.py:327`：不联网、返回空 citations（tracer-bullet 默认路径）。
   - 真实检索后端：MANIFEST retrieval 条目 `real=_real_retrieval_factory` @ `assembly.py:785`（与 judgment 同形），注入 `RealDeps.retrieval_runtime` 时返回绑定 vendored SearchAgent V12 runtime 的 `RetrievalFn`（`agents/retrieval/agent.py:real_retrieval`），未注入时返回 `None` 保留占位实现。
-    生产配置为 `structured_intent_llm_enabled=True` + `evidence_judge_llm_enabled=False` + `evidence_output_mode="candidate_passthrough"`（`agents/retrieval/agent.py:151-153`，ADR-0027/0029）。
+    生产配置为 `structured_intent_llm_enabled=True` + `evidence_judge_llm_enabled=True` + `evidence_output_mode="judged"`（v4 更新）（`agents/retrieval/agent.py:151-153`，ADR-0027/0029）。
   - `infra.retrieval` 接口层（`RetrievalLayer`/`redact_query`）：真实后端不经 `RetrievalLayer`（ADR-0026），`redact_query` 被适配器复用作出网前 PII 脱敏。
 
 > 占位实现与真实适配器都读 `session_context` / `query_time_range` / `paragraph_list`：占位实现不触发联网（仅透传背景、产空 citations）；真实适配器据此构造 V12 payload 并经 daemon worker loop 联网。

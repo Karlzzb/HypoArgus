@@ -8,36 +8,53 @@ import time
 from collections import defaultdict
 from typing import Any
 
+from ..chunk_context import build_adjacent_context
+from ..claim_logic import atomize_claim, normalize_reverse_hypothesis
 from ..config import EvidenceRetrievalConfig
+from ..dependencies import EvidenceRetrievalDependencies, build_prepared_context
 from ..errors import ErrorCode, RetrievalError
 from ..evidence_judge import BatchJudgeResult, to_evidence
 from ..evidence_quality import analyze_evidence_quality
+from ..gap_retrieval import plan_gap_retrieval
+from ..judge_batch_planner import JudgeBatch, JudgeBatchPlanner
+from ..metrics import RequestMetricsCollector, TaskMetricsCollector
+from ..numeric_relation import NumericRelationVerifier
+from ..pair_consistency import check_pair_consistency
 from ..providers.web_content_fetcher import FetchResult
+from ..query_normalization import extract_numeric_expressions, normalize_query_preserving_numbers
+from ..retrieval_queries import build_kb_query_variants
 from ..retrievers.bm25_retriever import BM25Retriever, tokenize
 from ..schemas import (
-    ClaimJudgeResult, ErrorDetail, EvidenceCandidate, EvidenceItem, EvidenceQuality, EvidenceRelation, EvidenceScores, ExecutionStatus,
-    JudgeResult, LineType, PreparedContext, QueryItem, RetrievalTask, RetrievalTaskResult,
-    SourceRef, SourceType, TerminationReason, ToolUsage, VerificationResult,
-    VerificationVerdict, canonical_url, stable_json_hash,
-    source_evidence_fingerprint, stable_evidence_item_key,
+    ClaimJudgeResult,
+    ErrorDetail,
+    EvidenceCandidate,
+    EvidenceItem,
+    EvidenceQuality,
+    EvidenceRelation,
+    EvidenceScores,
+    ExecutionStatus,
+    JudgeResult,
+    LineType,
+    QueryItem,
+    RetrievalTask,
+    RetrievalTaskResult,
+    SourceRef,
+    SourceType,
+    TerminationReason,
+    ToolUsage,
+    VerificationResult,
+    VerificationVerdict,
+    canonical_url,
+    source_evidence_fingerprint,
+    stable_evidence_item_key,
+    stable_json_hash,
 )
-from ..dependencies import EvidenceRetrievalDependencies, build_prepared_context
+from ..scope_guard import apply_claim_scope_guard
+from ..slot_aggregation import aggregate_slot_evidence, normalize_slot_evidence
+from ..structured.subgraph import StructuredToolCallingSubgraph
+from ..timeout_classification import is_timeout, timeout_layer
 from ..tracing import SafeTraceEmitter
 from ..verification import aggregate_verification
-from ..metrics import RequestMetricsCollector, TaskMetricsCollector
-from ..query_normalization import extract_numeric_expressions, normalize_query_preserving_numbers
-from ..judge_batch_planner import JudgeBatch, JudgeBatchPlanner
-from ..timeout_classification import is_timeout, timeout_layer
-from ..numeric_relation import NumericRelationVerifier
-from ..claim_logic import atomize_claim, normalize_reverse_hypothesis
-from ..retrieval_queries import build_kb_query_variants
-from ..gap_retrieval import plan_gap_retrieval
-from ..pair_consistency import check_pair_consistency
-from ..chunk_context import build_adjacent_context
-from ..slot_aggregation import aggregate_slot_evidence, normalize_slot_evidence
-from ..scope_guard import apply_claim_scope_guard, apply_scope_guard
-from ..structured.subgraph import StructuredToolCallingSubgraph
-
 
 _PARALLEL_RUNTIME_CACHES: dict[tuple[Any, ...], dict[str, Any]] = {}
 _NUMERIC_VERIFIER = NumericRelationVerifier()
@@ -225,7 +242,12 @@ def validate_web_query(query: str, *, source_text: str = "", max_length: int = 1
     return True
 
 
-def build_web_query_variants(task: RetrievalTask, primary: QueryItem | None = None) -> list[QueryItem]:
+def build_web_query_variants(
+    task: RetrievalTask,
+    primary: QueryItem | None = None,
+    *,
+    max_variants: int = 4,
+) -> list[QueryItem]:
     """Build bounded Web query variants from structured claim fields.
 
     Uses atomize_claim() to extract subject/metric/time/value fields and
@@ -292,7 +314,7 @@ def build_web_query_variants(task: RetrievalTask, primary: QueryItem | None = No
             query=value[:120],
             purpose=("neutral fact" if index == 1 else "numeric fact" if index == 2 else "concise fact" if index == 3 else "authoritative report"),
         ))
-        if len(output) >= 4:
+        if len(output) >= max(1, max_variants):
             break
     if not output:
         # Fallback: use a short structured query, never the full target_text
@@ -447,6 +469,70 @@ def deduplicate_candidates(candidates: list[EvidenceCandidate]) -> list[Evidence
     return deduplicate_candidates_with_audit(candidates)[0]
 
 
+# --------------------------------------------------------------------------- #
+# Scope Guard: filter candidates by subject/organization consistency.
+# Prevents Judge from processing irrelevant candidates about different
+# subjects/schools/companies — saves Judge tokens and improves verdict quality.
+# --------------------------------------------------------------------------- #
+
+_SCOPE_ORG_RE = re.compile(
+    r"[\u4e00-\u9fffA-Za-z0-9\u00b7()]{2,12}"
+    r"(?:大学|学院|学校|研究院|有限公司|股份公司|集团|行业协会|管理局|基金会|联合会|实验室|研究中心)"
+)
+_SCOPE_ORG_SUFFIX_RE = re.compile(
+    r"(?:大学|学院|学校|研究院|有限公司|股份公司|集团|行业协会|管理局|基金会|联合会|实验室|研究中心)$"
+)
+
+
+def _extract_scope_subjects(task: Any) -> set[str]:
+    """Extract organization/subject names from task's target_text and paragraph_text.
+
+    Returns a set of full org names + shortened core forms. Short forms strip
+    the org suffix and parenthetical content, then take first 4-6 chars.
+    E.g. "腾讯科技(深圳)有限公司" → {"腾讯科技(深圳)有限公司", "腾讯科技"}.
+    """
+    text = " ".join(filter(None, [
+        getattr(task, "target_text", ""),
+        getattr(task, "paragraph_text", ""),
+    ]))
+    subjects: set[str] = set()
+    for m in _SCOPE_ORG_RE.finditer(text):
+        full = m.group()
+        subjects.add(full)
+        core = _SCOPE_ORG_SUFFIX_RE.sub("", full)
+        core_no_paren = re.sub(r"\([^)]*\)", "", core)
+        if len(core_no_paren) >= 2:
+            subjects.add(core_no_paren[:4])
+            subjects.add(core_no_paren[:6])
+    return subjects
+
+
+def _scope_pre_filter(
+    task: Any,
+    candidates: list[EvidenceCandidate],
+) -> tuple[list[EvidenceCandidate], int, int]:
+    """Filter candidates whose content doesn't mention the same subject/organization.
+
+    Returns (filtered_candidates, dropped_count, checked_count).
+    If no organization names found in the task's text, returns all candidates
+    (can't determine scope — don't filter blindly).
+    """
+    subjects = _extract_scope_subjects(task)
+    if not subjects:
+        return candidates, 0, 0
+
+    subjects_lower = {s.lower() for s in subjects}
+    filtered: list[EvidenceCandidate] = []
+    dropped = 0
+    for c in candidates:
+        content = (getattr(c, "content", "") or "").lower()
+        if any(s in content for s in subjects_lower):
+            filtered.append(c)
+        else:
+            dropped += 1
+    return filtered, dropped, len(candidates)
+
+
 def deduplicate_evidence_items(items: list[EvidenceItem]) -> list[EvidenceItem]:
     """Deduplicate the same task/source fact/relation across all rounds."""
     output: list[EvidenceItem] = []
@@ -579,7 +665,13 @@ def _candidate_passthrough_item(
     judgment; ``metadata.retrieval_candidate_passthrough`` is the authoritative
     marker.  No claim mapping, scope decision, or factual direction is made.
     """
-    quote = _relevant_window(task.target_text, candidate.content, 600).strip()
+    # candidate_passthrough 模式:不做词法重叠过滤,直接取 candidate.content 前 600 字。
+    # 之前用 _relevant_window(task.target_text, candidate.content, 600) 做词法重叠截取,
+    # KB(Bisheng 向量检索)返回的 chunk 语义相关但词法不重叠 → _relevant_window 返空 →
+    # 候选被丢 → 0 条 knowledge_base citations。passthrough 的设计意图是"不过滤,全给
+    # 下游 judgment",词法过滤违背此意图。Web/Structured 因 query 从 target_text 派生,
+    # 词法重叠高不受影响;KB 因向量检索天然产语义相关但词法不同的结果,恰好被卡住。
+    quote = candidate.content[:600].strip()
     if not quote:
         return None
     fingerprint = source_evidence_fingerprint(candidate)
@@ -633,7 +725,7 @@ def derive_task_execution_state(
     has_invalid_input: bool = False,
     has_internal_error: bool = False,
     has_usable_evidence: bool = False,
-) -> tuple["ExecutionStatus", "TerminationReason"]:
+) -> tuple[ExecutionStatus, TerminationReason]:
     """按优先级推导任务执行状态和终止原因。
 
     优先级：INVALID_INPUT/INTERNAL_ERROR > TIMEOUT > TOOL_ERROR > SUFFICIENT > EXHAUSTED
@@ -671,10 +763,10 @@ def derive_task_execution_state(
 
 
 def derive_evidence_gap_reason(
-    quality: "EvidenceQuality",
-    verification: "VerificationResult",
+    quality: EvidenceQuality,
+    verification: VerificationResult,
     task_errors: list[Any],
-    config: "EvidenceRetrievalConfig",
+    config: EvidenceRetrievalConfig,
     selected_ok: bool = True,
 ) -> str | None:
     """根据最终证据质量计算 gap_reason，不再使用 Structured 分支的匹配状态。"""
@@ -718,13 +810,13 @@ def derive_evidence_gap_reason(
 
 
 def build_verification_reason(
-    verdict: "VerificationVerdict",
-    execution_status: "ExecutionStatus",
-    termination_reason: "TerminationReason",
-    quality: "EvidenceQuality",
+    verdict: VerificationVerdict,
+    execution_status: ExecutionStatus,
+    termination_reason: TerminationReason,
+    quality: EvidenceQuality,
     task_errors: list[Any],
     gap_reason: str | None,
-    config: "EvidenceRetrievalConfig",
+    config: EvidenceRetrievalConfig,
 ) -> str:
     """根据真实数据动态生成中文证据不足原因，不再使用固定英文模板。"""
     from ..schemas import ExecutionStatus, TerminationReason, VerificationVerdict
@@ -775,7 +867,7 @@ def build_verification_reason(
         return "当前检索未获得可用于支持或反驳目标内容的有效证据，因此暂不能形成确定结论。"
 
     if gap_reason == "MISSING_REQUIRED_SLOTS":
-        return f"当前证据未能覆盖所有必需信息槽位，因此暂不能形成确定结论。"
+        return "当前证据未能覆盖所有必需信息槽位，因此暂不能形成确定结论。"
 
     if gap_reason == "CONFLICTING_EVIDENCE":
         return "当前同时存在支持证据和反驳证据，双方证据强度接近，暂无法形成单一确定结论。"
@@ -874,13 +966,23 @@ def _metrics() -> dict[str, Any]:
         "total_elapsed_ms": 0,
         "stage_timings_ms": {key: 0 for key in stages},
         "call_counts": {key: 0 for key in calls},
-        "cache": {"query_cache_hits": 0, "web_content_cache_hits": 0},
+        "cache": {
+            "query_cache_hits": 0,
+            "query_singleflight_hits": 0,
+            "web_content_cache_hits": 0,
+            "web_content_singleflight_hits": 0,
+            "kb_cache_hits": 0,
+            "kb_singleflight_hits": 0,
+            "structured_cache_hits": 0,
+            "structured_singleflight_hits": 0,
+        },
         "web_task": {},
         "web_request_funnel": {
             "web_search_task_count": 0, "tasks_with_web_search_results": 0,
             "tasks_with_web_candidates": 0, "tasks_with_web_errors": 0,
         },
         "source_candidate_counts": {"web": 0, "selected_kb": 0, "public_kb": 0, "structured": 0},
+        "scope_guard": {"total_checked": 0, "total_dropped": 0, "tasks_affected": 0},
         "kb_query_variants": {"count": 0, "hits": 0, "tasks": 0},
         "kb_task": {},
         "kb_request_funnel": {
@@ -892,6 +994,7 @@ def _metrics() -> dict[str, Any]:
         "adjacent_chunk": {"expanded_count": 0, "included_chunk_count": 0},
         "gap_retrieval": {
             "triggered_count": 0, "triggered_task_count": 0, "query_count": 0,
+            "reasons": [],
             "web_search_count": 0, "kb_retrieve_count": 0,
             "new_candidate_count": 0, "new_evidence_count": 0,
             "resolved_task_count": 0, "unresolved_task_count": 0,
@@ -907,6 +1010,7 @@ def _metrics() -> dict[str, Any]:
         "scope_guard": {"checked_count": 0, "mismatch_count": 0, "mismatch_reasons": {}},
         "structured_tool_calling": {
             "paragraph_count": 0, "tool_call_count": 0,
+            "structured_intent_call_count": 0,
             "structured_query_count": 0, "candidate_count": 0,
             "calls": [], "warnings": [], "timings_ms": {},
         },
@@ -953,6 +1057,8 @@ class ParallelSourcesFlow:
         self.query_inflight = cache.setdefault("query_inflight", {})
         self.content_cache = cache.setdefault("content", {})
         self.content_inflight = cache.setdefault("content_inflight", {})
+        self.kb_cache = cache.setdefault("kb", {})
+        self.kb_inflight = cache.setdefault("kb_inflight", {})
         self.metrics = _metrics()
         self.metrics["gap_retrieval"]["reserved_ms"] = config.gap_retrieval_reserved_ms
         self.collector = RequestMetricsCollector()
@@ -960,9 +1066,12 @@ class ParallelSourcesFlow:
         self.deadline = 0.0
         self.task_deadlines: dict[str, float] = {}
         self.task_timeouts: set[str] = set()
-        self.kb_semaphore = asyncio.Semaphore(config.public_kb_concurrency)
-        self.web_semaphore = asyncio.Semaphore(max(2, config.batch_concurrency))
+        self.kb_semaphore = asyncio.Semaphore(config.kb_retrieve_concurrency)
+        self.web_semaphore = asyncio.Semaphore(config.web_search_concurrency)
+        self.web_fetch_semaphore = asyncio.Semaphore(config.web_fetch_concurrency)
+        self.structured_semaphore = asyncio.Semaphore(config.structured_concurrency)
         self.gap_judge_semaphore = asyncio.Semaphore(config.judge_batch_concurrency)
+        self.structured_ready = asyncio.Event()
         self.judge_planner = JudgeBatchPlanner(
             max_tasks=config.judge_batch_max_tasks,
             max_candidates=config.judge_batch_max_candidates,
@@ -1041,22 +1150,43 @@ class ParallelSourcesFlow:
             self.trace,
             config=self.config,
         )
+        structured_cache_before = int(
+            getattr(self.deps.structured_client, "query_cache_hits", 0)
+        )
+        structured_singleflight_before = int(
+            getattr(self.deps.structured_client, "query_singleflight_hits", 0)
+        )
 
         async def run_paragraph(paragraph_id: str, paragraph_tasks: list[RetrievalTask]):
-            return await subgraph.run(
-                paragraph_tasks[0].request_id,
-                paragraph_id,
-                paragraph_tasks[0].paragraph_text,
-                paragraph_tasks,
-                paragraph_tasks[0].organization_context,
-                available_scenario_keys=available_scenario_keys,
-            )
+            async with self.structured_semaphore:
+                return await subgraph.run(
+                    paragraph_tasks[0].request_id,
+                    paragraph_id,
+                    paragraph_tasks[0].paragraph_text,
+                    paragraph_tasks,
+                    paragraph_tasks[0].organization_context,
+                    available_scenario_keys=available_scenario_keys,
+                )
 
         values = await asyncio.gather(*(
             run_paragraph(paragraph_id, paragraph_tasks)
             for paragraph_id, paragraph_tasks in grouped.items()
         ), return_exceptions=True)
-        for (paragraph_id, paragraph_tasks), value in zip(grouped.items(), values):
+        self.metrics["cache"]["structured_cache_hits"] += max(
+            0,
+            int(getattr(self.deps.structured_client, "query_cache_hits", 0))
+            - structured_cache_before,
+        )
+        self.metrics["cache"]["structured_singleflight_hits"] += max(
+            0,
+            int(
+                getattr(
+                    self.deps.structured_client, "query_singleflight_hits", 0
+                )
+            )
+            - structured_singleflight_before,
+        )
+        for (paragraph_id, paragraph_tasks), value in zip(grouped.items(), values, strict=True):
             if isinstance(value, BaseException):
                 metrics["warnings"].append(f"STRUCTURED_SUBGRAPH_ERROR:{paragraph_id}:{type(value).__name__}")
                 for task in paragraph_tasks:
@@ -1074,6 +1204,9 @@ class ParallelSourcesFlow:
             paragraph_metrics = dict(value.get("metrics", {}))
             metrics["tool_call_count"] += int(paragraph_metrics.get("tool_call_count", len(records)))
             metrics["structured_query_count"] += int(paragraph_metrics.get("structured_query_count", 0))
+            metrics["structured_intent_call_count"] += int(
+                paragraph_metrics.get("intent_llm_call_count", 0)
+            )
             metrics["candidate_count"] += int(paragraph_metrics.get("candidate_count", len(candidates)))
             metrics["warnings"].extend(value.get("warnings", []))
             metrics["timings_ms"][paragraph_id] = paragraph_metrics
@@ -1161,11 +1294,10 @@ class ParallelSourcesFlow:
             return task.result()
         task.cancel()
         task.add_done_callback(lambda value: value.exception() if not value.cancelled() else None)
-        raise asyncio.TimeoutError
+        raise TimeoutError
 
     async def _cached_search(self, task: RetrievalTask, query: QueryItem) -> list[EvidenceCandidate]:
         key = " ".join(query.query.lower().split())
-        created = False
         if key in self.query_cache:
             self.metrics["cache"]["query_cache_hits"] += 1
             rows = self.query_cache[key]
@@ -1177,10 +1309,10 @@ class ParallelSourcesFlow:
                         return await self.deps.web_search.search("parallel-shared", query)
                 future = asyncio.create_task(self._measured_call("web_search", _web_search_with_semaphore()))
                 self.query_inflight[key] = future
-                created = True
                 self.metrics["call_counts"]["web_search"] += 1
             else:
                 self.metrics["cache"]["query_cache_hits"] += 1
+                self.metrics["cache"]["query_singleflight_hits"] += 1
             try:
                 rows = await asyncio.wait_for(asyncio.shield(future), self._remaining(self.config.parallel_web_search_timeout_ms, task.task_id))
                 self.query_cache[key] = rows
@@ -1202,11 +1334,20 @@ class ParallelSourcesFlow:
         else:
             future = self.content_inflight.get(url)
             if future is None:
-                future = asyncio.create_task(self._measured_call("web_fetch", self.deps.web_fetcher.fetch(candidate.model_copy(update={"task_id": "parallel-shared"}))))
+                async def _web_fetch_with_semaphore():
+                    async with self.web_fetch_semaphore:
+                        return await self.deps.web_fetcher.fetch(
+                            candidate.model_copy(update={"task_id": "parallel-shared"})
+                        )
+
+                future = asyncio.create_task(
+                    self._measured_call("web_fetch", _web_fetch_with_semaphore())
+                )
                 self.content_inflight[url] = future
                 self.metrics["call_counts"]["web_fetch"] += 1
             else:
                 self.metrics["cache"]["web_content_cache_hits"] += 1
+                self.metrics["cache"]["web_content_singleflight_hits"] += 1
             try:
                 result = await asyncio.wait_for(asyncio.shield(future), self._remaining(self.config.parallel_web_fetch_timeout_ms, task.task_id))
                 if isinstance(result, list):
@@ -1231,7 +1372,15 @@ class ParallelSourcesFlow:
         # Gap retrieval already supplies a carefully validated, slot-specific
         # query. Re-expanding it into the initial A/B/C/D set would silently
         # replay cached broad queries and never execute the gap query itself.
-        queries = [query] if ":gap:" in query.query_id else build_web_query_variants(task, query)
+        queries = (
+            [query]
+            if ":gap:" in query.query_id
+            else build_web_query_variants(
+                task,
+                query,
+                max_variants=self.config.initial_query_count,
+            )
+        )
         metadata = {
             "request_id": task.request_id, "task_id": task.task_id, "item_id": task.item_id,
             "line_type": task.line_type.value, "query_preview": (query.query or "")[:120],
@@ -1283,7 +1432,7 @@ class ParallelSourcesFlow:
                         rows.extend(fresh)
                         query_rows[variant.query_id] = len(found)
                         span["output"] = {"search_result_count": len(found), "new_result_count": len(fresh), "query_variant_id": variant.query_id}
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     self.task_timeouts.add(task.task_id)
                     query_errors[variant.query_id] = "WEB_TIMEOUT"
                     errors.append(ErrorDetail(code=ErrorCode.WEB_TIMEOUT.value, node="parallel_web", tool="volcano_global_search", retryable=True, reason=f"Web query {variant.query_id} timed out"))
@@ -1357,7 +1506,7 @@ class ParallelSourcesFlow:
                 fetch_error = 0
                 snippet_fallback = 0
                 fetch_warnings: list[str] = []
-                for original, value in zip(selected, fetched):
+                for original, value in zip(selected, fetched, strict=True):
                     if isinstance(value, BaseException):
                         candidates.append(original)
                         fetch_error += 1
@@ -1446,7 +1595,7 @@ class ParallelSourcesFlow:
                 else:
                     task_web.update(fetch_metrics)
                 return candidates, errors
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self.task_timeouts.add(task.task_id)
             return [], [ErrorDetail(code=ErrorCode.WEB_TIMEOUT.value, node="parallel_web", tool="volcano_global_search", retryable=True, reason="parallel Web deadline reached")]
         except Exception as exc:
@@ -1465,6 +1614,64 @@ class ParallelSourcesFlow:
                     actual_elapsed_ms=elapsed_ms,
                 )]
             return [], [ErrorDetail(code=ErrorCode.WEB_PROVIDER_ERROR.value, node="parallel_web", tool="volcano_global_search", retryable=True, reason=f"{type(exc).__name__}: Web failed")]
+
+    async def _cached_kb_retrieve(
+        self,
+        task: RetrievalTask,
+        ids: list[str],
+        origin: str,
+        query: str,
+        label: str,
+    ):
+        key = (
+            tuple(sorted(str(value) for value in ids)),
+            " ".join(query.casefold().split()),
+            self.config.bisheng_retrieve_top_k,
+            self.config.bisheng_retrieve_score_threshold,
+            task.user_id,
+            origin,
+        )
+        if key in self.kb_cache:
+            self.metrics["cache"]["kb_cache_hits"] += 1
+            return self.kb_cache[key]
+        future = self.kb_inflight.get(key)
+        if future is None:
+            async def provider_call():
+                async with self.kb_semaphore:
+                    return await self._measured_deadline_call(
+                        f"{label}_retrieve",
+                        self.deps.kb_client.retrieve(
+                            knowledge_ids=ids,
+                            query=query,
+                            top_k=self.config.bisheng_retrieve_top_k,
+                            score_threshold=self.config.bisheng_retrieve_score_threshold,
+                            user_id=task.user_id,
+                            origin=origin,
+                        ),
+                        self._remaining(
+                            self.config.parallel_kb_timeout_ms, task.task_id
+                        ),
+                    )
+
+            future = asyncio.create_task(provider_call())
+            self.kb_inflight[key] = future
+        else:
+            self.metrics["cache"]["kb_singleflight_hits"] += 1
+        try:
+            result = await asyncio.wait_for(
+                asyncio.shield(future),
+                self._remaining(self.config.parallel_kb_timeout_ms, task.task_id),
+            )
+            self.kb_cache[key] = result
+            return result
+        finally:
+            if future.done():
+                self.kb_inflight.pop(key, None)
+            future.add_done_callback(
+                lambda _value, cache=self.kb_inflight, cache_key=key: cache.pop(
+                    cache_key, None
+                )
+            )
 
     async def _kb(
         self,
@@ -1485,7 +1692,10 @@ class ParallelSourcesFlow:
             "top_k": self.config.bisheng_retrieve_top_k,
             "score_threshold": self.config.bisheng_retrieve_score_threshold,
         }
-        query_variants = build_kb_query_variants(task)
+        query_variants = build_kb_query_variants(
+            task,
+            max_variants=self.config.initial_query_count,
+        )
         if query_override:
             # Gap retrieval is deliberately a single deterministic query per
             # missing slot.  The normal first round keeps its multi-query
@@ -1512,17 +1722,13 @@ class ParallelSourcesFlow:
                 async def retrieve_variant(variant: dict[str, str]):
                     # Each deterministic variant is an independent provider
                     # query; the semaphore and shared deadline bound fan-out.
-                    async with self.kb_semaphore:
-                        return variant, await self._measured_deadline_call(
-                            f"{label}_retrieve",
-                            self.deps.kb_client.retrieve(
-                                knowledge_ids=ids, query=variant["query"],
-                                top_k=self.config.bisheng_retrieve_top_k,
-                                score_threshold=self.config.bisheng_retrieve_score_threshold,
-                                user_id=task.user_id, origin=origin,
-                            ),
-                            self._remaining(self.config.parallel_kb_timeout_ms, task.task_id),
-                        )
+                    return variant, await self._cached_kb_retrieve(
+                        task,
+                        ids,
+                        origin,
+                        variant["query"],
+                        label,
+                    )
 
                 variant_results = await asyncio.gather(
                     *(retrieve_variant(variant) for variant in query_variants),
@@ -1585,7 +1791,7 @@ class ParallelSourcesFlow:
                         candidate.metadata = {**candidate.metadata, "context_window": context,
                                               "adjacent_chunk_ids": context["included_chunk_ids"][0:]}
                 metadata["query_variant_hits"] = len(candidates)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 self.task_timeouts.add(task.task_id)
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 layer = "request_deadline" if time.monotonic() >= self.deadline else "searchagent_wait_for"
@@ -1654,6 +1860,7 @@ class ParallelSourcesFlow:
     async def _structured(self, task: RetrievalTask, scenarios: dict[str, Any]) -> tuple[list[EvidenceCandidate], list[ErrorDetail], str]:
         # V11+ main path: paragraph-level LLM Tool Calling has already selected,
         # validated and executed all tools. The old rule-based matcher is removed.
+        await self.structured_ready.wait()
         if task.task_id in self.structured_status_by_task:
             candidates = list(self.structured_candidates_by_task.get(task.task_id, []))
             self.metrics["source_candidate_counts"]["structured"] += len(candidates)
@@ -1713,7 +1920,7 @@ class ParallelSourcesFlow:
                 timed_out = False
                 try:
                     return await awaitable
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     timed_out = True
                     self.task_timeouts.add(task.task_id)
                     raise
@@ -1742,6 +1949,20 @@ class ParallelSourcesFlow:
                     row["retrieved_count"] += invalid_count
                     row["invalid_count"] += invalid_count
             self._merge_candidate_funnel(task.task_id, dedupe_audit)
+            # Scope Guard: drop candidates whose content doesn't mention the same
+            # subject/organization as the task's target_text. Prevents Judge from
+            # processing irrelevant candidates about different subjects/schools/
+            # companies — saves Judge tokens and improves verdict quality.
+            candidates, scope_dropped, scope_checked = _scope_pre_filter(task, candidates)
+            if scope_checked > 0:
+                scope_metrics = self.metrics.setdefault("scope_guard", {})
+                scope_metrics.setdefault("total_checked", 0)
+                scope_metrics.setdefault("total_dropped", 0)
+                scope_metrics.setdefault("tasks_affected", 0)
+                scope_metrics["total_checked"] += scope_checked
+                scope_metrics["total_dropped"] += scope_dropped
+                if scope_dropped > 0:
+                    scope_metrics["tasks_affected"] += 1
             # In production-sized flows an empty Web branch is fail-closed:
             # returning SUCCESS with no Web candidate is prohibited. Tiny
             # deterministic unit-flow budgets retain the historical exhausted
@@ -1777,14 +1998,46 @@ class ParallelSourcesFlow:
         parent_run_id = self.trace.task_span_id(task.task_id)
         async with self.trace.span("candidate.merge", metadata, parent_run_id=parent_run_id) as span:
             started = time.monotonic()
-            # Sort every unique candidate; top_k=len guarantees ranking cannot
-            # silently become a candidate budget.
+            # Enforce a per-source budget before Judge. This preserves Web/KB/
+            # Structured diversity while preventing one KB document or a Web
+            # result burst from multiplying LLM input size.
+            source_limits = {
+                SourceType.WEB: self.config.web_candidates_per_task,
+                SourceType.KNOWLEDGE_BASE: self.config.kb_candidates_per_task,
+                SourceType.STRUCTURED: self.config.structured_max_candidates_per_task,
+            }
+            selected: list[EvidenceCandidate] = []
+            for source_type, limit in source_limits.items():
+                rows = [
+                    candidate
+                    for candidate in candidates
+                    if candidate.source_type == source_type
+                ]
+                selected.extend(
+                    _lexical_rank(
+                        task.target_text,
+                        rows,
+                        top_k=min(limit, len(rows)),
+                        preferred_domains=self.config.preferred_domains,
+                    )
+                )
             ranked = _lexical_rank(
-                task.target_text, candidates, top_k=len(candidates),
+                task.target_text,
+                selected,
+                top_k=min(self.config.total_candidates_per_task, len(selected)),
                 preferred_domains=self.config.preferred_domains,
             )
             self.metrics["stage_timings_ms"]["candidate_merge"] += int((time.monotonic() - started) * 1000)
-            span["output"] = {"ranked_count": len(ranked), "final_candidate_count": len(ranked)}
+            span["output"] = {
+                "ranked_count": len(ranked),
+                "final_candidate_count": len(ranked),
+                "source_quota": {
+                    "web": self.config.web_candidates_per_task,
+                    "knowledge_base": self.config.kb_candidates_per_task,
+                    "structured": self.config.structured_max_candidates_per_task,
+                    "total": self.config.total_candidates_per_task,
+                },
+            }
             if self.config.evidence_output_mode == "judged":
                 for candidate in ranked:
                     self._increment_funnel(task.task_id, candidate, "judge_ready_count")
@@ -1923,7 +2176,7 @@ class ParallelSourcesFlow:
         groups = []
         ranked_by_task = {}
         task_spans: dict[str, dict[str, Any]] = {}
-        for task, query, candidates, errors, usage, selected_ok, structured_status, task_metrics, task_span in retrieved:
+        for task, _query, candidates, _errors, _usage, _selected_ok, _structured_status, task_metrics, task_span in retrieved:
             rank_started = time.monotonic()
             ranked = await self._rank(task, candidates)
             task_metrics.stage("rank", rank_started)
@@ -2185,7 +2438,7 @@ class ParallelSourcesFlow:
         self.metrics["judge_timing_scope"] = "request_shared"
         verification_started = time.monotonic()
         results = []
-        for task, query, candidates, errors, usage, selected_ok, structured_status, task_metrics, task_span in retrieved:
+        for task, _query, candidates, errors, usage, selected_ok, _structured_status, task_metrics, task_span in retrieved:
             verification_task_started = time.monotonic()
             evidence: list[EvidenceItem] = []
             task_judge_errors = judge_errors_by_task.get(task.task_id, [])
@@ -2455,13 +2708,41 @@ class ParallelSourcesFlow:
         # small set of unresolved tasks and cannot duplicate first-round work.
         result_by_task = {row.task_id: row for row in results}
         retrieved_by_task = {row[0].task_id: row for row in retrieved}
+
+        def gap_eligible(result: RetrievalTaskResult) -> bool:
+            # A partial/malformed Judge response is not a retrieval gap. More
+            # Web/KB calls cannot repair missing structured Judge rows; the
+            # batch Judge's own bounded parse-retry path owns that failure.
+            if result.judge_candidate_failed:
+                return False
+            if result.evidence_gap not in {
+                "MISSING_REQUIRED_SLOTS",
+                "INSUFFICIENT_INDEPENDENT_SOURCES",
+            }:
+                return False
+            if not result.evidence_items:
+                return False
+            high_relevance = max(
+                (
+                    item.scores.relevance
+                    for item in result.evidence_items
+                    if item.scores is not None
+                ),
+                default=0.0,
+            )
+            if high_relevance < 0.5:
+                return False
+            if (
+                result.evidence_gap == "MISSING_REQUIRED_SLOTS"
+                and not result.evidence_quality.missing_slots
+            ):
+                return False
+            return True
+
         gap_results = await asyncio.gather(*(
             self._run_gap_round(task, result_by_task[task.task_id], retrieved_by_task[task.task_id])
             for task, *_ in retrieved
-            if result_by_task[task.task_id].evidence_gap in {
-                "NO_EVIDENCE", "MISSING_REQUIRED_SLOTS", "INSUFFICIENT_EFFECTIVE_COUNT",
-                "INSUFFICIENT_INDEPENDENT_SOURCES",
-            }
+            if gap_eligible(result_by_task[task.task_id])
         ))
         for updated in gap_results:
             result_by_task[updated.task_id] = updated
@@ -2496,6 +2777,10 @@ class ParallelSourcesFlow:
         if not plan.triggered or remaining_ms <= 1:
             return result
         self.metrics["gap_retrieval"]["triggered_count"] += 1
+        reason = str(result.evidence_gap or "UNKNOWN")
+        reasons = self.metrics["gap_retrieval"].setdefault("reasons", [])
+        if reason not in reasons:
+            reasons.append(reason)
         self.metrics["gap_retrieval"].setdefault("triggered_task_count", 0)
         self.metrics["gap_retrieval"]["triggered_task_count"] += 1
         self.metrics["gap_retrieval"].setdefault("query_count", 0)
@@ -2814,11 +3099,20 @@ class ParallelSourcesFlow:
         execution_budget_ms = max(100, self.config.parallel_flow_timeout_ms - self.config.parallel_finalize_reserve_ms)
         self.deadline = self.started + execution_budget_ms / 1000
         try:
-            await self._prepare_structured_tool_calling(
-                tasks,
-                scenarios,
-                structured_healthy=structured_healthy,
-            )
+            async def prepare_structured() -> None:
+                try:
+                    await self._prepare_structured_tool_calling(
+                        tasks,
+                        scenarios,
+                        structured_healthy=structured_healthy,
+                    )
+                finally:
+                    self.structured_ready.set()
+
+            # Structured routing/query and Web/KB retrieval are independent
+            # source branches. Start them together; each task's Structured arm
+            # waits only for the shared paragraph-level preparation event.
+            structured_prepare_task = asyncio.create_task(prepare_structured())
             # Forward and reverse retrieval tasks share the same concurrent
             # fan-out. Once all four sources return, one request-level Batch
             # Judge call handles both directions together. This preserves
@@ -2827,6 +3121,7 @@ class ParallelSourcesFlow:
             retrieved = await asyncio.gather(
                 *(self._retrieve_task(task, scenarios) for task in tasks)
             )
+            await structured_prepare_task
             if self.config.evidence_output_mode == "candidate_passthrough":
                 task_results = await self._passthrough_direction(retrieved)
             else:
@@ -2840,7 +3135,7 @@ class ParallelSourcesFlow:
             for task in tasks:
                 grouped[task.paragraph_id][task.line_type.value].append(task)
             for paragraph_id, pair in grouped.items():
-                for forward, reverse in zip(pair["forward"], pair["reverse"]):
+                for forward, reverse in zip(pair["forward"], pair["reverse"], strict=False):
                     report = check_pair_consistency(by_task[forward.task_id].verification.verdict.value, by_task[reverse.task_id].verification.verdict.value)
                     self.metrics["pair_consistency"]["pair_count"] += 1
                     key = "consistent_count" if report["consistency_status"] == "CONSISTENT" else "conflict_count" if report["consistency_status"] == "CONFLICT" else "incomplete_count"

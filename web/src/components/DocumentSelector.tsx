@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, getDocument, getDocuments } from "../api/http";
 import type { DocumentSummary } from "../types";
-import type { SelectedDocument } from "./documentSelector";
+import type { SelectedDocument } from "./documentSelectorModel";
 
 interface DocumentSelectorProps {
   selected: SelectedDocument | null;

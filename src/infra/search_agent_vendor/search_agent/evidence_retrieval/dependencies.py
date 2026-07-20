@@ -58,17 +58,6 @@ class EvidenceRetrievalDependencies:
         )
 
     @classmethod
-    def with_llm(cls, config: EvidenceRetrievalConfig, llm, **overrides) -> "EvidenceRetrievalDependencies":
-        """Compatibility factory: enable both historical LLM capabilities."""
-        return cls.with_capabilities(
-            config,
-            llm,
-            structured_intent_llm_enabled=True,
-            evidence_judge_llm_enabled=True,
-            **overrides,
-        )
-
-    @classmethod
     def with_capabilities(
         cls,
         config: EvidenceRetrievalConfig,

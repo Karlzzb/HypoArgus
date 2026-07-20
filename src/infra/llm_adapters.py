@@ -540,8 +540,17 @@ class QwenJudgmentLlmClient:
                 query_time_range,
             )
         )
-        assert isinstance(result, JudgmentResult)
-        return result
+        # qwen-max with function_calling 有时返 dict / AIMessage 而非 JudgmentResult 实例
+        # (与 parse_tree 同病:大模型在 structured output 上不可靠)。
+        # 防御性 coerce:dict → model_validate;其他 → 空裁决(全 KEEP → 未触达 → 逐字节忠实)。
+        if isinstance(result, JudgmentResult):
+            return result
+        if isinstance(result, dict):
+            try:
+                return JudgmentResult.model_validate(result)
+            except Exception:
+                pass
+        return JudgmentResult()
 
 
 # --------------------------------------------------------------------------- #
@@ -558,6 +567,7 @@ def _build_rewrite_prompt(
     session_context: SessionContext,
     query_time_range: TimeRange,
     prev_paragraph_text: str | None = None,
+    decision_reasons: dict[str, str] | None = None,
 ) -> str:
     """构造重写提议 prompt（PRD §7 输入压缩铁律 + S4 输入 state 适配）。
 
@@ -590,6 +600,11 @@ def _build_rewrite_prompt(
     hyp_block = (
         "\n".join(
             f"- [假设 {h.hypothesis_id} | relation={h.relation.value}] {h.text}"
+            + (
+                f"\n  Evidence Judge 理由：{decision_reasons[h.hypothesis_id]}"
+                if decision_reasons and decision_reasons.get(h.hypothesis_id)
+                else ""
+            )
             for h in hyps
         )
         or "（无）"
@@ -722,6 +737,7 @@ def _build_rewrite_draft_prompt(
         inp.session_context,
         inp.query_time_range,
         inp.prev_paragraph_text,
+        inp.decision_reasons,
     )
     suffix = ""
     if revise_violations:
@@ -906,6 +922,7 @@ class QwenRewriteLlmClient:
         session_context: SessionContext,
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
+        decision_reasons: dict[str, str] | None = None,
     ) -> str | None:
         # 链式承接入参 prev_paragraph_text（子智能体契约、主图不可见）+ tier 经 original_content
         # 继承。propose_rewrite 装配 RewriteLoopInput 后委托 full loop（draft→lint→audit→revise一次），
@@ -921,5 +938,6 @@ class QwenRewriteLlmClient:
             domain=None,
             session_context=session_context,
             query_time_range=query_time_range,
+            decision_reasons=dict(decision_reasons or {}),
         )
         return run_rewrite_full_loop(inp, self, STYLE_GUIDE_PATH)

@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
 
 import pytest
 from _real_subagent_fixtures import (
@@ -28,40 +27,37 @@ from _real_subagent_fixtures import (
     make_paragraph_list,
     make_session_context,
 )
-from langchain_core.language_models import BaseChatModel
 
-from agents.judgment import JudgmentResult
-from agents.retrieval import lazy_search_agent_runtime, real_retrieval
-from infra.llm_adapters import QwenJudgmentLlmClient
-from infra.llm_provider import build_qwen_chat_model
-from infra.retrieval import Source
+from agents.retrieval import RetrievalOutcome, lazy_search_agent_runtime, real_retrieval
+from infra.retrieval import RetrievalKind, Source
+
+
+class _RedactedCitations(dict[str, list[Source]]):
+    """Keep real backend row contents out of pytest failure argument reprs."""
+
+    def __repr__(self) -> str:
+        return f"<_RedactedCitations keys={len(self)} sources={sum(map(len, self.values()))}>"
 
 _HAS_KEYS = bool(
     os.environ.get("DASHSCOPE_API_KEY")
     and os.environ.get("VOLCANO_SEARCH_API_KEY")
     and os.environ.get("BISHENG_BASE_URL")
+    and os.environ.get("DORIS_HOST")
+    and os.environ.get("DORIS_USERNAME")
+    and os.environ.get("DORIS_PASSWORD")
 )
 pytestmark = [
     pytest.mark.real_llm,
     pytest.mark.skipif(
         not _HAS_KEYS,
-        reason="needs DASHSCOPE_API_KEY + VOLCANO_SEARCH_API_KEY + BISHENG_BASE_URL + network",
+        reason="needs LLM + Web + KB + Doris credentials and network",
     ),
 ]
 
 
 @pytest.fixture(scope="module")
-def real_chat_model() -> Iterator[BaseChatModel]:
-    """模块级共享 ``ChatOpenAI``（DashScope）——检索 ``with_llm=False`` 不真调 LLM，
-    但保留同形 fixture 以便后续切片接 LLM 判官时无需改测试装配。"""
-
-    model = build_qwen_chat_model(timeout=120.0, max_tokens=8192)
-    yield model
-
-
-@pytest.fixture(scope="module")
-def real_retrieved_citations() -> dict[str, list[Source]]:
-    """Run SearchAgent once; both retrieval and downstream Judgment reuse it."""
+def real_retrieval_outcome() -> RetrievalOutcome:
+    """SearchAgent 一次产出 citations + EvidenceDecision + diagnostics。"""
 
     return real_retrieval(
         make_argument_tree(),
@@ -74,8 +70,7 @@ def real_retrieved_citations() -> dict[str, list[Source]]:
 
 
 def test_real_retrieval_produces_traceable_citations(
-    real_chat_model: BaseChatModel,  # noqa: ARG001 — 同形保留，见 fixture 注释
-    real_retrieved_citations: dict[str, list[Source]],
+    real_retrieval_outcome: RetrievalOutcome,
 ) -> None:
     """真实检索子智能体单调用：产非空 citations、至少一条可溯源。
 
@@ -90,7 +85,7 @@ def test_real_retrieval_produces_traceable_citations(
 
     all_sources: list[Source] = [
         source
-        for sources in real_retrieved_citations.values()
+        for sources in real_retrieval_outcome.citations.values()
         for source in sources
     ]
     assert all_sources, (
@@ -104,24 +99,59 @@ def test_real_retrieval_produces_traceable_citations(
         f"真实 citations 无一可溯源（origin + locator 非空），got {len(all_sources)} 条"
         "但无一兼具 origin 与 locator"
     )
+    kinds = {source.kind for source in all_sources}
+    assert RetrievalKind.NETWORK in kinds, "Web Search 正常配置时不得返回空 citations"
+    assert real_retrieval_outcome.diagnostics.kb_candidate_count > 0, (
+        "KB 正常配置时不得返回空候选；最终是否进入 citation 由 Evidence Judge 决定"
+    )
+    assert real_retrieval_outcome.diagnostics.structured_tool_call_count >= 1, (
+        "Structured 分支必须执行；无相关场景时允许 no_structured_query，但不得跳过该分支"
+    )
 
 
-def test_real_retrieval_citations_reach_hypoargus_judgment_llm(
-    real_chat_model: BaseChatModel,
-    real_retrieved_citations: dict[str, list[Source]],
+def test_real_retrieval_produces_search_agent_evidence_decisions(
+    real_retrieval_outcome: RetrievalOutcome,
 ) -> None:
-    """Real passthrough materials are consumed by the real parent Judgment LLM."""
+    """Evidence Judge 在 SearchAgent 内完成，HypoArgus 不再重复调用事实 Judgment LLM。"""
 
-    result = QwenJudgmentLlmClient(real_chat_model).judge(
-        make_argument_tree(),
-        make_hypotheses(),
-        real_retrieved_citations,
-        make_paragraph_list(),
-        make_session_context(),
-        default_query_time_range(),
+    assert real_retrieval_outcome.decisions, "SearchAgent Evidence Judge 未产出 TaskDecision"
+    assert set(real_retrieval_outcome.decisions) & set(real_retrieval_outcome.citations), (
+        "至少一条 EvidenceDecision 必须与 accepted citations 通过 item_id 对齐"
     )
+    assert real_retrieval_outcome.diagnostics.judge_batch_count >= 1
 
-    assert isinstance(result, JudgmentResult)
-    assert result.argument_verdicts or result.hypothesis_verdicts, (
-        "真实 SearchAgent citations 已非空，但下游 Judgment LLM 未产生任何裁决"
+
+@pytest.mark.asyncio
+async def test_all_registered_doris_scenarios_execute_without_error() -> None:
+    """Doris 健康时，12 个 SearchAgent 只读 Function Tool 均须可执行。"""
+    from search_agent.evidence_retrieval.config import EvidenceRetrievalConfig
+    from search_agent.evidence_retrieval.providers.doris_query import DorisQueryClient
+
+    params: dict[str, dict[str, object]] = {
+        "scenario_1": {},
+        "scenario_2": {"enterprise_name": "", "school_id": ""},
+        "scenario_3": {},
+        "scenario_4": {"major_name": "", "start_year": "2020", "end_year": "2030"},
+        "scenario_5": {"major_name": "", "start_date": "2020-01-01", "end_date": "2030-01-01"},
+        "scenario_6": {"my_school_id": "", "peer_level": "", "peer_double": ""},
+        "scenario_7": {"position_name": "", "start_date": "2020-01-01", "end_date": "2030-01-01"},
+        "scenario_8": {"start_date": "2020-01-01", "end_date": "2030-01-01", "province": "", "city": ""},
+        "scenario_9": {"start_date": "2020-01-01", "end_date": "2030-01-01", "province": "", "city": ""},
+        "scenario_10": {"major_name": ""},
+        "scenario_11": {"major_name": "", "start_year": "2020", "end_year": "2030"},
+        "scenario_12": {},
+    }
+    config = EvidenceRetrievalConfig.from_env(
+        structured_retry_count=0,
+        structured_timeout_ms=65000,
+        structured_max_rows=2,
+        doris_read_timeout_seconds=60,
+        doris_query_timeout_seconds=60,
     )
+    client = DorisQueryClient(config)
+    try:
+        assert await client.healthy(force=True), "Doris 配置存在但健康检查失败"
+        for scenario_key, arguments in params.items():
+            await client.query(scenario_key, arguments)
+    finally:
+        await client.aclose()

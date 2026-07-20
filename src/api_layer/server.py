@@ -47,7 +47,6 @@ from api_layer.trace_store import PostgresTraceEventStore
 from api_layer.ws import WSSenderService
 from infra.llm_adapters import (
     QwenHypothesisLlmClient,
-    QwenJudgmentLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
 )
@@ -75,7 +74,6 @@ def _real_agents() -> Any:
         llm=QwenParseLlmClient(build_node_chat_model("PARSE")),
         hitl1_gate=InterruptHitl1Gate(),
         hypothesis_llm=QwenHypothesisLlmClient(build_node_chat_model("HYPOTHESIS")),
-        judgment_llm=QwenJudgmentLlmClient(build_node_chat_model("JUDGMENT")),
         rewrite_llm=QwenRewriteLlmClient(build_node_chat_model("REWRITE")),
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=lazy_search_agent_runtime(),  # spine 进程级单例、daemon worker loop 承载、跨所有请求复用。
@@ -169,6 +167,14 @@ def main() -> None:
     """CLI 入口（``python -m api_layer.server``）。"""
 
     import asyncio
+    import sys
+
+    # Windows 上 Python 默认用 ProactorEventLoop,但 psycopg async 模式跟它不兼容
+    # (psycopg 用 socket select,ProactorEventLoop 用 IOCP,psycopg 的
+    # connection.connect() 会抛 InterfaceError)。切到 SelectorEventLoop 即可。
+    # 见 https://www.psycopg.org/psycopg3/docs/advanced/async.html
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
     asyncio.run(serve())
 

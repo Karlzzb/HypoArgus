@@ -37,9 +37,13 @@ from domain import (
     Argument,
     ArgumentStatus,
     ArgumentType,
+    EvidenceDecision,
+    EvidenceVerdict,
     Hypothesis,
     HypothesisRelation,
     HypothesisStatus,
+    MergeAction,
+    MergeDecision,
     ParagraphRecord,
 )
 from infra.retrieval import Source
@@ -124,6 +128,41 @@ def _source(sid: str, snippet: str = "本专业面向新一代信息技术产业
         origin="url",
         snippet=snippet,
     )
+
+
+def _gate_inputs(
+    argument_tree: list[Argument],
+    source_ids: dict[str, str] | None = None,
+) -> tuple[dict[str, list[Source]], dict[str, EvidenceDecision]]:
+    """为 supported 假设装配新版 Rewrite Gate 所需的 merge + decision + citation。"""
+
+    source_ids = source_ids or {}
+    citations: dict[str, list[Source]] = {}
+    decisions: dict[str, EvidenceDecision] = {}
+    for argument in argument_tree:
+        activated = [
+            hypothesis.hypothesis_id
+            for hypothesis in argument.candidate_hypotheses
+            if hypothesis.status is HypothesisStatus.SUPPORTED
+        ]
+        if not activated:
+            continue
+        argument.merge_decision = MergeDecision(
+            action=MergeAction.REWRITE,
+            activated_hypothesis_ids=activated,
+        )
+        for hypothesis_id in activated:
+            source_id = source_ids.get(hypothesis_id, f"s-{hypothesis_id}")
+            citations[hypothesis_id] = [_source(source_id)]
+            decisions[hypothesis_id] = EvidenceDecision(
+                item_id=hypothesis_id,
+                verdict=EvidenceVerdict.SUPPORTED,
+                confidence=0.9,
+                citation_ids=[source_id],
+                supporting_citation_ids=[source_id],
+                reason="可追溯证据支持该修订",
+            )
+    return citations, decisions
 
 
 def _assert_legal_outcome(outcome: object) -> None:
@@ -223,7 +262,6 @@ def _touched_tree_and_citations():
         ("p0001", "主论点。"),
         ("p0002", "## 五、培养目标与培养规格\n\n践行社会主义核心价值观。"),
     )
-    source = _source("s1")
     argument_tree = [
         _argument(
             "n0",
@@ -238,8 +276,8 @@ def _touched_tree_and_citations():
             candidates=[_hyp("h1", status=HypothesisStatus.SUPPORTED)],
         ),
     ]
-    citations = {"n1": [source]}
-    return store, argument_tree, citations, source
+    citations, decisions = _gate_inputs(argument_tree, {"h1": "s1"})
+    return store, argument_tree, citations, decisions
 
 
 def test_new_adapter_injection_produces_legal_outcome_with_marker():
@@ -257,7 +295,7 @@ def test_new_adapter_injection_produces_legal_outcome_with_marker():
     from agents.rewrite_loop.loop import AuditEnvelope, RewriteDraftEnvelope
     from infra.llm_adapters import QwenRewriteLlmClient
 
-    store, argument_tree, citations, _source = _touched_tree_and_citations()
+    store, argument_tree, citations, decisions = _touched_tree_and_citations()
     marked = "重写段含社会主义核心价值观与工匠精神。[[s1]]"
     chat = _NewAdapterChat(
         draft_env=RewriteDraftEnvelope(rewritten_text=marked),
@@ -269,6 +307,7 @@ def test_new_adapter_injection_produces_legal_outcome_with_marker():
     outcome = propose_rewrites(
         argument_tree,
         citations=citations,
+        evidence_decisions=decisions,
         paragraph_list=_paragraph_list(store, argument_tree, {"p0002": "培养规格段。"}),
         session_context=DEFAULT_SESSION_CONTEXT,
         query_time_range=DEFAULT_QUERY_TIME_RANGE,
@@ -322,9 +361,14 @@ def test_proposed_rewrites_order_follows_paragraph_list_order():
         return rewrites[pid]
 
     llm = FakeRewriteLlmClient(propose_factory=factory)
+    citations, decisions = _gate_inputs(
+        argument_tree,
+        {"h1": "s1", "h2": "s2", "h3": "s3"},
+    )
     outcome = propose_rewrites(
         argument_tree,
-        citations={},
+        citations=citations,
+        evidence_decisions=decisions,
         paragraph_list=_paragraph_list(store, argument_tree),
         session_context=DEFAULT_SESSION_CONTEXT,
         query_time_range=DEFAULT_QUERY_TIME_RANGE,
@@ -351,7 +395,7 @@ def test_manifest_real_closure_six_param_wiring_unaffected_by_migration():
     本测以闭包形态调用——锁「闭包不绑 ``prev_paragraph_text``、6 参调用成立」。
     """
 
-    store, argument_tree, citations, _source = _touched_tree_and_citations()
+    store, argument_tree, citations, decisions = _touched_tree_and_citations()
 
     def factory(pid, summary, original_content, arguments, c, sc, qtr):  # type: ignore[no-untyped-def]
         assert pid == "p0002"
@@ -364,6 +408,7 @@ def test_manifest_real_closure_six_param_wiring_unaffected_by_migration():
     outcome = rewrite_loop(
         argument_tree,
         citations=citations,
+        evidence_decisions=decisions,
         paragraph_list=_paragraph_list(store, argument_tree, {"p0002": "培养规格段。"}),
         session_context=DEFAULT_SESSION_CONTEXT,
         query_time_range=DEFAULT_QUERY_TIME_RANGE,

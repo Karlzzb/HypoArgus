@@ -393,7 +393,9 @@ def test_build_payload_forward_item_uses_paragraph_original_content() -> None:
     assert payload.user_id == "u-1"
     assert payload.paragraph.paragraph_id == "p0"
     assert payload.paragraph.paragraph_text == "本段需要核验的事实陈述。"
-    assert payload.paragraph.argument_context.argument_path == []
+    assert [item.node_id for item in payload.paragraph.argument_context.argument_path] == [
+        "n0001"
+    ]
     [forward] = payload.paragraph.forward_items
     assert forward.item_id == "n0001"
     assert forward.target_text == "本段需要核验的事实陈述。"
@@ -610,8 +612,8 @@ def test_real_retrieval_bridges_async_runtime_via_worker_loop_without_caller_loo
 
     assert holder.get("no_loop") is True  # 调用方确无运行 loop
     out = holder["out"]  # type: ignore[assignment]
-    assert set(out.keys()) == {"n0001"}  # type: ignore[union-attr]
-    [source] = out["n0001"]  # type: ignore[index]
+    assert set(out.citations) == {"n0001"}  # type: ignore[union-attr]
+    [source] = out.citations["n0001"]  # type: ignore[union-attr]
     assert source.snippet == "bridge evidence snippet"
     assert runtime.invoked_payloads  # runtime.ainvoke 被调用（经 worker loop 桥接）
 
@@ -681,9 +683,9 @@ def test_real_retrieval_maps_across_multiple_paragraphs_and_dedupes_per_item() -
     thread.join()
 
     out = holder["out"]  # type: ignore[assignment]
-    assert set(out.keys()) == {"n0001", "n0002"}  # type: ignore[union-attr]
-    assert out["n0001"][0].snippet == "evidence for p0"  # type: ignore[index]
-    assert out["n0002"][0].snippet == "evidence for p1"  # type: ignore[index]
+    assert set(out.citations) == {"n0001", "n0002"}  # type: ignore[union-attr]
+    assert out.citations["n0001"][0].snippet == "evidence for p0"  # type: ignore[union-attr]
+    assert out.citations["n0002"][0].snippet == "evidence for p1"  # type: ignore[union-attr]
 
 
 def test_real_retrieval_empty_output_keeps_citations_empty() -> None:
@@ -717,7 +719,9 @@ def test_real_retrieval_empty_output_keeps_citations_empty() -> None:
     thread.start()
     thread.join()
 
-    assert holder["out"] == {}  # type: ignore[comparison-overlap]
+    outcome = holder["out"]
+    assert outcome.citations == {}  # type: ignore[union-attr]
+    assert outcome.decisions == {}  # type: ignore[union-attr]
 
 
 # --------------------------------------------------------------------------- #
@@ -960,7 +964,7 @@ def test_worker_loop_is_running_daemon_and_singleton() -> None:
 
 
 def test_lazy_proxy_builds_runtime_on_worker_loop_on_first_ainvoke() -> None:
-    """延迟 proxy 首 ``ainvoke`` 在 worker loop 上建 ``SearchAgentRuntime.from_env(with_llm=False)``
+    """延迟 proxy 首 ``ainvoke`` 在 worker loop 上建 capability-split ``SearchAgentRuntime``
     单例、第二次复用同 runtime（不重建）——loop-affine client 首请求即绑 worker loop。
 
     离线可构造（Slice 0 守护）；构造不发请求、不需 VOLCANO/BISHENG 凭证。仅验单例复用性、
@@ -1019,6 +1023,3 @@ def test_ensure_search_agent_llm_env_populates_bare_llm_for_v12(
     )
 
     assert OpenAICompatibleChatClient.from_env(model=None) is not None
-
-
-

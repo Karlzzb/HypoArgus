@@ -7,7 +7,6 @@ from contextlib import AbstractAsyncContextManager
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
 import pytest
 
 
@@ -78,7 +77,7 @@ def test_runtime_capability_matrix_uses_at_most_one_shared_llm(
     assert shared.close_count == int(intent_enabled or judge_enabled)
 
 
-def test_legacy_with_llm_switch_remains_deterministic(
+def test_capability_flags_are_independent_and_no_legacy_with_llm_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from search_agent.api import SearchAgentRuntime
@@ -88,12 +87,18 @@ def test_legacy_with_llm_switch_remains_deterministic(
     )
 
     shared, created = _patch_runtime_llm(monkeypatch)
-    disabled = SearchAgentRuntime.from_env(with_llm=False)
+    disabled = SearchAgentRuntime.from_env(
+        structured_intent_llm_enabled=False,
+        evidence_judge_llm_enabled=False,
+    )
     assert disabled._dependencies.structured_intent_model is None
     assert isinstance(disabled._dependencies.batch_judge, SingleJudgeBatchAdapter)
     assert created == []
 
-    enabled = SearchAgentRuntime.from_env(with_llm=True)
+    enabled = SearchAgentRuntime.from_env(
+        structured_intent_llm_enabled=True,
+        evidence_judge_llm_enabled=True,
+    )
     assert enabled._dependencies.structured_intent_model is shared
     assert isinstance(enabled._dependencies.batch_judge, StructuredLLMBatchEvidenceJudge)
     assert created == [shared]
@@ -137,7 +142,7 @@ def test_missing_llm_configuration_names_the_enabled_capability(
         )
 
 
-async def test_hypoargus_lazy_runtime_uses_no_llm_candidate_passthrough(
+async def test_hypoargus_lazy_runtime_enables_search_agent_evidence_judge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from search_agent.api import SearchAgentRuntime
@@ -162,12 +167,14 @@ async def test_hypoargus_lazy_runtime_uses_no_llm_candidate_passthrough(
     assert await lazy.ainvoke({"request": 1}) == {"payload": {"request": 1}}
     assert await lazy.ainvoke({"request": 2}) == {"payload": {"request": 2}}
     assert calls == [{
-        "with_llm": False,
-        "evidence_output_mode": "candidate_passthrough",
+        "structured_intent_llm_enabled": True,
+        "evidence_judge_llm_enabled": True,
+        "evidence_output_mode": "judged",
+        "callbacks": [],
     }]
 
 
-async def test_structured_intent_model_binds_required_function_tools() -> None:
+async def test_structured_no_match_skips_llm_and_does_not_force_irrelevant_scene() -> None:
     from langchain_core.messages import AIMessage
     from search_agent.evidence_retrieval.config import EvidenceRetrievalConfig
     from search_agent.evidence_retrieval.structured.intent_agent import StructuredIntentAgent
@@ -215,56 +222,53 @@ async def test_structured_intent_model_binds_required_function_tools() -> None:
 
     calls, warnings = await agent.select("公开市场事实", [task])
 
-    assert len(model.tool_names) == 13
-    assert "no_structured_query" in model.tool_names
-    assert model.bind_kwargs == {"parallel_tool_calls": True, "tool_choice": "required"}
+    assert model.tool_names == []
     assert [call.tool_name for call in calls] == ["no_structured_query"]
-    assert warnings == []
+    assert "STRUCTURED_NO_MATCH" in warnings
 
 
 def _client(
-    transport: httpx.AsyncBaseTransport,
+    health_check: Any,
     *,
     success_ttl: float = 60.0,
     failure_ttl: float = 10.0,
 ):
     from search_agent.evidence_retrieval.config import EvidenceRetrievalConfig
-    from search_agent.evidence_retrieval.providers.structured_query import StructuredQueryClient
+    from search_agent.evidence_retrieval.providers.doris_query import DorisQueryClient
 
     config = EvidenceRetrievalConfig(
-        structured_base_url="https://structured.test",
+        doris_host="doris.test",
+        doris_username="hypoargus_user",
+        doris_password="test-only-password",
         structured_retry_count=0,
         structured_health_cache_ttl_seconds=success_ttl,
         structured_health_failure_cache_ttl_seconds=failure_ttl,
     )
-    http = httpx.AsyncClient(base_url=config.structured_base_url, transport=transport)
-    return StructuredQueryClient(config, client=http), http
+    client = DorisQueryClient(config, engine=object())
+    client._health_sync = health_check
+    return client
 
 
 async def test_health_cache_expiry_and_force_use_monotonic_clock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import search_agent.evidence_retrieval.providers.structured_query as structured_query
+    import search_agent.evidence_retrieval.providers.doris_query as doris_query
 
     calls = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def health_check(engine: object) -> None:
         nonlocal calls
-        assert request.url.path == "/health"
+        assert engine is not None
         calls += 1
-        return httpx.Response(200, json={"status": "ok"})
 
     now = [100.0]
-    monkeypatch.setattr(structured_query, "_monotonic", lambda: now[0])
-    client, http = _client(httpx.MockTransport(handler))
-    try:
-        first, first_meta = await client.healthy_with_meta()
-        second, second_meta = await client.healthy_with_meta()
-        now[0] = 161.0
-        third, third_meta = await client.healthy_with_meta()
-        fourth, fourth_meta = await client.healthy_with_meta(force=True)
-    finally:
-        await http.aclose()
+    monkeypatch.setattr(doris_query, "_monotonic", lambda: now[0])
+    client = _client(health_check)
+    first, first_meta = await client.healthy_with_meta()
+    second, second_meta = await client.healthy_with_meta()
+    now[0] = 161.0
+    third, third_meta = await client.healthy_with_meta()
+    fourth, fourth_meta = await client.healthy_with_meta(force=True)
 
     assert first is second is third is fourth is True
     assert calls == 3
@@ -283,26 +287,26 @@ async def test_health_cache_expiry_and_force_use_monotonic_clock(
 async def test_negative_health_cache_expires_and_service_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import search_agent.evidence_retrieval.providers.structured_query as structured_query
+    import search_agent.evidence_retrieval.providers.doris_query as doris_query
 
-    statuses = iter(["down", "ok"])
+    statuses = iter([False, True])
     calls = 0
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def health_check(engine: object) -> None:
         nonlocal calls
+        del engine
         calls += 1
-        return httpx.Response(200, json={"status": next(statuses)})
+        if not next(statuses):
+            from sqlalchemy.exc import SQLAlchemyError
+            raise SQLAlchemyError("test health failure")
 
     now = [50.0]
-    monkeypatch.setattr(structured_query, "_monotonic", lambda: now[0])
-    client, http = _client(httpx.MockTransport(handler))
-    try:
-        first, first_meta = await client.healthy_with_meta()
-        cached = await client.healthy()
-        now[0] = 61.0
-        recovered, recovered_meta = await client.healthy_with_meta()
-    finally:
-        await http.aclose()
+    monkeypatch.setattr(doris_query, "_monotonic", lambda: now[0])
+    client = _client(health_check)
+    first, first_meta = await client.healthy_with_meta()
+    cached = await client.healthy()
+    now[0] = 61.0
+    recovered, recovered_meta = await client.healthy_with_meta()
 
     assert first is cached is False
     assert first_meta["ttl_seconds"] == 10.0
@@ -314,17 +318,15 @@ async def test_negative_health_cache_expires_and_service_recovers(
 async def test_concurrent_health_checks_collapse_to_one_http_request() -> None:
     calls = 0
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    def health_check(engine: object) -> None:
         nonlocal calls
+        del engine
         calls += 1
-        await asyncio.sleep(0.02)
-        return httpx.Response(200, json={"status": "healthy"})
+        import time
+        time.sleep(0.02)
 
-    client, http = _client(httpx.MockTransport(handler))
-    try:
-        values = await asyncio.gather(*(client.healthy_with_meta() for _ in range(8)))
-    finally:
-        await http.aclose()
+    client = _client(health_check)
+    values = await asyncio.gather(*(client.healthy_with_meta() for _ in range(8)))
 
     assert calls == 1
     assert all(result is True for result, _ in values)
@@ -332,11 +334,11 @@ async def test_concurrent_health_checks_collapse_to_one_http_request() -> None:
     assert sum(meta["cache_hit"] for _, meta in values) == 7
 
 
-async def test_structured_client_close_is_idempotent_without_initial_http_client() -> None:
+async def test_structured_client_close_is_idempotent_without_initial_engine() -> None:
     from search_agent.evidence_retrieval.config import EvidenceRetrievalConfig
-    from search_agent.evidence_retrieval.providers.structured_query import StructuredQueryClient
+    from search_agent.evidence_retrieval.providers.doris_query import DorisQueryClient
 
-    client = StructuredQueryClient(EvidenceRetrievalConfig())
+    client = DorisQueryClient(EvidenceRetrievalConfig())
     await client.close()
     await client.close()
 
@@ -413,7 +415,7 @@ async def test_prefetch_trace_metadata_and_scenario_cache_are_independent(
 ) -> None:
     import search_agent.evidence_retrieval.batch_graph as batch_graph
     from search_agent.evidence_retrieval.config import EvidenceRetrievalConfig
-    from search_agent.evidence_retrieval.providers.structured_query import StructuredScenario
+    from search_agent.evidence_retrieval.providers.doris_query import StructuredScenario
 
     scenario = StructuredScenario(name="scenario_1")
 

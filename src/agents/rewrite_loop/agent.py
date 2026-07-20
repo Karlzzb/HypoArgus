@@ -22,11 +22,18 @@ argument ``argument_type`` + 假说 ``text`` / ``relation`` + citation 片段 + 
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
+
 from agents.rewrite_loop.contract import RewriteLlmClient, RewriteLoopOutcome
 from domain import (
     Argument,
+    EvidenceDecision,
+    EvidenceVerdict,
     Hypothesis,
     HypothesisStatus,
+    MergeAction,
     ParagraphRecord,
     SessionContext,
     TimeRange,
@@ -42,25 +49,11 @@ def _hypotheses_for(argument: Argument) -> list[Hypothesis]:
     return argument.candidate_hypotheses
 
 
-def _is_touched(
-    arguments: list[Argument], citations: dict[str, list[Source]]
-) -> bool:
-    """段是否被触达：有 supported 假说，或 citations 命中该段 argument / hypothesis id。"""
-
-    for argument in arguments:
-        if any(
-            h.status is HypothesisStatus.SUPPORTED
-            for h in _hypotheses_for(argument)
-        ):
-            return True
-    arg_ids = {a.argument_id for a in arguments}
-    hyp_ids = {
-        h.hypothesis_id for a in arguments for h in _hypotheses_for(a)
-    }
-    for key in citations:
-        if key in arg_ids or key in hyp_ids:
-            return True
-    return False
+_REWRITE_ACTIONS = {
+    MergeAction.REPLACE,
+    MergeAction.REWRITE,
+    MergeAction.SUPPLEMENT,
+}
 
 
 def _citations_for_paragraph(
@@ -82,6 +75,7 @@ def _citations_for_paragraph(
 def propose_rewrites(
     argument_tree: list[Argument],
     citations: dict[str, list[Source]],
+    evidence_decisions: dict[str, EvidenceDecision],
     paragraph_list: list[ParagraphRecord],
     session_context: SessionContext,
     query_time_range: TimeRange,
@@ -110,49 +104,139 @@ def propose_rewrites(
         a.argument_id: a for a in argument_tree
     }
 
-    proposed_rewrites: dict[str, str] = {}
-    errors: list[str] = []
-    # 链式承接 running 值：上一段在终稿里的真实文本（触达段取其重写产出、未触达段取其
-    # ``original_content``）。首段前无可承接段 → ``None``。该值只在子智能体内部维护，
-    # 主图 / manifest 不感知（``partial(propose_rewrites, llm=...)`` 闭包不绑此参数）。
-    prev_paragraph_text: str | None = None
-    for record in paragraph_list:
-        paragraph_id = record.paragraph_id
+    source_by_id = {
+        source.source_id: source
+        for sources in citations.values()
+        for source in sources
+    }
+    work: list[
+        tuple[
+            int,
+            ParagraphRecord,
+            list[Argument],
+            list[Source],
+            str | None,
+            dict[str, str],
+        ]
+    ] = []
+    for index, record in enumerate(paragraph_list):
         arguments = [
             arguments_by_id[aid]
             for aid in record.argument_tree_ids
             if aid in arguments_by_id
         ]
-        if not _is_touched(arguments, citations):
-            # 未触达段不入 proposed_rewrites（→ hitl2 逐字节拷回原文），但其原文即该段在
-            # 终稿里的真实形态 → 推进 running，保证后续触达段承接的是终稿真实文本。
-            prev_paragraph_text = record.original_content
+        approved_hypothesis_ids: set[str] = set()
+        approved_citation_ids: set[str] = set()
+        approved_decision_reasons: dict[str, str] = {}
+        for argument in arguments:
+            merge_decision = argument.merge_decision
+            if merge_decision is None or merge_decision.action not in _REWRITE_ACTIONS:
+                continue
+            for hypothesis_id in merge_decision.activated_hypothesis_ids:
+                decision = evidence_decisions.get(hypothesis_id)
+                if decision is None or decision.verdict is not EvidenceVerdict.SUPPORTED:
+                    continue
+                valid_support = {
+                    citation_id
+                    for citation_id in decision.supporting_citation_ids
+                    if citation_id in source_by_id
+                }
+                if decision.evidence_gap or not valid_support:
+                    continue
+                approved_hypothesis_ids.add(hypothesis_id)
+                approved_citation_ids.update(valid_support)
+                if decision.reason:
+                    approved_decision_reasons[hypothesis_id] = decision.reason
+        if not approved_hypothesis_ids:
             continue
-        paragraph_citations = _citations_for_paragraph(arguments, citations)
-        try:
-            text = llm.propose_rewrite(
-                paragraph_id,
-                record.summary,
-                record.original_content,
-                [a.model_copy() for a in arguments],
-                list(paragraph_citations),
-                session_context,
-                query_time_range,
-                prev_paragraph_text,  # 链式承接：上一段终稿真实文本
+
+        approved_arguments = [
+            argument.model_copy(
+                update={
+                    "candidate_hypotheses": [
+                        hypothesis.model_copy()
+                        for hypothesis in argument.candidate_hypotheses
+                        if hypothesis.hypothesis_id in approved_hypothesis_ids
+                        and hypothesis.status is HypothesisStatus.SUPPORTED
+                    ]
+                }
             )
-        except Exception as exc:  # noqa: BLE001 - per-段捕获、记日志、不杀全树
-            errors.append(
-                f"[rewrite_loop] {paragraph_id}: {type(exc).__name__}: {exc}"
+            for argument in arguments
+        ]
+        approved_sources = [
+            source_by_id[citation_id]
+            for citation_id in sorted(approved_citation_ids)
+        ]
+        previous_original = (
+            paragraph_list[index - 1].original_content if index > 0 else None
+        )
+        work.append(
+            (
+                index,
+                record,
+                approved_arguments,
+                approved_sources,
+                previous_original,
+                approved_decision_reasons,
             )
-            # 抛错段省略回退原文 → 终稿真实形态 = ``original_content``，推进 running。
-            prev_paragraph_text = record.original_content
-            continue
+        )
+
+    def rewrite_one(
+        record: ParagraphRecord,
+        arguments: list[Argument],
+        paragraph_citations: list[Source],
+        prev_paragraph_text: str | None,
+        decision_reasons: dict[str, str],
+    ) -> str | None:
+        return llm.propose_rewrite(
+            record.paragraph_id,
+            record.summary,
+            record.original_content,
+            arguments,
+            paragraph_citations,
+            session_context,
+            query_time_range,
+            prev_paragraph_text,
+            decision_reasons,
+        )
+
+    proposed_rewrites: dict[str, str] = {}
+    errors: list[str] = []
+    if not work:
+        return RewriteLoopOutcome(proposed_rewrites={}, errors=[])
+    configured = int(os.environ.get("HYPOARGUS_REWRITE_CONCURRENCY", "4"))
+    max_workers = max(1, min(configured, len(work)))
+    completed: dict[int, tuple[str, str | None]] = {}
+    with ThreadPoolExecutor(
+        max_workers=max_workers, thread_name_prefix="hypoargus-rewrite"
+    ) as executor:
+        futures = {
+            executor.submit(
+                copy_context().run,
+                rewrite_one,
+                record,
+                arguments,
+                sources,
+                previous,
+                reasons,
+            ): (
+                index,
+                record.paragraph_id,
+            )
+            for index, record, arguments, sources, previous, reasons in work
+        }
+        for future in as_completed(futures):
+            index, paragraph_id = futures[future]
+            try:
+                completed[index] = (paragraph_id, future.result())
+            except Exception as exc:  # noqa: BLE001 - per-段隔离
+                errors.append(
+                    f"[rewrite_loop] {paragraph_id}: {type(exc).__name__}: {exc}"
+                )
+
+    for index in sorted(completed):
+        paragraph_id, text = completed[index]
         if text:
             proposed_rewrites[paragraph_id] = text
-            # 触达段重写产出即该段终稿形态 → 以重写产出推进 running。
-            prev_paragraph_text = text
-        else:
-            # ``None`` / 空串 = 选择不提议（省略、非失败）：回退原文，推进 running。
-            prev_paragraph_text = record.original_content
 
     return RewriteLoopOutcome(proposed_rewrites=proposed_rewrites, errors=errors)

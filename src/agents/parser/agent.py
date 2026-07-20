@@ -120,12 +120,14 @@ def _translate_query_time_range(qtr: dict | None) -> TimeRange:
 
 
 def _translate_argument_tree(tree) -> list[Argument]:
-    """agentkit ``ArgumentationTree`` → 扁平 ``list[Argument]``（T-04：弃富字段）。
+    """agentkit ``ArgumentationTree`` → 扁平 ``list[Argument]``。
 
     ``node_id`` → ``argument_id``、``node_type`` → ``argument_type``、``parent_id``
     保留、``argument_weight`` clamp、``status`` 强制 ``UNVERIFIED``。``children_ids``
     不在此填——由 :func:`tree_invariants.rebuild_children` 据 ``parent_id`` 重算。
-    ``content`` / ``text_anchor`` / ``depth`` / ``paragraph_id`` 丢弃。
+    ``content`` 保留（供检索适配器按节点级 claim text 构造 target_text，避免
+    同段多 Argument 共用整段原文导致重复检索）。``text_anchor`` / ``depth`` /
+    ``paragraph_id`` 丢弃（anchor 用于段落到段落的重对齐，检索不直接用）。
     """
 
     if tree is None:
@@ -139,6 +141,7 @@ def _translate_argument_tree(tree) -> list[Argument]:
                 argument_type=atype,
                 parent_id=n.parent_id,
                 argument_weight=_clamp_weight(n.argument_weight, atype),
+                content=getattr(n, "content", None),
                 status=ArgumentStatus.UNVERIFIED,
             )
         )

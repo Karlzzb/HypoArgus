@@ -22,14 +22,11 @@ stage 拓扑（deps + 落图闭包含降级兜底）收口为**单一 manifest**
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
-
-import logging
-
-_logger = logging.getLogger(__name__)
 
 from langgraph.errors import GraphBubbleUp
 
@@ -44,12 +41,7 @@ from agents.hitl2 import ConservativeHitl2Gate, Hitl2Confirmation, Hitl2Gate, Hi
 from agents.hitl2 import confirm as hitl2_confirm
 from agents.hypothesis import HypothesisLlmClient
 from agents.hypothesis import propose_hypotheses as propose_hypotheses_fn
-from agents.judgment import (
-    FakeJudgmentLlmClient,
-    JudgmentLlmClient,
-    JudgmentOutcome,
-    judge_and_adjudicate,
-)
+from agents.judgment import JudgmentOutcome, apply_evidence_decisions
 from agents.parser import LlmClient
 from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
@@ -66,6 +58,7 @@ from domain import (
     Argument,
     ArgumentStatus,
     ArgumentType,
+    EvidenceDecision,
     Hypothesis,
     ParagraphRecord,
     SessionContext,
@@ -75,13 +68,15 @@ from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
 from status_machine import mark_argument_error
 
+_logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     # 仅类型：build 闭包返回 ``NodeFn``、``state: PipelineState`` 注解在
     # ``from __future__ import annotations`` 下为字符串、运行时不求值。运行时无
     # agents→runtime 依赖（依赖方向保持 runtime→agents），故用 TYPE_CHECKING 破环。
     # RetrievalRuntime 仅类型——真实检索后端注入 seam；避免桩路径 eager import
     # vendored search_agent 栈（``create_real_agents(retrieval_runtime=...)`` 时才 lazy import）。
-    from agents.retrieval import RetrievalRuntime
+    from agents.retrieval import RetrievalOutcome, RetrievalRuntime
     from runtime.orchestrator import NodeFn, PipelineState
 
 __all__ = [
@@ -148,9 +143,8 @@ class JudgmentFn(Protocol):
         argument_tree: list[Argument],
         hypotheses: dict[str, list[Hypothesis]],
         citations: dict[str, list[Source]],
+        decisions: dict[str, EvidenceDecision],
         paragraph_list: list[ParagraphRecord],
-        session_context: SessionContext,
-        query_time_range: TimeRange,
     ) -> JudgmentOutcome: ...
 
 
@@ -170,17 +164,17 @@ class HypothesisProposeFn(Protocol):
 
 
 class RetrievalFn(Protocol):
-    """批量检索（PRD §8 / ADR-0017  · 当前伪代码桩）。
+    """批量检索（PRD §8 / ADR-0017 / ADR-0026）。
 
     紧随 hypothesis_propose：批量接收 ``argument_tree`` + ``hypotheses``（含假说文本，作
     查询输入）+ ``query_time_range`` + ``session_context`` + ``paragraph_list``，统一返回 citations
-    （key 为 ``argument_id`` 如 ``n0001`` / ``bg-...`` 或 ``hypothesis_id`` 如 ``h-...``，
-    两套 id 不冲突）。当前桩不真实检索、产空 citations（``infra.retrieval`` 接口层
-    的白名单 / 权限 / 模板契约不动，真实后端后续切片接入）。读 ``session_context`` /
-    ``query_time_range`` / ``paragraph_list`` 不触发联网——仅穿背景供真实后端就位。
+    （key 为 ``argument_id``——真实解析路径沿用 agentkit ``node_001`` 式 id、占位实现
+    路径为 ``n-{paragraph_id}``——或 ``hypothesis_id`` 如 ``h-...``，两套 id 不冲突）。
+    真实后端由 SearchAgent V12 适配器提供（``agents.retrieval``，见 ADR-0026）；
+    占位实现（stub）不联网、产空 citations。
     ``paragraph_list`` 是 PRD §Q2 最小放宽：补回段原文通道（``Argument`` 无文本字段，
     ADR-0025 代价），forward ``target_text`` 取段 ``original_content`` 属适配器侧构造，
-    本 Protocol 只穿下去；与 judgment / hypothesis_propose / rewrite_loop 同 family。
+    本 Protocol 只透传；与 judgment / hypothesis_propose / rewrite_loop 同 family。
     """
 
     def __call__(
@@ -190,7 +184,7 @@ class RetrievalFn(Protocol):
         query_time_range: TimeRange,
         session_context: SessionContext,
         paragraph_list: list[ParagraphRecord],
-    ) -> dict[str, list[Source]]: ...
+    ) -> RetrievalOutcome: ...
 
 
 class RewriteLoopFn(Protocol):
@@ -214,6 +208,7 @@ class RewriteLoopFn(Protocol):
         self,
         argument_tree: list[Argument],
         citations: dict[str, list[Source]],
+        evidence_decisions: dict[str, EvidenceDecision],
         paragraph_list: list[ParagraphRecord],
         session_context: SessionContext,
         query_time_range: TimeRange,
@@ -283,7 +278,9 @@ def _stub_parse(original_paragraphs: OriginalParagraphs) -> ParseOutput:
         ParagraphRecord(
             paragraph_id=pid,
             summary="",
-            original_content=original_paragraphs.get(pid).decode("utf-8", errors="surrogateescape"),
+            original_content=original_paragraphs.get(pid).decode(
+                "utf-8", errors="surrogateescape"
+            ),
             argument_tree_ids=[f"n-{pid}"],
         )
         for pid in pids
@@ -303,8 +300,8 @@ def _stub_hitl1(
     """HITL-1 桩：partition 确认闸门保守继续（不打回）。
 
     恒返回 CONTINUE、计数不变、不 exhausted——桩路径下不触发打回循环、parse+partition
-    仅运行一次，「无触达段终稿逐字节等于原文」承诺由此成立。真实闸门（真实 ``interrupt`` +
-    ``Command(resume)``）属后续切片；partition prompt 驱动重切（ADR-0017）亦为后续切片。
+    仅运行一次，「无触达段终稿逐字节等于原文」承诺由此成立。真实闸门为
+    :class:`runtime.gates.InterruptHitl1Gate`（``interrupt`` + ``Command(resume)``，ADR-0022）。
     """
 
     return Hitl1Outcome(
@@ -330,7 +327,7 @@ def _stub_retrieval(
     query_time_range: TimeRange,
     session_context: SessionContext,
     paragraph_list: list[ParagraphRecord],
-) -> dict[str, list[Source]]:
+) -> RetrievalOutcome:
     """检索桩（PRD §8 / ）：不真实检索、只穿 state、产空 citations。
 
     ``session_context`` / ``query_time_range`` / ``paragraph_list`` 被读取（穿至 seam、供真实
@@ -340,35 +337,30 @@ def _stub_retrieval(
     ``infra.retrieval`` 接口层不变。
     """
 
-    return {}
+    from agents.retrieval import RetrievalOutcome
+
+    return RetrievalOutcome()
 
 
 def _stub_judgment(
     argument_tree: list[Argument],
     hypotheses: dict[str, list[Hypothesis]],
     citations: dict[str, list[Source]],
+    decisions: dict[str, EvidenceDecision],
     paragraph_list: list[ParagraphRecord],
-    session_context: SessionContext,
-    query_time_range: TimeRange,
 ) -> JudgmentOutcome:
-    """裁决桩（ADR-0017）：不判终态、调纯函数向前（空裁决 → 全 KEEP → 未触达）。
+    """确定性证据整合：EvidenceDecision 映射后串联 Merge/Impact/Consistency。
 
-    委托 :func:`judge_and_adjudicate` 用 :class:`agents.judgment.FakeJudgmentLlmClient`
-    （默认空 :class:`JudgmentResult`）——无裁决 → ``argument_credibility`` 空、假说保持
-    ``pending``，merge 矩阵全 KEEP、impact 不动、consistency 不贴标，故「无触达段终稿逐字节
-    等于原文」承诺成立。真实裁决（吃 citations 判终态）由 :func:`create_real_agents` 注入
-    ``judgment_llm`` 时启用。merge/impact/consistency 为**不动**的既有纯函数、本桩与真实
-    装配共用同一串联（judgment 节点 = 这三纯函数的串联编排，逻辑不在此处重写）。
+    空 decisions 或 ``INCONCLUSIVE`` 均 fail closed：不产生可修改动作。事实裁决由
+    SearchAgent Evidence Judge 完成；此处不调用 LLM，桩路径与真实装配共用同一实现。
     """
 
-    return judge_and_adjudicate(
+    return apply_evidence_decisions(
         argument_tree,
         hypotheses,
         citations,
+        decisions,
         paragraph_list,
-        session_context,
-        query_time_range,
-        llm=FakeJudgmentLlmClient(),
     )
 
 
@@ -378,8 +370,8 @@ def _stub_hitl2(
     """HITL-2 桩（委托保守默认闸门 :class:`ConservativeHitl2Gate`）。
 
     无提议重写时一键通过（PASS）；桩路径下 rewrite_loop 产空 ``proposed_rewrites``
-    （无触达段）→ 一律 PASS、无人确认 → 终稿逐字节等于原文。真实人判
-    ``interrupt`` + checkpointer 属后续切片。
+    （无触达段）→ 一律 PASS、无人确认 → 终稿逐字节等于原文。真实人判为
+    :class:`runtime.gates.InterruptHitl2Gate`（``interrupt`` + checkpointer，ADR-0022）。
     """
 
     return hitl2_confirm(original_paragraphs, proposed_rewrites, ConservativeHitl2Gate())
@@ -388,6 +380,7 @@ def _stub_hitl2(
 def _stub_rewrite_loop(
     argument_tree: list[Argument],
     citations: dict[str, list[Source]],
+    evidence_decisions: dict[str, EvidenceDecision],
     paragraph_list: list[ParagraphRecord],
     session_context: SessionContext,
     query_time_range: TimeRange,
@@ -403,6 +396,7 @@ def _stub_rewrite_loop(
     return propose_rewrites_fn(
         argument_tree,
         citations,
+        evidence_decisions,
         paragraph_list,
         session_context,
         query_time_range,
@@ -426,9 +420,7 @@ def _log_error_patch(stage: str, exc: BaseException) -> dict[str, list[str]]:
     return {"errors": [f"[{stage}] {type(exc).__name__}: {exc}"]}
 
 
-def _mark_verify_scope_error(
-    argument_tree: list[Argument], reason: str
-) -> list[Argument]:
+def _mark_verify_scope_error(argument_tree: list[Argument], reason: str) -> list[Argument]:
     """体检整体异常时把覆盖范围内、仍处未判决态的节点就地置 error（PRD §13）。
 
     ``claim`` / ``evidence`` 节点若仍 ``unverified`` / ``pending_verification``（体检本应
@@ -489,17 +481,20 @@ def _parse_partition_node(agents: Agents) -> NodeFn:
     def parse_partition_node(state: PipelineState) -> dict[str, object]:
         """parse+partition 合并节点（PRD §1 / ADR-0017 / ）。
 
-        partition 纯代码切分 + 字节级自检（硬停，不兜底），parse 建树 + 顺产
-        query_time_range（桩）/ paragraph_list（异常 → 记日志 + 空树向前，PRD §13）。
-        partition 不变式自检失败即正确性 bug、应硬停（与原 ``_partition_node`` 一致）；
-        parse 部分经 ``_guarded`` 兜底，异常时仍写回 ``original_paragraphs``、
-        产空 argument_tree + 桩 query_time_range + 空 summaries 向前推进。
+        partition 纯代码切分 + 字节级自检（立即中止，不降级），parse 建树 + 顺产
+        query_time_range（真实 LLM 识别、失败回落默认值）/ paragraph_list（异常 → 记日志 +
+        空树向前，PRD §13）。
+        partition 不变式自检失败即正确性 bug、应立即中止（与原 ``_partition_node`` 一致）；
+        parse 部分经 ``_guarded`` 降级处理，异常时仍写回 ``original_paragraphs``、
+        产空 argument_tree + 默认 query_time_range + 空 paragraph_list 向前推进。
         """
 
         original_doc: bytes = state["original_doc"]
         original_paragraphs = OriginalParagraphs.from_sections(original_doc)
         # original_paragraphs 自检：分区不变式（字节级还原是代码级确定的，不依赖任何模型）。
-        rebuilt = b"".join(original_paragraphs.get(pid) for pid in original_paragraphs.paragraph_ids())
+        rebuilt = b"".join(
+            original_paragraphs.get(pid) for pid in original_paragraphs.paragraph_ids()
+        )
         assert rebuilt == original_doc, "分区不变式自检失败：拼接 ≠ 原始输入"
 
         out = _guarded(
@@ -554,9 +549,7 @@ def _hitl1_node(agents: Agents) -> NodeFn:
         retry_count = int(state.get("partition_retry_count", 0))
         return _guarded(
             "hitl1",
-            lambda: _hitl1_outcome_patch(
-                agents.hitl1(argument_tree, paragraph_list, retry_count)
-            ),
+            lambda: _hitl1_outcome_patch(agents.hitl1(argument_tree, paragraph_list, retry_count)),
             lambda: {
                 "argument_tree": argument_tree,
                 "hitl1_route": Hitl1Route.CONTINUE.value,
@@ -567,8 +560,8 @@ def _hitl1_node(agents: Agents) -> NodeFn:
     return hitl1_node
 
 
-def _judgment_node(agents: Agents) -> NodeFn:
-    def judgment_node(state: PipelineState) -> dict[str, object]:
+def _decision_apply_node(agents: Agents) -> NodeFn:
+    def decision_apply_node(state: PipelineState) -> dict[str, object]:
         """裁决五合一节点（ADR-0017）。异常 → 覆盖范围内未判决节点置 error + 日志。
 
         吃 ``citations`` 判 per-argument / per-hypothesis 终态、再按序调 merge/impact/
@@ -583,33 +576,32 @@ def _judgment_node(agents: Agents) -> NodeFn:
         argument_tree = state["argument_tree"]
         hypotheses = state.get("hypotheses", {})
         citations = state.get("citations", {})
+        decisions = state.get("evidence_decisions", {})
         paragraph_list = state.get("paragraph_list", [])
-        session_context = state["session_context"]
-        query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
 
         def body() -> dict[str, object]:
             outcome = agents.judgment(
                 argument_tree,
                 hypotheses,
                 citations,
+                decisions,
                 paragraph_list,
-                session_context,
-                query_time_range,
             )
             return {
                 "argument_tree": outcome.argument_tree,
                 "hypotheses": outcome.hypotheses,
+                "evidence_decisions": outcome.evidence_decisions,
             }
 
         return _guarded(
-            "judgment",
+            "decision_apply",
             body,
             lambda: {
-                "argument_tree": _mark_verify_scope_error(argument_tree, reason="judgment")
+                "argument_tree": _mark_verify_scope_error(argument_tree, reason="decision_apply")
             },
         )
 
-    return judgment_node
+    return decision_apply_node
 
 
 def _hypothesis_propose_node(agents: Agents) -> NodeFn:
@@ -626,11 +618,7 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
         paragraph_list = state.get("paragraph_list", [])
         return _guarded(
             "hypothesis_propose",
-            lambda: {
-                "hypotheses": agents.hypothesis_propose(
-                    argument_tree, paragraph_list
-                )
-            },
+            lambda: {"hypotheses": agents.hypothesis_propose(argument_tree, paragraph_list)},
             lambda: {},
         )
 
@@ -639,14 +627,14 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
 
 def _retrieval_node(agents: Agents) -> NodeFn:
     def retrieval_node(state: PipelineState) -> dict[str, object]:
-        """批量检索节点（PRD §8 / ADR-0017  · 当前伪代码桩）。异常 → 降级空
+        """批量检索节点（PRD §8 / ADR-0017 / ADR-0026）。异常 → 降级空
         citations + 日志、单向向前（PRD §13）。
 
         读 ``argument_tree`` + ``hypotheses`` + ``query_time_range`` + ``session_context`` +
         ``paragraph_list``，调 ``agents.retrieval`` 批量检索、统一写回 ``citations`` channel
-        （单写者=retrieval、reducer=_merge_dict）。当前桩不真实检索、返回空 citations（真实后端
-        后续切片接入，``infra.retrieval`` 接口层不变）。``session_context`` / ``query_time_range`` /
-        ``paragraph_list`` 被读取但不触发联网——仅穿背景供真实后端就位。检索 fn 异常即「本轮
+        （单写者=retrieval、reducer=_merge_dict）。占位实现（``_stub_retrieval``）不联网、
+        返回空 citations；注入 ``retrieval_runtime`` 后为 vendored SearchAgent V12 真实后端
+        （``infra.retrieval`` 接口层不变）。检索 fn 异常即「本轮
         无 citations」——不卡死，记日志、空 citations 向前，下游见无素材、不触达任何段，
         终稿逐字节等于原文。
         """
@@ -658,19 +646,33 @@ def _retrieval_node(agents: Agents) -> NodeFn:
         paragraph_list = state.get("paragraph_list", [])
         return _guarded(
             "retrieval",
-            lambda: {
-                "citations": agents.retrieval(
+            lambda: _retrieval_outcome_patch(
+                agents.retrieval(
                     argument_tree,
                     hypotheses,
                     query_time_range,
                     session_context,
                     paragraph_list,
                 )
+            ),
+            lambda: {
+                "citations": {},
+                "evidence_decisions": {},
+                "retrieval_diagnostics": {},
             },
-            lambda: {"citations": {}},
         )
 
     return retrieval_node
+
+
+def _retrieval_outcome_patch(outcome: RetrievalOutcome) -> dict[str, object]:
+    """Split the report-level retrieval outcome into independent state channels."""
+
+    return {
+        "citations": outcome.citations,
+        "evidence_decisions": outcome.decisions,
+        "retrieval_diagnostics": outcome.diagnostics.model_dump(mode="json"),
+    }
 
 
 def _hitl2_node(agents: Agents) -> NodeFn:
@@ -723,6 +725,7 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
 
         argument_tree = state["argument_tree"]
         citations = state.get("citations", {})
+        evidence_decisions = state.get("evidence_decisions", {})
         paragraph_list = state.get("paragraph_list", [])
         session_context = state["session_context"]
         query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
@@ -731,6 +734,7 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
             outcome = agents.rewrite_loop(
                 argument_tree,
                 citations,
+                evidence_decisions,
                 paragraph_list,
                 session_context,
                 query_time_range,
@@ -774,7 +778,6 @@ class RealDeps:
 
     llm: LlmClient
     hitl1_gate: Hitl1Gate
-    judgment_llm: JudgmentLlmClient | None = None
     hypothesis_llm: HypothesisLlmClient | None = None
     rewrite_llm: RewriteLlmClient | None = None
     hitl2_gate: Hitl2Gate | None = None
@@ -782,11 +785,12 @@ class RealDeps:
 
 
 def _real_retrieval_factory(deps: RealDeps) -> Any:
-    """manifest retrieval ``real`` 工厂（PRD §Solution / §定位线索 ，与 judgment 同形）。
+    """manifest retrieval ``real`` 工厂（PRD §Solution / §定位线索）。
 
     ``retrieval_runtime`` 给出时返回绑定 runtime 的 :class:`RetrievalFn`（
-    ``partial(real_retrieval, runtime=...)``，镜像 judgment ``partial(judge_and_adjudicate,
-    llm=d.judgment_llm)``）替换桩；为 ``None`` 时返 ``None`` 保留桩（真实后端未配置 → 空 citations）。
+    ``partial(real_retrieval, runtime=...)``）替换桩；为 ``None`` 时返 ``None`` 保留桩
+    （真实后端未配置 → 空 citations / decisions）。事实 Evidence Judge 位于 SearchAgent
+    runtime，HypoArgus 不再注入独立 Judgment LLM。
     延迟 :func:`import agents.retrieval` 以免桩路径 eager 拉起 vendored search_agent 栈
     （langgraph / langchain）；仅真实装配路径触发。
     """
@@ -879,46 +883,40 @@ MANIFEST: tuple[AgentEntry, ...] = (
         label="假设生成",
         node_type="hypothesis",
         color="#9B59B6",
-        desc="逐节点在原文边界内仅 propose pending 候选修订假说（取证移至 judgment）",
+        desc="逐节点在原文边界内仅 propose pending 候选修订假说（取证与事实裁决交给 SearchAgent）",
     ),
     AgentEntry(
         name="retrieval",
         field="retrieval",
         stub=_stub_retrieval,
-        real=_real_retrieval_factory,  # 填 real=None 空位、与 judgment 同形（real= 工厂 + RealDeps.retrieval_runtime 注入）。
+        real=_real_retrieval_factory,
         deps=("hypothesis_propose",),
         build=_retrieval_node,
         label="检索",
         node_type="retrieval",
         color="#16A085",
-        desc="批量检索 citations（SearchAgent V12、with_llm=False、候选直通且不跑内部 Judge、judgment 唯一裁决）",
+        desc="一次报告级批量执行 Web/KB/Structured、候选治理与 Evidence Judge，输出 citations + decisions",
     ),
     AgentEntry(
-        name="judgment",
+        name="decision_apply",
         field="judgment",
         stub=_stub_judgment,
-        real=lambda d: (
-            partial(judge_and_adjudicate, llm=d.judgment_llm)
-            if d.judgment_llm is not None
-            else None
-        ),
+        real=None,
         deps=("retrieval",),
-        build=_judgment_node,
-        label="裁决",
-        node_type="judgment",
+        build=_decision_apply_node,
+        label="证据整合",
+        node_type="decision_apply",
         color="#C0392B",
-        desc="五合一：吃 citations 判 per-argument / per-hypothesis 终态 + 串联 merge/impact/consistency",
+        desc="纯代码映射 SearchAgent EvidenceDecision，并串联 merge/impact/consistency 与 Rewrite Eligibility",
     ),
     AgentEntry(
         name="rewrite_loop",
         field="rewrite_loop",
         stub=_stub_rewrite_loop,
         real=lambda d: (
-            partial(propose_rewrites_fn, llm=d.rewrite_llm)
-            if d.rewrite_llm is not None
-            else None
+            partial(propose_rewrites_fn, llm=d.rewrite_llm) if d.rewrite_llm is not None else None
         ),
-        deps=("judgment",),
+        deps=("decision_apply",),
         build=_rewrite_loop_node,
         label="重写循环",
         node_type="rewrite",
@@ -929,9 +927,7 @@ MANIFEST: tuple[AgentEntry, ...] = (
         name="hitl2",
         field="hitl2",
         stub=_stub_hitl2,
-        real=lambda d: partial(
-            hitl2_confirm, gate=d.hitl2_gate or ConservativeHitl2Gate()
-        ),
+        real=lambda d: partial(hitl2_confirm, gate=d.hitl2_gate or ConservativeHitl2Gate()),
         deps=("rewrite_loop",),
         build=_hitl2_node,
         label="HITL-2 终稿确认",
@@ -960,13 +956,12 @@ def create_real_agents(
     *,
     llm: LlmClient,
     hitl1_gate: Hitl1Gate,
-    judgment_llm: JudgmentLlmClient | None = None,
     hypothesis_llm: HypothesisLlmClient | None = None,
     rewrite_llm: RewriteLlmClient | None = None,
     hitl2_gate: Hitl2Gate | None = None,
     retrieval_runtime: RetrievalRuntime | None = None,
 ) -> Agents:
-    """返回「真实解析 + 真实 HITL-1 +（可选）真实开药 + 真实裁决 +（可选）真实重写提议 +
+    """返回「真实解析 + 真实 HITL-1 +（可选）真实开药 + SearchAgent 裁决 +（可选）真实重写提议 +
     真实 HITL-2」的智能体组。
 
     在 :func:`create_stub_agents` 基础上替换桩为真实实现。``llm`` 为解析 seam（具体 provider
@@ -974,15 +969,15 @@ def create_real_agents(
     属后续切片）。``hypothesis_llm`` 给出时开药桩（#5 · 重定义为仅 propose）替换为真实
     「投机生成」实现——逐 argument 经 ``paragraph_list`` 反查段原文 / 摘要调 ``propose``、产 pending
     假说、只写回 ``candidate_hypotheses``、不改 ``status``，字节级承诺依然
-    成立。``judgment_llm`` 给出时裁决桩（#4 取证 + #5 取证 + #6 merge + #7 impact + #8
-    consistency 五合一）替换为真实裁判实现——吃 citations 判 per-argument /
-    per-hypothesis 终态、再按序调 merge/impact/consistency 纯函数、整树写回
+    成立。``retrieval_runtime`` 给出时 SearchAgent 完成三路检索、候选治理和 Evidence Judge，
+    产 ``citations + EvidenceDecision``；固定的 ``decision_apply`` 再按序调用
+    merge/impact/consistency 纯函数、整树写回
     ``argument_tree``（单写者，裁撤 ``argument_credibility`` partial channel）；merge/impact/
     consistency 为确定性纯函数、无 LLM/检索依赖（桩路径与真实装配共用同一串联、逻辑不动），
-    故无独立 ``real`` 工厂；裁决只写回 ``status`` / ``merge_decision`` / ``issue_tags`` /
+    故无独立 LLM ``real`` 工厂；整合只写回 ``status`` / ``merge_decision`` / ``issue_tags`` /
     裁剪假设、不改 ``content``、不置 ``adopted``，字节级承诺依然成立。``rewrite_llm`` 给出时
-    重写桩（#10·ADR-0017）替换为真实逐段提议重写实现——对被触达段（supported 假说 /
-    命中 citations）调 ``propose_rewrite`` 产 ``proposed_rewrites``、未触达段省略，**不碰
+    重写桩（#10·ADR-0017）替换为真实逐段提议重写实现——只对通过事实裁决、业务动作和
+    Citation 准入三重门控的段落调 ``propose_rewrite`` 产 ``proposed_rewrites``、未触达段省略，**不碰
     ``argument_tree``**（按段 / 文本工作、与 argument 状态解耦）。HITL-2（#9·重定位
     为终稿文本确认闸门）为不可跳过的硬闸门：``hitl2_gate`` 缺省时用
     :class:`ConservativeHitl2Gate`（无提议重写→一键通过、有提议重写→全驳回、原文逐字节保留、
@@ -1001,7 +996,6 @@ def create_real_agents(
     deps = RealDeps(
         llm=llm,
         hitl1_gate=hitl1_gate,
-        judgment_llm=judgment_llm,
         hypothesis_llm=hypothesis_llm,
         rewrite_llm=rewrite_llm,
         hitl2_gate=hitl2_gate,

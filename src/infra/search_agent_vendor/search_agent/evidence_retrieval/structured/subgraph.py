@@ -96,6 +96,20 @@ class StructuredToolCallingSubgraph:
                 pass
             metrics = dict(state.get("metrics", {}))
             metrics["intent_elapsed_ms"] = metrics.get("intent_elapsed_ms", 0) + elapsed
+            deterministic = any(
+                warning in {"STRUCTURED_DETERMINISTIC_ROUTE", "STRUCTURED_NO_MATCH"}
+                for warning in warnings
+            )
+            metrics["intent_llm_call_count"] = (
+                metrics.get("intent_llm_call_count", 0) + int(not deterministic)
+            )
+            metrics["intent_mode"] = (
+                "no_match"
+                if "STRUCTURED_NO_MATCH" in warnings
+                else "deterministic"
+                if deterministic
+                else "llm"
+            )
             return {
                 "requested_calls": calls,
                 "structured_messages": [message],

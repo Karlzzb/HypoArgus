@@ -14,7 +14,7 @@ seam 边界丢弃）。revise 仅在 lint/audit 检出违规时触发一次、�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
@@ -89,6 +89,7 @@ class RewriteLoopInput:
     domain: str | None
     session_context: SessionContext
     query_time_range: TimeRange
+    decision_reasons: dict[str, str] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #

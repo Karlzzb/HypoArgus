@@ -3,8 +3,8 @@
 Uses SearchAgentRuntime — no duplicated config/dependency/graph assembly.
 
 Usage:
-    python -u run_search_agent.py --input manual_inputs/v12_embodied_intelligence_4task.json --with-llm
-    python -u run_search_agent.py --input ... --with-llm --output manual_outputs/output.json
+    python -u run_search_agent.py --input manual_inputs/v12_embodied_intelligence_4task.json --structured-intent-llm --evidence-judge-llm
+    python -u run_search_agent.py --input ... --structured-intent-llm --evidence-judge-llm --output manual_outputs/output.json
 """
 from __future__ import annotations
 
@@ -21,9 +21,18 @@ from search_agent.evidence_retrieval.cli_io import emit_public_json
 ROOT = Path(__file__).resolve().parent
 
 
-async def run(input_path: Path, *, output_path: Path | None, with_llm: bool) -> dict:
+async def run(
+    input_path: Path,
+    *,
+    output_path: Path | None,
+    structured_intent_llm_enabled: bool,
+    evidence_judge_llm_enabled: bool,
+) -> dict:
     raw = json.loads(input_path.read_text(encoding="utf-8"))
-    runtime = SearchAgentRuntime.from_env(with_llm=with_llm)
+    runtime = SearchAgentRuntime.from_env(
+        structured_intent_llm_enabled=structured_intent_llm_enabled or None,
+        evidence_judge_llm_enabled=evidence_judge_llm_enabled or None,
+    )
     try:
         result = await runtime.ainvoke(raw)
     finally:
@@ -49,14 +58,18 @@ def main() -> int:
         help="search-agent-input/v1 JSON file",
     )
     parser.add_argument("--output", help="optional local file containing only search-agent-output/v1")
-    parser.add_argument("--with-llm", action="store_true")
+    parser.add_argument("--structured-intent-llm", action="store_true",
+                        help="enable Structured Intent LLM (select Doris Function Tools)")
+    parser.add_argument("--evidence-judge-llm", action="store_true",
+                        help="enable Evidence Judge LLM (StructuredLLMEvidenceJudge)")
     args = parser.parse_args()
 
     try:
         asyncio.run(run(
             Path(args.input).resolve(),
             output_path=Path(args.output).resolve() if args.output else None,
-            with_llm=args.with_llm,
+            structured_intent_llm_enabled=args.structured_intent_llm,
+            evidence_judge_llm_enabled=args.evidence_judge_llm,
         ))
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)

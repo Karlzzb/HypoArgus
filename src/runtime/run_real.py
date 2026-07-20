@@ -1,13 +1,11 @@
 """真实装配入口：把真实 LLM adapter + 交互式 CLI 闸门装进 Orchestrator 跑通。
 
-把 :func:`agents.assembly.create_real_agents` 的缺口填上——解析 / 开药 / 裁决 / 重写 四条 LLM seam
-接真实 provider（DashScope 等 OpenAI-compatible），HITL-1 / HITL-2 用交互式 CLI 闸门。装配后
-manifest 的 ``real`` 工厂自动替换桩。
-
-重构后 retrieval 节点仍为桩（产空 citations、真实后端 Out of Scope）；judgment 节点
-吃空 citations 经 FakeJudgmentLlmClient 默认空裁决 → 全 KEEP → rewrite_loop 无触达段 →
-终稿逐字节等于原文。真实后端检索接入后 citations 非空、judgment 据之判终态、rewrite_loop
-据 supported 假说 / 命中 citations 逐段提议重写（拓扑不动）。
+把 :func:`agents.assembly.create_real_agents` 的真实解析、假设生成、检索与重写 seam
+接入 provider（DashScope 等 OpenAI-compatible），HITL-1 / HITL-2 使用交互式 CLI 闸门。
+SearchAgent 在一次报告级 Batch 中真实执行 Web、KB、Structured 与 Evidence Judge，输出
+``citations + EvidenceDecision``；HypoArgus ``decision_apply`` 只做确定性状态映射以及
+Merge / Impact / Consistency，不再调用第二个事实 Judgment LLM。Rewrite 仅处理通过证据裁决、
+业务整合和 Citation 准入三重门控的修改动作。
 
 用法：
 
@@ -41,7 +39,6 @@ from agents.retrieval import lazy_search_agent_runtime
 from domain import SessionContext
 from infra.llm_adapters import (
     QwenHypothesisLlmClient,
-    QwenJudgmentLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
 )
@@ -89,18 +86,19 @@ def _build_session_config(session_id: str) -> dict[str, object]:
 
 def _build_node_chats(
     chat_model: BaseChatModel | None,
-) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel, BaseChatModel]:
-    """四个 LLM 子智能体各自的 chat：注入 ``chat_model`` 则四者共用(override 整条链路,
+) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel]:
+    """三个 HypoArgus LLM 子智能体各自的 chat；事实 Judge 在 SearchAgent 内。
+
+    注入 ``chat_model`` 则三者共用(override 整条链路,
     测试 / CLI ``--model`` 用);否则按节点规则各建 ``build_node_chat_model(<NODE>)``——
-    ``PARSE``/``HYPOTHESIS``/``JUDGMENT``/``REWRITE`` 命名空间未配置则回退主智能体 DashScope。
+    ``PARSE``/``HYPOTHESIS``/``REWRITE`` 命名空间未配置则回退主智能体 DashScope。
     """
 
     if chat_model is not None:
-        return chat_model, chat_model, chat_model, chat_model
+        return chat_model, chat_model, chat_model
     return (
         build_node_chat_model("PARSE"),
         build_node_chat_model("HYPOTHESIS"),
-        build_node_chat_model("JUDGMENT"),
         build_node_chat_model("REWRITE"),
     )
 
@@ -116,9 +114,9 @@ def run_real_pipeline(
 ) -> RunResult:
     """驱动「真实 LLM + 交互闸门」整条流水线。
 
-    默认：``chat_model`` 为 None 时四子智能体（parse/hypothesis/judgment/rewrite）各按节点规则
+    默认：``chat_model`` 为 None 时三个 HypoArgus LLM 子智能体（parse/hypothesis/rewrite）各按节点规则
     经 :func:`infra.llm_provider.build_node_chat_model` 解析 ``<NODE>_LLM_*``（未配置则回退
-    ``DASHSCOPE_*``）；注入 ``chat_model`` 则四者共用之（测试 / CLI ``--model`` override）。
+    ``DASHSCOPE_*``）；注入 ``chat_model`` 则三者共用之（测试 / CLI ``--model`` override）。
     两闸门用 CLI 交互式。
 
     ``session_context`` 缺省时由入口构造（``current_time=datetime.now()``，真实运行时刻由入口
@@ -130,15 +128,14 @@ def run_real_pipeline(
     经 ``RunnableConfig.callbacks`` 线程贯穿整条 Agent 链路（ADR-0017）。
     """
 
-    parse_chat, hypo_chat, judge_chat, rewrite_chat = _build_node_chats(chat_model)
+    parse_chat, hypo_chat, rewrite_chat = _build_node_chats(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=hitl1_gate or CliHitl1Gate(),  # type: ignore[arg-type]
         hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
-        judgment_llm=QwenJudgmentLlmClient(judge_chat),
         rewrite_llm=QwenRewriteLlmClient(rewrite_chat),
         hitl2_gate=hitl2_gate or CliHitl2Gate(),  # type: ignore[arg-type]
-        retrieval_runtime=lazy_search_agent_runtime(),  # 真实检索后端（with_llm=False、进程级单例、daemon worker loop 承载）。
+        retrieval_runtime=lazy_search_agent_runtime(),  # Structured Intent + Evidence Judge 均启用；进程级单例。
     )
     ctx = session_context or SessionContext(
         session_id=os.environ.get("HYPOARGUS_SESSION_ID", ""),
@@ -146,8 +143,10 @@ def run_real_pipeline(
         current_time=datetime.now(),
         user_prompt="",
     )
-    config = session_config if session_config is not None else _build_session_config(
-        ctx.session_id or str(uuid.uuid4())
+    config = (
+        session_config
+        if session_config is not None
+        else _build_session_config(ctx.session_id or str(uuid.uuid4()))
     )
     return Orchestrator(agents=agents).run_with_report(
         original_doc, session_config=config, session_context=ctx
@@ -337,18 +336,18 @@ async def arun_real_pipeline(
 ) -> RunResult:
     """异步 resume 循环入口：真实 LLM + InterruptHitl*Gate + AsyncPostgresSaver。
 
-    默认 ``chat_model`` 为 None 时四子智能体各按节点规则解析 ``<NODE>_LLM_*``
-    （:func:`infra.llm_provider.build_node_chat_model`）；注入则四者共用。两闸门用
+    默认 ``chat_model`` 为 None 时三个 HypoArgus LLM 子智能体各按节点规则解析 ``<NODE>_LLM_*``
+    （:func:`infra.llm_provider.build_node_chat_model`）；注入则三者共用。SearchAgent 的 Structured
+    Intent 与 Evidence Judge 使用独立的 SearchAgent 配置。两闸门用
     :class:`InterruptHitl1Gate` / :class:`InterruptHitl2Gate`（``interrupt`` 暂停、本驱动
     resume）。``input_fn`` / ``out_fn`` 可注入供单测脚本化驱动。
     """
 
-    parse_chat, hypo_chat, judge_chat, rewrite_chat = _build_node_chats(chat_model)
+    parse_chat, hypo_chat, rewrite_chat = _build_node_chats(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=InterruptHitl1Gate(),
         hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
-        judgment_llm=QwenJudgmentLlmClient(judge_chat),
         rewrite_llm=QwenRewriteLlmClient(rewrite_chat),
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=lazy_search_agent_runtime(),  # CLI 一次性路径同样可用真实检索（PRD story 14）。
@@ -383,16 +382,12 @@ def main(argv: list[str] | None = None) -> int:
         prog="runtime.run_real",
         description="HypoArgus 真实 LLM 端到端流水线（DashScope / qwen-max · interrupt+PostgresSaver resume 循环）。",
     )
-    parser.add_argument(
-        "input", nargs="?", default="-", help="输入文档路径，默认 stdin"
-    )
-    parser.add_argument(
-        "-o", "--output", default="-", help="输出终稿路径，默认 stdout"
-    )
+    parser.add_argument("input", nargs="?", default="-", help="输入文档路径，默认 stdin")
+    parser.add_argument("-o", "--output", default="-", help="输出终稿路径，默认 stdout")
     parser.add_argument(
         "--model",
         default=None,
-        help="全局模型覆盖：设此项则全链四子智能体共用该模型（DashScope key/端点）；"
+        help="HypoArgus 模型覆盖：设此项则 parse/hypothesis/rewrite 共用该模型（DashScope key/端点）；"
         "不设则各子智能体按 .env 的 <NODE>_LLM_MODEL / DASHSCOPE_MODEL 节点规则各自解析",
     )
     parser.add_argument(
@@ -421,6 +416,14 @@ def main(argv: list[str] | None = None) -> int:
         current_time=datetime.now(),
         user_prompt=args.prompt,
     )
+    # Windows 上 Python 默认用 ProactorEventLoop,但 psycopg async 模式跟它不兼容
+    # (AsyncPostgresSaver 的 connection.connect() 会抛 InterfaceError)。
+    # 切到 SelectorEventLoop 即可,见 https://www.psycopg.org/psycopg3/docs/advanced/async.html
+    if sys.platform == "win32":
+        import asyncio as _asyncio
+
+        _asyncio.set_event_loop_policy(_asyncio.WindowsSelectorEventLoopPolicy())
+
     report = asyncio.run(
         arun_real_pipeline(
             raw,

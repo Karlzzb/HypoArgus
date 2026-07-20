@@ -24,6 +24,8 @@ dependencies = [
     "sentence-transformers>=3,<4",
     "pypdf>=4",
     "pyyaml>=6.0",
+    "sqlalchemy>=2.0,<3",
+    "pymysql>=1.1,<2",
     # T-04 HTTP 控制面（ADR-0024）：async-native web 框架 + Postgres checkpointer + side-meta 驱动。
     "langgraph-checkpoint-postgres>=2.0",
     "psycopg[binary]>=3.1",
@@ -49,12 +51,15 @@ dev = [
     "sentence-transformers>=3,<4",
     "pypdf>=4",
     "pyyaml>=6.0",
+    "sqlalchemy>=2.0,<3",
+    "pymysql>=1.1,<2",
     "langgraph-checkpoint-postgres>=2.0",
     "psycopg[binary]>=3.1",
     "psycopg-pool>=3.1",
     "fastapi>=0.110",
     "uvicorn>=0.29",
     "pytest>=8.0",
+    "pytest-asyncio>=0.23",
     "ruff>=0.6",
     "mypy>=1.10",
     "types-PyYAML>=6.0",
@@ -76,7 +81,7 @@ where = ["src", "src/infra/search_agent_vendor"]
 # schema.sql 随 api_layer 包分发，供 PostgresSessionCache.setup() 经 importlib.resources 读。
 api_layer = ["*.sql"]
 # vendored SearchAgent V12 数据文件（judge prompt / JSON schema / 示例）随包分发。
-"search_agent.evidence_retrieval" = ["prompts/*.txt", "json_schemas/*.json", "examples/*.json"]
+"search_agent.evidence_retrieval" = ["prompts/*.txt", "json_schemas/*.json", "examples/*.json", "structured/*.yaml", "structured/scenarios/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

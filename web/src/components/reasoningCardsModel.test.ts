@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChildNode } from "../types";
-import { cardsForGroup, type ReasoningCardCtx } from "./reasoningCards";
+import { cardsForGroup, type ReasoningCardCtx } from "./reasoningCardsModel";
 import type { CotGroup } from "../ws/syncReduce";
 
 function group(over: Partial<CotGroup> = {}): CotGroup {

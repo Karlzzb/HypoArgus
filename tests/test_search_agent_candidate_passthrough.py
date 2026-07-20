@@ -200,7 +200,7 @@ async def test_candidate_passthrough_skips_judge_and_reaches_judgment_prompt() -
         assert source.locator in prompt
 
 
-def test_runtime_accepts_candidate_passthrough_without_any_llm(monkeypatch) -> None:
+def test_runtime_can_disable_both_llm_capabilities_explicitly(monkeypatch) -> None:
     import search_agent.tracing as tracing
     from search_agent.api import SearchAgentRuntime
     from search_agent.evidence_retrieval.providers.openai_compatible_chat import (
@@ -218,7 +218,8 @@ def test_runtime_accepts_candidate_passthrough_without_any_llm(monkeypatch) -> N
     monkeypatch.setattr(tracing, "get_langfuse_callback", lambda: None)
 
     runtime = SearchAgentRuntime.from_env(
-        with_llm=False,
+        structured_intent_llm_enabled=False,
+        evidence_judge_llm_enabled=False,
         evidence_output_mode="candidate_passthrough",
     )
 

@@ -1,7 +1,7 @@
 import { useWorkbench, promptText } from "../ws/workbenchStore";
 import { CotView } from "./CotView";
 import { HitlCard } from "./HitlCard";
-import { cardsForGroup, type ReasoningCard } from "./reasoningCards";
+import { cardsForGroup, type ReasoningCard } from "./reasoningCardsModel";
 import type { CotGroup } from "../ws/syncReduce";
 
 /** 从显示态构建分组→卡片 / 分组→节点名 选择器（Live/Replay 共用）。 */

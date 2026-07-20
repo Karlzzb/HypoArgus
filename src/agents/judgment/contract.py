@@ -24,7 +24,7 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
-from domain import Argument, Hypothesis, ParagraphRecord, SessionContext, TimeRange
+from domain import Argument, EvidenceDecision, Hypothesis, ParagraphRecord, SessionContext, TimeRange
 from infra.retrieval import Source
 
 __all__ = [
@@ -95,15 +95,16 @@ class JudgmentResult(BaseModel):
 
 
 class JudgmentOutcome(BaseModel):
-    """judgment 节点写回 state 的两 channel：裁决后的整树 + 终态化后的假说 partial。
+    """decision_apply 节点写回 state 的 channel：裁决后的整树 + 终态化后的假说 + 更新后的 EvidenceDecision。
 
-    ``argument_tree`` 为经 merge/impact/consistency 串联后的整树（单写者=judgment、整树
-    写回 ``argument_tree`` channel）；``hypotheses`` 为终态化后的假说（status pending→终态），
-    供 HITL-2 读 ``candidate_hypotheses`` 与 merge 矩阵回看。
+    ``argument_tree`` 为经 merge/impact/consistency 串联后的整树；``hypotheses`` 为终态化后的假说；
+    ``evidence_decisions`` 为经 Scope Guard 处理后的 EvidenceDecision（含 raw_verdict / effective_verdict /
+    scope_verified / scope_mismatch_fields），供 API、Rewrite Gate 和 HITL-2 消费。
     """
 
     argument_tree: list[Argument]
     hypotheses: dict[str, list[Hypothesis]] = Field(default_factory=dict)
+    evidence_decisions: dict[str, EvidenceDecision] = Field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #

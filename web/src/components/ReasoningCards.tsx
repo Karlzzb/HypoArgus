@@ -9,7 +9,7 @@ import type {
   HypothesisView,
   ParagraphDetail,
 } from "../types";
-import type { ReasoningCard } from "./reasoningCards";
+import type { ReasoningCard } from "./reasoningCardsModel";
 import { argumentStatusLabel, argumentTone, isArgumentIncomplete } from "./statusBadge";
 
 const RELATION_LABEL: Record<string, string> = {

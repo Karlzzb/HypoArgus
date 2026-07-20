@@ -20,15 +20,21 @@ from agents.retrieval.agent import (
 )
 from agents.retrieval.contract import (
     FakeSearchAgentRuntime,
+    RetrievalDiagnostics,
+    RetrievalOutcome,
     RetrievalRuntime,
     build_search_agent_payload,
     map_citations,
+    map_decisions,
 )
 
 __all__ = [
     "RetrievalRuntime",
     "FakeSearchAgentRuntime",
+    "RetrievalDiagnostics",
+    "RetrievalOutcome",
     "map_citations",
+    "map_decisions",
     "build_search_agent_payload",
     "real_retrieval",
     "build_real_retrieval",

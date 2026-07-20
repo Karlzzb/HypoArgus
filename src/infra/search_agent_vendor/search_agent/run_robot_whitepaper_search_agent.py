@@ -5,7 +5,7 @@ Place this file in the search_agent-main project root.
 Examples:
     python run_robot_whitepaper_search_agent.py --mode validate
     python run_robot_whitepaper_search_agent.py --mode offline
-    python run_robot_whitepaper_search_agent.py --mode real --with-llm
+    python run_robot_whitepaper_search_agent.py --mode real --structured-intent-llm --evidence-judge-llm
 """
 
 from __future__ import annotations
@@ -221,7 +221,8 @@ async def run_graph(
     request: SearchAgentBatchInput,
     *,
     mode: str,
-    with_llm: bool,
+    structured_intent_llm_enabled: bool,
+    evidence_judge_llm_enabled: bool,
 ) -> dict[str, Any]:
     callbacks = []
     # Each stage is timed exclusively: only one stage is "in flight" at a
@@ -263,7 +264,7 @@ async def run_graph(
         config = EvidenceRetrievalConfig.from_env()
         print_safe_config(config)
         mark("cli.config_load_ms")
-        if with_llm:
+        if structured_intent_llm_enabled or evidence_judge_llm_enabled:
             llm = OpenAICompatibleChatClient.from_env(
                 model=config.judge_model,
                 timeout_seconds=config.parallel_batch_judge_timeout_ms / 1000,
@@ -272,7 +273,12 @@ async def run_graph(
                 raise RuntimeError(
                     "LLM is not configured. Check LLM_KEY, LLM_BASE_URL and LLM_MODEL in .env."
                 )
-            dependencies = EvidenceRetrievalDependencies.with_llm(config, llm)
+            dependencies = EvidenceRetrievalDependencies.with_capabilities(
+                config,
+                llm,
+                structured_intent_llm_enabled=structured_intent_llm_enabled,
+                evidence_judge_llm_enabled=evidence_judge_llm_enabled,
+            )
         else:
             dependencies = EvidenceRetrievalDependencies.defaults(config)
         mark("cli.clients_init_ms")
@@ -298,7 +304,8 @@ async def run_graph(
     mark("cli.output_serialize_ms")
     output["_manual_run"] = {
         "mode": mode,
-        "with_llm": with_llm,
+        "structured_intent_llm_enabled": structured_intent_llm_enabled,
+        "evidence_judge_llm_enabled": evidence_judge_llm_enabled,
         "elapsed_ms": int((time.perf_counter() - wall_started) * 1000),
         "langfuse_export": get_langfuse_export_status(),
         "stage_timings_ms": stage_timings,
@@ -326,7 +333,10 @@ async def async_main(
         return 0
 
     output = await run_graph(
-        request, mode=args.mode, with_llm=args.with_llm,
+        request,
+        mode=args.mode,
+        structured_intent_llm_enabled=args.structured_intent_llm,
+        evidence_judge_llm_enabled=args.evidence_judge_llm,
     )
     output.setdefault("_manual_run", {}).setdefault("stage_timings_ms", {})[
         "cli.input_load_and_plan_ms"
@@ -409,9 +419,14 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--with-llm",
+        "--structured-intent-llm",
         action="store_true",
-        help="In real mode, use the configured real LLM for Batch Evidence Judge.",
+        help="In real mode, enable Structured Intent LLM to select Doris Function Tools.",
+    )
+    parser.add_argument(
+        "--evidence-judge-llm",
+        action="store_true",
+        help="In real mode, enable Evidence Judge LLM (StructuredLLMEvidenceJudge).",
     )
     args = parser.parse_args()
     return args

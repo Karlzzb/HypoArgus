@@ -16,9 +16,12 @@ def build_search_agent_graph(
     dependencies: Any = None,
     *,
     callbacks: list[Any] | None = None,
+    batch_graph: Any | None = None,
 ):
     config = config or EvidenceRetrievalConfig.from_env()
-    legacy_graph = build_evidence_retrieval_graph(config, dependencies, callbacks=callbacks)
+    legacy_graph = batch_graph or build_evidence_retrieval_graph(
+        config, dependencies, callbacks=callbacks
+    )
     graph = StateGraph(SearchAgentGraphState)
 
     async def validate_input(state: SearchAgentGraphState):

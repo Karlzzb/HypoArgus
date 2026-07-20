@@ -31,9 +31,12 @@ from search_agent.evidence_retrieval.public_contracts import SearchAgentOutputSt
 
 from agents.retrieval.contract import (
     FakeSearchAgentRuntime,
+    RetrievalOutcome,
     RetrievalRuntime,
     build_search_agent_payload,
     map_citations,
+    map_decisions,
+    map_retrieval_diagnostics,
 )
 from domain import (
     Argument,
@@ -136,7 +139,7 @@ class _LazySearchAgentRuntime:
         self._runtime: Any = None
         self._lock = threading.Lock()
 
-    async def ainvoke(self, payload: Any) -> dict[str, Any]:
+    def _get_runtime(self) -> Any:
         from search_agent.api import SearchAgentRuntime
 
         runtime = self._runtime
@@ -149,10 +152,14 @@ class _LazySearchAgentRuntime:
                     _ensure_search_agent_llm_env()
                     runtime = SearchAgentRuntime.from_env(
                         structured_intent_llm_enabled=True,
-                        evidence_judge_llm_enabled=False,
-                        evidence_output_mode="candidate_passthrough",
+                        evidence_judge_llm_enabled=True,
+                        evidence_output_mode="judged",
+                        callbacks=[],  # skip V12's auto langfuse — host (HypoArgus) injects its own via contextvar
                     )
                     self._runtime = runtime
+        return runtime
+
+    async def _isolated_invoke(self, awaitable: Any) -> dict[str, Any]:
         # PRD §Q4 收尾：vendored 检索子图是 stateless/one-shot，绝不可继承主图 orchestrator
         # 的 checkpointer。但 ``run_coroutine_threadsafe`` 会把调用方（主图 threadpool worker、
         # ``var_child_runnable_config`` 已装主图含 AsyncPostgresSaver 的 config）的 contextvar
@@ -160,15 +167,30 @@ class _LazySearchAgentRuntime:
         # ``ensure_config`` 取该 leaked config → ``_defaults`` 解析出主图 saver（loop-affine、
         # 绑 uvicorn loop）→ worker loop 上 ``aget_tuple`` 取其 ``asyncio.Lock`` →
         # ``bound to a different event loop``（web-only：CLI/pytest 单 loop 不触发）。
-        # 复位为 None 使子图以空 config 起跑 → ``CONFIG_KEY_CHECKPOINTER`` 不在 config →
-        # ``checkpointer=None`` → ``aget_tuple`` 跳过。复位 token scope 内、不污染主图 context。
+        #
+        # 解决方案：取 parent config、过滤保留 callbacks（langfuse handler）、丢弃 configurable
+        # （saver / thread_id）和 metadata / tags，把过滤后的 config 写回 contextvar。V12 子图
+        # 经 ``ensure_config`` 读 contextvar 拿到只有 callbacks 的 config → langfuse handler 共享
+        # 主 trace、saver 不泄漏。比原 ``set(None)`` 更优：原方案彻底丢 callbacks 导致 V12 子图
+        # 不进主 trace（要单独去 langfuse 找另一条 evidence_retrieval trace 拼起来看）。
         from langchain_core.runnables.config import var_child_runnable_config
 
-        token = var_child_runnable_config.set(None)
+        parent_config = var_child_runnable_config.get()
+        parent_callbacks = (parent_config or {}).get("callbacks") or []
+        filtered_config = {"callbacks": parent_callbacks} if parent_callbacks else None
+        token = var_child_runnable_config.set(filtered_config)
         try:
-            return cast(dict[str, Any], await runtime.ainvoke(payload))
+            return cast(dict[str, Any], await awaitable)
         finally:
             var_child_runnable_config.reset(token)
+
+    async def ainvoke(self, payload: Any) -> dict[str, Any]:
+        runtime = self._get_runtime()
+        return await self._isolated_invoke(runtime.ainvoke(payload))
+
+    async def ainvoke_batch(self, payloads: list[Any]) -> dict[str, Any]:
+        runtime = self._get_runtime()
+        return await self._isolated_invoke(runtime.ainvoke_batch(payloads))
 
     async def aclose(self) -> None:
         runtime = self._runtime
@@ -212,6 +234,44 @@ def _invoke_sync(runtime: RetrievalRuntime, payload: Any, *, timeout: float = 12
     return future.result(timeout=timeout)
 
 
+async def _ainvoke_batch_compatible(
+    runtime: RetrievalRuntime,
+    payloads: list[Any],
+) -> dict[str, Any]:
+    batch = getattr(runtime, "ainvoke_batch", None)
+    if callable(batch):
+        return cast(dict[str, Any], await batch(payloads))
+
+    # Third-party test/runtime compatibility: still fan out active paragraphs
+    # concurrently and cross the worker-loop bridge only once.
+    semaphore = asyncio.Semaphore(8)
+
+    async def invoke(payload: Any) -> dict[str, Any]:
+        async with semaphore:
+            return cast(dict[str, Any], await runtime.ainvoke(payload))
+
+    outputs = await asyncio.gather(*(invoke(payload) for payload in payloads))
+    return {
+        "request_id": getattr(payloads[0], "request_id", "req") if payloads else "req",
+        "document_id": getattr(payloads[0], "document_id", "doc") if payloads else "doc",
+        "outputs": outputs,
+        "diagnostic_output": {"flow_metrics": {}, "errors": []},
+    }
+
+
+def _invoke_batch_sync(
+    runtime: RetrievalRuntime,
+    payloads: list[Any],
+    *,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    loop = _get_worker_loop()
+    future = asyncio.run_coroutine_threadsafe(
+        _ainvoke_batch_compatible(runtime, payloads), loop
+    )
+    return cast(dict[str, Any], future.result(timeout=timeout))
+
+
 # --------------------------------------------------------------------------- #
 # 真实 RetrievalFn 适配器（实现 agents.assembly.RetrievalFn 5 输入 Protocol）
 # --------------------------------------------------------------------------- #
@@ -225,7 +285,7 @@ def real_retrieval(
     paragraph_list: list[ParagraphRecord],
     *,
     runtime: RetrievalRuntime,
-) -> dict[str, list[Source]]:
+) -> RetrievalOutcome:
     """真实检索 ``RetrievalFn``（5 输入、实现 :class:`agents.assembly.RetrievalFn`）。
 
     流程：per-段构造 ``SearchAgentInputState``（``build_search_agent_payload``、含脱敏 + id 映射）
@@ -237,17 +297,36 @@ def real_retrieval(
     闭包）；真实后端未配置 / 未触达任何段时无 citations → tracer-bullet 字节级承诺继续成立。
     """
 
-    _ = query_time_range  # 贯穿背景；V12 scope_guard 自承、不另传。
     payloads = build_search_agent_payload(
-        argument_tree, hypotheses, session_context, paragraph_list
+        argument_tree,
+        hypotheses,
+        session_context,
+        paragraph_list,
+        query_time_range,
     )
+    if not payloads:
+        return RetrievalOutcome()
+    batch_output = _invoke_batch_sync(runtime, payloads)
+    outputs = [
+        SearchAgentOutputState.model_validate(raw)
+        for raw in batch_output.get("outputs", [])
+    ]
     citations: dict[str, list[Source]] = {}
-    for payload in payloads:
-        output_dict = _invoke_sync(runtime, payload)
-        output = SearchAgentOutputState.model_validate(output_dict)
+    decisions = {}
+    for output in outputs:
         for item_id, sources in map_citations(output).items():
             citations.setdefault(item_id, []).extend(sources)
-    return citations
+        decisions.update(map_decisions(output))
+    diagnostics = map_retrieval_diagnostics(
+        dict(batch_output.get("diagnostic_output") or {}),
+        outputs,
+        active_paragraph_count=len(payloads),
+    )
+    return RetrievalOutcome(
+        citations=citations,
+        decisions=decisions,
+        diagnostics=diagnostics,
+    )
 
 
 def build_real_retrieval(runtime: RetrievalRuntime) -> Any:

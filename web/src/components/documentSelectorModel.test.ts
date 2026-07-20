@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildFreshRunRequest } from "./documentSelector";
+import { buildFreshRunRequest } from "./documentSelectorModel";
 
 const DOC = { id: "paper_01_x", name: "人才培养方案.md", content: "正文段落。\n\n第二段。" };
 

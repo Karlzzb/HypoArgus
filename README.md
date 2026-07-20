@@ -49,7 +49,7 @@ START → parse+partition → hitl1 → hypothesis_propose → retrieval
 ### 3.2 真实检索后端（SearchAgent V12 · ADR-0026）
 
 retrieval 由 SearchAgent V12 提供真实检索（无凭证时降级处理为空 `citations`）：vendored SearchAgent V12（`src/infra/search_agent_vendor/`）经 `agents/retrieval/agent.py` 的 `real_retrieval` 适配器接入 retrieval 可替换注入点（seam）。
-HypoArgus 的生产检索运行时配置 `structured_intent_llm_enabled=True, evidence_judge_llm_enabled=False, evidence_output_mode="candidate_passthrough"`（见 ADR-0027 / ADR-0029）：SearchAgent 对 Web/KB 合并、去重、排序后直接发布候选 citation，不调用内部 Evidence Judge，也不生成候选判定意见；`TaskDecision.verdict` 不跨适配器边界。下游 judgment 节点读取 `state.citations`，由 `QwenJudgmentLlmClient` 完成唯一事实裁决（ADR-0029）。
+HypoArgus 的生产检索运行时配置 `structured_intent_llm_enabled=True, evidence_judge_llm_enabled=True, evidence_output_mode="judged"`（见 ADR-0027 / ADR-0029，v4 更新）：SearchAgent 完成三路检索（Web/KB/Structured）+ 候选治理 + Evidence Judge，产出 `citations` + `EvidenceDecision`（含 `raw_verdict` / `effective_verdict` / `scope_verified`）。`TaskDecision.verdict` 经 `map_decisions` 无损映射为 `EvidenceDecision` 跨适配器边界。HypoArgus `decision_apply` 节点经 Scope Guard 安全兜底后做状态映射 + Merge/Impact/Consistency（纯代码，无 LLM）；`QwenJudgmentLlmClient` 已从生产装配移除（v4）。
 
 真实后端能力：Volcano 全网检索 + Bisheng KB + 结构化检索。
 loop-affine httpx client 经适配器自持的 daemon worker event loop + 进程级单例 runtime + `run_coroutine_threadsafe` 桥接同步 `NodeFn`（零框架改动）。

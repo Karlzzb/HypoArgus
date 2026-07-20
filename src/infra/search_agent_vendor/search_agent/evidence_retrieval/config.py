@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import json
+import os
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
@@ -37,7 +37,7 @@ class EvidenceRetrievalConfig(BaseModel):
     # Bisheng retrieval is request-bound and all 24 tasks must still run. A
     # bounded eight-worker pool removes an avoidable four-wave tail while
     # remaining below the provider's rate-limit ceiling.
-    public_kb_concurrency: int = Field(default=8, ge=1, le=32)
+    public_kb_concurrency: int = Field(default=4, ge=1, le=32)
     bisheng_max_connections: int = Field(default=16, ge=1, le=128)
     bisheng_keepalive_connections: int = Field(default=12, ge=1, le=128)
     # Doris FE MySQL protocol.  SearchAgent owns the read-only scenario SQL;
@@ -60,6 +60,10 @@ class EvidenceRetrievalConfig(BaseModel):
 
     # === Batch/单任务并发、总轮次与硬超时预算 ===
     batch_concurrency: int = Field(default=4, ge=1)
+    web_search_concurrency: int = Field(default=4, ge=1, le=32)
+    web_fetch_concurrency: int = Field(default=4, ge=1, le=32)
+    kb_retrieve_concurrency: int = Field(default=4, ge=1, le=32)
+    structured_concurrency: int = Field(default=6, ge=1, le=16)
     max_tasks_per_request: int | None = Field(default=None, ge=1)
     batch_hard_timeout_ms: int | None = Field(default=None, ge=1)
     task_hard_timeout_ms: int = Field(default=90000, ge=100)
@@ -80,6 +84,8 @@ class EvidenceRetrievalConfig(BaseModel):
     web_keep_top_k_chunks: int = Field(default=5, ge=1)
     web_fetch_top_n: int = Field(default=3, ge=1, le=10)
     web_candidates_per_task: int = Field(default=3, ge=1, le=10)
+    kb_candidates_per_task: int = Field(default=3, ge=1, le=12)
+    total_candidates_per_task: int = Field(default=8, ge=3, le=24)
     web_search_timeout_ms: int = Field(default=1500, ge=100)
     web_fetch_timeout_ms: int = Field(default=3000, ge=100)
     web_retry_count: int = Field(default=1, ge=0, le=5)
@@ -95,6 +101,7 @@ class EvidenceRetrievalConfig(BaseModel):
 
     # === Structured 场景注册表、请求超时与重试 ===
     structured_scenarios_cache_ttl_seconds: int = Field(default=3600, ge=0)
+    structured_query_cache_ttl_seconds: float = Field(default=30.0, ge=0)
     structured_health_cache_ttl_seconds: float = Field(default=60.0, ge=0)
     # A three-paragraph production run spans roughly 20 seconds between the
     # first and third prefetch; 30 seconds collapses that repeated failure I/O
@@ -119,10 +126,12 @@ class EvidenceRetrievalConfig(BaseModel):
     batch_judge_parse_retry_timeout_ms: int = Field(default=30000, ge=100)
     # 原始响应仅进入内部诊断/脱敏 Trace，不进入精简业务返回。
     batch_judge_raw_preview_chars: int = Field(default=6000, ge=400, le=8000)
-    judge_batch_max_tasks: int = Field(default=1, ge=1, le=24)
-    judge_batch_max_candidates: int = Field(default=6, ge=1, le=60)
+    # Compact neutral-only output makes four task groups safe while amortizing
+    # provider round trips. The token planner remains the final hard bound.
+    judge_batch_max_tasks: int = Field(default=4, ge=1, le=24)
+    judge_batch_max_candidates: int = Field(default=24, ge=1, le=60)
     judge_batch_max_input_tokens: int = Field(default=30000, ge=1000, le=200000)
-    judge_batch_concurrency: int = Field(default=2, ge=1, le=4)
+    judge_batch_concurrency: int = Field(default=8, ge=1, le=16)
     judge_expected_output_tokens_per_candidate: int = Field(default=180, ge=20, le=500)
     judge_model_context_limit: int = Field(default=65536, ge=4096)
     parallel_judge_candidate_max_chars: int = Field(default=800, ge=100, le=10000)
@@ -210,12 +219,13 @@ class EvidenceRetrievalConfig(BaseModel):
         return self
 
     @classmethod
-    def from_env(cls, **overrides: Any) -> "EvidenceRetrievalConfig":
+    def from_env(cls, **overrides: Any) -> EvidenceRetrievalConfig:
         # HypoArgus owns configuration in the repository root .env.  Keep the
         # package-local file as a standalone SearchAgent fallback only.
         try:
-            from dotenv import load_dotenv
             from pathlib import Path
+
+            from dotenv import load_dotenv
             if os.environ.get("SEARCH_AGENT_DISABLE_DOTENV") != "1":
                 load_dotenv(Path.cwd() / ".env", override=False)
                 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)

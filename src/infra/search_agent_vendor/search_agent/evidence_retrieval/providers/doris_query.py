@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -48,6 +49,14 @@ class DorisQueryClient:
         self._engine_lock = asyncio.Lock()
         self._health_lock = asyncio.Lock()
         self._health_cache: tuple[float, bool, float] | None = None
+        self._query_cache: dict[
+            tuple[str, str], tuple[float, StructuredQueryResponse]
+        ] = {}
+        self._query_inflight: dict[
+            tuple[str, str], asyncio.Task[StructuredQueryResponse]
+        ] = {}
+        self.query_cache_hits = 0
+        self.query_singleflight_hits = 0
         self._closed = False
 
     @property
@@ -287,7 +296,9 @@ class DorisQueryClient:
             server_elapsed_ms=elapsed,
         )
 
-    async def query(self, scenario_name: str, params: dict[str, Any]) -> StructuredQueryResponse:
+    async def _query_uncached(
+        self, scenario_name: str, params: dict[str, Any]
+    ) -> StructuredQueryResponse:
         scenario = await self.scenario(scenario_name)
         engine = await self._engine()
         last: RetrievalError | None = None
@@ -315,10 +326,46 @@ class DorisQueryClient:
         assert last is not None
         raise last
 
+    async def query(
+        self, scenario_name: str, params: dict[str, Any]
+    ) -> StructuredQueryResponse:
+        """Execute one stable scenario+parameter query with short singleflight.
+
+        A report often maps several Search Tasks to the same Doris scenario.
+        Reusing that immutable read result keeps the DB call request-scoped in
+        practice without creating a new connection or repeating identical SQL.
+        """
+
+        key = (
+            scenario_name,
+            json.dumps(params, ensure_ascii=False, sort_keys=True, default=str),
+        )
+        now = _monotonic()
+        cached = self._query_cache.get(key)
+        if cached is not None and cached[0] > now:
+            self.query_cache_hits += 1
+            return cached[1]
+        future = self._query_inflight.get(key)
+        if future is None:
+            future = asyncio.create_task(self._query_uncached(scenario_name, params))
+            self._query_inflight[key] = future
+        else:
+            self.query_singleflight_hits += 1
+        try:
+            response = await asyncio.shield(future)
+            ttl = float(self.config.structured_query_cache_ttl_seconds)
+            if ttl > 0:
+                self._query_cache[key] = (_monotonic() + ttl, response)
+            return response
+        finally:
+            if future.done():
+                self._query_inflight.pop(key, None)
+
     async def aclose(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._query_cache.clear()
         engine = self._engine_instance
         self._engine_instance = None
         if self._owns_engine and engine is not None:

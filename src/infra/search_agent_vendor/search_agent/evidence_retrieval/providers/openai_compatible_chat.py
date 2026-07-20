@@ -8,8 +8,8 @@ this adapter implements only the single ``ainvoke`` operation the Judge needs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -36,8 +36,9 @@ class OpenAICompatibleChatClient:
     """Reusable HTTP/1.1 pool with the LangChain-like ``ainvoke`` seam.
 
     The configured model gateway has been observed returning prematurely
-    closed JSON for concurrent HTTP/2 streams.  Two pooled HTTP/1.1
-    connections retain keep-alive/concurrency without that transport issue.
+    closed JSON for concurrent HTTP/2 streams. A bounded HTTP/1.1 pool retains
+    keep-alive/concurrency without that transport issue; its size is aligned
+    with the Judge semaphore by the runtime factory.
     """
 
     def __init__(
@@ -48,6 +49,7 @@ class OpenAICompatibleChatClient:
         model: str,
         timeout_seconds: float = 35.0,
         max_output_tokens: int = 4096,
+        max_connections: int = 4,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.endpoint = _chat_completions_url(endpoint)
@@ -57,13 +59,22 @@ class OpenAICompatibleChatClient:
         self.client = client or httpx.AsyncClient(
             http2=False,
             timeout=httpx.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds)),
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
+            limits=httpx.Limits(
+                max_connections=max_connections,
+                max_keepalive_connections=max_connections,
+            ),
             headers={"Authorization": f"Bearer {api_key}"},
             trust_env=False,
         )
 
     @classmethod
-    def from_env(cls, *, model: str | None, timeout_seconds: float = 35.0):
+    def from_env(
+        cls,
+        *,
+        model: str | None,
+        timeout_seconds: float = 35.0,
+        max_connections: int = 4,
+    ):
         api_key = env_str("LLM_KEY")
         base_url = env_str("LLM_BASE_URL")
         if not api_key or not base_url:
@@ -73,6 +84,7 @@ class OpenAICompatibleChatClient:
             api_key=api_key,
             model=model or env_str("LLM_MODEL") or "qwen-turbo",
             timeout_seconds=timeout_seconds,
+            max_connections=max_connections,
         )
 
     async def ainvoke(self, prompt: str) -> OpenAICompatibleMessage:

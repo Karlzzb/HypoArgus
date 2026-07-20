@@ -1,18 +1,14 @@
 """One-shot deterministic, benefit-oriented gap query planning."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import re
+from dataclasses import dataclass, field
 
 from .query_normalization import extract_numeric_expressions, normalize_query_preserving_numbers
 from .slot_aggregation import SlotType, infer_slot_type
 
-
 ALLOWED_GAP_REASONS = {
-    "NO_EVIDENCE",
     "MISSING_REQUIRED_SLOTS",
-    "INSUFFICIENT_EFFECTIVE_COUNT",
-    "INSUFFICIENT_INDEPENDENT_SOURCES",
 }
 
 
@@ -107,18 +103,10 @@ def validate_gap_query(query: str, target_text: str) -> bool:
 
 
 def plan_gap_retrieval(task, *, gap_reason: str | None, missing_slots: list[str], round_number: int = 0) -> GapRetrievalPlan:
-    if round_number >= 1 or gap_reason not in ALLOWED_GAP_REASONS:
+    if round_number >= 1 or gap_reason not in ALLOWED_GAP_REASONS or not missing_slots:
         return GapRetrievalPlan(False, [], list(missing_slots), round_number, gap_reason)
     subject, years, metrics, numbers, regions = _claim_parts(task)
     queries = [_slot_query(subject, years, metrics, numbers, regions, slot) for slot in missing_slots if slot]
-    if gap_reason == "INSUFFICIENT_INDEPENDENT_SOURCES":
-        queries.append(normalize_query_preserving_numbers(
-            " ".join(part for part in (years, regions, subject, metrics, numbers, "官方 研究机构 报告") if part)
-        ))
-    elif gap_reason in {"NO_EVIDENCE", "INSUFFICIENT_EFFECTIVE_COUNT"} and not queries:
-        queries.append(normalize_query_preserving_numbers(
-            " ".join(part for part in (years, regions, subject, metrics, numbers, "官方 报告") if part)
-        ))
     queries = [query for query in dict.fromkeys(queries) if query and validate_gap_query(query, task.target_text)]
     return GapRetrievalPlan(bool(queries), queries, list(missing_slots), 1 if queries else round_number, gap_reason)
 

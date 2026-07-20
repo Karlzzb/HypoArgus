@@ -81,6 +81,63 @@ class HypothesisStatus(StrEnum):
     REFUTED = "refuted"
 
 
+class EvidenceVerdict(StrEnum):
+    """SearchAgent 对一条原文论点或修订假说形成的证据结论。
+
+    该枚举只表达证据事实层的判断，刻意与 :class:`ArgumentStatus`、
+    :class:`HypothesisStatus` 分离。后两者是 HypoArgus 的业务状态，由
+    ``decision_apply`` 节点按确定性规则映射。
+    """
+
+    SUPPORTED = "supported"
+    REFUTED = "refuted"
+    CONFLICT = "conflict"
+    INCONCLUSIVE = "inconclusive"
+
+
+class EvidenceAtomicClaimDecision(BaseModel):
+    """Evidence Judge 对复合主张中一条原子主张的可审计结论。"""
+
+    claim_id: str
+    claim_text: str = ""
+    verdict: EvidenceVerdict
+    citation_ids: list[str] = Field(default_factory=list)
+    missing_slots: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+
+class EvidenceDecision(BaseModel):
+    """SearchAgent ``TaskDecision`` 在 HypoArgus 领域层的稳定投影。
+
+    ``item_id`` 直接对应 ``argument_id`` 或 ``hypothesis_id``。引用按用途分组，
+    使状态映射和 Rewrite Gate 无需再次读取或猜测 SearchAgent 的内部结构。
+
+    ``raw_verdict`` 为 SearchAgent Evidence Judge 的原始判定；``effective_verdict``
+    为 HypoArgus decision_apply 经 Scope Guard 后的有效判定。API、Merge、Rewrite
+    一律消费 ``effective_verdict``；``raw_verdict`` 仅用于 diagnostics 和审计。
+    ``verdict`` 为 ``effective_verdict`` 的向后兼容别名。
+    """
+
+    item_id: str
+    verdict: EvidenceVerdict
+    raw_verdict: EvidenceVerdict = EvidenceVerdict.INCONCLUSIVE
+    effective_verdict: EvidenceVerdict = EvidenceVerdict.INCONCLUSIVE
+    scope_verified: bool | None = None
+    scope_mismatch_fields: list[str] = Field(default_factory=list)
+    scope_reason: str = ""
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    citation_ids: list[str] = Field(default_factory=list)
+    supporting_citation_ids: list[str] = Field(default_factory=list)
+    refuting_citation_ids: list[str] = Field(default_factory=list)
+    supplementary_citation_ids: list[str] = Field(default_factory=list)
+    atomic_claim_results: list[EvidenceAtomicClaimDecision] = Field(default_factory=list)
+    evidence_gap: bool = False
+    evidence_gap_reasons: list[str] = Field(default_factory=list)
+    missing_slots: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    reason: str = ""
+
+
 class MergeAction(StrEnum):
     """双轨合并算子对节点的裁决动作（ADR-0006 12 格矩阵）。
 
@@ -171,6 +228,7 @@ class Argument(BaseModel):
     parent_id: str | None = None
     children_ids: list[str] = Field(default_factory=list)
     argument_weight: int = Field(default=0, ge=0, le=100)
+    content: str | None = None
     status: ArgumentStatus = ArgumentStatus.UNVERIFIED
     issue_tags: list[str] = Field(default_factory=list)
     candidate_hypotheses: list[Hypothesis] = Field(default_factory=list)

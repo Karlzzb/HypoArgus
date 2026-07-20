@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useWorkbench, promptText } from "../ws/workbenchStore";
 import { DocumentSelector } from "./DocumentSelector";
-import { buildFreshRunRequest, type SelectedDocument } from "./documentSelector";
+import { buildFreshRunRequest, type SelectedDocument } from "./documentSelectorModel";
 
 /** 底部对话输入区——空闲可发、执行中置灰、HITL 暂停锁定（仅上方卡片提交）。
  * S1：文档由选择器选（必选、禁自由粘贴），提示词选填（留空跑纯分析）。 */

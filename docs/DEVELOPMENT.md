@@ -86,11 +86,11 @@ START
 │           paragraph_list                                                      │
 │    占位实现：未注入 retrieval_runtime → 不联网、产空 citations               │
 │    真实后端：注入 lazy_search_agent_runtime() → vendored SearchAgent V12      │
-│      （structured_intent_llm_enabled=True + evidence_judge_llm_enabled=False │
-│       + candidate_passthrough；Web/KB 检索，ADR-0027/0029）                  │
-│      候选合并去重排序后透传为 citations，不跑内部 Judge，供 judgment 唯一裁决 │
+│      （structured_intent_llm_enabled=True + evidence_judge_llm_enabled=True │
+│       + evidence_output_mode=judged；Web/KB 检索，ADR-0027/0029）                  │
+│      产 citations + EvidenceDecision（raw_verdict/effective_verdict/scope_verified） │
 │    失败降级 → 空 citations 向前                                              │
-│    writes: citations（dict[str, list[Source]]，partial channel）           │
+│    writes: citations + evidence_decisions（partial channel）           │
 └────────────────────────────────────────────────────────────────────────────┘
   │
   ▼
@@ -257,7 +257,7 @@ FastAPI 服务（`server.py`/`app.py`）+ 运行管理（`run.py`/`ops.py`）+ �
 | `judgment_llm`（可选） | 裁决占位实现 → 真实裁判（读取 citations 判终态 + 串联 merge/impact/consistency） |
 | `rewrite_llm`（可选） | 重写占位实现 → 真实逐段提议重写（产 `proposed_rewrites`） |
 | `hitl2_gate`（可选，缺省 `ConservativeHitl2Gate`） | HITL-2 占位实现 → 真实 confirm（终稿文本确认） |
-| `retrieval_runtime`（可选） | 检索占位实现 → 真实检索（vendored SearchAgent V12；`structured_intent_llm_enabled=True` + `evidence_judge_llm_enabled=False` + `candidate_passthrough`，Web/KB 候选合并去重排序后直接发布 `citations`，不调用内部 Judge；未注入则保留占位实现、产空 `citations`、终稿逐字节等于原文；ADR-0026 / ADR-0027 / ADR-0029） |
+| `retrieval_runtime`（可选） | 检索占位实现 → 真实检索（vendored SearchAgent V12；`structured_intent_llm_enabled=True` + `evidence_judge_llm_enabled=True` + `evidence_output_mode="judged"`，三路检索+候选治理+Evidence Judge，产 `citations` + `EvidenceDecision`；未注入则保留占位实现、产空 `citations`、终稿逐字节等于原文；ADR-0026 / ADR-0027 / ADR-0029） |
 
 merge / impact / consistency 均为确定性纯函数、无 LLM / 检索依赖——占位路径与真实组装共用同一实现（由 judgment 串联调用），故字节级承诺在任一替换组合下都成立。
 `real` 工厂以 lambda 包裹 `functools.partial` 绑定依赖，保持签名与依赖可见。
@@ -310,7 +310,7 @@ HITL-2 采纳（`_apply_adopt`）与 orchestrator 降级处理（`mark_argument_
 | `runtime/run_real.py` | `run_real_pipeline(original_doc)` 全真实组装：四条 LLM 注入点（经 `build_node_chat_model` 按节点构造）+ CLI 人工确认关卡 + `retrieval_runtime=lazy_search_agent_runtime()`（进程级单例）；`python -m runtime.run_real [input] [-o output]`。另含异步 resume 循环 CLI 驱动（interrupt 路径）。 |
 
 检索真实后端（ADR-0026 / ADR-0027 / ADR-0029）：vendored SearchAgent V12（`infra/search_agent_vendor/`）经 `agents/retrieval/agent.py` 的 `real_retrieval` 适配器接入 retrieval 注入点。
-生产运行时配置 `structured_intent_llm_enabled=True`（Structured Intent LLM 选工具）+ `evidence_judge_llm_enabled=False` + `candidate_passthrough`：Web/KB 候选合并、去重、排序后直接跨适配器写入 `state.citations`，SearchAgent 内部 Judge 不执行、verdict 丢弃，HypoArgus judgment 是唯一裁决者。
+生产运行时配置 `structured_intent_llm_enabled=True` + `evidence_judge_llm_enabled=True` + `evidence_output_mode="judged"`（v4 更新）：SearchAgent 完成三路检索 + 候选治理 + Evidence Judge，产 `citations` + `EvidenceDecision`（含 raw_verdict / effective_verdict / scope_verified）。HypoArgus `decision_apply` 经 Scope Guard 安全兜底后做状态映射 + Merge/Impact/Consistency（纯代码，无 LLM）。
 loop-affine httpx client 由适配器自持的 daemon worker event loop + 进程级单例 runtime + `run_coroutine_threadsafe` 桥接（零框架改动）。
 `infra/retrieval.py` 的 `redact_query` 在出网前对 `target_text`/`paragraph_text` 做 PII 脱敏（domain whitelist 作废、作为已记录 PRD §6 偏差）。
 真实联网全链走 `real_llm` 标记慢集成测试（`tests/test_real_llm_retrieval.py`，默认 deselected）。

@@ -77,7 +77,7 @@ def test_runtime_capability_matrix_uses_at_most_one_shared_llm(
     assert shared.close_count == int(intent_enabled or judge_enabled)
 
 
-def test_legacy_with_llm_switch_remains_deterministic(
+def test_capability_flags_are_independent_and_no_legacy_with_llm_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from search_agent.api import SearchAgentRuntime
@@ -87,12 +87,18 @@ def test_legacy_with_llm_switch_remains_deterministic(
     )
 
     shared, created = _patch_runtime_llm(monkeypatch)
-    disabled = SearchAgentRuntime.from_env(with_llm=False)
+    disabled = SearchAgentRuntime.from_env(
+        structured_intent_llm_enabled=False,
+        evidence_judge_llm_enabled=False,
+    )
     assert disabled._dependencies.structured_intent_model is None
     assert isinstance(disabled._dependencies.batch_judge, SingleJudgeBatchAdapter)
     assert created == []
 
-    enabled = SearchAgentRuntime.from_env(with_llm=True)
+    enabled = SearchAgentRuntime.from_env(
+        structured_intent_llm_enabled=True,
+        evidence_judge_llm_enabled=True,
+    )
     assert enabled._dependencies.structured_intent_model is shared
     assert isinstance(enabled._dependencies.batch_judge, StructuredLLMBatchEvidenceJudge)
     assert created == [shared]
@@ -136,7 +142,7 @@ def test_missing_llm_configuration_names_the_enabled_capability(
         )
 
 
-async def test_hypoargus_lazy_runtime_uses_no_llm_candidate_passthrough(
+async def test_hypoargus_lazy_runtime_enables_search_agent_evidence_judge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from search_agent.api import SearchAgentRuntime
@@ -162,12 +168,13 @@ async def test_hypoargus_lazy_runtime_uses_no_llm_candidate_passthrough(
     assert await lazy.ainvoke({"request": 2}) == {"payload": {"request": 2}}
     assert calls == [{
         "structured_intent_llm_enabled": True,
-        "evidence_judge_llm_enabled": False,
-        "evidence_output_mode": "candidate_passthrough",
+        "evidence_judge_llm_enabled": True,
+        "evidence_output_mode": "judged",
+        "callbacks": [],
     }]
 
 
-async def test_structured_intent_model_binds_required_function_tools() -> None:
+async def test_structured_no_match_skips_llm_and_does_not_force_irrelevant_scene() -> None:
     from langchain_core.messages import AIMessage
     from search_agent.evidence_retrieval.config import EvidenceRetrievalConfig
     from search_agent.evidence_retrieval.structured.intent_agent import StructuredIntentAgent
@@ -215,11 +222,9 @@ async def test_structured_intent_model_binds_required_function_tools() -> None:
 
     calls, warnings = await agent.select("公开市场事实", [task])
 
-    assert len(model.tool_names) == 13
-    assert "no_structured_query" in model.tool_names
-    assert model.bind_kwargs == {"parallel_tool_calls": True, "tool_choice": "required"}
-    assert [call.tool_name for call in calls] == ["query_enterprise_qualification"]
-    assert "STRUCTURED_MINIMUM_FALLBACK" in warnings
+    assert model.tool_names == []
+    assert [call.tool_name for call in calls] == ["no_structured_query"]
+    assert "STRUCTURED_NO_MATCH" in warnings
 
 
 def _client(

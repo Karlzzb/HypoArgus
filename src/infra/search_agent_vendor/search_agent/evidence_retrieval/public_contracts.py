@@ -3,14 +3,14 @@
 Only models in this module are part of the downstream protocol. Retrieval
 candidates, raw Judge responses, funnels and timings remain diagnostic data.
 """
+
 from __future__ import annotations
 
 from typing import Any, Literal, TypedDict
 
 from pydantic import Field, model_validator
 
-from .schemas import ForwardItem, KnowledgeContext, ParagraphSearchInput, ReverseItem, StrictModel
-
+from .schemas import KnowledgeContext, ParagraphSearchInput, StrictModel
 
 INPUT_SCHEMA_VERSION = "search-agent-input/v1"
 OUTPUT_SCHEMA_VERSION = "search-agent-output/v1"
@@ -25,10 +25,12 @@ class OrganizationContext(StrictModel):
 
     school_id: str | None = None
     tenant_id: str | None = None
+    organization_name: str | None = None
+    region: str | None = None
 
     @model_validator(mode="after")
     def reject_blank_identifiers(self):
-        for name in ("school_id", "tenant_id"):
+        for name in ("school_id", "tenant_id", "organization_name", "region"):
             value = getattr(self, name)
             if value is not None and not value.strip():
                 raise ValueError(f"{name} must not be blank")
@@ -187,7 +189,9 @@ class SearchAgentOutputState(StrictModel):
                 if citation is None:
                     raise ValueError(f"unknown citation_id: {citation_id}")
                 if result.task_id not in citation.task_ids:
-                    raise ValueError(f"citation {citation_id} is not bound to task {result.task_id}")
+                    raise ValueError(
+                        f"citation {citation_id} is not bound to task {result.task_id}"
+                    )
             for claim in result.atomic_claim_results:
                 if any(citation_id not in citations for citation_id in claim.citation_ids):
                     raise ValueError(f"claim {claim.claim_id} references an unknown citation")
@@ -201,9 +205,20 @@ class SearchAgentGraphState(TypedDict, total=False):
 
 
 __all__ = [
-    "INPUT_SCHEMA_VERSION", "OUTPUT_SCHEMA_VERSION", "AgentRunStatus",
-    "AtomicClaimDecision", "CitationJudgment", "CitationProvenance",
-    "CitationRecord", "EvidenceGap", "OrganizationContext", "ParagraphInput", "PublicWarning",
-    "SearchAgentGraphState", "SearchAgentInputState", "SearchAgentOutputState",
-    "TaskDecision", "TraceReference",
+    "INPUT_SCHEMA_VERSION",
+    "OUTPUT_SCHEMA_VERSION",
+    "AgentRunStatus",
+    "AtomicClaimDecision",
+    "CitationJudgment",
+    "CitationProvenance",
+    "CitationRecord",
+    "EvidenceGap",
+    "OrganizationContext",
+    "ParagraphInput",
+    "PublicWarning",
+    "SearchAgentGraphState",
+    "SearchAgentInputState",
+    "SearchAgentOutputState",
+    "TaskDecision",
+    "TraceReference",
 ]

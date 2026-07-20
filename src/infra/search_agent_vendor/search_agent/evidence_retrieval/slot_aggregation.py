@@ -21,6 +21,8 @@ class SlotType(str, Enum):
     METRIC = "METRIC"
     RANGE = "RANGE"
     TEXT_VALUE = "TEXT_VALUE"
+    NUMERIC_VALUE = "NUMERIC_VALUE"
+    UNIT = "UNIT"
 
 
 class TimeSlotEvidence(BaseModel):
@@ -41,16 +43,30 @@ _FORECAST_YEAR_RE = re.compile(
 _FUTURE_YEARS_RE = re.compile(r"未来\s*([一二三四五六七八九十\d]+)\s*年")
 _TIME_RANGE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*(?:至|到|[-~～—–])\s*((?:19|20)\d{2})(?:年)?")
 _PERCENT_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*(%|％|个百分点)|百分之\s*(\d+(?:\.\d+)?)")
-_COUNT_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*(万|亿|千|百)?\s*(台|个|家|座|套|件|人|辆|架|艘|只)(?![元美币])")
+_COUNT_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*(万|亿|千|百)?\s*(台|个|家|座|套|件|人|辆|架|艘|只|学分|学时|小时|周|门|项|平方米|分|名|位|期|次|届|科|班|组|团|类|种|篇|本|册|卷|部|集|场|处|站|栋|层|间|套|批|轮|道|条|块|张|件|份)(?![元美币])")
 _MARKET_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*(万亿|千亿|百亿|亿|万|千)?\s*(美元|美金|人民币|元|欧元|日元|港元)")
 _RANGE_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*(?:至|到|[-~～—])\s*(\d+(?:\.\d+)?)(?:\s*([%％]|万亿元|亿元|万元|美元|元|万台|台|个|家))?")
 _CURRENCY_RE = re.compile(r"美元|美金|人民币|欧元|日元|港元|元")
 _REGION_RE = re.compile(r"全球|中国大陆|中国|美国|欧洲|欧盟|亚太|亚洲|北美|南美|非洲|日本|韩国|印度")
 _ENTITY_RE = re.compile(r"[A-Za-z\u3400-\u9fff][A-Za-z0-9\u3400-\u9fff·&（）()\-]{1,30}(?:公司|集团|研究院|研究所|协会|机构|大学|实验室)")
+# Numeric value: any standalone number (not part of a year or version number).
+# Excludes years (19xx/20xx) and version numbers (letter+digit like OAuth2).
+_NUMERIC_VALUE_RE = re.compile(r"(?<!\d)(?<![A-Za-z])(\d+(?:\.\d+)?)(?!\d)(?![A-Za-z年级])")
+# Unit: any measurement unit — education domain + general.
+_UNIT_RE = re.compile(
+    r"(学分|学时|小时|周|门|项|平方米|分|月|年|人|家|所|个|元|万元|亿元|美元|倍|个百分点|％|%|台|座|套|件|辆|架|艘|只|名|位|期|次|届|科|班|组|团|类|种|篇|本|册|卷|部|集|场|处|站|栋|层|间|批|轮|道|条|块|张|份)"
+)
 
 
 def infer_slot_type(slot_name: str) -> SlotType:
     value = str(slot_name or "").casefold()
+    # HypoArgus generates type-label slots like "数值" and "单位" — these are not
+    # semantic slot names but type requests: "数值" = "there should be a number",
+    # "单位" = "there should be a unit". Map them to typed slots.
+    if value in ("数值", "numeric_value", "number", "数字"):
+        return SlotType.NUMERIC_VALUE
+    if value in ("单位", "unit", "计量单位"):
+        return SlotType.UNIT
     if any(key in value for key in ("预测年份", "预计年份", "forecast year", "forecast_year")):
         return SlotType.FORECAST_YEAR
     if any(key in value for key in ("时间区间", "年份区间", "时间范围", "预测区间", "time range", "time_range")):
@@ -228,6 +244,8 @@ def _extract_typed(slot: str, slot_type: SlotType, text: str, candidate_id: str)
         SlotType.CURRENCY: _CURRENCY_RE,
         SlotType.REGION: _REGION_RE,
         SlotType.ENTITY: _ENTITY_RE,
+        SlotType.NUMERIC_VALUE: _NUMERIC_VALUE_RE,
+        SlotType.UNIT: _UNIT_RE,
     }
     if slot_type == SlotType.METRIC:
         if slot and slot in text:
@@ -281,6 +299,10 @@ def validate_slot_value(slot_type: SlotType | str, value: Any, *, quote: str = "
         return bool(_REGION_RE.search(context))
     if kind == SlotType.ENTITY:
         return bool(_ENTITY_RE.search(context))
+    if kind == SlotType.NUMERIC_VALUE:
+        return bool(_NUMERIC_VALUE_RE.search(context))
+    if kind == SlotType.UNIT:
+        return bool(_UNIT_RE.search(context))
     return True
 
 

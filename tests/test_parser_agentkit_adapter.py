@@ -105,7 +105,7 @@ def _result(
 
 
 def test_translate_tree_drops_rich_fields_keeps_inference_fields():
-    """富字段 content/text_anchor/depth/paragraph_id 丢弃；id/type/parent/weight/status 保留。"""
+    """content 保留（供检索 target_text）、text_anchor/depth/paragraph_id 丢弃；id/type/parent/weight/status 保留。"""
 
     tree = ArgumentationTree(
         nodes=[
@@ -129,9 +129,12 @@ def test_translate_tree_drops_rich_fields_keeps_inference_fields():
     assert a0.argument_weight == 70
     assert a1.argument_id == "node_002"
     assert a1.parent_id == "node_001"
-    # T-04：Argument 模型本就无这些字段（agentkit 富字段无接收槽）
-    for field in ("content", "text_anchor", "depth", "paragraph_id"):
+    # T-04：Argument 不含 text_anchor/depth/paragraph_id；content 保留（检索 target_text 用，
+    # merge 进来的改动：adapter 经 getattr(n,"content",None) 传给 Argument.content）
+    for field in ("text_anchor", "depth", "paragraph_id"):
         assert field not in Argument.model_fields
+    assert "content" in Argument.model_fields
+    assert a0.content == "主论点内容"
 
 
 def test_translate_tree_clamps_shadow_weight_to_zero():

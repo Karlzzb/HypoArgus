@@ -13,13 +13,20 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any
 
 from .. import config
 from .planner import INITIAL_PARAMS, is_good_enough, next_params, param_key
 from .postprocess import postprocess
 from .scoring import cross_parent_violations
-from .state import AlignmentResult, ArgumentStatus, ArgumentationTree, ChunkScores, NodeType, ParagraphSummaries, QueryTimeRange
+from .state import (
+    AlignmentResult,
+    ArgumentationTree,
+    ArgumentStatus,
+    ChunkScores,
+    NodeType,
+    ParagraphSummaries,
+    QueryTimeRange,
+)
 
 # 初始参数来自 planner.INITIAL_PARAMS；后续轮次由 evaluate→next_params 自适应规划。
 
@@ -28,7 +35,7 @@ from .state import AlignmentResult, ArgumentStatus, ArgumentationTree, ChunkScor
 def read_doc_text(file_path: str) -> str:
     ext = file_path.rsplit(".", 1)[-1].lower()
     if ext in ("txt", "md"):
-        with open(file_path, "r", encoding="utf-8") as f:
+        with open(file_path, encoding="utf-8") as f:
             return f.read()
     if ext == "docx":
         import docx  # python-docx
@@ -327,14 +334,6 @@ def _code_fallback_summary(text: str) -> str:
         if line.startswith("#"):
             return line.lstrip("# ").strip()[:config.SUMMARY_MAX_CHARS]
     return text[:config.SUMMARY_MAX_CHARS]
-    for c in chunks:
-        cid = c["chunk_id"]
-        if cid not in summaries:
-            first_line = c.get("text", "").split("\n", 1)[0][:config.SUMMARY_MAX_CHARS]
-            summaries[cid] = first_line
-
-    print(f"     段落总结：{len(summaries)}/{len(chunks)} 段", flush=True)
-    return summaries
 
 
 # ============ 节点 3：align（LLM 一次性对齐 node_id → chunk_id）============

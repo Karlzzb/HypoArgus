@@ -48,6 +48,11 @@ def map_structured_tool_result(result: StructuredToolResult, task_by_id: dict[st
                 "columns": result.columns,
                 "row_count": result.row_count,
                 "matched_task_ids": result.target_task_ids,
+                "structured_result_id": result.structured_result_id,
+                "structured_data_type": result.structured_data_type,
+                "structured_column_count": result.structured_column_count,
+                "structured_page_size": result.structured_page_size,
+                "structured_page_count": result.structured_page_count,
             },
         ))
     return candidates

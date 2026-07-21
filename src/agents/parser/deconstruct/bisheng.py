@@ -39,7 +39,7 @@ class BishengClient:
                     print(f"     ⚠️ {what}连接异常 {e}，重试 {i+1}/{attempts-1}…", flush=True)
                     time.sleep(delay)
                     continue
-                raise BishengError(f"{what}连接异常: {e}")
+                raise BishengError(f"{what}连接异常: {e}") from e
             if resp.status_code in self._TRANSIENT_STATUS and i < attempts - 1:
                 print(f"     ⚠️ {what} HTTP {resp.status_code}，重试 {i+1}/{attempts-1}…", flush=True)
                 time.sleep(delay)

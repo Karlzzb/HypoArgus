@@ -15,8 +15,10 @@ ADR-0014 子包拆分：``contract.py`` 放注入 seam ``RetrievalRuntime`` Prot
 
 from agents.retrieval.agent import (
     build_real_retrieval,
+    build_real_rewrite_recovery,
     lazy_search_agent_runtime,
     real_retrieval,
+    real_rewrite_recovery,
 )
 from agents.retrieval.contract import (
     FakeSearchAgentRuntime,
@@ -38,5 +40,7 @@ __all__ = [
     "build_search_agent_payload",
     "real_retrieval",
     "build_real_retrieval",
+    "real_rewrite_recovery",
+    "build_real_rewrite_recovery",
     "lazy_search_agent_runtime",
 ]

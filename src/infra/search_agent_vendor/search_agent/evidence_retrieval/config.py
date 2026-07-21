@@ -131,8 +131,17 @@ class EvidenceRetrievalConfig(BaseModel):
     judge_batch_max_tasks: int = Field(default=4, ge=1, le=24)
     judge_batch_max_candidates: int = Field(default=24, ge=1, le=60)
     judge_batch_max_input_tokens: int = Field(default=30000, ge=1000, le=200000)
+    # Qwen/OpenAI-compatible deployments commonly cap one completion at 8K
+    # tokens even when the model context window is much larger.  Atomic-claim
+    # judging emits one result per candidate/claim pair, so the planner must
+    # bound expected completion size as well as prompt size.
+    judge_batch_max_output_tokens: int = Field(default=7000, ge=1000, le=65536)
     judge_batch_concurrency: int = Field(default=8, ge=1, le=16)
     judge_expected_output_tokens_per_candidate: int = Field(default=180, ge=20, le=500)
+    # If a provider still truncates or omits some candidates, re-judge only
+    # those missing candidates once.  No verdict is inferred or auto-filled.
+    batch_judge_partial_retry_enabled: bool = True
+    batch_judge_partial_retry_timeout_ms: int = Field(default=30000, ge=100)
     judge_model_context_limit: int = Field(default=65536, ge=4096)
     parallel_judge_candidate_max_chars: int = Field(default=800, ge=100, le=10000)
     denylist_domains: list[str] = Field(default_factory=list)
@@ -194,12 +203,25 @@ class EvidenceRetrievalConfig(BaseModel):
     trace_max_chars: int = Field(default=500, ge=0)
     # Parallel 流程追踪事件的进程内非阻塞队列上限。
     trace_queue_max: int = Field(default=1000, ge=1)
-    quality_weights: dict[str, float] = Field(default_factory=lambda: {
-        "relevance": 0.28, "authority": 0.22, "directness": 0.20,
-        "slot_coverage": 0.15, "freshness": 0.10, "traceability": 0.05,
-    })
+    quality_weights: dict[str, float] = Field(
+        default_factory=lambda: {
+            "relevance": 0.28,
+            "authority": 0.22,
+            "directness": 0.20,
+            "slot_coverage": 0.15,
+            "freshness": 0.10,
+            "traceability": 0.05,
+        }
+    )
 
-    @field_validator("public_knowledge_ids", "web_allowed_domains", "web_blocked_domains", "denylist_domains", "preferred_domains", mode="before")
+    @field_validator(
+        "public_knowledge_ids",
+        "web_allowed_domains",
+        "web_blocked_domains",
+        "denylist_domains",
+        "preferred_domains",
+        mode="before",
+    )
     @classmethod
     def parse_lists(cls, value):
         if isinstance(value, str):
@@ -208,12 +230,24 @@ class EvidenceRetrievalConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_weights(self):
-        expected = {"relevance", "authority", "directness", "slot_coverage", "freshness", "traceability"}
-        if set(self.quality_weights) != expected or abs(sum(self.quality_weights.values()) - 1.0) > 1e-6:
+        expected = {
+            "relevance",
+            "authority",
+            "directness",
+            "slot_coverage",
+            "freshness",
+            "traceability",
+        }
+        if (
+            set(self.quality_weights) != expected
+            or abs(sum(self.quality_weights.values()) - 1.0) > 1e-6
+        ):
             raise ValueError("quality_weights must contain all six dimensions and sum to 1")
         doris_values = (self.doris_host, self.doris_username, self.doris_password)
         if any(doris_values) and not all(doris_values):
-            raise ValueError("doris_host, doris_username and doris_password must be configured together")
+            raise ValueError(
+                "doris_host, doris_username and doris_password must be configured together"
+            )
         if self.structured_min_tool_calls > self.structured_max_tool_calls:
             raise ValueError("structured_min_tool_calls cannot exceed structured_max_tool_calls")
         return self
@@ -226,29 +260,37 @@ class EvidenceRetrievalConfig(BaseModel):
             from pathlib import Path
 
             from dotenv import load_dotenv
+
             if os.environ.get("SEARCH_AGENT_DISABLE_DOTENV") != "1":
                 load_dotenv(Path.cwd() / ".env", override=False)
                 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
         except Exception:
             pass
         names = {
-            "volcano_base_url": "VOLCANO_SEARCH_BASE_URL", "volcano_api_key": "VOLCANO_SEARCH_API_KEY",
+            "volcano_base_url": "VOLCANO_SEARCH_BASE_URL",
+            "volcano_api_key": "VOLCANO_SEARCH_API_KEY",
             "volcano_search_path": "VOLCANO_SEARCH_PATH",
-            "bisheng_base_url": "BISHENG_BASE_URL", "bisheng_retrieve_base_url": "BISHENG_RETRIEVE_BASE_URL",
+            "bisheng_base_url": "BISHENG_BASE_URL",
+            "bisheng_retrieve_base_url": "BISHENG_RETRIEVE_BASE_URL",
             "bisheng_token": "BISHENG_TOKEN",
-            "doris_host": "DORIS_HOST", "doris_port": "DORIS_PORT",
-            "doris_database": "DORIS_DATABASE", "doris_username": "DORIS_USERNAME",
+            "doris_host": "DORIS_HOST",
+            "doris_port": "DORIS_PORT",
+            "doris_database": "DORIS_DATABASE",
+            "doris_username": "DORIS_USERNAME",
             "doris_password": "DORIS_PASSWORD",
             "judge_model": "JUDGE_MODEL",
             "shadow_mode": "SEARCH_AGENT_SHADOW_MODE",
-            "public_knowledge_ids": "PUBLIC_KNOWLEDGE_IDS", "web_allowed_domains": "WEB_ALLOWED_DOMAINS",
+            "public_knowledge_ids": "PUBLIC_KNOWLEDGE_IDS",
+            "web_allowed_domains": "WEB_ALLOWED_DOMAINS",
         }
         env_values: dict[str, Any] = {}
         for field in cls.model_fields:
             generic = f"EVIDENCE_RETRIEVAL_{field.upper()}"
             if os.environ.get(generic) is not None:
                 env_values[field] = os.environ[generic]
-        env_values.update({field: os.environ[name] for field, name in names.items() if os.environ.get(name)})
+        env_values.update(
+            {field: os.environ[name] for field, name in names.items() if os.environ.get(name)}
+        )
         if isinstance(env_values.get("quality_weights"), str):
             env_values["quality_weights"] = json.loads(env_values["quality_weights"])
         env_values.update(overrides)

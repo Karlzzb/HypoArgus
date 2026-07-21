@@ -39,12 +39,10 @@ from domain import (
     Argument,
     ArgumentStatus,
     ArgumentType,
-    ParagraphRecord,
     TimeRange,
 )
 from original_paragraphs import OriginalParagraphs
 from tree_invariants import rebuild_children, validate_paragraph_consistency, validate_tree
-
 
 # --------------------------------------------------------------------------- #
 # 构造助手

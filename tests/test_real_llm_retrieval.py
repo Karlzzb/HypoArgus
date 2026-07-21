@@ -17,19 +17,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+from typing import Any
 
 import pytest
 from _real_subagent_fixtures import (
     default_query_time_range,
-    make_argument_tree,
-    make_hypotheses,
-    make_paragraph_list,
     make_session_context,
 )
 
 from agents.retrieval import RetrievalOutcome, lazy_search_agent_runtime, real_retrieval
-from infra.retrieval import RetrievalKind, Source
+from domain import (
+    Argument,
+    ArgumentType,
+    Hypothesis,
+    HypothesisRelation,
+    HypothesisStatus,
+    ParagraphRecord,
+)
+from infra.retrieval import Source
 
 
 class _RedactedCitations(dict[str, list[Source]]):
@@ -57,14 +64,58 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def real_retrieval_outcome() -> RetrievalOutcome:
-    """SearchAgent 一次产出 citations + EvidenceDecision + diagnostics。"""
+    """用 Doris 可审计单一事实产出 citations + EvidenceDecision + diagnostics。"""
+
+    from search_agent.evidence_retrieval.config import EvidenceRetrievalConfig
+    from search_agent.evidence_retrieval.providers.doris_query import DorisQueryClient
+
+    async def one_salary_row() -> dict[str, Any]:
+        config = EvidenceRetrievalConfig.from_env(
+            structured_retry_count=0,
+            structured_timeout_ms=65000,
+            structured_max_rows=2,
+            doris_read_timeout_seconds=60,
+            doris_query_timeout_seconds=60,
+        )
+        client = DorisQueryClient(config)
+        try:
+            response = await client.query("scenario_3", {})
+            assert response.rows, "Doris 场景 3 当前无可用于真实正向验收的聚合行"
+            return dict(response.rows[0])
+        finally:
+            await client.aclose()
+
+    row = asyncio.run(one_salary_row())
+    hypothesis = Hypothesis(
+        hypothesis_id="h_v7_salary",
+        text=(
+            f"group_label={row['group_label']}；"
+            f"median_salary={row['median_salary']}。"
+        ),
+        relation=HypothesisRelation.ADVANCE,
+        status=HypothesisStatus.PENDING,
+    )
+    argument = Argument(
+        argument_id="a_v7_salary",
+        argument_type=ArgumentType.EVIDENCE,
+        candidate_hypotheses=[hypothesis],
+    )
+    paragraph = ParagraphRecord(
+        paragraph_id="p_v7_salary",
+        summary="高新技术企业与其他企业实习薪资差异分析段落。",
+        original_content=(
+            "## 高新技术企业与其他企业实习薪资差异分析\n\n"
+            "本专业将比较两类企业的实习岗位薪资分布。"
+        ),
+        argument_tree_ids=[argument.argument_id],
+    )
 
     return real_retrieval(
-        make_argument_tree(),
-        make_hypotheses(),
+        [argument],
+        {argument.argument_id: [hypothesis]},
         default_query_time_range(),
         make_session_context(),
-        make_paragraph_list(),
+        [paragraph],
         runtime=lazy_search_agent_runtime(),
     )
 
@@ -99,14 +150,16 @@ def test_real_retrieval_produces_traceable_citations(
         f"真实 citations 无一可溯源（origin + locator 非空），got {len(all_sources)} 条"
         "但无一兼具 origin 与 locator"
     )
-    kinds = {source.kind for source in all_sources}
-    assert RetrievalKind.NETWORK in kinds, "Web Search 正常配置时不得返回空 citations"
+    assert real_retrieval_outcome.diagnostics.web_candidate_count > 0, (
+        "Web Search 正常配置时不得返回空候选；是否准入 citation 由 Evidence Judge 决定"
+    )
     assert real_retrieval_outcome.diagnostics.kb_candidate_count > 0, (
         "KB 正常配置时不得返回空候选；最终是否进入 citation 由 Evidence Judge 决定"
     )
     assert real_retrieval_outcome.diagnostics.structured_tool_call_count >= 1, (
         "Structured 分支必须执行；无相关场景时允许 no_structured_query，但不得跳过该分支"
     )
+    assert real_retrieval_outcome.diagnostics.structured_candidate_count > 0
 
 
 def test_real_retrieval_produces_search_agent_evidence_decisions(

@@ -284,7 +284,7 @@ class StructuredLLMBatchEvidenceJudge:
             errors_by_task[task_id] = rows
         return errors_by_task
 
-    async def judge_many(self, groups):
+    async def judge_many(self, groups, *, _allow_partial_retry: bool = True):
         task_payload = []
         shared_contexts: list[dict[str, Any]] = []
         context_ids: dict[tuple[str, str], str] = {}
@@ -452,9 +452,111 @@ class StructuredLLMBatchEvidenceJudge:
                 diagnostics[0],
                 diagnostics[1:],
             )
+        # A provider can return syntactically valid JSON while truncating the
+        # tail of a large batch.  Re-judge only the missing candidates in
+        # task-local requests.  This is factual re-evaluation, not positional
+        # guessing or a fabricated NEUTRAL completion, and is attempted once.
+        invalid_keys = {
+            (str(row.get("task_id")), str(row.get("candidate_id")))
+            for row in parse_errors
+            if not row.get("warning") and row.get("task_id") and row.get("candidate_id")
+        }
+        # A candidate with only a subset of its atomic claims is not complete.
+        # Remove the partial mapping so it follows the same bounded retry path
+        # as an entirely omitted candidate.
+        for invalid_key in invalid_keys:
+            output.pop(invalid_key, None)
+        missing_keys = [key for key in candidates if key not in output]
+        if missing_keys and _allow_partial_retry and self.config.batch_judge_partial_retry_enabled:
+            missing = set(missing_keys)
+            retry_groups = [
+                (
+                    task,
+                    [
+                        candidate
+                        for candidate in rows
+                        if (task.task_id, candidate.candidate_id) in missing
+                    ],
+                    context,
+                )
+                for task, rows, context in groups
+            ]
+            retry_groups = [group for group in retry_groups if group[1]]
+
+            async def retry_group(group):
+                return await asyncio.wait_for(
+                    self.judge_many([group], _allow_partial_retry=False),
+                    timeout=self.config.batch_judge_partial_retry_timeout_ms / 1000,
+                )
+
+            retry_values = await asyncio.gather(
+                *(retry_group(group) for group in retry_groups),
+                return_exceptions=True,
+            )
+            recovered_keys: set[tuple[str, str]] = set()
+            retry_failures: list[dict[str, Any]] = []
+            retry_provider_metadata: dict[str, Any] = {}
+            for group, retry_value in zip(retry_groups, retry_values, strict=True):
+                task, rows, _ = group
+                if isinstance(retry_value, BaseException):
+                    retry_failures.append(
+                        {
+                            "task_id": task.task_id,
+                            "candidate_ids": [row.candidate_id for row in rows],
+                            "error": type(retry_value).__name__,
+                        }
+                    )
+                    continue
+                retry_mapping = dict(retry_value)
+                expected_retry_keys = {
+                    (task.task_id, candidate.candidate_id) for candidate in rows
+                }
+                invalid_retry_keys: set[tuple[str, str]] = set()
+                if isinstance(retry_value, BatchJudgeResult):
+                    for retry_diagnostic in retry_value.diagnostics:
+                        retry_errors = [
+                            *(retry_diagnostic.get("parse_errors") or []),
+                            *(retry_diagnostic.get("initial_parse_error") or []),
+                        ]
+                        invalid_retry_keys.update(
+                            (str(row.get("task_id")), str(row.get("candidate_id")))
+                            for row in retry_errors
+                            if not row.get("warning")
+                            and row.get("task_id")
+                            and row.get("candidate_id")
+                        )
+                valid_retry_mapping = {
+                    key: judgement
+                    for key, judgement in retry_mapping.items()
+                    if key in expected_retry_keys and key not in invalid_retry_keys
+                }
+                output.update(valid_retry_mapping)
+                recovered_keys.update(valid_retry_mapping)
+                if isinstance(retry_value, BatchJudgeResult):
+                    for retry_diagnostic in retry_value.diagnostics:
+                        metadata = retry_diagnostic.get("provider_response_metadata")
+                        if isinstance(metadata, dict) and metadata:
+                            retry_provider_metadata = metadata
+                            break
+            diagnostics.append(
+                {
+                    "phase": "partial_retry",
+                    "request_id": groups[0][0].request_id if groups else "",
+                    "candidate_count": len(missing_keys),
+                    "recovered_count": len(recovered_keys),
+                    "unresolved_count": len(set(missing_keys) - recovered_keys),
+                    "recovered_candidate_ids": [
+                        candidate_id for _, candidate_id in sorted(recovered_keys)
+                    ],
+                    "failures": retry_failures,
+                    "provider_response_metadata": retry_provider_metadata,
+                }
+            )
+
         # The code-level output contract is stronger than the model contract:
         # every expected candidate has exactly one result. Missing/invalid
         # model items are reported as errors, NOT auto-completed to NEUTRAL.
+        missing_keys = [key for key in candidates if key not in output]
         errors_by_task = self._errors_for_tasks(
             groups,
             output,
@@ -463,8 +565,13 @@ class StructuredLLMBatchEvidenceJudge:
             repair_error=repair_error,
             repair_timed_out=repair_timed_out,
         )
+        unresolved_task_ids = {task_id for task_id, _ in missing_keys}
+        errors_by_task = {
+            task_id: rows
+            for task_id, rows in errors_by_task.items()
+            if task_id in unresolved_task_ids
+        }
         # Report missing candidates as explicit errors instead of silently completing them.
-        missing_keys = [key for key in candidates if key not in output]
         if missing_keys:
             diagnostics.append(
                 {

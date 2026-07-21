@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import json
 import sys
 
 
@@ -112,8 +111,8 @@ def main(argv: list[str] | None = None) -> int:
         print("用法: python -m agentkit.deconstruct.cli <doc_path>", file=sys.stderr)
         return 2
 
-    from .graph import build_graph
     from .. import config as app_config
+    from .graph import build_graph
 
     doc_path = _ensure_clean_file(argv[0])  # PDF→干净.txt（Bisheng 标题切分不崩）
     graph = build_graph()

@@ -372,9 +372,18 @@ class WSSenderService:
         try:
             # subscribe 在 try 内：若 ``subscribe`` 在开 LISTEN 连接后抛，_finalize 仍关连接 + WS。
             sub = await self._store.subscribe(session_id)
-            await websocket.send_text(_graph_static_message(session_id, build_graph_view(self._manifest, self._visibility)))
             seen: dict[str, int] = {}
-            await self._replay(websocket, session_id, seen)
+            try:
+                # 客户端在 accept 后、graph_static / 回放前断开（刷新 / 切走）会抛
+                # WebSocketDisconnect / ClientDisconnected / InvalidState——与 _send 一致静默收尾。
+                await websocket.send_text(
+                    _graph_static_message(
+                        session_id, build_graph_view(self._manifest, self._visibility)
+                    )
+                )
+                await self._replay(websocket, session_id, seen)
+            except Exception:
+                return  # WS 已断开：静默收尾（不中止 run，finally 仍跑 _finalize）。
             handle.tail_task = asyncio.create_task(self._tail(sub, buf, handle, seen))
             handle.send_task = asyncio.create_task(
                 self._send(websocket, session_id, buf, handle)

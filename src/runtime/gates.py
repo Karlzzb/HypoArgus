@@ -93,9 +93,9 @@ class InterruptHitl2Gate:
         return Hitl2Question(review=review)
 
     def parse_reply(self, reply: Hitl2Reply) -> Hitl2Decision:
-        # 一期 action-only：与 review 的「无待决→PASS / 有待决→DECIDE+空 ops」决策面一致，
-        # 但 parse_reply 只据 reply.action 落 action-only（has_pending 上下文已在 review 侧消化）。
-        return Hitl2Decision(action=reply.action)
+        # V1 业务 Review 会把逐条 ACCEPT / EDIT / REJECT 一并放进 resume payload；
+        # 生产 interrupt gate 必须原样保留 ops，最终合法性仍由 confirm() 硬闸门校验。
+        return Hitl2Decision(action=reply.action, ops=reply.ops)
 
     def review(self, review: Hitl2Review) -> Hitl2Decision:
         """组合拆分 seam：``formulate_question → interrupt → parse_reply``。"""

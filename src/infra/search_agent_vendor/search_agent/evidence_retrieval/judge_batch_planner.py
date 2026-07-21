@@ -10,7 +10,6 @@ from typing import Any
 
 from .schemas import EvidenceCandidate, PreparedContext, RetrievalTask
 
-
 JudgeGroup = tuple[RetrievalTask, list[EvidenceCandidate], PreparedContext]
 
 
@@ -82,14 +81,23 @@ class JudgeBatchPlanner:
         max_tasks: int,
         max_candidates: int,
         max_input_tokens: int,
+        max_output_tokens: int,
         candidate_max_chars: int,
         expected_output_tokens_per_candidate: int,
     ):
         self.max_tasks = max_tasks
         self.max_candidates = max_candidates
         self.max_input_tokens = max_input_tokens
+        self.max_output_tokens = max_output_tokens
         self.candidate_max_chars = candidate_max_chars
         self.expected_output_tokens_per_candidate = expected_output_tokens_per_candidate
+
+    def _expected_output_tokens(self, groups: list[JudgeGroup]) -> int:
+        """Estimate the claim-level response, not merely candidate count."""
+        return sum(
+            len(rows) * max(1, len(task.atomic_claims)) * self.expected_output_tokens_per_candidate
+            for task, rows, _ in groups
+        )
 
     def _fits(self, groups: list[JudgeGroup]) -> bool:
         task_count = len({task.task_id for task, _, _ in groups})
@@ -99,6 +107,7 @@ class JudgeBatchPlanner:
             task_count <= self.max_tasks
             and candidate_count <= self.max_candidates
             and tokens <= self.max_input_tokens
+            and self._expected_output_tokens(groups) <= self.max_output_tokens
         )
 
     def _split_task(self, group: JudgeGroup) -> list[JudgeGroup]:
@@ -118,10 +127,13 @@ class JudgeBatchPlanner:
             pieces.append((task, current, context))
         return pieces
 
-    def plan(self, groups: list[JudgeGroup], *, batch_id_prefix: str = "judge-batch") -> JudgeBatchPlan:
+    def plan(
+        self, groups: list[JudgeGroup], *, batch_id_prefix: str = "judge-batch"
+    ) -> JudgeBatchPlan:
         input_keys = [
             (task.task_id, candidate.candidate_id)
-            for task, rows, _ in groups for candidate in rows
+            for task, rows, _ in groups
+            for candidate in rows
         ]
         duplicate_count = len(input_keys) - len(set(input_keys))
         if duplicate_count:
@@ -146,23 +158,26 @@ class JudgeBatchPlanner:
             batch_id = f"{batch_id_prefix}-{index:03d}"
             keys = [
                 (task.task_id, candidate.candidate_id)
-                for task, rows, _ in batch_groups for candidate in rows
+                for task, rows, _ in batch_groups
+                for candidate in rows
             ]
             input_chars, input_tokens = estimate_groups(batch_groups, self.candidate_max_chars)
             for key in keys:
                 candidate_to_batch[key] = batch_id
-            batches.append(JudgeBatch(
-                batch_id=batch_id,
-                groups=batch_groups,
-                task_ids=list(dict.fromkeys(task.task_id for task, _, _ in batch_groups)),
-                candidate_ids=[candidate_id for _, candidate_id in keys],
-                candidate_keys=keys,
-                candidate_count=len(keys),
-                input_chars=input_chars,
-                estimated_input_tokens=input_tokens,
-                expected_output_tokens=len(keys) * self.expected_output_tokens_per_candidate,
-                over_token_limit=input_tokens > self.max_input_tokens,
-            ))
+            batches.append(
+                JudgeBatch(
+                    batch_id=batch_id,
+                    groups=batch_groups,
+                    task_ids=list(dict.fromkeys(task.task_id for task, _, _ in batch_groups)),
+                    candidate_ids=[candidate_id for _, candidate_id in keys],
+                    candidate_keys=keys,
+                    candidate_count=len(keys),
+                    input_chars=input_chars,
+                    estimated_input_tokens=input_tokens,
+                    expected_output_tokens=self._expected_output_tokens(batch_groups),
+                    over_token_limit=input_tokens > self.max_input_tokens,
+                )
+            )
 
         batched_keys = [key for batch in batches for key in batch.candidate_keys]
         missing = len(set(input_keys) - set(batched_keys))
@@ -182,6 +197,11 @@ class JudgeBatchPlanner:
 
 
 __all__ = [
-    "JudgeBatch", "JudgeBatchPlan", "JudgeBatchPlanner", "JudgeGroup",
-    "compact_group_shape", "estimate_groups", "estimate_tokens",
+    "JudgeBatch",
+    "JudgeBatchPlan",
+    "JudgeBatchPlanner",
+    "JudgeGroup",
+    "compact_group_shape",
+    "estimate_groups",
+    "estimate_tokens",
 ]

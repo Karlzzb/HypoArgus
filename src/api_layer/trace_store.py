@@ -85,6 +85,15 @@ class EventType(StrEnum):
     STREAM_FINISH = "stream_finish"
     STREAM_ABORT = "stream_abort"
     HEARTBEAT = "heartbeat"
+    JOB_STARTED = "job_started"
+    STAGE_STARTED = "stage_started"
+    STAGE_PROGRESS = "stage_progress"
+    STAGE_COMPLETED = "stage_completed"
+    LOG = "log"
+    JOB_WARNING = "job_warning"
+    RESULT_READY = "result_ready"
+    JOB_COMPLETED = "job_completed"
+    JOB_FAILED = "job_failed"
 
 
 @dataclass(frozen=True)

@@ -17,15 +17,19 @@ FastAPI 应用，挂两个路由：
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
-from fastapi import FastAPI, Header, Request, WebSocket, status
+from fastapi import FastAPI, File, Form, Header, Request, UploadFile, WebSocket, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from agents.assembly import MANIFEST
+from api_layer.business_events import BusinessWSSenderService
 from api_layer.documents import DocumentContent, DocumentSummary, list_documents, read_document
 from api_layer.errors import ERROR_HTTP_STATUS, ApiError, ErrorCode
 from api_layer.graph_view import (
@@ -35,7 +39,14 @@ from api_layer.graph_view import (
     load_visibility,
 )
 from api_layer.run import RunRequest, RunResponse, RunService
+from api_layer.talent_jobs import MAX_PDF_BYTES, TalentProgramJobService
+from api_layer.talent_models import (
+    CreateRevisionJobResponse,
+    RevisionJobResult,
+    RevisionJobStatusResponse,
+)
 from api_layer.ws import WSSenderService
+from domain import ProgramContext
 
 if TYPE_CHECKING:
     from api_layer.ops import OpsService
@@ -97,6 +108,8 @@ class _AppDeps:
     visibility_path: Path | None
     documents_dir: Path | None
     ops_service: OpsService | None
+    talent_service: TalentProgramJobService | None
+    talent_ws_service: BusinessWSSenderService | None
 
 
 def _graph_view_to_response(gv: GraphView) -> GraphResponse:
@@ -132,6 +145,8 @@ def create_app(
     visibility_path: Path | None = None,
     documents_dir: Path | None = None,
     ops_service: OpsService | None = None,
+    talent_service: TalentProgramJobService | None = None,
+    talent_ws_service: BusinessWSSenderService | None = None,
 ) -> FastAPI:
     """装配 FastAPI 应用。
 
@@ -152,8 +167,19 @@ def create_app(
         visibility_path=visibility_path,
         documents_dir=documents_dir,
         ops_service=ops_service,
+        talent_service=talent_service,
+        talent_ws_service=talent_ws_service,
     )
-    app = FastAPI(title="HypoArgus 控制面", version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if deps.talent_service is not None:
+                await deps.talent_service.aclose()
+
+    app = FastAPI(title="HypoArgus 控制面", version="1.0.0", lifespan=lifespan)
     app.state.deps = deps
 
     @app.exception_handler(ApiError)
@@ -161,6 +187,15 @@ def create_app(
         return JSONResponse(
             status_code=ERROR_HTTP_STATUS.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR),
             content={"error": exc.code.value, "message": exc.message},
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(
+        _req: Request, _exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=400,
+            content={"error": ErrorCode.PARAM_ERROR.value, "message": "请求参数不完整或格式错误"},
         )
 
     @app.get("/api/agent/graph", response_model=GraphResponse)
@@ -199,6 +234,51 @@ def create_app(
             raise ApiError(ErrorCode.NOT_FOUND, f"文档不存在：{doc_id}")
         return content
 
+    @app.post("/api/agent/upload", response_model=DocumentSummary)
+    async def upload_document(
+        file: Annotated[UploadFile, File()],
+    ) -> DocumentSummary:
+        """上传文档（PDF 自动转 Markdown），存入 ``markdown/`` 后返回摘要。
+
+        支持 ``.pdf`` / ``.md`` / ``.txt``。PDF 经外部 ``/api/parse`` 转 Markdown；
+        ``.md`` / ``.txt`` 直接存。存入后出现在 ``GET /api/agent/documents`` 列表中。
+        """
+        from pathlib import Path as PathSync
+
+        doc_dir = deps.documents_dir
+        if doc_dir is None:
+            doc_dir = default_documents_dir()
+        doc_dir.mkdir(parents=True, exist_ok=True)
+
+        raw = await file.read()
+        filename = file.filename or "uploaded.md"
+        lower = filename.lower()
+
+        if lower.endswith(".pdf"):
+            from infra.doc_parse import parse_pdf_to_markdown
+
+            md_text = parse_pdf_to_markdown(raw, filename=filename)
+            save_name = PathSync(filename).stem + ".md"
+            save_path = doc_dir / save_name
+            save_path.write_text(md_text, encoding="utf-8")
+        elif lower.endswith((".md", ".txt")):
+            save_path = doc_dir / filename
+            save_path.write_bytes(raw)
+        else:
+            raise ApiError(
+                ErrorCode.PARAM_ERROR, f"不支持的文件类型：{filename}（仅 .pdf/.md/.txt）"
+            )
+
+        text = save_path.read_text(encoding="utf-8", errors="replace")
+        first_line = text.splitlines()[0] if text else ""
+        raw_saved = save_path.read_bytes()
+        return DocumentSummary(
+            id=f"upload_{filename}",
+            name=save_path.name,
+            size=len(raw_saved),
+            preview=first_line,
+        )
+
     @app.post("/api/agent/run", response_model=RunResponse)
     async def post_run(
         request: RunRequest,
@@ -222,6 +302,73 @@ def create_app(
         session_id = websocket.query_params.get("session_id") or ""
         user_id = websocket.headers.get("x-user-id") or websocket.headers.get("X-User-Id") or ""
         await deps.ws_service.serve(websocket, session_id, user_id)
+
+    if deps.talent_service is not None:
+        talent = deps.talent_service
+
+        @app.post(
+            "/api/v1/talent-program/revision-jobs",
+            status_code=status.HTTP_202_ACCEPTED,
+            response_model=CreateRevisionJobResponse,
+        )
+        async def create_revision_job(
+            file: Annotated[UploadFile, File()],
+            scheme_name: Annotated[str, Form()],
+            major_name: Annotated[str, Form()],
+            enrollment_year: Annotated[int, Form()],
+            employment_region: Annotated[str, Form()],
+            x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+        ) -> CreateRevisionJobResponse:
+            values = {
+                "scheme_name": scheme_name.strip(),
+                "major_name": major_name.strip(),
+                "employment_region": employment_region.strip(),
+            }
+            if not all(values.values()):
+                raise ApiError(ErrorCode.PARAM_ERROR, "业务文本参数不能为空")
+            if enrollment_year < 1900 or enrollment_year > 2200:
+                raise ApiError(ErrorCode.PARAM_ERROR, "enrollment_year 必须为合理四位年份")
+            raw = await file.read(MAX_PDF_BYTES + 1)
+            return await talent.create_job(
+                user_id=x_user_id or "",
+                filename=file.filename or "upload.pdf",
+                pdf_bytes=raw,
+                program_context=ProgramContext(
+                    scheme_name=values["scheme_name"],
+                    major_name=values["major_name"],
+                    enrollment_year=enrollment_year,
+                    employment_region=values["employment_region"],
+                ),
+            )
+
+        @app.get(
+            "/api/v1/talent-program/revision-jobs/{job_id}",
+            response_model=RevisionJobStatusResponse,
+        )
+        async def get_revision_job(
+            job_id: str,
+            x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+        ) -> RevisionJobStatusResponse:
+            return await talent.status(job_id, x_user_id or "")
+
+        @app.get(
+            "/api/v1/talent-program/revision-jobs/{job_id}/result",
+            response_model=RevisionJobResult,
+        )
+        async def get_revision_result(
+            job_id: str,
+            x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+        ) -> RevisionJobResult:
+            return await talent.result(job_id, x_user_id or "")
+
+    @app.websocket("/ws/v1/talent-program/revision-jobs/{job_id}")
+    async def talent_program_ws(websocket: WebSocket, job_id: str) -> None:
+        if deps.talent_ws_service is None:
+            await websocket.accept()
+            await websocket.close(code=1008)
+            return
+        user_id = websocket.headers.get("x-user-id") or ""
+        await deps.talent_ws_service.serve(websocket, job_id, user_id)
 
     # T-08·PRD §11：运维端点（/health + /metrics）。未注入 ``ops_service`` 则不挂。
     if deps.ops_service is not None:

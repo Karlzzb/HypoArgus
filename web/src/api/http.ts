@@ -61,6 +61,15 @@ export async function getDocument(id: string, signal?: AbortSignal): Promise<Doc
   return (await res.json()) as DocumentContent;
 }
 
+/** 上传文档（PDF 自动转 Markdown），返回文档摘要。 */
+export async function uploadDocument(file: File): Promise<DocumentSummary> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch("/api/agent/upload", { method: "POST", body: form });
+  if (!res.ok) throw await toApiError(res);
+  return (await res.json()) as DocumentSummary;
+}
+
 export async function postRun(req: RunRequest, signal?: AbortSignal): Promise<RunResponse> {
   const res = await fetch("/api/agent/run", {
     method: "POST",

@@ -23,6 +23,7 @@ stage 拓扑（deps + 落图闭包含降级兜底）收口为**单一 manifest**
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -59,8 +60,10 @@ from domain import (
     ArgumentStatus,
     ArgumentType,
     EvidenceDecision,
+    EvidenceVerdict,
     Hypothesis,
     ParagraphRecord,
+    RewriteEligibility,
     SessionContext,
     TimeRange,
 )
@@ -187,6 +190,20 @@ class RetrievalFn(Protocol):
     ) -> RetrievalOutcome: ...
 
 
+class RewriteRecoveryFn(Protocol):
+    """One-shot targeted evidence retrieval for selected hypotheses only."""
+
+    def __call__(
+        self,
+        argument_tree: list[Argument],
+        hypotheses: dict[str, list[Hypothesis]],
+        query_time_range: TimeRange,
+        session_context: SessionContext,
+        paragraph_list: list[ParagraphRecord],
+        hypothesis_ids: list[str],
+    ) -> RetrievalOutcome: ...
+
+
 class RewriteLoopFn(Protocol):
     """逐段重写提议（#10·ADR-0017）。返回提议重写表 + per-段失败日志。
 
@@ -212,6 +229,8 @@ class RewriteLoopFn(Protocol):
         paragraph_list: list[ParagraphRecord],
         session_context: SessionContext,
         query_time_range: TimeRange,
+        *,
+        rewrite_eligibilities: list[RewriteEligibility],
     ) -> RewriteLoopOutcome: ...
 
 
@@ -246,6 +265,7 @@ class Agents:
     judgment: JudgmentFn
     rewrite_loop: RewriteLoopFn
     hitl2: Hitl2Fn
+    rewrite_recovery: RewriteRecoveryFn | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -384,6 +404,8 @@ def _stub_rewrite_loop(
     paragraph_list: list[ParagraphRecord],
     session_context: SessionContext,
     query_time_range: TimeRange,
+    *,
+    rewrite_eligibilities: list[RewriteEligibility],
 ) -> RewriteLoopOutcome:
     """逐段重写提议桩（委托 :func:`agents.rewrite_loop.propose_rewrites` + :class:`FakeRewriteLlmClient`）。
 
@@ -401,6 +423,7 @@ def _stub_rewrite_loop(
         session_context,
         query_time_range,
         llm=FakeRewriteLlmClient(),
+        rewrite_eligibilities=rewrite_eligibilities,
     )
 
 
@@ -560,6 +583,130 @@ def _hitl1_node(agents: Agents) -> NodeFn:
     return hitl1_node
 
 
+_RECOVERY_FACT_RE = re.compile(
+    r"(?:政策|标准|规范|法规|指南|教育部|人社部|国家|行业|官方|"
+    r"不低于|不少于|不得|必须|OWASP|ISO|GB/T)"
+)
+_RECOVERY_NUMERIC_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|％|学时|年|人|门|项|个|万元?|亿元?)")
+_RECOVERY_NORMATIVE_RE = re.compile(
+    r"(?:建议|可以适当|应当取消|应该取消|取消|移除|替换为|调整为|转为选修|"
+    r"以便|以增强|以提高|以减少)"
+)
+
+
+def _select_rewrite_recovery_hypotheses(
+    hypotheses: dict[str, list[Hypothesis]],
+    decisions: dict[str, EvidenceDecision],
+    *,
+    limit: int = 3,
+) -> list[str]:
+    """Pick a small deterministic set of still-inconclusive factual hypotheses."""
+
+    ranked: list[tuple[int, int, int, str]] = []
+    order = 0
+    for rows in hypotheses.values():
+        for hypothesis in rows:
+            decision = decisions.get(hypothesis.hypothesis_id)
+            # A missing decision is itself recoverable: the first retrieval may
+            # have returned no task result for one item (timeout/partial batch).
+            # Previously those hypotheses were skipped, so a report with no
+            # mapped reverse decisions could never enter the only recovery pass.
+            if (
+                decision is not None
+                and decision.effective_verdict is not EvidenceVerdict.INCONCLUSIVE
+            ):
+                order += 1
+                continue
+            text = hypothesis.text.strip()
+            score = 0
+            if _RECOVERY_FACT_RE.search(text):
+                score += 6
+            if _RECOVERY_NUMERIC_RE.search(text):
+                score += 2
+            if re.search(r"(?:19|20)\d{2}", text):
+                score += 2
+            if hypothesis.relation.value == "expand":
+                score += 1
+            elif hypothesis.relation.value == "oppose":
+                score -= 2
+            if _RECOVERY_NORMATIVE_RE.search(text):
+                score -= 4
+            if len(text) >= 16:
+                score += 1
+            # Prefer an inconclusive decision over a completely missing one when
+            # scores tie: it proves the item reached Evidence Judge.  Missing
+            # items remain eligible for recovery instead of becoming a dead end.
+            missing_penalty = 1 if decision is None else 0
+            ranked.append((-score, missing_penalty, order, hypothesis.hypothesis_id))
+            order += 1
+    ranked.sort()
+    return [hypothesis_id for _, _, _, hypothesis_id in ranked[: max(1, limit)]]
+
+
+def _merge_citation_maps(
+    left: dict[str, list[Source]], right: dict[str, list[Source]]
+) -> dict[str, list[Source]]:
+    merged = {item_id: list(rows) for item_id, rows in left.items()}
+    for item_id, rows in right.items():
+        existing = {source.source_id for source in merged.get(item_id, [])}
+        target = merged.setdefault(item_id, [])
+        for source in rows:
+            if source.source_id not in existing:
+                target.append(source)
+                existing.add(source.source_id)
+    return merged
+
+
+def _merge_retrieval_diagnostics(initial: dict[str, Any], recovery: Any) -> dict[str, Any]:
+    merged = dict(initial)
+    recovery_values = recovery.model_dump(mode="json")
+    count_fields = {
+        "active_paragraph_count",
+        "task_count",
+        "web_search_call_count",
+        "web_fetch_call_count",
+        "kb_call_count",
+        "structured_intent_call_count",
+        "structured_tool_call_count",
+        "judge_batch_count",
+        "gap_retrieval_count",
+        "web_candidate_count",
+        "kb_candidate_count",
+        "structured_candidate_count",
+        "candidate_count_before_dedup",
+        "candidate_count_after_dedup",
+        "candidate_count_before_judge",
+        "accepted_citation_count",
+        "retrieval_candidate_count",
+        "raw_citation_record_count",
+        "citation_with_task_ids_count",
+        "task_to_item_mapping_count",
+        "unmatched_citation_task_id_count",
+        "decision_supporting_citation_id_count",
+        "missing_supporting_source_id_count",
+        "mapped_source_count",
+        "admitted_citation_count",
+        "cache_hit_count",
+        "singleflight_hit_count",
+    }
+    for key, value in recovery_values.items():
+        if key in count_fields:
+            merged[key] = int(merged.get(key, 0)) + int(value or 0)
+        elif key in {
+            "warnings",
+            "errors",
+            "gap_retrieval_reasons",
+            "unmatched_citation_task_ids",
+            "missing_supporting_source_ids",
+        }:
+            merged[key] = list(dict.fromkeys([*(merged.get(key) or []), *(value or [])]))
+        elif isinstance(value, dict):
+            merged[key] = {**dict(merged.get(key) or {}), **value}
+        elif value not in (None, "", []):
+            merged[key] = value
+    return merged
+
+
 def _decision_apply_node(agents: Agents) -> NodeFn:
     def decision_apply_node(state: PipelineState) -> dict[str, object]:
         """裁决五合一节点（ADR-0017）。异常 → 覆盖范围内未判决节点置 error + 日志。
@@ -587,11 +734,85 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
                 decisions,
                 paragraph_list,
             )
-            return {
+            recovery_ids: list[str] = []
+            recovery_decision_count = 0
+            recovery_supported_count = 0
+            recovery_error: str | None = None
+            combined_citations = citations
+            combined_diagnostics = dict(state.get("retrieval_diagnostics") or {})
+            if (
+                agents.rewrite_recovery is not None
+                and not bool(state.get("rewrite_recovery_attempted", False))
+                and sum(len(rows) for rows in outcome.hypotheses.values()) > 0
+                and outcome.rewrite_eligibility_summary.eligible_hypotheses == 0
+            ):
+                recovery_ids = _select_rewrite_recovery_hypotheses(
+                    outcome.hypotheses,
+                    outcome.evidence_decisions,
+                )
+                if recovery_ids:
+                    try:
+                        recovery = agents.rewrite_recovery(
+                            argument_tree,
+                            outcome.hypotheses,
+                            state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+                            state["session_context"],
+                            paragraph_list,
+                            recovery_ids,
+                        )
+                        combined_citations = _merge_citation_maps(citations, recovery.citations)
+                        combined_decisions = {
+                            **outcome.evidence_decisions,
+                            **recovery.decisions,
+                        }
+                        recovery_decision_count = len(recovery.decisions)
+                        outcome = agents.judgment(
+                            argument_tree,
+                            outcome.hypotheses,
+                            combined_citations,
+                            combined_decisions,
+                            paragraph_list,
+                        )
+                        recovery_supported_count = sum(
+                            decision.effective_verdict is EvidenceVerdict.SUPPORTED
+                            for item_id, decision in outcome.evidence_decisions.items()
+                            if item_id in set(recovery_ids)
+                        )
+                        combined_diagnostics = _merge_retrieval_diagnostics(
+                            combined_diagnostics,
+                            recovery.diagnostics,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - one-shot recovery is fail-closed
+                        # Recovery is optional remediation, not permission to
+                        # discard the valid first-pass decision/apply result.
+                        # Keep the original INCONCLUSIVE outcome and make the
+                        # failed attempt explicit for API/WS/trace diagnostics.
+                        recovery_error = f"[rewrite_recovery] {type(exc).__name__}: {exc}"
+                        combined_diagnostics = dict(combined_diagnostics)
+                        combined_diagnostics["warnings"] = list(
+                            dict.fromkeys(
+                                [
+                                    *(combined_diagnostics.get("warnings") or []),
+                                    recovery_error,
+                                ]
+                            )
+                        )
+            patch: dict[str, object] = {
                 "argument_tree": outcome.argument_tree,
                 "hypotheses": outcome.hypotheses,
+                "citations": combined_citations,
                 "evidence_decisions": outcome.evidence_decisions,
+                "retrieval_diagnostics": combined_diagnostics,
+                "rewrite_eligibilities": outcome.rewrite_eligibilities,
+                "rewrite_eligibility_summary": outcome.rewrite_eligibility_summary,
+                "rewrite_recovery_attempted": bool(recovery_ids),
+                "rewrite_recovery_hypothesis_ids": recovery_ids,
+                "rewrite_recovery_decision_count": recovery_decision_count,
+                "rewrite_recovery_supported_count": recovery_supported_count,
             }
+            if recovery_error is not None:
+                patch["errors"] = [recovery_error]
+            return patch
 
         return _guarded(
             "decision_apply",
@@ -726,6 +947,7 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
         argument_tree = state["argument_tree"]
         citations = state.get("citations", {})
         evidence_decisions = state.get("evidence_decisions", {})
+        rewrite_eligibilities = state.get("rewrite_eligibilities", [])
         paragraph_list = state.get("paragraph_list", [])
         session_context = state["session_context"]
         query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
@@ -738,8 +960,47 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
                 paragraph_list,
                 session_context,
                 query_time_range,
+                rewrite_eligibilities=rewrite_eligibilities,
             )
-            patch: dict[str, object] = {"proposed_rewrites": outcome.proposed_rewrites}
+            diagnostics = outcome.model_dump(mode="json")
+            # Retrieval and rewrite diagnostics answer different questions.
+            # Carry the ID/citation funnel into the rewrite node output so a
+            # zero-rewrite run can be located without correlating two panels.
+            retrieval_diagnostics = dict(state.get("retrieval_diagnostics") or {})
+            for field in (
+                "retrieval_candidate_count",
+                "raw_citation_record_count",
+                "citation_with_task_ids_count",
+                "task_to_item_mapping_count",
+                "unmatched_citation_task_id_count",
+                "unmatched_citation_task_ids",
+                "decision_supporting_citation_id_count",
+                "missing_supporting_source_id_count",
+                "missing_supporting_source_ids",
+            ):
+                diagnostics[field] = retrieval_diagnostics.get(
+                    field, [] if field.endswith("_ids") else 0
+                )
+            diagnostics.update(
+                {
+                    "rewrite_recovery_attempted": bool(
+                        state.get("rewrite_recovery_attempted", False)
+                    ),
+                    "rewrite_recovery_hypothesis_ids": list(
+                        state.get("rewrite_recovery_hypothesis_ids", [])
+                    ),
+                    "rewrite_recovery_decision_count": int(
+                        state.get("rewrite_recovery_decision_count", 0)
+                    ),
+                    "rewrite_recovery_supported_count": int(
+                        state.get("rewrite_recovery_supported_count", 0)
+                    ),
+                }
+            )
+            patch: dict[str, object] = {
+                "proposed_rewrites": outcome.proposed_rewrites,
+                "rewrite_diagnostics": diagnostics,
+            }
             if outcome.errors:
                 patch["errors"] = outcome.errors
             return patch
@@ -747,7 +1008,12 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
         return _guarded(
             "rewrite_loop",
             body,
-            lambda: {"proposed_rewrites": {}},
+            lambda: {
+                "proposed_rewrites": {},
+                "rewrite_diagnostics": RewriteLoopOutcome(
+                    errors=["[rewrite_loop] node failed before outcome"]
+                ).model_dump(mode="json"),
+            },
         )
 
     return rewrite_loop_node
@@ -1009,4 +1275,8 @@ def create_real_agents(
         fn = entry.real(deps)
         if fn is not None:
             patches[entry.field] = fn
+    if retrieval_runtime is not None:
+        from agents.retrieval import build_real_rewrite_recovery
+
+        patches["rewrite_recovery"] = build_real_rewrite_recovery(retrieval_runtime)
     return replace(agents, **patches)

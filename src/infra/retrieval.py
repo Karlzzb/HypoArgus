@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 __all__ = [
     "RetrievalKind",
+    "StructuredResultReference",
     "Source",
     "RetrievalResponse",
     "NetworkRetrievalRequest",
@@ -50,6 +51,17 @@ class RetrievalKind(StrEnum):
     STRUCTURED = "structured"
 
 
+class StructuredResultReference(BaseModel):
+    """Redis 中完整 Structured 结果的轻量、可验证引用。"""
+
+    structured_result_id: str
+    data_type: Literal["SCALAR", "LIST", "TABLE"]
+    row_count: int = Field(ge=0)
+    column_count: int = Field(ge=0)
+    page_size: int = Field(ge=1)
+    page_count: int = Field(ge=0)
+
+
 class Source(BaseModel):
     """一条带来源标识的检索素材。
 
@@ -63,6 +75,7 @@ class Source(BaseModel):
     title: str | None = None
     snippet: str
     locator: str | None = None
+    structured_result: StructuredResultReference | None = None
 
 
 class RetrievalResponse(BaseModel):

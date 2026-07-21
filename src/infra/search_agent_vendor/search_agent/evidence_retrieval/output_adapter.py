@@ -269,6 +269,12 @@ def _citation(
                 published_at=item.metadata.get("published_at"),
                 content_fingerprint=item.content_fingerprint,
                 source_evidence_fingerprint=item.source_evidence_fingerprint,
+                structured_result_id=item.metadata.get("structured_result_id"),
+                structured_data_type=item.metadata.get("structured_data_type"),
+                structured_row_count=item.metadata.get("row_count"),
+                structured_column_count=item.metadata.get("structured_column_count"),
+                structured_page_size=item.metadata.get("structured_page_size"),
+                structured_page_count=item.metadata.get("structured_page_count"),
             ),
         )
 
@@ -365,6 +371,12 @@ def _citation(
             published_at=item.metadata.get("published_at"),
             content_fingerprint=item.content_fingerprint,
             source_evidence_fingerprint=item.source_evidence_fingerprint,
+            structured_result_id=item.metadata.get("structured_result_id"),
+            structured_data_type=item.metadata.get("structured_data_type"),
+            structured_row_count=item.metadata.get("row_count"),
+            structured_column_count=item.metadata.get("structured_column_count"),
+            structured_page_size=item.metadata.get("structured_page_size"),
+            structured_page_count=item.metadata.get("structured_page_count"),
         ),
     )
 

@@ -9,8 +9,9 @@
 
 - ``credible × 对立成立`` → 贴 ``conflict`` 把原文与对立假设并列推 HITL-2 人判，
   系统**不自动裁决**。
-- ``credible × 递进/扩展成立`` → 严格冻结、原文不动（以静制动，即便存在成立的扩展型
-  假设也不擅自增补）。
+- ``credible × 递进/扩展成立`` → 保留原文事实结论，同时把有 Citation 支撑的递进/扩展
+  假设标成 REWRITE/SUPPLEMENT，交给 Rewrite LLM 提议、HITL-2 最终确认。这样“原文可信”
+  不再等价于“禁止一切有证据的改进”。
 
 本函数是纯函数子缝（PRD «Testing Decisions»）：``标注前的树 → 标注后的同一棵树``，
 确定性、可独立单测。**绝不替人拍板**：不置 ``adopted``、不改 ``content`` 与
@@ -20,7 +21,7 @@
 裁剪规则（ADR-0002「合并算子是唯一裁剪点」）：
 
 - ``credible`` 非「成立」格 → 假设全 Drop（保留原文、丢弃假说）；「对立成立」格 →
-  仅保留对立 supported 假设（推 HITL-2），其余丢弃。
+  仅保留对立 supported 假设（冲突交人判）；递进/扩展成立则保留并激活相应假设。
 - ``doubtful`` / ``error`` 行 → 保留 supported（激活）+ doubtful（弱呈现「供参考」），
   丢弃 refuted。
 - 未裁决节点（``unverified`` / ``pending_verification``，体检未覆盖的 qualification /
@@ -114,7 +115,7 @@ def merge_with_partials(
 _RELATION_TO_ACTION = HYPOTHESIS_RELATION_TO_MERGE_ACTION
 
 _VERDICT_ROWS: frozenset[ArgumentStatus] = frozenset(
-    {ArgumentStatus.CREDIBLE, ArgumentStatus.DOUBTFUL, ArgumentStatus.ERROR}
+    {ArgumentStatus.CREDIBLE, ArgumentStatus.DOUBTFUL, ArgumentStatus.ERROR, ArgumentStatus.UNVERIFIED}
 )
 """体检已下终判的三行（矩阵原文侧）。其余状态视为未裁决、保守 KEEP。"""
 
@@ -127,11 +128,14 @@ def _is_oppose_supported(h: Hypothesis) -> bool:
     return _is_supported(h) and h.relation is HypothesisRelation.OPPOSE
 
 
-def _decide_credible(hypotheses: list[Hypothesis]) -> tuple[MergeDecision, list[Hypothesis], list[str]]:
-    """credible 行：一律保持原文不动。
+def _decide_credible(
+    hypotheses: list[Hypothesis],
+) -> tuple[MergeDecision, list[Hypothesis], list[str]]:
+    """credible 行：冲突不自动覆盖，但允许有证据的递进/扩展进入重写。
 
     - 有对立 supported → 冲突格：贴 ``conflict``、保留对立 supported、丢弃其余。
-    - 否则有递进/扩展 supported → 冻结：假设全丢弃、原文不动。
+    - 否则有递进/扩展 supported → 按最高置信假设形成 REWRITE/SUPPLEMENT，
+      所有 supported 候选都保留并激活，后续仍受 Citation Gate 与 HITL-2 约束。
     - 否则（无 supported / 仅 doubtful·refuted）→ 保留原文、丢弃全部假设。
     """
 
@@ -147,16 +151,25 @@ def _decide_credible(hypotheses: list[Hypothesis]) -> tuple[MergeDecision, list[
             ["conflict"],
         )
 
-    has_advance_expand_supported = any(
-        _is_supported(h) and h.relation is not HypothesisRelation.OPPOSE
-        for h in hypotheses
-    )
-    if has_advance_expand_supported:
-        return MergeDecision(action=MergeAction.FREEZE), [], []
+    supported = [
+        h for h in hypotheses if _is_supported(h) and h.relation is not HypothesisRelation.OPPOSE
+    ]
+    if supported:
+        primary = max(supported, key=lambda h: h.confidence)
+        return (
+            MergeDecision(
+                action=_RELATION_TO_ACTION[primary.relation],
+                activated_hypothesis_ids=[h.hypothesis_id for h in supported],
+            ),
+            supported,
+            [],
+        )
     return MergeDecision(action=MergeAction.KEEP), [], []
 
 
-def _decide_flawed(hypotheses: list[Hypothesis]) -> tuple[MergeDecision, list[Hypothesis], list[str]]:
+def _decide_flawed(
+    hypotheses: list[Hypothesis],
+) -> tuple[MergeDecision, list[Hypothesis], list[str]]:
     """doubtful / error 行：原文有缺陷、按假设状态分流。
 
     - 有 supported → 按关系 REPLACE/REWRITE/SUPPLEMENT；supported 全激活为候选。
@@ -166,7 +179,11 @@ def _decide_flawed(hypotheses: list[Hypothesis]) -> tuple[MergeDecision, list[Hy
     """
 
     # 裁剪：保留 supported（激活）+ doubtful（弱呈现），丢弃 refuted；保持原顺序。
-    kept = [h for h in hypotheses if h.status in (HypothesisStatus.SUPPORTED, HypothesisStatus.DOUBTFUL)]
+    kept = [
+        h
+        for h in hypotheses
+        if h.status in (HypothesisStatus.SUPPORTED, HypothesisStatus.DOUBTFUL)
+    ]
     supported = [h for h in hypotheses if _is_supported(h)]
     if not supported:
         return MergeDecision(action=MergeAction.KEEP), kept, []
@@ -194,12 +211,18 @@ def _decide(
 
     hypotheses = list(argument.candidate_hypotheses)
 
-    # 未裁决节点（体检未覆盖、或并行未跑完）→ 保守 KEEP、不裁剪、不激活。
+    # 未裁决节点：原保守 KEEP 太严——即使假说有证据支持也不激活。
+    # 改为：UNVERIFIED × SUPPORTED → 按假说关系走 REPLACE/REWRITE/SUPPLEMENT
+    # （假说有证据支持就应该产重写提议，原始论点是否 credible 不阻断）。
     if argument.status not in _VERDICT_ROWS:
         return MergeDecision(action=MergeAction.KEEP), hypotheses, []
 
     if argument.status is ArgumentStatus.CREDIBLE:
         return _decide_credible(hypotheses)
+    if argument.status is ArgumentStatus.UNVERIFIED:
+        # UNVERIFIED 原论点未验证——但如果假说有证据支持，仍应产重写提议。
+        # 按 flawed 路径处理（SUPPORTED → REPLACE/REWRITE/SUPPLEMENT）。
+        return _decide_flawed(hypotheses)
     return _decide_flawed(hypotheses)
 
 

@@ -216,12 +216,14 @@ def test_e2e_retrieval_node_threads_context_and_query_time_range():
     def recording_retrieval(
         argument_tree, hypotheses, query_time_range, session_context, paragraph_list
     ):
+        from agents.retrieval import RetrievalOutcome
+
         seen["argument_tree"] = argument_tree
         seen["hypotheses"] = hypotheses
         seen["query_time_range"] = query_time_range
         seen["session_context"] = session_context
         seen["paragraph_list"] = paragraph_list
-        return {}  # 仍产空 citations，不触达原文
+        return RetrievalOutcome()  # 仍产空 citations，不触达原文
 
     agents = replace(base, retrieval=recording_retrieval)
     orch = Orchestrator(agents=agents)
@@ -237,11 +239,11 @@ def test_e2e_retrieval_node_threads_context_and_query_time_range():
 
     assert out == doc  # 记录型 fn 仍不触达原文 → 逐字节还原
     # 五类输入自 state 穿至检索 fn。
-    assert len(seen["argument_tree"]) == 3  # parse 桩产 3 段影子节点
+    assert len(seen["argument_tree"]) == 1  # 无 h2 文档归单个前言节
     assert seen["hypotheses"] == {}  # hypothesis_propose 桩产空
     assert seen["query_time_range"] == DEFAULT_QUERY_TIME_RANGE  # parse+partition 注的桩
     assert seen["session_context"] == sc  # 入口注入、贯穿到 retrieval
-    assert len(seen["paragraph_list"]) == 3  # parse 桩产 3 段聚合根
+    assert len(seen["paragraph_list"]) == 1
     assert all(r.original_content for r in seen["paragraph_list"])  # 段原文经 paragraph_list 下传
 
 

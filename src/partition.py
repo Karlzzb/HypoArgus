@@ -200,7 +200,9 @@ def partition_sections(text: bytes) -> list[Paragraph]:
     if first_h2 is None:
         # 无 h2 → 全文当前言 "0"（无大纲）
         chunk = b"".join(lines)
-        if chunk.strip():
+        # Whitespace-only documents are still documents: retain their bytes so
+        # the pipeline's no-op path can reproduce the input exactly.
+        if chunk:
             paragraphs.append(Paragraph(paragraph_id="0", content=chunk))
         return paragraphs
     front = b"".join(lines[:first_h2])

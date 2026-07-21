@@ -113,8 +113,9 @@ class EvidenceDecision(BaseModel):
     使状态映射和 Rewrite Gate 无需再次读取或猜测 SearchAgent 的内部结构。
 
     ``raw_verdict`` 为 SearchAgent Evidence Judge 的原始判定；``effective_verdict``
-    为 HypoArgus decision_apply 经 Scope Guard 后的有效判定。API、Merge、Rewrite
-    一律消费 ``effective_verdict``；``raw_verdict`` 仅用于 diagnostics 和审计。
+    为 HypoArgus decision_apply 完成 Citation 存在性、evidence gap 与最低置信度契约校验
+    后的判定。语义 Scope/Numeric/Slot 判断仍由 SearchAgent 独占，HypoArgus 不再用字符串
+    规则重复判断。API、Merge、Rewrite 一律消费 ``effective_verdict``；``raw_verdict`` 仅用于审计。
     ``verdict`` 为 ``effective_verdict`` 的向后兼容别名。
     """
 
@@ -141,11 +142,11 @@ class EvidenceDecision(BaseModel):
 class MergeAction(StrEnum):
     """双轨合并算子对节点的裁决动作（ADR-0006 12 格矩阵）。
 
-    ``KEEP`` 保留原文（credible 各非冲突格、doubtful/error 无有效候选格）；
+    ``KEEP`` 保留原文（无有效候选格）；
     ``REPLACE`` / ``REWRITE`` / ``SUPPLEMENT`` 为「成立(supported)」列按假设与原文的
     语义关系分流（对立 / 递进 / 扩展）；``CONFLICT`` 为 credible × 对立成立 → 贴
-    ``conflict`` 交人判、系统不自动裁决；``FREEZE`` 为 credible × 递进/扩展成立 →
-    严格冻结、原文不动（以静制动）。
+    ``conflict`` 交人判、系统不自动裁决；``FREEZE`` 保留为兼容动作，不再用于阻断
+    credible 原文上的已证实递进/扩展——这类改进进入 REWRITE/SUPPLEMENT 并由 HITL-2 确认。
     """
 
     KEEP = "keep"
@@ -154,6 +155,49 @@ class MergeAction(StrEnum):
     SUPPLEMENT = "supplement"
     CONFLICT = "conflict"
     FREEZE = "freeze"
+
+
+class RewriteBlockReason(StrEnum):
+    """Why a hypothesis cannot enter automatic paragraph rewriting."""
+
+    NO_CANDIDATE_HYPOTHESIS = "NO_CANDIDATE_HYPOTHESIS"
+    MISSING_EVIDENCE_DECISION = "MISSING_EVIDENCE_DECISION"
+    EFFECTIVE_VERDICT_NOT_SUPPORTED = "EFFECTIVE_VERDICT_NOT_SUPPORTED"
+    HYPOTHESIS_NOT_SUPPORTED = "HYPOTHESIS_NOT_SUPPORTED"
+    NO_SUPPORTING_CITATION = "NO_SUPPORTING_CITATION"
+    CITATION_NOT_ADMITTED = "CITATION_NOT_ADMITTED"
+    MERGE_ACTION_NOT_REWRITABLE = "MERGE_ACTION_NOT_REWRITABLE"
+    HYPOTHESIS_NOT_ACTIVATED = "HYPOTHESIS_NOT_ACTIVATED"
+    CONFLICT_REQUIRES_REVIEW = "CONFLICT_REQUIRES_REVIEW"
+    REWRITE_LLM_EMPTY_OUTPUT = "REWRITE_LLM_EMPTY_OUTPUT"
+    REWRITE_LLM_ERROR = "REWRITE_LLM_ERROR"
+
+
+class RewriteEligibility(BaseModel):
+    """Auditable, final-state rewrite gate for one hypothesis."""
+
+    paragraph_id: str
+    argument_id: str
+    hypothesis_id: str
+    merge_action: MergeAction | None = None
+    hypothesis_status: HypothesisStatus
+    effective_verdict: EvidenceVerdict | None = None
+    activated: bool = False
+    supporting_citation_ids: list[str] = Field(default_factory=list)
+    admitted_citation_ids: list[str] = Field(default_factory=list)
+    eligible: bool = False
+    blocked_reason: RewriteBlockReason | None = None
+
+
+class RewriteEligibilitySummary(BaseModel):
+    """Aggregate rewrite-gate metrics written to PipelineState and traces."""
+
+    total_hypotheses: int = 0
+    total_paragraphs: int = 0
+    paragraphs_without_candidate_hypothesis: int = 0
+    eligible_hypotheses: int = 0
+    eligible_paragraphs: int = 0
+    blocked_reason_counts: dict[str, int] = Field(default_factory=dict)
 
 
 class MergeDecision(BaseModel):
@@ -279,6 +323,15 @@ class TimeRange(BaseModel):
     rationale: str = ""
 
 
+class ProgramContext(BaseModel):
+    """人才培养方案业务上下文；由 V1 Job API 注入并随会话贯穿全链。"""
+
+    scheme_name: str
+    major_name: str
+    enrollment_year: int = Field(ge=1900, le=2200)
+    employment_region: str
+
+
 class SessionContext(BaseModel):
     """贯穿全链的运行上下文（ADR-0017）。
 
@@ -291,6 +344,7 @@ class SessionContext(BaseModel):
     user_id: str = ""
     current_time: datetime
     user_prompt: str = ""
+    program_context: ProgramContext | None = None
 
 
 DEFAULT_QUERY_TIME_RANGE: TimeRange = TimeRange(

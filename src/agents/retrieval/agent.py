@@ -50,6 +50,8 @@ from infra.retrieval import Source
 __all__ = [
     "real_retrieval",
     "build_real_retrieval",
+    "real_rewrite_recovery",
+    "build_real_rewrite_recovery",
     "lazy_search_agent_runtime",
     "RetrievalRuntime",
     "FakeSearchAgentRuntime",
@@ -125,14 +127,14 @@ class _LazySearchAgentRuntime:
     """生产 :class:`RetrievalRuntime`：首 ``ainvoke`` 在 worker loop 上延迟建
     capability-split ``SearchAgentRuntime`` 单例、跨请求复用。
 
-    HypoArgus 集成只启用 Structured Intent LLM 来选择 Function Tool，明确关闭
-    SearchAgent Evidence Judge；``candidate_passthrough`` 模式直接把去重、排序后的
-    候选装入 citation。上层 Judgment 是唯一最终裁决者。四个
+    HypoArgus 集成同时启用 Structured Intent LLM 与 SearchAgent Evidence Judge，使用
+    ``judged`` 输出模式。HypoArgus 的 ``decision_apply`` 只映射 SearchAgent 的事实裁决，
+    再执行 Merge / Impact / Consistency，不重复调用事实 Judgment LLM。四个
     httpx client 与共享 LLM client 都在 worker loop 上构造并跨请求复用。本 proxy 的
     ``ainvoke`` 经 :func:`run_coroutine_threadsafe` 在同一 loop 上执行，无 loop-bind 炸点。
 
-    丢弃 ``TaskDecision.verdict``（Q1：judgment 重判、无双倍 LLM 成本）——``map_citations``
-    不读 verdict。
+    ``TaskDecision`` 与 ``CitationRecord`` 分别经 ``map_decisions`` / ``map_citations``
+    保持稳定 id 绑定后进入主图。
     """
 
     def __init__(self) -> None:
@@ -196,7 +198,14 @@ class _LazySearchAgentRuntime:
         runtime = self._runtime
         if runtime is None:
             return
-        await runtime.aclose()
+        worker_loop = _get_worker_loop()
+        if asyncio.get_running_loop() is worker_loop:
+            await runtime.aclose()
+        else:
+            # The runtime and all loop-affine clients (including Redis) were
+            # created on the daemon worker loop.  Shutdown must run there too.
+            future = asyncio.run_coroutine_threadsafe(runtime.aclose(), worker_loop)
+            await asyncio.wrap_future(future)
         self._runtime = None
 
 
@@ -266,9 +275,7 @@ def _invoke_batch_sync(
     timeout: float = 120.0,
 ) -> dict[str, Any]:
     loop = _get_worker_loop()
-    future = asyncio.run_coroutine_threadsafe(
-        _ainvoke_batch_compatible(runtime, payloads), loop
-    )
+    future = asyncio.run_coroutine_threadsafe(_ainvoke_batch_compatible(runtime, payloads), loop)
     return cast(dict[str, Any], future.result(timeout=timeout))
 
 
@@ -308,8 +315,7 @@ def real_retrieval(
         return RetrievalOutcome()
     batch_output = _invoke_batch_sync(runtime, payloads)
     outputs = [
-        SearchAgentOutputState.model_validate(raw)
-        for raw in batch_output.get("outputs", [])
+        SearchAgentOutputState.model_validate(raw) for raw in batch_output.get("outputs", [])
     ]
     citations: dict[str, list[Source]] = {}
     decisions = {}
@@ -337,6 +343,91 @@ def build_real_retrieval(runtime: RetrievalRuntime) -> Any:
     """
 
     return partial(real_retrieval, runtime=runtime)
+
+
+def real_rewrite_recovery(
+    argument_tree: list[Argument],
+    hypotheses: dict[str, list[Hypothesis]],
+    query_time_range: TimeRange,
+    session_context: SessionContext,
+    paragraph_list: list[ParagraphRecord],
+    hypothesis_ids: list[str],
+    *,
+    runtime: RetrievalRuntime,
+) -> RetrievalOutcome:
+    """Run one targeted SearchAgent pass containing selected reverse items only.
+
+    The first retrieval pass already covered every forward and reverse item.
+    Recovery therefore removes forward items and unselected hypotheses before
+    invoking the same real Web/KB/Structured + Evidence Judge graph.  Verdicts
+    and citations still come exclusively from SearchAgent; no gate is lowered
+    and no decision is synthesized here.
+    """
+
+    selected = set(hypothesis_ids)
+    if not selected:
+        return RetrievalOutcome()
+    # Recovery is a distinct SearchAgent request.  Reusing the first pass
+    # request_id made task IDs collide in traces and could make provider/cache
+    # diagnostics indistinguishable even though the recovery query is narrower.
+    recovery_context = session_context.model_copy(
+        update={"session_id": f"{session_context.session_id or 'anonymous'}:rewrite-recovery"}
+    )
+    payloads = build_search_agent_payload(
+        argument_tree,
+        hypotheses,
+        recovery_context,
+        paragraph_list,
+        query_time_range,
+    )
+    targeted = []
+    for payload in payloads:
+        reverse_items = [
+            item for item in payload.paragraph.reverse_items if item.item_id in selected
+        ]
+        if not reverse_items:
+            continue
+        targeted.append(
+            payload.model_copy(
+                update={
+                    "paragraph": payload.paragraph.model_copy(
+                        update={"forward_items": [], "reverse_items": reverse_items}
+                    ),
+                    "retrieval_policy": {
+                        **dict(payload.retrieval_policy or {}),
+                        "rewrite_evidence_recovery": True,
+                        "recovery_hypothesis_ids": [item.item_id for item in reverse_items],
+                    },
+                }
+            )
+        )
+    if not targeted:
+        return RetrievalOutcome()
+
+    batch_output = _invoke_batch_sync(runtime, targeted)
+    outputs = [
+        SearchAgentOutputState.model_validate(raw) for raw in batch_output.get("outputs", [])
+    ]
+    citations: dict[str, list[Source]] = {}
+    decisions: dict[str, Any] = {}
+    for output in outputs:
+        for item_id, sources in map_citations(output).items():
+            citations.setdefault(item_id, []).extend(sources)
+        decisions.update(map_decisions(output))
+    diagnostics = map_retrieval_diagnostics(
+        dict(batch_output.get("diagnostic_output") or {}),
+        outputs,
+        active_paragraph_count=len(targeted),
+    )
+    return RetrievalOutcome(
+        citations=citations,
+        decisions=decisions,
+        diagnostics=diagnostics,
+    )
+
+
+def build_real_rewrite_recovery(runtime: RetrievalRuntime) -> Any:
+    return partial(real_rewrite_recovery, runtime=runtime)
 
 
 # --------------------------------------------------------------------------- #

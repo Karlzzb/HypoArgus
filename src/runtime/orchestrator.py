@@ -55,6 +55,9 @@ from domain import (
     EvidenceDecision,
     Hypothesis,
     ParagraphRecord,
+    ProgramContext,
+    RewriteEligibility,
+    RewriteEligibilitySummary,
     SessionContext,
     TimeRange,
 )
@@ -153,6 +156,7 @@ class PipelineState(TypedDict, total=False):
     original_doc: bytes
     original_paragraphs: OriginalParagraphs
     session_context: SessionContext
+    program_context: ProgramContext
     query_time_range: TimeRange
     paragraph_list: Annotated[list[ParagraphRecord], merge_paragraph_list]
     argument_tree: Annotated[list[Argument], merge_argument_tree]
@@ -160,6 +164,13 @@ class PipelineState(TypedDict, total=False):
     citations: Annotated[dict[str, list[Source]], _merge_dict]
     evidence_decisions: Annotated[dict[str, EvidenceDecision], _merge_dict]
     retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]
+    rewrite_eligibilities: list[RewriteEligibility]
+    rewrite_eligibility_summary: RewriteEligibilitySummary
+    rewrite_recovery_attempted: bool
+    rewrite_recovery_hypothesis_ids: list[str]
+    rewrite_recovery_decision_count: int
+    rewrite_recovery_supported_count: int
+    rewrite_diagnostics: Annotated[dict[str, Any], _merge_dict]
     proposed_rewrites: Annotated[dict[str, str], _merge_dict]
     partition_retry_count: int
     hitl1_route: str

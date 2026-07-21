@@ -45,7 +45,12 @@ from domain import (
     SessionContext,
     TimeRange,
 )
-from infra.retrieval import RetrievalKind, Source, redact_query
+from infra.retrieval import (
+    RetrievalKind,
+    Source,
+    StructuredResultReference,
+    redact_query,
+)
 
 __all__ = [
     "RetrievalRuntime",
@@ -103,6 +108,17 @@ class RetrievalDiagnostics(BaseModel):
     candidate_count_after_dedup: int = 0
     candidate_count_before_judge: int = 0
     accepted_citation_count: int = 0
+    retrieval_candidate_count: int = 0
+    raw_citation_record_count: int = 0
+    citation_with_task_ids_count: int = 0
+    task_to_item_mapping_count: int = 0
+    unmatched_citation_task_id_count: int = 0
+    unmatched_citation_task_ids: list[str] = Field(default_factory=list)
+    decision_supporting_citation_id_count: int = 0
+    missing_supporting_source_id_count: int = 0
+    missing_supporting_source_ids: list[str] = Field(default_factory=list)
+    mapped_source_count: int = 0
+    admitted_citation_count: int = 0
     stage_timings_ms: dict[str, int | float] = Field(default_factory=dict)
     source_timings_ms: dict[str, int | float] = Field(default_factory=dict)
     paragraph_timings_ms: dict[str, Any] = Field(default_factory=dict)
@@ -193,6 +209,19 @@ def map_citations(output: SearchAgentOutputState) -> dict[str, list[Source]]:
             title=citation.title,
             snippet=citation.content,
             locator=_citation_locator(citation),
+            structured_result=(
+                StructuredResultReference(
+                    structured_result_id=citation.provenance.structured_result_id,
+                    data_type=citation.provenance.structured_data_type,
+                    row_count=citation.provenance.structured_row_count or 0,
+                    column_count=citation.provenance.structured_column_count or 0,
+                    page_size=citation.provenance.structured_page_size or 100,
+                    page_count=citation.provenance.structured_page_count or 0,
+                )
+                if citation.provenance.structured_result_id
+                and citation.provenance.structured_data_type
+                else None
+            ),
         )
         for task_id in citation.task_ids:
             item_id = task_id_to_item_id.get(task_id)
@@ -300,6 +329,43 @@ def map_retrieval_diagnostics(
         for output in outputs
         for citation in output.citations
     }
+    task_ids = {
+        decision.task_id for output in outputs for decision in output.results
+    }
+    citation_task_ids = {
+        task_id
+        for output in outputs
+        for citation in output.citations
+        for task_id in citation.task_ids
+    }
+    unmatched_task_ids = sorted(citation_task_ids - task_ids)
+    citation_ids_by_task: dict[str, set[str]] = {}
+    for output in outputs:
+        for citation in output.citations:
+            for task_id in citation.task_ids:
+                citation_ids_by_task.setdefault(task_id, set()).add(citation.citation_id)
+    supporting_ids = {
+        citation_id
+        for output in outputs
+        for decision in output.results
+        for citation_id in decision.supporting_citation_ids
+    }
+    missing_supporting_ids = sorted(
+        {
+            citation_id
+            for output in outputs
+            for decision in output.results
+            for citation_id in decision.supporting_citation_ids
+            if citation_id not in citation_ids_by_task.get(decision.task_id, set())
+        }
+    )
+    mapped_sources = {
+        citation.citation_id
+        for output in outputs
+        for citation in output.citations
+        if any(task_id in task_ids for task_id in citation.task_ids)
+    }
+    admitted_supporting = supporting_ids.intersection(mapped_sources)
     stage_timings = dict(metrics.get("stage_timings_ms") or {})
     stage_timings["retrieval_total"] = int(metrics.get("total_elapsed_ms", 0))
     stage_timings["critical_path"] = int(metrics.get("critical_path_ms", 0))
@@ -357,6 +423,21 @@ def map_retrieval_diagnostics(
             judge_integrity.get("judge_input_candidate_count", 0)
         ),
         accepted_citation_count=len(citations),
+        retrieval_candidate_count=after_dedup,
+        raw_citation_record_count=sum(len(output.citations) for output in outputs),
+        citation_with_task_ids_count=sum(
+            bool(citation.task_ids)
+            for output in outputs
+            for citation in output.citations
+        ),
+        task_to_item_mapping_count=len(task_ids),
+        unmatched_citation_task_id_count=len(unmatched_task_ids),
+        unmatched_citation_task_ids=unmatched_task_ids,
+        decision_supporting_citation_id_count=len(supporting_ids),
+        missing_supporting_source_id_count=len(missing_supporting_ids),
+        missing_supporting_source_ids=missing_supporting_ids,
+        mapped_source_count=len(mapped_sources),
+        admitted_citation_count=len(admitted_supporting),
         stage_timings_ms=stage_timings,
         source_timings_ms=source_timings,
         paragraph_timings_ms=dict(structured.get("timings_ms") or {}),
@@ -512,6 +593,7 @@ def build_search_agent_payload(
 
     payloads: list[SearchAgentInputState] = []
     organization_name = _organization_name(paragraph_list)
+    program_context = session_context.program_context
     boundary = _time_boundary(query_time_range)
     for record in paragraph_list:
         redacted_para = redact_query(record.original_content)
@@ -576,8 +658,19 @@ def build_search_agent_payload(
                     ),
                 },
                 organization_context=(
-                    {"organization_name": organization_name}
-                    if organization_name
+                    {
+                        **(
+                            {"organization_name": organization_name}
+                            if organization_name
+                            else {}
+                        ),
+                        **(
+                            {"region": program_context.employment_region}
+                            if program_context is not None
+                            else {}
+                        ),
+                    }
+                    if organization_name or program_context is not None
                     else None
                 ),
                 retrieval_policy={
@@ -590,6 +683,11 @@ def build_search_agent_payload(
                         "paragraph_count": len(paragraph_list),
                         "document_fingerprint": document_id,
                     },
+                    "program_context": (
+                        program_context.model_dump(mode="json")
+                        if program_context is not None
+                        else None
+                    ),
                 },
             )
         )

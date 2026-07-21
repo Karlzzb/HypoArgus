@@ -6,8 +6,8 @@ ADR-0014 子包拆分：``contract.py`` 放 Protocol + Fake 桩 + outcome 模型
 ``with_structured_output`` 或直 ``str`` 输出（DEVELOPMENT.md §11）；本切片提供
 ``FakeRewriteLoopLlmClient`` 供离线单测——provider-free、确定、可断言。
 
-ADR-0017：judgment 之后、hitl2 之前新增 ``rewrite_loop`` 节点。对**被触达段**
-（段内有 ``supported`` 假说 / 命中 citations）由 LLM 提议一版重写文本；未触达段不进
+ADR-0017：judgment 之后、hitl2 之前新增 ``rewrite_loop`` 节点。对
+``rewrite_eligibilities`` 明确批准的段由 LLM 提议一版重写文本；未批准段不进
 ``proposed_rewrites``（→ hitl2 逐字节拷回）。本 seam 逐段调 ``propose_rewrite``——吃
 ``paragraph_summary`` + 该段 ``original_content``（段落聚合根 ``ParagraphRecord`` 单份原文，
 T-02 取代原先每个节点各拷一份的 ``Argument.content``）+ 段内 ``Argument``（含
@@ -42,7 +42,7 @@ __all__ = [
 class RewriteLoopOutcome(BaseModel):
     """rewrite_loop 节点写回 state 的产出：提议重写表 + per-段失败日志。
 
-    ``proposed_rewrites`` 仅含**被触达且 LLM 成功提议**的段（``paragraph_id → 提议文本``），
+    ``proposed_rewrites`` 仅含**资格通过且 LLM 成功提议**的段（``paragraph_id → 提议文本``），
     写回 ``proposed_rewrites`` channel（单写者=rewrite_loop、读者=hitl2）。``errors`` 为
     per-段 LLM 抛错日志（``[rewrite_loop] {pid}: ExcType: msg``），由 build 闭包并入
     ``errors`` channel——rewrite_loop **不碰 ``argument_tree``**（新流程按段/文本工作，
@@ -52,6 +52,43 @@ class RewriteLoopOutcome(BaseModel):
 
     proposed_rewrites: dict[str, str] = Field(default_factory=dict)
     errors: list[str] = Field(default_factory=list)
+    paragraph_count: int = 0
+    argument_count: int = 0
+    hypothesis_count: int = 0
+    reverse_item_count: int = 0
+    task_decision_count: int = 0
+    hypothesis_decision_count: int = 0
+    supported_decision_count: int = 0
+    refuted_decision_count: int = 0
+    conflict_decision_count: int = 0
+    inconclusive_decision_count: int = 0
+    supporting_citation_id_count: int = 0
+    mapped_source_count: int = 0
+    admitted_citation_count: int = 0
+    supported_hypothesis_count: int = 0
+    supported_hypothesis_count_after_apply: int = 0
+    pending_hypothesis_count: int = 0
+    pending_hypothesis_count_after_apply: int = 0
+    refuted_hypothesis_count: int = 0
+    refuted_hypothesis_count_after_apply: int = 0
+    doubtful_hypothesis_count: int = 0
+    doubtful_hypothesis_count_after_apply: int = 0
+    rewritable_merge_action_count: int = 0
+    replace_merge_action_count: int = 0
+    rewrite_merge_action_count: int = 0
+    supplement_merge_action_count: int = 0
+    keep_merge_action_count: int = 0
+    conflict_merge_action_count: int = 0
+    activated_hypothesis_count: int = 0
+    eligible_hypothesis_count: int = 0
+    eligible_paragraph_count: int = 0
+    llm_call_count: int = 0
+    rewrite_llm_call_count: int = 0
+    generated_rewrite_count: int = 0
+    skipped_paragraph_count: int = 0
+    blocked_reason_counts: dict[str, int] = Field(default_factory=dict)
+    empty_generation_paragraph_ids: list[str] = Field(default_factory=list)
+    empty_generation_count: int = 0
 
 
 # --------------------------------------------------------------------------- #

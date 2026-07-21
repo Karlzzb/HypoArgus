@@ -25,19 +25,26 @@ import pytest
 
 from agents.assembly import create_real_agents, create_stub_agents
 from agents.hitl1 import FakeHitl1Gate, Hitl1Action, Hitl1Decision
+from agents.judgment import apply_evidence_decisions
 from agents.parser import FakeLlmClient
 from agents.retrieval import (
     FakeSearchAgentRuntime,
     build_real_retrieval,
     map_citations,
+    map_decisions,
     real_retrieval,
 )
 from agents.retrieval.contract import build_search_agent_payload
+from agents.rewrite_loop import FakeRewriteLlmClient, propose_rewrites
 from domain import (
+    DEFAULT_QUERY_TIME_RANGE,
+    DEFAULT_SESSION_CONTEXT,
     Argument,
     ArgumentType,
     Hypothesis,
     HypothesisRelation,
+    HypothesisStatus,
+    MergeAction,
     ParagraphRecord,
     SessionContext,
 )
@@ -91,7 +98,7 @@ def _citation(
     url: str | None = "https://example.org/evidence",
     relation: str = "SUPPORT",
     status: str = "ACCEPTED",
-    summary: str = "该来源给出了支持\"X\"的直接事实。",
+    summary: str = '该来源给出了支持"X"的直接事实。',
     title: str | None = "Evidence Title",
 ) -> dict[str, Any]:
     """一条 canned CitationRecord dict（含 judgment/provenance 必填）。"""
@@ -124,6 +131,7 @@ def _task(
     line_type: str = "forward",
     verdict: str = "SUPPORTED",
     citation_ids: list[str] | None = None,
+    supporting_citation_ids: list[str] | None = None,
     conclusion_summary: str = "证据支持该论点。",
 ) -> dict[str, Any]:
     """一条 canned TaskDecision dict（conclusion_summary 与 verdict 一致、过校验）。"""
@@ -140,7 +148,7 @@ def _task(
         "confidence": 0.8,
         "conclusion_summary": conclusion_summary,
         "citation_ids": citation_ids or [],
-        "supporting_citation_ids": [],
+        "supporting_citation_ids": supporting_citation_ids or [],
         "refuting_citation_ids": [],
         "supplementary_citation_ids": [],
         "atomic_claim_results": [],
@@ -179,6 +187,55 @@ def _output(
             "trace": {},
         }
     )
+
+
+def test_public_output_rejects_typed_citation_not_bound_to_task() -> None:
+    """Every typed decision citation must resolve in the same task scope."""
+
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="not bound to task task-1"):
+        _output(
+            results=[
+                _task(
+                    "task-1",
+                    item_id="h1",
+                    citation_ids=["c1"],
+                    supporting_citation_ids=["c1"],
+                ),
+                _task(
+                    "task-2",
+                    item_id="h2",
+                    verdict="INCONCLUSIVE",
+                    conclusion_summary="证据不足，无法形成确定结论。",
+                ),
+            ],
+            citations=[
+                _citation(
+                    "c1",
+                    task_ids=["task-2"],
+                    content="职业教育标准明确规定实践教学学时比例。",
+                )
+            ],
+        )
+
+
+def test_public_output_rejects_unknown_citation_task_id() -> None:
+    """CitationRecord.task_ids cannot silently disappear in map_citations."""
+
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="references unknown task_ids"):
+        _output(
+            results=[_task("task-1", item_id="h1")],
+            citations=[
+                _citation(
+                    "c1",
+                    task_ids=["missing-task"],
+                    content="职业教育标准明确规定实践教学学时比例。",
+                )
+            ],
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -348,6 +405,82 @@ def test_map_reverse_hypothesis_item_id_and_source_type_kinds() -> None:
     assert by_id["cit-sql"].kind is RetrievalKind.STRUCTURED
 
 
+def test_search_agent_output_reaches_rewrite_without_manual_state_injection() -> None:
+    """Canned public output traverses both adapters, Merge and Rewrite Gate."""
+
+    hypothesis = Hypothesis(
+        hypothesis_id="h-reverse",
+        text="以可核验行业数据补充原段结论。",
+        relation=HypothesisRelation.ADVANCE,
+    )
+    argument = Argument(
+        argument_id="a1",
+        argument_type=ArgumentType.EVIDENCE,
+        candidate_hypotheses=[hypothesis],
+    )
+    paragraph = ParagraphRecord(
+        paragraph_id="p1",
+        original_content="原段。",
+        argument_tree_ids=[argument.argument_id],
+    )
+    output = _output(
+        results=[
+            _task(
+                "req-1:task:0",
+                item_id=hypothesis.hypothesis_id,
+                line_type="reverse",
+                citation_ids=["cit-support"],
+                supporting_citation_ids=["cit-support"],
+            )
+        ],
+        citations=[
+            _citation(
+                "cit-support",
+                task_ids=["req-1:task:0"],
+                content="公开数据直接支持该补充结论。",
+            )
+        ],
+    )
+
+    citations = map_citations(output)
+    decisions = map_decisions(output)
+    decision = decisions[hypothesis.hypothesis_id]
+    assert decision.item_id == hypothesis.hypothesis_id
+    assert decision.supporting_citation_ids == ["cit-support"]
+    assert set(decision.supporting_citation_ids).issubset(
+        {source.source_id for source in citations[hypothesis.hypothesis_id]}
+    )
+
+    judgment = apply_evidence_decisions(
+        [argument],
+        {argument.argument_id: [hypothesis]},
+        citations,
+        decisions,
+        [paragraph],
+    )
+    [merged] = judgment.argument_tree
+    assert judgment.hypotheses[argument.argument_id][0].status is HypothesisStatus.SUPPORTED
+    assert merged.merge_decision is not None
+    assert merged.merge_decision.action is MergeAction.REWRITE
+    assert merged.merge_decision.activated_hypothesis_ids == [hypothesis.hypothesis_id]
+
+    rewrite = propose_rewrites(
+        judgment.argument_tree,
+        citations,
+        judgment.evidence_decisions,
+        [paragraph],
+        DEFAULT_SESSION_CONTEXT,
+        DEFAULT_QUERY_TIME_RANGE,
+        FakeRewriteLlmClient(propose_factory=lambda *_: "经证据补充后的段落。[[cit-support]]"),
+        rewrite_eligibilities=judgment.rewrite_eligibilities,
+    )
+    assert rewrite.supported_decision_count == 1
+    assert rewrite.admitted_citation_count == 1
+    assert rewrite.eligible_paragraph_count == 1
+    assert rewrite.rewrite_llm_call_count == 1
+    assert rewrite.proposed_rewrites
+
+
 def test_map_empty_output_yields_empty_citations() -> None:
     """无 citations（真实后端未触达 / 未配置）→ 空映射、tracer-bullet 守住。"""
 
@@ -383,9 +516,7 @@ def test_build_payload_forward_item_uses_paragraph_original_content() -> None:
     )
     argument = Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM)
 
-    payloads = build_search_agent_payload(
-        [argument], {}, _session(), [paragraph]
-    )
+    payloads = build_search_agent_payload([argument], {}, _session(), [paragraph])
 
     assert len(payloads) == 1
     payload = payloads[0]
@@ -393,9 +524,7 @@ def test_build_payload_forward_item_uses_paragraph_original_content() -> None:
     assert payload.user_id == "u-1"
     assert payload.paragraph.paragraph_id == "p0"
     assert payload.paragraph.paragraph_text == "本段需要核验的事实陈述。"
-    assert [item.node_id for item in payload.paragraph.argument_context.argument_path] == [
-        "n0001"
-    ]
+    assert [item.node_id for item in payload.paragraph.argument_context.argument_path] == ["n0001"]
     [forward] = payload.paragraph.forward_items
     assert forward.item_id == "n0001"
     assert forward.target_text == "本段需要核验的事实陈述。"
@@ -415,9 +544,7 @@ def test_build_payload_redacts_pii_in_target_text_and_paragraph_text() -> None:
     )
     argument = Argument(argument_id="n0001", argument_type=ArgumentType.EVIDENCE)
 
-    payloads = build_search_agent_payload(
-        [argument], {}, _session(), [paragraph]
-    )
+    payloads = build_search_agent_payload([argument], {}, _session(), [paragraph])
 
     payload = payloads[0]
     assert "[REDACTED]" in payload.paragraph.paragraph_text
@@ -452,9 +579,7 @@ def test_build_payload_reverse_items_from_hypotheses() -> None:
         ]
     }
 
-    payloads = build_search_agent_payload(
-        [argument], hypotheses, _session(), [paragraph]
-    )
+    payloads = build_search_agent_payload([argument], hypotheses, _session(), [paragraph])
 
     [payload] = payloads
     reverse_by_id = {r.item_id: r for r in payload.paragraph.reverse_items}
@@ -482,9 +607,7 @@ def test_build_payload_document_id_is_stable_content_fingerprint() -> None:
     payloads_a = build_search_agent_payload([argument], {}, _session(), [paragraph])
     payloads_b = build_search_agent_payload([argument], {}, _session(), [paragraph])
     assert payloads_a[0].document_id == payloads_b[0].document_id
-    expected = "doc-" + hashlib.blake2b(
-        "确定性原文 A。".encode(), digest_size=12
-    ).hexdigest()
+    expected = "doc-" + hashlib.blake2b("确定性原文 A。".encode(), digest_size=12).hexdigest()
     assert payloads_a[0].document_id == expected
     assert payloads_a[0].document_id.startswith("doc-")
     # 不外泄原文：document_id 仅 hash 串、不含原文片段。
@@ -536,9 +659,7 @@ def test_build_payload_multiple_paragraphs_yield_one_payload_each() -> None:
         Argument(argument_id="n0003", argument_type=ArgumentType.SUB_CLAIM),
     ]
 
-    payloads = build_search_agent_payload(
-        arguments, {}, _session(), paragraphs
-    )
+    payloads = build_search_agent_payload(arguments, {}, _session(), paragraphs)
 
     assert [p.paragraph.paragraph_id for p in payloads] == ["p0", "p1"]
     assert {f.item_id for f in payloads[0].paragraph.forward_items} == {"n0001", "n0002"}
@@ -776,11 +897,9 @@ def test_retrieval_node_writes_citations_channel_with_real_adapter() -> None:
     state = orch.graph.invoke({"original_doc": _DOC, "session_context": sc})
 
     citations = state["citations"]
-    # 三段 → 三个 item_id key（stub parse 产 n-p0001/p0002/p0003 影子节点）。
-    assert set(citations.keys()) == {"n-p0001", "n-p0002", "n-p0003"}
-    assert citations["n-p0001"][0].snippet == "node-level evidence for p0001"
-    assert citations["n-p0002"][0].snippet == "node-level evidence for p0002"
-    assert citations["n-p0003"][0].snippet == "node-level evidence for p0003"
+    # 当前 parse 按 Markdown 标题节切分；无 h2 的文本作为单个前言节 ``0``。
+    assert set(citations.keys()) == {"n-0"}
+    assert citations["n-0"][0].snippet == "node-level evidence for 0"
 
 
 def test_retrieval_node_reads_paragraph_list_for_target_text() -> None:
@@ -811,12 +930,12 @@ def test_retrieval_node_reads_paragraph_list_for_target_text() -> None:
     sc = _session()
     orch.graph.invoke({"original_doc": _DOC, "session_context": sc})
 
-    assert len(seen_payloads) == 3  # 三段各一次 ainvoke
+    assert len(seen_payloads) == 1  # 无 h2 文档作为一个前言节调用
     first = seen_payloads[0]
-    assert first.paragraph.paragraph_id == "p0001"
+    assert first.paragraph.paragraph_id == "0"
     # forward target_text == 该段 original_content（取自 paragraph_list）。
     [forward] = first.paragraph.forward_items
-    assert forward.target_text == "主论点。"
+    assert forward.target_text == _DOC.decode().strip()
 
 
 def _empty_output_for_payload(payload: Any) -> dict[str, Any]:
@@ -969,7 +1088,9 @@ def test_lazy_proxy_builds_runtime_on_worker_loop_on_first_ainvoke() -> None:
 
     离线可构造（Slice 0 守护）；构造不发请求、不需 VOLCANO/BISHENG 凭证。仅验单例复用性、
     不调真实 ainvoke（避免联网）。"""
-    pytest.skip("lazy proxy 首调建 runtime 的行为由 Slice 3 real_llm 慢集成测试覆盖（真实 V12 子图触网）")
+    pytest.skip(
+        "lazy proxy 首调建 runtime 的行为由 Slice 3 real_llm 慢集成测试覆盖（真实 V12 子图触网）"
+    )
 
 
 # --------------------------------------------------------------------------- #

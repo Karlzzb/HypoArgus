@@ -2,7 +2,7 @@
 
 行为级黑盒测试（PRD «Testing Decisions»）：通过纯函数 seam（``merge``）驱动「原文
 status × 假设 status」全 12 格矩阵裁决，断言每格动作（保留 / 替换 / 改写 / 补充 /
-贴 ``conflict`` / 冻结）、credible 行一律保持原文不动、冲突不自动裁决、所有节点
+贴 ``conflict`` / 受控增强）、credible 原文不被直接覆盖、冲突不自动裁决、所有节点
 （含无候选者、影子节点、未裁决节点）均标注 ``merge_decision`` 流入 HITL-2，且合并
 绝不替人拍板（不置 ``adopted``、不改 ``content``/``status``）。
 
@@ -85,27 +85,147 @@ MatrixCase = tuple[
 ]
 
 MATRIX_CASES: list[MatrixCase] = [
-    # ---- credible 行：一律保持原文不动 ----
+    # ---- credible 行：对立冲突；递进/扩展可进入受控重写 ----
     (ArgumentStatus.CREDIBLE, None, None, MergeAction.KEEP, False, 0, 0),
-    (ArgumentStatus.CREDIBLE, HypothesisRelation.OPPOSE, HypothesisStatus.SUPPORTED, MergeAction.CONFLICT, True, 1, 1),
-    (ArgumentStatus.CREDIBLE, HypothesisRelation.ADVANCE, HypothesisStatus.SUPPORTED, MergeAction.FREEZE, False, 0, 0),
-    (ArgumentStatus.CREDIBLE, HypothesisRelation.EXPAND, HypothesisStatus.SUPPORTED, MergeAction.FREEZE, False, 0, 0),
-    (ArgumentStatus.CREDIBLE, HypothesisRelation.OPPOSE, HypothesisStatus.DOUBTFUL, MergeAction.KEEP, False, 0, 0),
-    (ArgumentStatus.CREDIBLE, HypothesisRelation.OPPOSE, HypothesisStatus.REFUTED, MergeAction.KEEP, False, 0, 0),
+    (
+        ArgumentStatus.CREDIBLE,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.CONFLICT,
+        True,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.CREDIBLE,
+        HypothesisRelation.ADVANCE,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.REWRITE,
+        False,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.CREDIBLE,
+        HypothesisRelation.EXPAND,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.SUPPLEMENT,
+        False,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.CREDIBLE,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.DOUBTFUL,
+        MergeAction.KEEP,
+        False,
+        0,
+        0,
+    ),
+    (
+        ArgumentStatus.CREDIBLE,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.REFUTED,
+        MergeAction.KEEP,
+        False,
+        0,
+        0,
+    ),
     # ---- doubtful 行 ----
     (ArgumentStatus.DOUBTFUL, None, None, MergeAction.KEEP, False, 0, 0),
-    (ArgumentStatus.DOUBTFUL, HypothesisRelation.OPPOSE, HypothesisStatus.SUPPORTED, MergeAction.REPLACE, False, 1, 1),
-    (ArgumentStatus.DOUBTFUL, HypothesisRelation.ADVANCE, HypothesisStatus.SUPPORTED, MergeAction.REWRITE, False, 1, 1),
-    (ArgumentStatus.DOUBTFUL, HypothesisRelation.EXPAND, HypothesisStatus.SUPPORTED, MergeAction.SUPPLEMENT, False, 1, 1),
-    (ArgumentStatus.DOUBTFUL, HypothesisRelation.OPPOSE, HypothesisStatus.DOUBTFUL, MergeAction.KEEP, False, 1, 0),
-    (ArgumentStatus.DOUBTFUL, HypothesisRelation.OPPOSE, HypothesisStatus.REFUTED, MergeAction.KEEP, False, 0, 0),
+    (
+        ArgumentStatus.DOUBTFUL,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.REPLACE,
+        False,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.DOUBTFUL,
+        HypothesisRelation.ADVANCE,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.REWRITE,
+        False,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.DOUBTFUL,
+        HypothesisRelation.EXPAND,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.SUPPLEMENT,
+        False,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.DOUBTFUL,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.DOUBTFUL,
+        MergeAction.KEEP,
+        False,
+        1,
+        0,
+    ),
+    (
+        ArgumentStatus.DOUBTFUL,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.REFUTED,
+        MergeAction.KEEP,
+        False,
+        0,
+        0,
+    ),
     # ---- error 行 ----
     (ArgumentStatus.ERROR, None, None, MergeAction.KEEP, False, 0, 0),
-    (ArgumentStatus.ERROR, HypothesisRelation.OPPOSE, HypothesisStatus.SUPPORTED, MergeAction.REPLACE, False, 1, 1),
-    (ArgumentStatus.ERROR, HypothesisRelation.ADVANCE, HypothesisStatus.SUPPORTED, MergeAction.REWRITE, False, 1, 1),
-    (ArgumentStatus.ERROR, HypothesisRelation.EXPAND, HypothesisStatus.SUPPORTED, MergeAction.SUPPLEMENT, False, 1, 1),
-    (ArgumentStatus.ERROR, HypothesisRelation.OPPOSE, HypothesisStatus.DOUBTFUL, MergeAction.KEEP, False, 1, 0),
-    (ArgumentStatus.ERROR, HypothesisRelation.OPPOSE, HypothesisStatus.REFUTED, MergeAction.KEEP, False, 0, 0),
+    (
+        ArgumentStatus.ERROR,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.REPLACE,
+        False,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.ERROR,
+        HypothesisRelation.ADVANCE,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.REWRITE,
+        False,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.ERROR,
+        HypothesisRelation.EXPAND,
+        HypothesisStatus.SUPPORTED,
+        MergeAction.SUPPLEMENT,
+        False,
+        1,
+        1,
+    ),
+    (
+        ArgumentStatus.ERROR,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.DOUBTFUL,
+        MergeAction.KEEP,
+        False,
+        1,
+        0,
+    ),
+    (
+        ArgumentStatus.ERROR,
+        HypothesisRelation.OPPOSE,
+        HypothesisStatus.REFUTED,
+        MergeAction.KEEP,
+        False,
+        0,
+        0,
+    ),
 ]
 
 
@@ -133,7 +253,7 @@ def test_merge_matrix_cell_verdict(case):
     assert ("conflict" in out.issue_tags) is conflict
     assert len(out.candidate_hypotheses) == kept
     assert len(decision.activated_hypothesis_ids) == activated
-    # credible 行一律保持原文不动：status 与 content 不变、无激活假设。
+    # merge 只标注，不直接改原文：status 与 content 始终不变。
     if status is ArgumentStatus.CREDIBLE:
         assert out.status is ArgumentStatus.CREDIBLE
         assert getattr(out, "_test_content", "") == "原文"
@@ -172,7 +292,10 @@ def test_merge_credible_multiple_oppose_supported_all_kept_as_conflict():
     [out] = merge([argument])
     assert out.merge_decision.action is MergeAction.CONFLICT
     assert "conflict" in out.issue_tags
-    assert {h.hypothesis_id for h in out.candidate_hypotheses} == {h1.hypothesis_id, h2.hypothesis_id}
+    assert {h.hypothesis_id for h in out.candidate_hypotheses} == {
+        h1.hypothesis_id,
+        h2.hypothesis_id,
+    }
     assert set(out.merge_decision.activated_hypothesis_ids) == {h1.hypothesis_id, h2.hypothesis_id}
 
 
@@ -191,22 +314,28 @@ def test_merge_credible_oppose_plus_expand_only_oppose_survives():
 
 
 # --------------------------------------------------------------------------- #
-# 关键边界 2：credible × 递进/扩展成立 → 严格冻结、原文不动
+# 关键边界 2：credible × 递进/扩展成立 → 进入受控增强
 # --------------------------------------------------------------------------- #
 
 
-def test_merge_credible_advance_or_expand_supported_freezes_original():
-    """credible + 递进/扩展成立 → FREEZE：假设全丢弃、原文不动、无 conflict。"""
+def test_merge_credible_advance_or_expand_supported_activates_rewrite():
+    """可信原文不阻断有证据的改进；Rewrite/HITL-2 仍负责实际落文。"""
 
     advance = _hyp(HypothesisRelation.ADVANCE, HypothesisStatus.SUPPORTED, text="递进")
     expand = _hyp(HypothesisRelation.EXPAND, HypothesisStatus.SUPPORTED, text="扩展")
     argument = _argument(ArgumentStatus.CREDIBLE, [advance, expand], content="原文论点")
 
     [out] = merge([argument])
-    assert out.merge_decision.action is MergeAction.FREEZE
+    assert out.merge_decision.action is MergeAction.REWRITE
     assert "conflict" not in out.issue_tags
-    assert out.candidate_hypotheses == []
-    assert out.merge_decision.activated_hypothesis_ids == []
+    assert [h.hypothesis_id for h in out.candidate_hypotheses] == [
+        advance.hypothesis_id,
+        expand.hypothesis_id,
+    ]
+    assert out.merge_decision.activated_hypothesis_ids == [
+        advance.hypothesis_id,
+        expand.hypothesis_id,
+    ]
     assert out.status is ArgumentStatus.CREDIBLE
     assert getattr(out, "_test_content", "") == "原文论点"
 
@@ -239,9 +368,27 @@ def test_merge_supported_column_dispatches_by_relation(status):
     argument = _argument(
         status,
         [
-            Hypothesis(hypothesis_id="lo", text="对立低置信", relation=HypothesisRelation.OPPOSE, status=HypothesisStatus.SUPPORTED, confidence=0.2),
-            Hypothesis(hypothesis_id="hi", text="扩展高置信", relation=HypothesisRelation.EXPAND, status=HypothesisStatus.SUPPORTED, confidence=0.9),
-            Hypothesis(hypothesis_id="mid", text="递进中置信", relation=HypothesisRelation.ADVANCE, status=HypothesisStatus.SUPPORTED, confidence=0.5),
+            Hypothesis(
+                hypothesis_id="lo",
+                text="对立低置信",
+                relation=HypothesisRelation.OPPOSE,
+                status=HypothesisStatus.SUPPORTED,
+                confidence=0.2,
+            ),
+            Hypothesis(
+                hypothesis_id="hi",
+                text="扩展高置信",
+                relation=HypothesisRelation.EXPAND,
+                status=HypothesisStatus.SUPPORTED,
+                confidence=0.9,
+            ),
+            Hypothesis(
+                hypothesis_id="mid",
+                text="递进中置信",
+                relation=HypothesisRelation.ADVANCE,
+                status=HypothesisStatus.SUPPORTED,
+                confidence=0.5,
+            ),
         ],
     )
     [out] = merge([argument])
@@ -280,12 +427,18 @@ def test_merge_supported_and_doubtful_mixed_both_kept_only_supported_activated()
     [out] = merge([argument])
     assert out.merge_decision.action is MergeAction.REPLACE
     assert out.merge_decision.activated_hypothesis_ids == [sup.hypothesis_id]
-    assert {h.hypothesis_id for h in out.candidate_hypotheses} == {sup.hypothesis_id, weak.hypothesis_id}
+    assert {h.hypothesis_id for h in out.candidate_hypotheses} == {
+        sup.hypothesis_id,
+        weak.hypothesis_id,
+    }
     # refuted 应被丢弃。
     refuted = _hyp(HypothesisRelation.OPPOSE, HypothesisStatus.REFUTED, text="被推翻")
     argument2 = _argument(ArgumentStatus.DOUBTFUL, [sup, weak, refuted])
     [out2] = merge([argument2])
-    assert {h.hypothesis_id for h in out2.candidate_hypotheses} == {sup.hypothesis_id, weak.hypothesis_id}
+    assert {h.hypothesis_id for h in out2.candidate_hypotheses} == {
+        sup.hypothesis_id,
+        weak.hypothesis_id,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -297,13 +450,33 @@ def test_merge_every_argument_annotated_including_shadows_and_no_candidate():
     """所有节点均附 merge_decision（无候选者、影子、qualification、未裁决均在内）。"""
 
     argument_tree = [
-        _argument(ArgumentStatus.CREDIBLE, [], argument_id="cred", argument_type=ArgumentType.EVIDENCE),
-        _argument(ArgumentStatus.DOUBTFUL, [], argument_id="doubt", argument_type=ArgumentType.SUB_CLAIM),
-        _argument(ArgumentStatus.ERROR, [], argument_id="err", argument_type=ArgumentType.EVIDENCE),
-        _argument(ArgumentStatus.UNVERIFIED, [], argument_id="qual", argument_type=ArgumentType.QUALIFICATION),
-        _argument(ArgumentStatus.UNVERIFIED, [], argument_id="bg", argument_type=ArgumentType.BACKGROUND),
-        _argument(ArgumentStatus.UNVERIFIED, [], argument_id="ev", argument_type=ArgumentType.EVALUATION),
-        _argument(ArgumentStatus.UNVERIFIED, [], argument_id="main", argument_type=ArgumentType.MAIN_CLAIM),
+        _argument(
+            ArgumentStatus.CREDIBLE, [], argument_id="cred", argument_type=ArgumentType.EVIDENCE
+        ),
+        _argument(
+            ArgumentStatus.DOUBTFUL, [], argument_id="doubt", argument_type=ArgumentType.SUB_CLAIM
+        ),
+        _argument(
+            ArgumentStatus.ERROR, [], argument_id="err", argument_type=ArgumentType.EVIDENCE
+        ),
+        _argument(
+            ArgumentStatus.UNVERIFIED,
+            [],
+            argument_id="qual",
+            argument_type=ArgumentType.QUALIFICATION,
+        ),
+        _argument(
+            ArgumentStatus.UNVERIFIED, [], argument_id="bg", argument_type=ArgumentType.BACKGROUND
+        ),
+        _argument(
+            ArgumentStatus.UNVERIFIED, [], argument_id="ev", argument_type=ArgumentType.EVALUATION
+        ),
+        _argument(
+            ArgumentStatus.UNVERIFIED,
+            [],
+            argument_id="main",
+            argument_type=ArgumentType.MAIN_CLAIM,
+        ),
     ]
     out = merge(argument_tree)
     assert len(out) == len(argument_tree)
@@ -315,16 +488,15 @@ def test_merge_every_argument_annotated_including_shadows_and_no_candidate():
     assert all(n.status is not ArgumentStatus.ADOPTED for n in out)
 
 
-def test_merge_unverified_argument_with_hypotheses_conservative_keep():
-    """未裁决节点（体检未覆盖、却带假设）→ 保守 KEEP、不裁剪假设、不自动激活。"""
+def test_merge_unverified_argument_with_supported_opposition_replaces():
+    """已证实的反向假设可替换未验证原文，并显式激活该假设。"""
 
     h = _hyp(HypothesisRelation.OPPOSE, HypothesisStatus.SUPPORTED, text="假设")
     argument = _argument(ArgumentStatus.UNVERIFIED, [h], argument_type=ArgumentType.SUB_CLAIM)
 
     [out] = merge([argument])
-    assert out.merge_decision.action is MergeAction.KEEP
-    assert out.merge_decision.activated_hypothesis_ids == []
-    # 保守：不丢假设（无裁决不可裁剪），交 HITL-2。
+    assert out.merge_decision.action is MergeAction.REPLACE
+    assert out.merge_decision.activated_hypothesis_ids == [h.hypothesis_id]
     assert len(out.candidate_hypotheses) == 1
     assert "conflict" not in out.issue_tags
 
@@ -340,7 +512,12 @@ def test_merge_does_not_mutate_input_tree():
     h = _hyp(HypothesisRelation.OPPOSE, HypothesisStatus.SUPPORTED)
     argument_tree = [
         _argument(ArgumentStatus.CREDIBLE, [h], argument_id="c", content="C"),
-        _argument(ArgumentStatus.DOUBTFUL, [_hyp(HypothesisRelation.EXPAND, HypothesisStatus.SUPPORTED)], argument_id="d", content="D"),
+        _argument(
+            ArgumentStatus.DOUBTFUL,
+            [_hyp(HypothesisRelation.EXPAND, HypothesisStatus.SUPPORTED)],
+            argument_id="d",
+            content="D",
+        ),
     ]
     originals = {n.argument_id: n.model_copy(deep=True) for n in argument_tree}
 

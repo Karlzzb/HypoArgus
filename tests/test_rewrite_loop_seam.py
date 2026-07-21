@@ -7,7 +7,12 @@ import time
 
 import pytest
 
-from agents.rewrite_loop import FakeRewriteLlmClient, RewriteLoopOutcome, propose_rewrites
+from agents.rewrite_loop import (
+    FakeRewriteLlmClient,
+    RewriteLoopOutcome,
+    compute_rewrite_eligibilities,
+    propose_rewrites,
+)
 from domain import (
     DEFAULT_QUERY_TIME_RANGE,
     DEFAULT_SESSION_CONTEXT,
@@ -21,6 +26,7 @@ from domain import (
     MergeAction,
     MergeDecision,
     ParagraphRecord,
+    RewriteBlockReason,
 )
 from infra.retrieval import Source
 
@@ -70,6 +76,9 @@ def _case(
     decision = EvidenceDecision(
         item_id=hypothesis_id,
         verdict=EvidenceVerdict.SUPPORTED,
+        effective_verdict=(
+            EvidenceVerdict.INCONCLUSIVE if evidence_gap else EvidenceVerdict.SUPPORTED
+        ),
         confidence=0.91,
         citation_ids=[source_id],
         supporting_citation_ids=[source_id],
@@ -77,6 +86,10 @@ def _case(
         reason=f"证据明确支持 {suffix}",
     )
     return argument, paragraph, citations, decision
+
+
+def _eligibilities(arguments, citations, decisions, paragraphs):  # type: ignore[no-untyped-def]
+    return compute_rewrite_eligibilities(arguments, citations, decisions, paragraphs)[0]
 
 
 def test_rewrite_requires_supported_decision_modifiable_action_and_accepted_citation() -> None:
@@ -95,6 +108,9 @@ def test_rewrite_requires_supported_decision_modifiable_action_and_accepted_cita
         DEFAULT_SESSION_CONTEXT,
         DEFAULT_QUERY_TIME_RANGE,
         llm,
+        rewrite_eligibilities=_eligibilities(
+            [argument], citations, {decision.item_id: decision}, [paragraph]
+        ),
     )
 
     assert isinstance(outcome, RewriteLoopOutcome)
@@ -135,6 +151,7 @@ def test_rewrite_gate_is_fail_closed(
         DEFAULT_SESSION_CONTEXT,
         DEFAULT_QUERY_TIME_RANGE,
         llm,
+        rewrite_eligibilities=_eligibilities([argument], citations, decisions, [paragraph]),
     )
 
     assert outcome.proposed_rewrites == {}
@@ -159,6 +176,12 @@ def test_eligible_paragraphs_rewrite_with_bounded_parallelism() -> None:
         DEFAULT_SESSION_CONTEXT,
         DEFAULT_QUERY_TIME_RANGE,
         llm,
+        rewrite_eligibilities=_eligibilities(
+            [first[0], second[0]],
+            {**first[2], **second[2]},
+            {first[3].item_id: first[3], second[3].item_id: second[3]},
+            [first[1], second[1]],
+        ),
     )
     elapsed = time.perf_counter() - started
 
@@ -186,11 +209,81 @@ def test_one_rewrite_failure_does_not_abort_other_paragraphs() -> None:
         DEFAULT_SESSION_CONTEXT,
         DEFAULT_QUERY_TIME_RANGE,
         FakeRewriteLlmClient(propose_factory=factory),
+        rewrite_eligibilities=_eligibilities(
+            [first[0], second[0]],
+            {**first[2], **second[2]},
+            {first[3].item_id: first[3], second[3].item_id: second[3]},
+            [first[1], second[1]],
+        ),
     )
 
     assert outcome.proposed_rewrites == {"p-2": "成功[[s-2]]"}
     assert len(outcome.errors) == 1
     assert "[rewrite_loop] p-1: RuntimeError: boom" in outcome.errors[0]
+    assert outcome.llm_call_count == 2
+    assert outcome.generated_rewrite_count == 1
+
+
+@pytest.mark.parametrize("empty", [None, "   "])
+def test_eligible_empty_llm_output_is_observable(empty: str | None) -> None:
+    argument, paragraph, citations, decision = _case("empty")
+    llm = FakeRewriteLlmClient(propose_factory=lambda *_: empty)
+    outcome = propose_rewrites(
+        [argument],
+        citations,
+        {decision.item_id: decision},
+        [paragraph],
+        DEFAULT_SESSION_CONTEXT,
+        DEFAULT_QUERY_TIME_RANGE,
+        llm,
+        rewrite_eligibilities=_eligibilities(
+            [argument], citations, {decision.item_id: decision}, [paragraph]
+        ),
+    )
+    assert outcome.eligible_paragraph_count == 1
+    assert outcome.llm_call_count == 1
+    assert outcome.generated_rewrite_count == 0
+    assert outcome.empty_generation_paragraph_ids == ["p-empty"]
+    assert outcome.empty_generation_count == 1
+    assert outcome.blocked_reason_counts == {
+        RewriteBlockReason.REWRITE_LLM_EMPTY_OUTPUT.value: 1
+    }
+    assert "REWRITE_LLM_EMPTY_OUTPUT" in outcome.errors[0]
+
+
+def test_all_skipped_paragraphs_have_auditable_block_reasons() -> None:
+    """Regression: 48 skipped paragraphs can never report an empty reason map."""
+
+    paragraphs = [
+        ParagraphRecord(
+            paragraph_id=f"p-{index}",
+            original_content=f"paragraph {index}",
+            argument_tree_ids=[f"a-{index}"],
+        )
+        for index in range(48)
+    ]
+    arguments = [
+        Argument(argument_id=f"a-{index}", argument_type=ArgumentType.BACKGROUND)
+        for index in range(48)
+    ]
+    outcome = propose_rewrites(
+        arguments,
+        {},
+        {},
+        paragraphs,
+        DEFAULT_SESSION_CONTEXT,
+        DEFAULT_QUERY_TIME_RANGE,
+        FakeRewriteLlmClient(),
+        rewrite_eligibilities=[],
+    )
+
+    assert outcome.paragraph_count == 48
+    assert outcome.skipped_paragraph_count == 48
+    assert outcome.blocked_reason_counts == {
+        RewriteBlockReason.NO_CANDIDATE_HYPOTHESIS.value: 48
+    }
+    assert outcome.llm_call_count == 0
+    assert outcome.proposed_rewrites == {}
 
 
 def test_rewrite_contract_exposes_evidence_decisions_without_prev_state_channel() -> None:
@@ -202,4 +295,5 @@ def test_rewrite_contract_exposes_evidence_decisions_without_prev_state_channel(
         "session_context",
         "query_time_range",
         "llm",
+        "rewrite_eligibilities",
     ]

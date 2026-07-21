@@ -62,8 +62,12 @@ _NUMERIC_VERIFIER = NumericRelationVerifier()
 
 def _deterministic_numeric_span(target: str, content: str) -> str:
     """Return an exact candidate sentence containing a target numeric fact."""
-    expressions = [value for value in extract_numeric_expressions(target) if not value.endswith("年")]
-    sentences = [part.strip() for part in re.split(r"(?<=[。！？!?；;])|\n+", content or "") if part.strip()]
+    expressions = [
+        value for value in extract_numeric_expressions(target) if not value.endswith("年")
+    ]
+    sentences = [
+        part.strip() for part in re.split(r"(?<=[。！？!?；;])|\n+", content or "") if part.strip()
+    ]
     for expression in expressions:
         compact = expression.replace(" ", "").replace("％", "%")
         for sentence in sentences:
@@ -73,20 +77,26 @@ def _deterministic_numeric_span(target: str, content: str) -> str:
     return ""
 
 
-def _claim_results_for_candidate(task: RetrievalTask, judgement: JudgeResult) -> list[ClaimJudgeResult]:
+def _claim_results_for_candidate(
+    task: RetrievalTask, judgement: JudgeResult
+) -> list[ClaimJudgeResult]:
     """Return explicit claim mappings only; never use lexical-overlap inference."""
     valid_ids = {claim.claim_id for claim in task.atomic_claims}
     explicit = [row for row in judgement.claim_results if row.claim_id in valid_ids]
     if explicit:
         by_id = {row.claim_id: row for row in explicit}
-        return [by_id.get(claim.claim_id) or ClaimJudgeResult(
-            claim_id=claim.claim_id,
-            relation=EvidenceRelation.NEUTRAL,
-            confidence=0,
-            directness=0,
-            neutral_reason="IRRELEVANT",
-            reason="Judge did not return this atomic claim.",
-        ) for claim in task.atomic_claims]
+        return [
+            by_id.get(claim.claim_id)
+            or ClaimJudgeResult(
+                claim_id=claim.claim_id,
+                relation=EvidenceRelation.NEUTRAL,
+                confidence=0,
+                directness=0,
+                neutral_reason="IRRELEVANT",
+                reason="Judge did not return this atomic claim.",
+            )
+            for claim in task.atomic_claims
+        ]
 
     # Compatibility for deterministic/test judges: only exact declared IDs,
     # or the sole claim in a SINGLE task, may inherit a candidate relation.
@@ -96,32 +106,53 @@ def _claim_results_for_candidate(task: RetrievalTask, judgement: JudgeResult) ->
     output: list[ClaimJudgeResult] = []
     for claim in task.atomic_claims:
         relation = (
-            EvidenceRelation.SUPPORT if claim.claim_id in supported
-            else EvidenceRelation.REFUTE if claim.claim_id in refuted
-            else judgement.relation if sole_claim_id == claim.claim_id
+            EvidenceRelation.SUPPORT
+            if claim.claim_id in supported
+            else EvidenceRelation.REFUTE
+            if claim.claim_id in refuted
+            else judgement.relation
+            if sole_claim_id == claim.claim_id
             else EvidenceRelation.NEUTRAL
         )
-        output.append(ClaimJudgeResult(
-            claim_id=claim.claim_id,
-            matched_claim_id=claim.claim_id,
-            relation=relation,
-            confidence=judgement.confidence if relation != EvidenceRelation.NEUTRAL else 0,
-            directness=judgement.directness if relation != EvidenceRelation.NEUTRAL else 0,
-            reason=judgement.reason if relation != EvidenceRelation.NEUTRAL else "No explicit claim-level mapping.",
-            quoted_spans=judgement.quoted_spans if relation != EvidenceRelation.NEUTRAL else [],
-            covered_slots=judgement.covered_slots if relation != EvidenceRelation.NEUTRAL else [],
-            missing_slots=judgement.missing_slots,
-            slot_evidence=judgement.slot_evidence if relation != EvidenceRelation.NEUTRAL else {},
-            numeric_facts=judgement.numeric_facts if relation != EvidenceRelation.NEUTRAL else [],
-            neutral_reason=judgement.neutral_reason if relation == EvidenceRelation.NEUTRAL else None,
-            numeric_override_allowed=relation != EvidenceRelation.NEUTRAL,
-        ))
+        output.append(
+            ClaimJudgeResult(
+                claim_id=claim.claim_id,
+                matched_claim_id=claim.claim_id,
+                relation=relation,
+                confidence=judgement.confidence if relation != EvidenceRelation.NEUTRAL else 0,
+                directness=judgement.directness if relation != EvidenceRelation.NEUTRAL else 0,
+                reason=judgement.reason
+                if relation != EvidenceRelation.NEUTRAL
+                else "No explicit claim-level mapping.",
+                quoted_spans=judgement.quoted_spans
+                if relation != EvidenceRelation.NEUTRAL
+                else [],
+                covered_slots=judgement.covered_slots
+                if relation != EvidenceRelation.NEUTRAL
+                else [],
+                missing_slots=judgement.missing_slots,
+                slot_evidence=judgement.slot_evidence
+                if relation != EvidenceRelation.NEUTRAL
+                else {},
+                numeric_facts=judgement.numeric_facts
+                if relation != EvidenceRelation.NEUTRAL
+                else [],
+                neutral_reason=judgement.neutral_reason
+                if relation == EvidenceRelation.NEUTRAL
+                else None,
+                numeric_override_allowed=relation != EvidenceRelation.NEUTRAL,
+            )
+        )
     return output
 
 
 def _apply_claim_numeric_relation(claim: Any, result: ClaimJudgeResult) -> ClaimJudgeResult:
     """Numeric safety rail bound to one claim, one compatible scope and one quote."""
-    if not result.scope_compatible or not result.numeric_override_allowed or not result.quoted_spans:
+    if (
+        not result.scope_compatible
+        or not result.numeric_override_allowed
+        or not result.quoted_spans
+    ):
         return result
     target = str(getattr(claim, "source_text_span", "") or "")
     if getattr(claim, "value", None) is None:
@@ -133,18 +164,20 @@ def _apply_claim_numeric_relation(claim: Any, result: ClaimJudgeResult) -> Claim
     if numeric.numeric_relation is None or numeric.confidence < 0.9:
         return result
     relation = EvidenceRelation(numeric.final_relation or numeric.numeric_relation)
-    return result.model_copy(update={
-        "relation": relation,
-        "confidence": max(result.confidence, numeric.confidence),
-        "directness": max(result.directness, 0.90),
-        "quoted_spans": [span],
-        "numeric_relation": relation,
-        "neutral_reason": None,
-        "matched_claim_id": result.claim_id,
-        "override_reason": numeric.override_reason,
-        "numeric_override_allowed": True,
-        "reason": f"{result.reason}; deterministic numeric relation: {relation.value}",
-    })
+    return result.model_copy(
+        update={
+            "relation": relation,
+            "confidence": max(result.confidence, numeric.confidence),
+            "directness": max(result.directness, 0.90),
+            "quoted_spans": [span],
+            "numeric_relation": relation,
+            "neutral_reason": None,
+            "matched_claim_id": result.claim_id,
+            "override_reason": numeric.override_reason,
+            "numeric_override_allowed": True,
+            "reason": f"{result.reason}; deterministic numeric relation: {relation.value}",
+        }
+    )
 
 
 def _claim_evidence_items(
@@ -181,9 +214,11 @@ def _claim_evidence_items(
             scope_compatible=row.scope_compatible,
             scope_mismatch_reasons=row.scope_mismatch_reasons,
         )
-        scoped_candidate = candidate.model_copy(update={
-            "metadata": {**candidate.metadata, "matched_claim_id": row.claim_id},
-        })
+        scoped_candidate = candidate.model_copy(
+            update={
+                "metadata": {**candidate.metadata, "matched_claim_id": row.claim_id},
+            }
+        )
         items.append(to_evidence(scoped_candidate, mapped))
     return items, processed
 
@@ -191,13 +226,18 @@ def _claim_evidence_items(
 def _atomic_claim_verdicts(task: RetrievalTask, evidence: list[EvidenceItem]) -> dict[str, str]:
     output: dict[str, str] = {}
     for claim in task.atomic_claims:
-        rows = [item for item in evidence if item.metadata.get("matched_claim_id") == claim.claim_id]
+        rows = [
+            item for item in evidence if item.metadata.get("matched_claim_id") == claim.claim_id
+        ]
         has_support = any(item.relation == EvidenceRelation.SUPPORT for item in rows)
         has_refute = any(item.relation == EvidenceRelation.REFUTE for item in rows)
         output[claim.claim_id] = (
-            "CONFLICT" if has_support and has_refute
-            else "REFUTED" if has_refute
-            else "SUPPORTED" if has_support
+            "CONFLICT"
+            if has_support and has_refute
+            else "REFUTED"
+            if has_refute
+            else "SUPPORTED"
+            if has_support
             else "INCONCLUSIVE"
         )
     return output
@@ -262,12 +302,10 @@ def build_web_query_variants(
         subject = first_claim.subject.strip()
     if not subject:
         subject = re.split(r"[，。；;！？!?]", task.target_text, maxsplit=1)[0].strip()[:60]
-    metrics = " ".join(dict.fromkeys(
-        claim.metric for claim in claims if claim.metric
-    )).strip()
-    times = " ".join(dict.fromkeys(
-        claim.time_scope for claim in claims if claim.time_scope
-    )).strip()
+    metrics = " ".join(dict.fromkeys(claim.metric for claim in claims if claim.metric)).strip()
+    times = " ".join(
+        dict.fromkeys(claim.time_scope for claim in claims if claim.time_scope)
+    ).strip()
     numbers = " ".join(extract_numeric_expressions(task.target_text))
 
     def join_unique(*parts: str) -> str:
@@ -309,74 +347,109 @@ def build_web_query_variants(
             continue
         seen.add(key)
         query_id = f"{task.task_id}:web:{len(output) + 1}"
-        output.append(QueryItem(
-            query_id=query_id,
-            query=value[:120],
-            purpose=("neutral fact" if index == 1 else "numeric fact" if index == 2 else "concise fact" if index == 3 else "authoritative report"),
-        ))
+        output.append(
+            QueryItem(
+                query_id=query_id,
+                query=value[:120],
+                purpose=(
+                    "neutral fact"
+                    if index == 1
+                    else "numeric fact"
+                    if index == 2
+                    else "concise fact"
+                    if index == 3
+                    else "authoritative report"
+                ),
+            )
+        )
         if len(output) >= max(1, max_variants):
             break
     if not output:
         # Fallback: use a short structured query, never the full target_text
         fallback_query = join_unique(times, subject, metrics) or task.target_text[:80]
-        output = [QueryItem(query_id=f"{task.task_id}:web:1", query=fallback_query, purpose="fallback")]
+        output = [
+            QueryItem(query_id=f"{task.task_id}:web:1", query=fallback_query, purpose="fallback")
+        ]
     return output
 
 
-def _apply_numeric_relation(task: RetrievalTask, candidate: EvidenceCandidate, judgement: JudgeResult) -> JudgeResult:
+def _apply_numeric_relation(
+    task: RetrievalTask, candidate: EvidenceCandidate, judgement: JudgeResult
+) -> JudgeResult:
     """Apply deterministic numeric evidence only when a target and source
     share a measurable subject.  It never turns an unrelated candidate into
     support and records any LLM/rule disagreement for diagnosis.
     """
     target = task.normalized_hypothesis or task.target_text
-    comparator = any(token in target for token in ("不足", "低于", "超过", "高于", "不超过", "不低于", "至少", "大于", "小于"))
+    comparator = any(
+        token in target
+        for token in ("不足", "低于", "超过", "高于", "不超过", "不低于", "至少", "大于", "小于")
+    )
     if not comparator:
         # For an affirmative numeric fact, an exact value+subject match is a
         # deterministic SUPPORT signal.  This is deliberately narrower than
         # fuzzy semantic matching and never changes an unrelated candidate.
-        expressions = [value for value in extract_numeric_expressions(target) if not value.endswith("年")]
-        subject_tokens = [t for t in re.findall(r"[\u3400-\u9fffA-Za-z]{2,}", target) if t not in {"同比", "约为", "是否"}]
-        if expressions and any(value.replace(" ", "") in candidate.content.replace(" ", "") for value in expressions):
-            if not subject_tokens or any(token in candidate.content for token in subject_tokens[:8]):
+        expressions = [
+            value for value in extract_numeric_expressions(target) if not value.endswith("年")
+        ]
+        subject_tokens = [
+            t
+            for t in re.findall(r"[\u3400-\u9fffA-Za-z]{2,}", target)
+            if t not in {"同比", "约为", "是否"}
+        ]
+        if expressions and any(
+            value.replace(" ", "") in candidate.content.replace(" ", "") for value in expressions
+        ):
+            if not subject_tokens or any(
+                token in candidate.content for token in subject_tokens[:8]
+            ):
                 span = _deterministic_numeric_span(target, candidate.content)
                 if not span:
                     return judgement
-                return judgement.model_copy(update={
-                    "relation": EvidenceRelation.SUPPORT,
-                    "numeric_relation": EvidenceRelation.SUPPORT,
-                    "final_relation": EvidenceRelation.SUPPORT,
-                    "override_reason": "exact_numeric_subject_match",
-                    "reason": f"{judgement.reason}；确定性数值与主体匹配支持目标。",
-                    "quoted_spans": [span],
-                    "quote_match_mode": "normalized",
-                    "neutral_reason": None,
-                })
+                return judgement.model_copy(
+                    update={
+                        "relation": EvidenceRelation.SUPPORT,
+                        "numeric_relation": EvidenceRelation.SUPPORT,
+                        "final_relation": EvidenceRelation.SUPPORT,
+                        "override_reason": "exact_numeric_subject_match",
+                        "reason": f"{judgement.reason}；确定性数值与主体匹配支持目标。",
+                        "quoted_spans": [span],
+                        "quote_match_mode": "normalized",
+                        "neutral_reason": None,
+                    }
+                )
         return judgement
-    numeric = _NUMERIC_VERIFIER.verify(target, candidate.content, llm_relation=judgement.relation.value)
+    numeric = _NUMERIC_VERIFIER.verify(
+        target, candidate.content, llm_relation=judgement.relation.value
+    )
     if numeric.numeric_relation is None or numeric.confidence < 0.9:
         return judgement
     # Require at least one non-numeric subject token in the candidate.  This
     # prevents an isolated number in an unrelated document from overriding the
     # semantic Judge result.
-    subject_tokens = [t for t in re.findall(r"[\u3400-\u9fffA-Za-z]{2,}", target) if not t.isdigit()]
+    subject_tokens = [
+        t for t in re.findall(r"[\u3400-\u9fffA-Za-z]{2,}", target) if not t.isdigit()
+    ]
     if subject_tokens and not any(token in candidate.content for token in subject_tokens[:6]):
         return judgement
     relation = EvidenceRelation(numeric.final_relation or numeric.numeric_relation)
     span = _deterministic_numeric_span(target, candidate.content)
     if not span:
         return judgement
-    return judgement.model_copy(update={
-        "relation": relation,
-        "llm_relation": judgement.relation,
-        "numeric_relation": relation,
-        "final_relation": relation,
-        "relation_conflict": numeric.relation_conflict,
-        "override_reason": numeric.override_reason,
-        "reason": f"{judgement.reason}；确定性数值关系校验：{relation.value}",
-        "quoted_spans": [span],
-        "quote_match_mode": "normalized",
-        "neutral_reason": None,
-    })
+    return judgement.model_copy(
+        update={
+            "relation": relation,
+            "llm_relation": judgement.relation,
+            "numeric_relation": relation,
+            "final_relation": relation,
+            "relation_conflict": numeric.relation_conflict,
+            "override_reason": numeric.override_reason,
+            "reason": f"{judgement.reason}；确定性数值关系校验：{relation.value}",
+            "quoted_spans": [span],
+            "quote_match_mode": "normalized",
+            "neutral_reason": None,
+        }
+    )
 
 
 def deduplicate_errors(errors: list[Any]) -> list[ErrorDetail]:
@@ -404,10 +477,15 @@ def _candidate_source_bucket(candidate: EvidenceCandidate) -> str:
 
 def _funnel_template() -> dict[str, int]:
     return {
-        "retrieved_count": 0, "normalized_count": 0, "invalid_count": 0,
-        "exact_duplicate_count": 0, "semantic_duplicate_group_count": 0,
-        "deduplicated_count": 0, "judge_ready_count": 0,
-        "judge_batched_count": 0, "judge_returned_count": 0,
+        "retrieved_count": 0,
+        "normalized_count": 0,
+        "invalid_count": 0,
+        "exact_duplicate_count": 0,
+        "semantic_duplicate_group_count": 0,
+        "deduplicated_count": 0,
+        "judge_ready_count": 0,
+        "judge_batched_count": 0,
+        "judge_returned_count": 0,
         "judge_error_count": 0,
     }
 
@@ -442,11 +520,13 @@ def deduplicate_candidates_with_audit(
             continue
         audit[bucket]["normalized_count"] += 1
         if candidate.source_type == SourceType.KNOWLEDGE_BASE:
-            key = "kb:" + ":".join([
-                str(candidate.source_ref.knowledge_id or ""),
-                str(candidate.source_ref.file_id or ""),
-                str(candidate.source_ref.chunk_id or ""),
-            ])
+            key = "kb:" + ":".join(
+                [
+                    str(candidate.source_ref.knowledge_id or ""),
+                    str(candidate.source_ref.file_id or ""),
+                    str(candidate.source_ref.chunk_id or ""),
+                ]
+            )
         elif candidate.source_type == SourceType.WEB:
             key = "web:" + canonical_url(candidate.source_ref.url or "")
         else:
@@ -491,10 +571,15 @@ def _extract_scope_subjects(task: Any) -> set[str]:
     the org suffix and parenthetical content, then take first 4-6 chars.
     E.g. "腾讯科技(深圳)有限公司" → {"腾讯科技(深圳)有限公司", "腾讯科技"}.
     """
-    text = " ".join(filter(None, [
-        getattr(task, "target_text", ""),
-        getattr(task, "paragraph_text", ""),
-    ]))
+    text = " ".join(
+        filter(
+            None,
+            [
+                getattr(task, "target_text", ""),
+                getattr(task, "paragraph_text", ""),
+            ],
+        )
+    )
     subjects: set[str] = set()
     for m in _SCOPE_ORG_RE.finditer(text):
         full = m.group()
@@ -525,11 +610,27 @@ def _scope_pre_filter(
     filtered: list[EvidenceCandidate] = []
     dropped = 0
     for c in candidates:
-        content = (getattr(c, "content", "") or "").lower()
-        if any(s in content for s in subjects_lower):
+        content = getattr(c, "content", "") or ""
+        # Extract orgs from candidate content
+        cand_orgs = set()
+        for m in _SCOPE_ORG_RE.finditer(content):
+            cand_orgs.add(m.group())
+        if not cand_orgs:
+            # No org in candidate = generic evidence = keep (let Judge decide)
             filtered.append(c)
-        else:
+            continue
+        # Only drop if candidate mentions a DIFFERENT org (not ours)
+        is_foreign = False
+        for org in cand_orgs:
+            org_lower = org.lower()
+            is_ours = any(org_lower in s or s in org_lower for s in subjects_lower)
+            if not is_ours:
+                is_foreign = True
+                break
+        if is_foreign:
             dropped += 1
+        else:
+            filtered.append(c)
     return filtered, dropped, len(candidates)
 
 
@@ -546,9 +647,12 @@ def deduplicate_evidence_items(items: list[EvidenceItem]) -> list[EvidenceItem]:
     return output
 
 
-def _apply_domain_filter(candidates: list[EvidenceCandidate], config: EvidenceRetrievalConfig) -> tuple[list[EvidenceCandidate], int]:
+def _apply_domain_filter(
+    candidates: list[EvidenceCandidate], config: EvidenceRetrievalConfig
+) -> tuple[list[EvidenceCandidate], int]:
     """Apply denylist_domains and max_results_per_domain filtering."""
     from urllib.parse import urlparse
+
     if not config.denylist_domains and not config.max_results_per_domain:
         return candidates, 0
     denylist = {d.lower().strip() for d in config.denylist_domains}
@@ -581,10 +685,12 @@ def _apply_domain_filter(candidates: list[EvidenceCandidate], config: EvidenceRe
 
 
 def _apply_domain_filter_with_audit(
-    candidates: list[EvidenceCandidate], config: EvidenceRetrievalConfig,
+    candidates: list[EvidenceCandidate],
+    config: EvidenceRetrievalConfig,
 ) -> tuple[list[EvidenceCandidate], int, int]:
     """Return rows plus separate denylist and per-domain limit counts."""
     from urllib.parse import urlparse
+
     denylist = {domain.casefold().strip().lstrip(".") for domain in config.denylist_domains}
     counts: dict[str, int] = {}
     output: list[EvidenceCandidate] = []
@@ -602,13 +708,26 @@ def _apply_domain_filter_with_audit(
     return output, denied, limited
 
 
-_NON_ARTICLE_PATH = re.compile(r"/(?:login|signin|search|tag|category|author|user|account)(?:/|$)", re.I)
-def _lexical_rank(query: str, candidates: list[EvidenceCandidate], *, top_k: int, preferred_domains: list[str] | None = None) -> list[EvidenceCandidate]:
+_NON_ARTICLE_PATH = re.compile(
+    r"/(?:login|signin|search|tag|category|author|user|account)(?:/|$)", re.I
+)
+
+
+def _lexical_rank(
+    query: str,
+    candidates: list[EvidenceCandidate],
+    *,
+    top_k: int,
+    preferred_domains: list[str] | None = None,
+) -> list[EvidenceCandidate]:
     """Real BM25 plus deterministic exact-value/title/rank features."""
     if not candidates:
         return []
     from urllib.parse import urlparse
-    ranked = BM25Retriever(text_getter=lambda row: f"{row.title} {row.content}").retrieve(query, candidates, len(candidates))
+
+    ranked = BM25Retriever(text_getter=lambda row: f"{row.title} {row.content}").retrieve(
+        query, candidates, len(candidates)
+    )
     max_bm25 = max((score for _, score in ranked), default=0) or 1.0
     query_tokens = set(tokenize(query))
     exact_values = set(extract_numeric_expressions(query))
@@ -625,7 +744,11 @@ def _lexical_rank(query: str, candidates: list[EvidenceCandidate], *, top_k: int
             + 0.12 * (len(query_tokens & title_tokens) / max(1, len(query_tokens)))
             + 0.10 * min(1.0, exact_hits / max(1, len(exact_values)))
             + 0.10 / rank
-            + (0.06 if any(host == domain or host.endswith("." + domain) for domain in preferred) else 0.0)
+            + (
+                0.06
+                if any(host == domain or host.endswith("." + domain) for domain in preferred)
+                else 0.0
+            )
         )
         candidate.rerank_score = min(1.0, max(0.0, score))
         output.append((candidate, score))
@@ -640,7 +763,9 @@ def _relevant_window(query: str, content: str, max_chars: int = 800) -> str:
         return text
     units = [part.strip() for part in re.split(r"(?<=[。！？!?；;])|\n+", text) if part.strip()]
     if len(units) < 2:
-        units = [text[offset:offset + max_chars] for offset in range(0, len(text), max_chars // 2)]
+        units = [
+            text[offset : offset + max_chars] for offset in range(0, len(text), max_chars // 2)
+        ]
     indexed = list(enumerate(units))
     ranked = BM25Retriever(text_getter=lambda value: value[1]).retrieve(query, indexed, 1)
     if not ranked:
@@ -649,7 +774,9 @@ def _relevant_window(query: str, content: str, max_chars: int = 800) -> str:
     selected = units[index]
     for neighbor in (index - 1, index + 1):
         if 0 <= neighbor < len(units) and len(selected) + len(units[neighbor]) <= max_chars:
-            selected = units[neighbor] + selected if neighbor < index else selected + units[neighbor]
+            selected = (
+                units[neighbor] + selected if neighbor < index else selected + units[neighbor]
+            )
     return selected[:max_chars]
 
 
@@ -717,6 +844,7 @@ def _candidate_passthrough_item(
 # 状态推导、gap_reason 与动态 reason 生成
 # ---------------------------------------------------------------------------
 
+
 def derive_task_execution_state(
     errors: list[Any],
     deadline_reached: bool = False,
@@ -750,12 +878,20 @@ def derive_task_execution_state(
         # is handled separately by ``selected_ok`` and an applicable
         # Structured Tool failure remains fatal to task completeness.
         optional_codes = {
-            "WEB_NO_RESULT", "WEB_RESPONSE_PARSE_ERROR", "WEB_PROVIDER_ERROR", "WEB_TIMEOUT",
-            "KB_PROVIDER_ERROR", "KB_TIMEOUT",
+            "WEB_NO_RESULT",
+            "WEB_RESPONSE_PARSE_ERROR",
+            "WEB_PROVIDER_ERROR",
+            "WEB_TIMEOUT",
+            "KB_PROVIDER_ERROR",
+            "KB_TIMEOUT",
         }
         effective_errors = [
-            error for error in effective_errors
-            if str(getattr(error, "code", error.get("code", "") if isinstance(error, dict) else "")) not in optional_codes
+            error
+            for error in effective_errors
+            if str(
+                getattr(error, "code", error.get("code", "") if isinstance(error, dict) else "")
+            )
+            not in optional_codes
         ]
     if effective_errors or judge_errors or not selected_ok:
         return ExecutionStatus.PARTIAL, TerminationReason.TOOL_ERROR
@@ -769,23 +905,59 @@ def derive_evidence_gap_reason(
     config: EvidenceRetrievalConfig,
     selected_ok: bool = True,
 ) -> str | None:
-    """根据最终证据质量计算 gap_reason，不再使用 Structured 分支的匹配状态。"""
+    """根据最终裁决与证据质量计算 gap_reason。
+
+    ``aggregate_verification`` 已经把 claim logic、Scope/Numeric/Slot 和证据质量
+    汇总为最终事实裁决。只要 surviving evidence 已形成 SUPPORTED/REFUTED，某个
+    其他候选的 Judge 结构化返回失败只能作为可审计 warning，不能再把整个 task
+    标成 unresolved gap；否则一个 batch 中的局部失败会推翻同 task 内已经安全映射
+    的证据，违背“Judge 部分失败不影响其他候选”的契约。
+    """
     from ..schemas import VerificationVerdict
 
     # Optional Web/public-KB failures are warnings, not evidence-gap causes.
     # Judge failures, an applicable Structured Tool failure, and Selected KB
     # failure can make the task genuinely incomplete.
     has_tool_error = not selected_ok or any(
-        (hasattr(e, "code") and getattr(e, "code", "") in (
-            "JUDGE_EMPTY_RESPONSE", "JUDGE_ERROR", "JUDGE_TIMEOUT", "JUDGE_PARTIAL_VALIDATION_ERROR",
-            "JUDGE_VALIDATION_ERROR", "JUDGE_REPAIR_RETRY_ERROR", "STRUCTURED_UNAVAILABLE",
-        )) or (isinstance(e, dict) and e.get("code", "") in (
-            "JUDGE_EMPTY_RESPONSE", "JUDGE_ERROR", "JUDGE_TIMEOUT", "JUDGE_PARTIAL_VALIDATION_ERROR",
-            "JUDGE_VALIDATION_ERROR", "JUDGE_REPAIR_RETRY_ERROR", "STRUCTURED_UNAVAILABLE",
-        ))
+        (
+            hasattr(e, "code")
+            and getattr(e, "code", "")
+            in (
+                "JUDGE_EMPTY_RESPONSE",
+                "JUDGE_ERROR",
+                "JUDGE_TIMEOUT",
+                "JUDGE_PARTIAL_VALIDATION_ERROR",
+                "JUDGE_VALIDATION_ERROR",
+                "JUDGE_REPAIR_RETRY_ERROR",
+                "STRUCTURED_UNAVAILABLE",
+            )
+        )
+        or (
+            isinstance(e, dict)
+            and e.get("code", "")
+            in (
+                "JUDGE_EMPTY_RESPONSE",
+                "JUDGE_ERROR",
+                "JUDGE_TIMEOUT",
+                "JUDGE_PARTIAL_VALIDATION_ERROR",
+                "JUDGE_VALIDATION_ERROR",
+                "JUDGE_REPAIR_RETRY_ERROR",
+                "STRUCTURED_UNAVAILABLE",
+            )
+        )
         for e in task_errors
     )
 
+    if not selected_ok:
+        return "SOURCE_PARTIAL_FAILURE"
+    if verification.verdict in {
+        VerificationVerdict.SUPPORTED,
+        VerificationVerdict.REFUTED,
+    }:
+        # A conclusive aggregate verdict has already passed the SearchAgent
+        # claim-level guards. Keep partial provider/Judge errors in warnings
+        # and execution_status, but do not turn them into a contradictory gap.
+        return None
     if has_tool_error:
         return "SOURCE_PARTIAL_FAILURE"
     if quality.effective_evidence_count == 0:
@@ -823,11 +995,28 @@ def build_verification_reason(
 
     # 工具错误
     has_judge_error = any(
-        (hasattr(e, "code") and getattr(e, "code", "") in (
-            "JUDGE_EMPTY_RESPONSE", "JUDGE_ERROR", "JUDGE_PARTIAL_VALIDATION_ERROR", "JUDGE_VALIDATION_ERROR", "JUDGE_REPAIR_RETRY_ERROR",
-        )) or (isinstance(e, dict) and e.get("code", "") in (
-            "JUDGE_EMPTY_RESPONSE", "JUDGE_ERROR", "JUDGE_PARTIAL_VALIDATION_ERROR", "JUDGE_VALIDATION_ERROR", "JUDGE_REPAIR_RETRY_ERROR",
-        ))
+        (
+            hasattr(e, "code")
+            and getattr(e, "code", "")
+            in (
+                "JUDGE_EMPTY_RESPONSE",
+                "JUDGE_ERROR",
+                "JUDGE_PARTIAL_VALIDATION_ERROR",
+                "JUDGE_VALIDATION_ERROR",
+                "JUDGE_REPAIR_RETRY_ERROR",
+            )
+        )
+        or (
+            isinstance(e, dict)
+            and e.get("code", "")
+            in (
+                "JUDGE_EMPTY_RESPONSE",
+                "JUDGE_ERROR",
+                "JUDGE_PARTIAL_VALIDATION_ERROR",
+                "JUDGE_VALIDATION_ERROR",
+                "JUDGE_REPAIR_RETRY_ERROR",
+            )
+        )
         for e in task_errors
     )
     has_judge_timeout = any(
@@ -879,7 +1068,10 @@ def build_verification_reason(
         return f"当前获得{quality.direct_evidence_count}条直接证据，低于至少{config.min_direct_evidence_count}条直接证据的要求，因此证据尚不充分。"
 
     if gap_reason == "INSUFFICIENT_INDEPENDENT_SOURCES":
-        if quality.effective_evidence_count > 0 and quality.independent_document_count < config.min_independent_document_count:
+        if (
+            quality.effective_evidence_count > 0
+            and quality.independent_document_count < config.min_independent_document_count
+        ):
             return f"已获得{quality.effective_evidence_count}条直接证据，证据质量分达到要求，但独立文档数量仅为{quality.independent_document_count}，未达到至少{config.min_independent_document_count}个独立来源的证据充分性要求，因此暂不能形成确定结论。"
         return f"当前独立来源数量不足，未达到至少{config.min_independent_document_count}个独立来源的要求，因此暂不能形成确定结论。"
 
@@ -901,18 +1093,24 @@ def build_verification_reason(
 # ---------------------------------------------------------------------------
 
 
-def get_parallel_shared_cache(config: EvidenceRetrievalConfig, dependencies: EvidenceRetrievalDependencies | None = None) -> dict[str, Any]:
+def get_parallel_shared_cache(
+    config: EvidenceRetrievalConfig, dependencies: EvidenceRetrievalDependencies | None = None
+) -> dict[str, Any]:
     """Return a process-wide cache shared by separately built batch graphs."""
     provider_namespace: Any = "production"
     if dependencies is not None:
         production_names = {"VolcanoWebSearchClient", "BishengRetrieveClient"}
-        names = {dependencies.web_search.__class__.__name__, dependencies.kb_client.__class__.__name__}
+        names = {
+            dependencies.web_search.__class__.__name__,
+            dependencies.kb_client.__class__.__name__,
+        }
         if not names.issubset(production_names):
             # Injected/fake providers must not inherit another test's cache.
             provider_namespace = id(dependencies)
     key = (
         config.bisheng_retrieve_base_url or config.bisheng_base_url,
-        tuple(config.public_knowledge_ids), provider_namespace,
+        tuple(config.public_knowledge_ids),
+        provider_namespace,
     )
     cache = _PARALLEL_RUNTIME_CACHES.setdefault(key, {})
     return cache
@@ -931,17 +1129,37 @@ def _parallel_query_details(task: RetrievalTask) -> tuple[QueryItem, list[str]]:
             parts = [normalized["neutral_retrieval_query"], normalized["normalized_hypothesis"]]
     else:
         parts = [task.target_text]
+    # Tenant/program context belongs in retrieval queries, not in the atomic
+    # claim text judged by Evidence Judge.  This makes targeted recovery search
+    # specific to the school/region while preserving the original claim.
+    if task.organization_context:
+        parts.extend(
+            str(task.organization_context.get(key) or "")
+            for key in ("organization_name", "region")
+        )
+    if task.rewrite_evidence_recovery:
+        # A recovery query must be materially narrower than the first pass so
+        # it neither singleflights nor cache-hits the broad query.  Keep the
+        # hypothesis itself first, then add program/paragraph context and an
+        # explicit authoritative-source intent.  Evidence Judge still judges
+        # the untouched ``target_text``.
+        parts.extend(item.text for item in task.argument_path[-2:])
+        parts.append("官方 政策 标准 依据")
     for ref in task.source_refs:
         if isinstance(ref, dict):
-            parts.extend(str(ref.get(key) or "") for key in ("source_name", "title", "organization"))
+            parts.extend(
+                str(ref.get(key) or "") for key in ("source_name", "title", "organization")
+            )
     if task.existing_evidence_text:
         # Only source-like entities, dates and quantities; never copy the full
         # upstream evidence into a search query.
-        parts.extend(re.findall(
-            r"[A-Za-z0-9\u3400-\u9fff]{2,24}(?:大学|学院|政府|委员会|研究院|报告)|"
-            r"\d{4}年|\d+(?:\.\d+)?(?:%|％|万人|亿元|项|个)",
-            task.existing_evidence_text,
-        ))
+        parts.extend(
+            re.findall(
+                r"[A-Za-z0-9\u3400-\u9fff]{2,24}(?:大学|学院|政府|委员会|研究院|报告)|"
+                r"\d{4}年|\d+(?:\.\d+)?(?:%|％|万人|亿元|项|个)",
+                task.existing_evidence_text,
+            )
+        )
     tokens: list[str] = []
     seen: set[str] = set()
     for part in parts:
@@ -952,7 +1170,15 @@ def _parallel_query_details(task: RetrievalTask) -> tuple[QueryItem, list[str]]:
                 seen.add(key)
                 tokens.append(token)
     text = " ".join(tokens).strip() or task.target_text
-    return QueryItem(query_id=f"{task.task_id}:parallel:1", query=text[:500], purpose="parallel source verification"), tokens
+    return QueryItem(
+        query_id=(
+            f"{task.task_id}:recovery:parallel:1"
+            if task.rewrite_evidence_recovery
+            else f"{task.task_id}:parallel:1"
+        ),
+        query=text[:500],
+        purpose="parallel source verification",
+    ), tokens
 
 
 def build_parallel_query(task: RetrievalTask) -> QueryItem:
@@ -960,8 +1186,33 @@ def build_parallel_query(task: RetrievalTask) -> QueryItem:
 
 
 def _metrics() -> dict[str, Any]:
-    stages = ["validate", "prepare_tasks", "query_build", "web_search", "web_filter", "web_fetch", "web_bm25", "selected_kb_retrieve", "public_kb_retrieve", "structured_match", "structured_query", "candidate_merge", "batch_judge", "verification", "finalize"]
-    calls = ["llm_batch_evidence_judge", "deterministic_batch_evidence_judge", "llm_batch_judge_repair", "web_search", "web_fetch", "selected_kb_retrieve", "public_kb_retrieve", "structured_query"]
+    stages = [
+        "validate",
+        "prepare_tasks",
+        "query_build",
+        "web_search",
+        "web_filter",
+        "web_fetch",
+        "web_bm25",
+        "selected_kb_retrieve",
+        "public_kb_retrieve",
+        "structured_match",
+        "structured_query",
+        "candidate_merge",
+        "batch_judge",
+        "verification",
+        "finalize",
+    ]
+    calls = [
+        "llm_batch_evidence_judge",
+        "deterministic_batch_evidence_judge",
+        "llm_batch_judge_repair",
+        "web_search",
+        "web_fetch",
+        "selected_kb_retrieve",
+        "public_kb_retrieve",
+        "structured_query",
+    ]
     return {
         "total_elapsed_ms": 0,
         "stage_timings_ms": {key: 0 for key in stages},
@@ -978,41 +1229,77 @@ def _metrics() -> dict[str, Any]:
         },
         "web_task": {},
         "web_request_funnel": {
-            "web_search_task_count": 0, "tasks_with_web_search_results": 0,
-            "tasks_with_web_candidates": 0, "tasks_with_web_errors": 0,
+            "web_search_task_count": 0,
+            "tasks_with_web_search_results": 0,
+            "tasks_with_web_candidates": 0,
+            "tasks_with_web_errors": 0,
         },
         "source_candidate_counts": {"web": 0, "selected_kb": 0, "public_kb": 0, "structured": 0},
-        "scope_guard": {"total_checked": 0, "total_dropped": 0, "tasks_affected": 0},
+        "scope_guard": {
+            "total_checked": 0,
+            "total_dropped": 0,
+            "tasks_affected": 0,
+            "checked_count": 0,
+            "mismatch_count": 0,
+            "mismatch_reasons": {},
+        },
         "kb_query_variants": {"count": 0, "hits": 0, "tasks": 0},
         "kb_task": {},
         "kb_request_funnel": {
-            "tasks_with_kb_candidates": 0, "atomic_claims_with_candidates": 0,
+            "tasks_with_kb_candidates": 0,
+            "atomic_claims_with_candidates": 0,
             "atomic_claims_without_candidates": 0,
         },
-        "web_fetch_plan": {"web_search_result_count": 0, "web_fetch_planned_count": 0, "web_unique_url_count": 0, "web_fetch_success_count": 0, "web_candidate_extracted_count": 0, "web_candidate_reassigned_count": 0},
-        "candidate_share": {"paragraph_pool_count": 0, "request_pool_count": 0, "reassigned_count": 0},
+        "web_fetch_plan": {
+            "web_search_result_count": 0,
+            "web_fetch_planned_count": 0,
+            "web_unique_url_count": 0,
+            "web_fetch_success_count": 0,
+            "web_candidate_extracted_count": 0,
+            "web_candidate_reassigned_count": 0,
+        },
+        "candidate_share": {
+            "paragraph_pool_count": 0,
+            "request_pool_count": 0,
+            "reassigned_count": 0,
+        },
         "adjacent_chunk": {"expanded_count": 0, "included_chunk_count": 0},
         "gap_retrieval": {
-            "triggered_count": 0, "triggered_task_count": 0, "query_count": 0,
+            "triggered_count": 0,
+            "triggered_task_count": 0,
+            "query_count": 0,
             "reasons": [],
-            "web_search_count": 0, "kb_retrieve_count": 0,
-            "new_candidate_count": 0, "new_evidence_count": 0,
-            "resolved_task_count": 0, "unresolved_task_count": 0,
-            "new_unique_candidate_count": 0, "new_valid_evidence_count": 0,
-            "resolved_slot_count": 0, "verdict_changed_count": 0,
+            "web_search_count": 0,
+            "kb_retrieve_count": 0,
+            "new_candidate_count": 0,
+            "new_evidence_count": 0,
+            "resolved_task_count": 0,
+            "unresolved_task_count": 0,
+            "new_unique_candidate_count": 0,
+            "new_valid_evidence_count": 0,
+            "resolved_slot_count": 0,
+            "verdict_changed_count": 0,
             "gap_resolved_count": 0,
             "reserved_ms": 12000,
         },
-        "pair_consistency": {"pair_count": 0, "consistent_count": 0, "conflict_count": 0, "incomplete_count": 0},
+        "pair_consistency": {
+            "pair_count": 0,
+            "consistent_count": 0,
+            "conflict_count": 0,
+            "incomplete_count": 0,
+        },
         "judge_contract": {"neutral_completion_count": 0, "repair_retry_count": 0},
         "judge_relation_distribution": {relation.value: 0 for relation in EvidenceRelation},
         "neutral_reason_distribution": {},
-        "scope_guard": {"checked_count": 0, "mismatch_count": 0, "mismatch_reasons": {}},
         "structured_tool_calling": {
-            "paragraph_count": 0, "tool_call_count": 0,
+            "paragraph_count": 0,
+            "tool_call_count": 0,
             "structured_intent_call_count": 0,
-            "structured_query_count": 0, "candidate_count": 0,
-            "calls": [], "warnings": [], "timings_ms": {},
+            "structured_query_count": 0,
+            "candidate_count": 0,
+            "calls": [],
+            "warnings": [],
+            "timings_ms": {},
         },
         "candidate_funnel": {
             source: _funnel_template()
@@ -1038,7 +1325,8 @@ def _metrics() -> dict[str, Any]:
         },
         "judge_batches": [],
         "judge_candidate_batch_map": {},
-        "deadline_reached": False, "errors": [],
+        "deadline_reached": False,
+        "errors": [],
         # Judge is request-shared; the wall-clock lives here so task metrics
         # can reference shared_batch_judge_ms without re-attributing the cost.
         "shared_batch_judge_ms": 0,
@@ -1047,7 +1335,13 @@ def _metrics() -> dict[str, Any]:
 
 
 class ParallelSourcesFlow:
-    def __init__(self, config: EvidenceRetrievalConfig, dependencies: EvidenceRetrievalDependencies, trace: SafeTraceEmitter, shared_cache: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        config: EvidenceRetrievalConfig,
+        dependencies: EvidenceRetrievalDependencies,
+        trace: SafeTraceEmitter,
+        shared_cache: dict[str, Any] | None = None,
+    ):
         self.config = config
         self.deps = dependencies.complete(config)
         self.trace = trace
@@ -1075,7 +1369,10 @@ class ParallelSourcesFlow:
         self.judge_planner = JudgeBatchPlanner(
             max_tasks=config.judge_batch_max_tasks,
             max_candidates=config.judge_batch_max_candidates,
-            max_input_tokens=min(config.judge_batch_max_input_tokens, config.judge_model_context_limit),
+            max_input_tokens=min(
+                config.judge_batch_max_input_tokens, config.judge_model_context_limit
+            ),
+            max_output_tokens=config.judge_batch_max_output_tokens,
             candidate_max_chars=config.parallel_judge_candidate_max_chars,
             expected_output_tokens_per_candidate=config.judge_expected_output_tokens_per_candidate,
         )
@@ -1140,19 +1437,16 @@ class ParallelSourcesFlow:
             return
 
         available_scenario_keys = {
-            key
-            for key, scenario in scenarios.items()
-            if bool(getattr(scenario, "healthy", True))
+            key for key, scenario in scenarios.items() if bool(getattr(scenario, "healthy", True))
         }
         subgraph = StructuredToolCallingSubgraph(
             self.deps.structured_intent_model,
             self.deps.structured_client,
             self.trace,
             config=self.config,
+            snapshot_repository=self.deps.structured_snapshot_repository,
         )
-        structured_cache_before = int(
-            getattr(self.deps.structured_client, "query_cache_hits", 0)
-        )
+        structured_cache_before = int(getattr(self.deps.structured_client, "query_cache_hits", 0))
         structured_singleflight_before = int(
             getattr(self.deps.structured_client, "query_singleflight_hits", 0)
         )
@@ -1168,10 +1462,13 @@ class ParallelSourcesFlow:
                     available_scenario_keys=available_scenario_keys,
                 )
 
-        values = await asyncio.gather(*(
-            run_paragraph(paragraph_id, paragraph_tasks)
-            for paragraph_id, paragraph_tasks in grouped.items()
-        ), return_exceptions=True)
+        values = await asyncio.gather(
+            *(
+                run_paragraph(paragraph_id, paragraph_tasks)
+                for paragraph_id, paragraph_tasks in grouped.items()
+            ),
+            return_exceptions=True,
+        )
         self.metrics["cache"]["structured_cache_hits"] += max(
             0,
             int(getattr(self.deps.structured_client, "query_cache_hits", 0))
@@ -1179,22 +1476,22 @@ class ParallelSourcesFlow:
         )
         self.metrics["cache"]["structured_singleflight_hits"] += max(
             0,
-            int(
-                getattr(
-                    self.deps.structured_client, "query_singleflight_hits", 0
-                )
-            )
+            int(getattr(self.deps.structured_client, "query_singleflight_hits", 0))
             - structured_singleflight_before,
         )
         for (paragraph_id, paragraph_tasks), value in zip(grouped.items(), values, strict=True):
             if isinstance(value, BaseException):
-                metrics["warnings"].append(f"STRUCTURED_SUBGRAPH_ERROR:{paragraph_id}:{type(value).__name__}")
+                metrics["warnings"].append(
+                    f"STRUCTURED_SUBGRAPH_ERROR:{paragraph_id}:{type(value).__name__}"
+                )
                 for task in paragraph_tasks:
                     self.structured_status_by_task[task.task_id] = "tool_error"
                 continue
             candidates = list(value.get("candidates", []))
             for candidate in candidates:
-                self.structured_candidates_by_task.setdefault(candidate.task_id, []).append(candidate)
+                self.structured_candidates_by_task.setdefault(candidate.task_id, []).append(
+                    candidate
+                )
                 self.structured_status_by_task[candidate.task_id] = "matched"
             records = list(value.get("tool_call_records", []))
             metrics["calls"].extend(
@@ -1202,12 +1499,18 @@ class ParallelSourcesFlow:
                 for record in records
             )
             paragraph_metrics = dict(value.get("metrics", {}))
-            metrics["tool_call_count"] += int(paragraph_metrics.get("tool_call_count", len(records)))
-            metrics["structured_query_count"] += int(paragraph_metrics.get("structured_query_count", 0))
+            metrics["tool_call_count"] += int(
+                paragraph_metrics.get("tool_call_count", len(records))
+            )
+            metrics["structured_query_count"] += int(
+                paragraph_metrics.get("structured_query_count", 0)
+            )
             metrics["structured_intent_call_count"] += int(
                 paragraph_metrics.get("intent_llm_call_count", 0)
             )
-            metrics["candidate_count"] += int(paragraph_metrics.get("candidate_count", len(candidates)))
+            metrics["candidate_count"] += int(
+                paragraph_metrics.get("candidate_count", len(candidates))
+            )
             metrics["warnings"].extend(value.get("warnings", []))
             metrics["timings_ms"][paragraph_id] = paragraph_metrics
             default_status = "no_structured_query" if not candidates else "matched"
@@ -1224,11 +1527,16 @@ class ParallelSourcesFlow:
                 self.structured_status_by_task.setdefault(task.task_id, default_status)
 
     def _merge_candidate_funnel(
-        self, task_id: str, audit: dict[str, dict[str, int]],
+        self,
+        task_id: str,
+        audit: dict[str, dict[str, int]],
     ) -> None:
         task_funnel = self.metrics["candidate_funnel_by_task"].setdefault(
             task_id,
-            {source: _funnel_template() for source in ("web", "public_kb", "selected_kb", "structured")},
+            {
+                source: _funnel_template()
+                for source in ("web", "public_kb", "selected_kb", "structured")
+            },
         )
         for source, values in audit.items():
             global_row = self.metrics["candidate_funnel"].setdefault(source, _funnel_template())
@@ -1238,13 +1546,20 @@ class ParallelSourcesFlow:
                 task_row[key] = int(task_row.get(key, 0)) + int(value)
 
     def _increment_funnel(
-        self, task_id: str, candidate: EvidenceCandidate, field: str, value: int = 1,
+        self,
+        task_id: str,
+        candidate: EvidenceCandidate,
+        field: str,
+        value: int = 1,
     ) -> None:
         source = _candidate_source_bucket(candidate)
         global_row = self.metrics["candidate_funnel"].setdefault(source, _funnel_template())
         task_funnel = self.metrics["candidate_funnel_by_task"].setdefault(
             task_id,
-            {name: _funnel_template() for name in ("web", "public_kb", "selected_kb", "structured")},
+            {
+                name: _funnel_template()
+                for name in ("web", "public_kb", "selected_kb", "structured")
+            },
         )
         task_row = task_funnel.setdefault(source, _funnel_template())
         global_row[field] = int(global_row.get(field, 0)) + value
@@ -1289,14 +1604,16 @@ class ParallelSourcesFlow:
     async def _deadline_call(self, awaitable, timeout_seconds: float):
         """Cancel at deadline without waiting for a slow SDK cancellation path."""
         task = asyncio.create_task(awaitable)
-        done, _ = await asyncio.wait({task}, timeout=max(.001, timeout_seconds))
+        done, _ = await asyncio.wait({task}, timeout=max(0.001, timeout_seconds))
         if task in done:
             return task.result()
         task.cancel()
         task.add_done_callback(lambda value: value.exception() if not value.cancelled() else None)
         raise TimeoutError
 
-    async def _cached_search(self, task: RetrievalTask, query: QueryItem) -> list[EvidenceCandidate]:
+    async def _cached_search(
+        self, task: RetrievalTask, query: QueryItem
+    ) -> list[EvidenceCandidate]:
         key = " ".join(query.query.lower().split())
         if key in self.query_cache:
             self.metrics["cache"]["query_cache_hits"] += 1
@@ -1304,29 +1621,45 @@ class ParallelSourcesFlow:
         else:
             future = self.query_inflight.get(key)
             if future is None:
+
                 async def _web_search_with_semaphore():
                     async with self.web_semaphore:
                         return await self.deps.web_search.search("parallel-shared", query)
-                future = asyncio.create_task(self._measured_call("web_search", _web_search_with_semaphore()))
+
+                future = asyncio.create_task(
+                    self._measured_call("web_search", _web_search_with_semaphore())
+                )
                 self.query_inflight[key] = future
                 self.metrics["call_counts"]["web_search"] += 1
             else:
                 self.metrics["cache"]["query_cache_hits"] += 1
                 self.metrics["cache"]["query_singleflight_hits"] += 1
             try:
-                rows = await asyncio.wait_for(asyncio.shield(future), self._remaining(self.config.parallel_web_search_timeout_ms, task.task_id))
+                rows = await asyncio.wait_for(
+                    asyncio.shield(future),
+                    self._remaining(self.config.parallel_web_search_timeout_ms, task.task_id),
+                )
                 self.query_cache[key] = rows
             finally:
                 if future.done():
                     self.query_inflight.pop(key, None)
-            future.add_done_callback(lambda value, cache=self.query_inflight, cache_key=key: cache.pop(cache_key, None))
-        return [row.model_copy(update={
-            "task_id": task.task_id,
-            "candidate_id": f"web-{stable_json_hash([task.task_id, query.query_id, row.source_ref.url])[:20]}",
-            "source_ref": row.source_ref.model_copy(update={"query_id": query.query_id}),
-        }) for row in rows]
+            future.add_done_callback(
+                lambda value, cache=self.query_inflight, cache_key=key: cache.pop(cache_key, None)
+            )
+        return [
+            row.model_copy(
+                update={
+                    "task_id": task.task_id,
+                    "candidate_id": f"web-{stable_json_hash([task.task_id, query.query_id, row.source_ref.url])[:20]}",
+                    "source_ref": row.source_ref.model_copy(update={"query_id": query.query_id}),
+                }
+            )
+            for row in rows
+        ]
 
-    async def _cached_fetch(self, task: RetrievalTask, candidate: EvidenceCandidate) -> FetchResult:
+    async def _cached_fetch(
+        self, task: RetrievalTask, candidate: EvidenceCandidate
+    ) -> FetchResult:
         url = canonical_url(candidate.source_ref.url or "")
         if url in self.content_cache:
             self.metrics["cache"]["web_content_cache_hits"] += 1
@@ -1334,6 +1667,7 @@ class ParallelSourcesFlow:
         else:
             future = self.content_inflight.get(url)
             if future is None:
+
                 async def _web_fetch_with_semaphore():
                     async with self.web_fetch_semaphore:
                         return await self.deps.web_fetcher.fetch(
@@ -1349,23 +1683,38 @@ class ParallelSourcesFlow:
                 self.metrics["cache"]["web_content_cache_hits"] += 1
                 self.metrics["cache"]["web_content_singleflight_hits"] += 1
             try:
-                result = await asyncio.wait_for(asyncio.shield(future), self._remaining(self.config.parallel_web_fetch_timeout_ms, task.task_id))
+                result = await asyncio.wait_for(
+                    asyncio.shield(future),
+                    self._remaining(self.config.parallel_web_fetch_timeout_ms, task.task_id),
+                )
                 if isinstance(result, list):
                     result = FetchResult(result)
                 self.content_cache[url] = result
             finally:
                 if future.done():
                     self.content_inflight.pop(url, None)
-            future.add_done_callback(lambda value, cache=self.content_inflight, cache_key=url: cache.pop(cache_key, None))
+            future.add_done_callback(
+                lambda value, cache=self.content_inflight, cache_key=url: cache.pop(
+                    cache_key, None
+                )
+            )
         return FetchResult(
-            candidates=[row.model_copy(update={
-                "task_id": task.task_id,
-                "candidate_id": f"webbody-{stable_json_hash([task.task_id, url, row.candidate_id])[:20]}",
-            }) for row in result.candidates],
-            errors=list(result.errors), degraded_to_snippet=result.degraded_to_snippet,
+            candidates=[
+                row.model_copy(
+                    update={
+                        "task_id": task.task_id,
+                        "candidate_id": f"webbody-{stable_json_hash([task.task_id, url, row.candidate_id])[:20]}",
+                    }
+                )
+                for row in result.candidates
+            ],
+            errors=list(result.errors),
+            degraded_to_snippet=result.degraded_to_snippet,
         )
 
-    async def _web(self, task: RetrievalTask, query: QueryItem) -> tuple[list[EvidenceCandidate], list[ErrorDetail]]:
+    async def _web(
+        self, task: RetrievalTask, query: QueryItem
+    ) -> tuple[list[EvidenceCandidate], list[ErrorDetail]]:
         # Search A first, then bounded B/C/D fallbacks until we have enough
         # distinct URLs for a task-level fetch plan.  This avoids the V10.1
         # failure mode where one empty query suppresses the entire Web branch.
@@ -1382,8 +1731,11 @@ class ParallelSourcesFlow:
             )
         )
         metadata = {
-            "request_id": task.request_id, "task_id": task.task_id, "item_id": task.item_id,
-            "line_type": task.line_type.value, "query_preview": (query.query or "")[:120],
+            "request_id": task.request_id,
+            "task_id": task.task_id,
+            "item_id": task.item_id,
+            "line_type": task.line_type.value,
+            "query_preview": (query.query or "")[:120],
             "target_preview": (task.target_text or "")[:120],
         }
         try:
@@ -1402,12 +1754,25 @@ class ParallelSourcesFlow:
             # continue fallback search while fewer than two are available.
             for variant in queries:
                 try:
-                    async with self.trace.span("web.search", {**metadata, "query_id": variant.query_id, "query_preview": variant.query[:120]}) as span:
+                    async with self.trace.span(
+                        "web.search",
+                        {
+                            **metadata,
+                            "query_id": variant.query_id,
+                            "query_preview": variant.query[:120],
+                        },
+                    ) as span:
                         found = await self._cached_search(task, variant)
                         diagnostic = dict(found[0].metadata) if found else {}
-                        provider_raw_result_count += int(diagnostic.get("provider_raw_result_count", len(found)))
-                        provider_parsed_result_count += int(diagnostic.get("provider_parsed_result_count", len(found)))
-                        provider_parse_error_count += int(diagnostic.get("provider_parse_error_count", 0))
+                        provider_raw_result_count += int(
+                            diagnostic.get("provider_raw_result_count", len(found))
+                        )
+                        provider_parsed_result_count += int(
+                            diagnostic.get("provider_parsed_result_count", len(found))
+                        )
+                        provider_parse_error_count += int(
+                            diagnostic.get("provider_parse_error_count", 0)
+                        )
                         invalid_url_count += int(diagnostic.get("invalid_url_count", 0))
                         fresh = []
                         for row in found:
@@ -1415,10 +1780,16 @@ class ParallelSourcesFlow:
                             if url_key in seen_urls:
                                 representative = row_by_url.get(url_key)
                                 if representative is not None:
-                                    ids = list(representative.metadata.get("candidate_source_query_ids") or [])
+                                    ids = list(
+                                        representative.metadata.get("candidate_source_query_ids")
+                                        or []
+                                    )
                                     if variant.query_id not in ids:
                                         ids.append(variant.query_id)
-                                        representative.metadata = {**representative.metadata, "candidate_source_query_ids": ids}
+                                        representative.metadata = {
+                                            **representative.metadata,
+                                            "candidate_source_query_ids": ids,
+                                        }
                                 continue
                             seen_urls.add(url_key)
                             row.metadata = {
@@ -1431,29 +1802,66 @@ class ParallelSourcesFlow:
                             row_by_url[url_key] = row
                         rows.extend(fresh)
                         query_rows[variant.query_id] = len(found)
-                        span["output"] = {"search_result_count": len(found), "new_result_count": len(fresh), "query_variant_id": variant.query_id}
+                        span["output"] = {
+                            "search_result_count": len(found),
+                            "new_result_count": len(fresh),
+                            "query_variant_id": variant.query_id,
+                        }
                 except TimeoutError:
                     self.task_timeouts.add(task.task_id)
                     query_errors[variant.query_id] = "WEB_TIMEOUT"
-                    errors.append(ErrorDetail(code=ErrorCode.WEB_TIMEOUT.value, node="parallel_web", tool="volcano_global_search", retryable=True, reason=f"Web query {variant.query_id} timed out"))
+                    errors.append(
+                        ErrorDetail(
+                            code=ErrorCode.WEB_TIMEOUT.value,
+                            node="parallel_web",
+                            tool="volcano_global_search",
+                            retryable=True,
+                            reason=f"Web query {variant.query_id} timed out",
+                        )
+                    )
                 except Exception as exc:
                     if isinstance(exc, RetrievalError):
                         code = exc.code
                         details = exc.details or {}
-                        provider_raw_result_count += int(details.get("provider_raw_result_count", 0))
-                        provider_parsed_result_count += int(details.get("provider_parsed_result_count", 0))
-                        provider_parse_error_count += int(details.get("provider_parse_error_count", 0))
+                        provider_raw_result_count += int(
+                            details.get("provider_raw_result_count", 0)
+                        )
+                        provider_parsed_result_count += int(
+                            details.get("provider_parsed_result_count", 0)
+                        )
+                        provider_parse_error_count += int(
+                            details.get("provider_parse_error_count", 0)
+                        )
                         invalid_url_count += int(details.get("invalid_url_count", 0))
                     else:
-                        code = ErrorCode.WEB_TIMEOUT if is_timeout(exc) else ErrorCode.WEB_PROVIDER_ERROR
+                        code = (
+                            ErrorCode.WEB_TIMEOUT
+                            if is_timeout(exc)
+                            else ErrorCode.WEB_PROVIDER_ERROR
+                        )
                     query_errors[variant.query_id] = code.value
-                    errors.append(ErrorDetail(code=code.value, node="parallel_web", tool="volcano_global_search", retryable=True, reason=f"Web query {variant.query_id} failed: {type(exc).__name__}"))
+                    errors.append(
+                        ErrorDetail(
+                            code=code.value,
+                            node="parallel_web",
+                            tool="volcano_global_search",
+                            retryable=True,
+                            reason=(
+                                f"Web query {variant.query_id} failed: {code.value}: "
+                                f"{exc.message}"
+                                if isinstance(exc, RetrievalError)
+                                else f"Web query {variant.query_id} failed: {type(exc).__name__}"
+                            ),
+                        )
+                    )
                 # Exhaust the bounded A/B/C/D perspectives. A gap round has
                 # only one prevalidated query, so it naturally ends once that
                 # query has executed.
                 if len(query_rows) >= len(queries):
                     break
-            self.metrics["stage_timings_ms"]["web_search"] += int((time.monotonic() - search_started) * 1000)
+            self.metrics["stage_timings_ms"]["web_search"] += int(
+                (time.monotonic() - search_started) * 1000
+            )
             round_metrics = {
                 "query_variant_count": len(queries),
                 "query_variant_list": [item.model_dump(mode="json") for item in queries],
@@ -1470,37 +1878,81 @@ class ParallelSourcesFlow:
             if not web_task_metrics:
                 web_task_metrics.update(round_metrics)
             else:
-                web_task_metrics.setdefault("rounds", []).append({
-                    "round": "gap" if is_gap_round else "initial",
-                    **round_metrics,
-                })
-                web_task_metrics["search_call_count"] = int(web_task_metrics.get("search_call_count", 0)) + round_metrics["search_call_count"]
-                web_task_metrics["merged_search_result_count"] = int(web_task_metrics.get("merged_search_result_count", 0)) + round_metrics["merged_search_result_count"]
+                web_task_metrics.setdefault("rounds", []).append(
+                    {
+                        "round": "gap" if is_gap_round else "initial",
+                        **round_metrics,
+                    }
+                )
+                web_task_metrics["search_call_count"] = (
+                    int(web_task_metrics.get("search_call_count", 0))
+                    + round_metrics["search_call_count"]
+                )
+                web_task_metrics["merged_search_result_count"] = (
+                    int(web_task_metrics.get("merged_search_result_count", 0))
+                    + round_metrics["merged_search_result_count"]
+                )
             if not rows and not errors:
-                errors.append(ErrorDetail(code=ErrorCode.WEB_NO_RESULT.value, node="parallel_web", tool="volcano_global_search", retryable=True, reason="All Web query variants returned no results"))
+                errors.append(
+                    ErrorDetail(
+                        code=ErrorCode.WEB_NO_RESULT.value,
+                        node="parallel_web",
+                        tool="volcano_global_search",
+                        retryable=True,
+                        reason="All Web query variants returned no results",
+                    )
+                )
             filter_started = time.monotonic()
-            async with self.trace.span("web.filter", {**metadata, "input_count": len(rows)}) as span:
-                article_rows = [row for row in rows if not _NON_ARTICLE_PATH.search(__import__("urllib.parse", fromlist=["urlparse"]).urlparse(row.source_ref.url or "").path)]
+            async with self.trace.span(
+                "web.filter", {**metadata, "input_count": len(rows)}
+            ) as span:
+                article_rows = [
+                    row
+                    for row in rows
+                    if not _NON_ARTICLE_PATH.search(
+                        __import__("urllib.parse", fromlist=["urlparse"])
+                        .urlparse(row.source_ref.url or "")
+                        .path
+                    )
+                ]
                 non_article_path_count = len(rows) - len(article_rows)
-                article_rows, denylist_count, domain_limit_count = _apply_domain_filter_with_audit(article_rows, self.config)
+                article_rows, denylist_count, domain_limit_count = _apply_domain_filter_with_audit(
+                    article_rows, self.config
+                )
                 domain_filtered = denylist_count + domain_limit_count
                 fetch_budget = max(2, self.config.web_fetch_top_n)
-                selected = _lexical_rank(query.query, article_rows, top_k=min(fetch_budget, self.config.web_keep_top_k_urls, len(article_rows)), preferred_domains=self.config.preferred_domains)
+                selected = _lexical_rank(
+                    query.query,
+                    article_rows,
+                    top_k=min(fetch_budget, self.config.web_keep_top_k_urls, len(article_rows)),
+                    preferred_domains=self.config.preferred_domains,
+                )
                 lexical_filtered_count = len(article_rows) - len(selected)
                 filtered_count = len(rows) - len(selected)
-                self.metrics["stage_timings_ms"]["web_filter"] += int((time.monotonic() - filter_started) * 1000)
-                self.metrics["stage_timings_ms"]["web_bm25"] += int((time.monotonic() - filter_started) * 1000)
-                self.metrics["domain_filtered"] = self.metrics.get("domain_filtered", 0) + domain_filtered
+                self.metrics["stage_timings_ms"]["web_filter"] += int(
+                    (time.monotonic() - filter_started) * 1000
+                )
+                self.metrics["stage_timings_ms"]["web_bm25"] += int(
+                    (time.monotonic() - filter_started) * 1000
+                )
+                self.metrics["domain_filtered"] = (
+                    self.metrics.get("domain_filtered", 0) + domain_filtered
+                )
                 span["output"] = {
-                    "selected_count": len(selected), "filtered_count": filtered_count,
+                    "selected_count": len(selected),
+                    "filtered_count": filtered_count,
                     "domain_limited_count": domain_filtered,
                     "denylist_count": denylist_count,
                     "domain_limit_count": domain_limit_count,
                     "lexical_filtered_count": lexical_filtered_count,
                 }
             fetch_started = time.monotonic()
-            async with self.trace.span("web.fetch", {**metadata, "url_count": len(selected)}) as span:
-                fetched = await asyncio.gather(*(self._cached_fetch(task, row) for row in selected), return_exceptions=True)
+            async with self.trace.span(
+                "web.fetch", {**metadata, "url_count": len(selected)}
+            ) as span:
+                fetched = await asyncio.gather(
+                    *(self._cached_fetch(task, row) for row in selected), return_exceptions=True
+                )
                 candidates: list[EvidenceCandidate] = []
                 fetch_success = 0
                 fetch_error = 0
@@ -1511,7 +1963,9 @@ class ParallelSourcesFlow:
                         candidates.append(original)
                         fetch_error += 1
                         snippet_fallback += 1
-                        fetch_warnings.append(f"WEB_FETCH_FALLBACK:{original.source_ref.url}:{type(value).__name__}")
+                        fetch_warnings.append(
+                            f"WEB_FETCH_FALLBACK:{original.source_ref.url}:{type(value).__name__}"
+                        )
                     else:
                         # Keep the original title/snippet on all fetch errors
                         # and unsupported bodies.  The candidate is explicitly
@@ -1534,25 +1988,46 @@ class ParallelSourcesFlow:
                             )
                         else:
                             fetch_success += 1
-                self.metrics["stage_timings_ms"]["web_fetch"] += int((time.monotonic() - fetch_started) * 1000)
+                self.metrics["stage_timings_ms"]["web_fetch"] += int(
+                    (time.monotonic() - fetch_started) * 1000
+                )
                 for candidate in candidates:
-                    candidate.content = _relevant_window(task.target_text, candidate.content, self.config.parallel_judge_candidate_max_chars)
-                candidates = _lexical_rank(task.target_text, candidates, top_k=self.config.web_candidates_per_task, preferred_domains=self.config.preferred_domains)
+                    candidate.content = _relevant_window(
+                        task.target_text,
+                        candidate.content,
+                        self.config.parallel_judge_candidate_max_chars,
+                    )
+                candidates = _lexical_rank(
+                    task.target_text,
+                    candidates,
+                    top_k=self.config.web_candidates_per_task,
+                    preferred_domains=self.config.preferred_domains,
+                )
                 self.metrics["source_candidate_counts"]["web"] += len(candidates)
                 self.metrics["web_fetch_plan"]["web_search_result_count"] += len(rows)
                 self.metrics["web_fetch_plan"]["web_fetch_planned_count"] += len(selected)
-                self.metrics["web_fetch_plan"]["web_unique_url_count"] += len({canonical_url(row.source_ref.url or "") for row in selected})
+                self.metrics["web_fetch_plan"]["web_unique_url_count"] += len(
+                    {canonical_url(row.source_ref.url or "") for row in selected}
+                )
                 self.metrics["web_fetch_plan"]["web_fetch_success_count"] += fetch_success
                 self.metrics["web_fetch_plan"]["web_candidate_extracted_count"] += len(candidates)
                 span["output"] = {
-                    "candidate_count": len(candidates), "error_count": len(errors),
+                    "candidate_count": len(candidates),
+                    "error_count": len(errors),
                     "warning_count": len(fetch_warnings),
                     "attempt_count": len(selected),
-                    "fetch_success_count": fetch_success, "fetch_error_count": fetch_error,
+                    "fetch_success_count": fetch_success,
+                    "fetch_error_count": fetch_error,
                     "snippet_fallback_count": snippet_fallback,
                     "bm25_candidate_count": len(candidates),
                     "final_candidate_count": len(candidates),
-                    "fetch_plan": {"planned_count": len(selected), "unique_url_count": len({canonical_url(row.source_ref.url or "") for row in selected}), "no_fetch_reason": "search_empty" if not selected else None},
+                    "fetch_plan": {
+                        "planned_count": len(selected),
+                        "unique_url_count": len(
+                            {canonical_url(row.source_ref.url or "") for row in selected}
+                        ),
+                        "no_fetch_reason": "search_empty" if not selected else None,
+                    },
                 }
                 span["_final_metadata"] = {
                     "fetch_success_count": fetch_success,
@@ -1575,7 +2050,9 @@ class ParallelSourcesFlow:
                     "domain_filter_count": domain_filtered,
                     "lexical_filtered_count": lexical_filtered_count,
                     "fetch_planned_count": len(selected),
-                    "unique_url_count": len({canonical_url(row.source_ref.url or "") for row in selected}),
+                    "unique_url_count": len(
+                        {canonical_url(row.source_ref.url or "") for row in selected}
+                    ),
                     "fetch_success_count": fetch_success,
                     "fetch_attempt_count": len(selected),
                     "fetch_failure_count": fetch_error,
@@ -1589,15 +2066,23 @@ class ParallelSourcesFlow:
                 }
                 if task_web.get("rounds"):
                     task_web["rounds"][-1].update(fetch_metrics)
-                    task_web["gap_candidate_extracted_count"] = (
-                        int(task_web.get("gap_candidate_extracted_count", 0)) + len(candidates)
-                    )
+                    task_web["gap_candidate_extracted_count"] = int(
+                        task_web.get("gap_candidate_extracted_count", 0)
+                    ) + len(candidates)
                 else:
                     task_web.update(fetch_metrics)
                 return candidates, errors
         except TimeoutError:
             self.task_timeouts.add(task.task_id)
-            return [], [ErrorDetail(code=ErrorCode.WEB_TIMEOUT.value, node="parallel_web", tool="volcano_global_search", retryable=True, reason="parallel Web deadline reached")]
+            return [], [
+                ErrorDetail(
+                    code=ErrorCode.WEB_TIMEOUT.value,
+                    node="parallel_web",
+                    tool="volcano_global_search",
+                    retryable=True,
+                    reason="parallel Web deadline reached",
+                )
+            ]
         except Exception as exc:
             # Provider clients may surface httpx/provider timeouts directly
             # instead of wrapping them in RetrievalError.  Preserve the
@@ -1606,14 +2091,27 @@ class ParallelSourcesFlow:
                 self.task_timeouts.add(task.task_id)
                 layer = timeout_layer(exc) or "provider_timeout"
                 elapsed_ms = int((time.monotonic() - search_started) * 1000)
-                return [], [ErrorDetail(
-                    code=ErrorCode.WEB_TIMEOUT.value, node="parallel_web",
-                    tool="volcano_global_search", retryable=True,
-                    reason="Web provider request timed out", timeout_layer=layer,
-                    configured_timeout_ms=self.config.parallel_web_search_timeout_ms,
-                    actual_elapsed_ms=elapsed_ms,
-                )]
-            return [], [ErrorDetail(code=ErrorCode.WEB_PROVIDER_ERROR.value, node="parallel_web", tool="volcano_global_search", retryable=True, reason=f"{type(exc).__name__}: Web failed")]
+                return [], [
+                    ErrorDetail(
+                        code=ErrorCode.WEB_TIMEOUT.value,
+                        node="parallel_web",
+                        tool="volcano_global_search",
+                        retryable=True,
+                        reason="Web provider request timed out",
+                        timeout_layer=layer,
+                        configured_timeout_ms=self.config.parallel_web_search_timeout_ms,
+                        actual_elapsed_ms=elapsed_ms,
+                    )
+                ]
+            return [], [
+                ErrorDetail(
+                    code=ErrorCode.WEB_PROVIDER_ERROR.value,
+                    node="parallel_web",
+                    tool="volcano_global_search",
+                    retryable=True,
+                    reason=f"{type(exc).__name__}: Web failed",
+                )
+            ]
 
     async def _cached_kb_retrieve(
         self,
@@ -1636,6 +2134,7 @@ class ParallelSourcesFlow:
             return self.kb_cache[key]
         future = self.kb_inflight.get(key)
         if future is None:
+
             async def provider_call():
                 async with self.kb_semaphore:
                     return await self._measured_deadline_call(
@@ -1648,9 +2147,7 @@ class ParallelSourcesFlow:
                             user_id=task.user_id,
                             origin=origin,
                         ),
-                        self._remaining(
-                            self.config.parallel_kb_timeout_ms, task.task_id
-                        ),
+                        self._remaining(self.config.parallel_kb_timeout_ms, task.task_id),
                     )
 
             future = asyncio.create_task(provider_call())
@@ -1668,9 +2165,7 @@ class ParallelSourcesFlow:
             if future.done():
                 self.kb_inflight.pop(key, None)
             future.add_done_callback(
-                lambda _value, cache=self.kb_inflight, cache_key=key: cache.pop(
-                    cache_key, None
-                )
+                lambda _value, cache=self.kb_inflight, cache_key=key: cache.pop(cache_key, None)
             )
 
     async def _kb(
@@ -1686,9 +2181,12 @@ class ParallelSourcesFlow:
         label = "selected_kb" if origin == "upstream_selected" else "public_kb"
         started = time.monotonic()
         metadata = {
-            "request_id": task.request_id, "task_id": task.task_id, "item_id": task.item_id,
+            "request_id": task.request_id,
+            "task_id": task.task_id,
+            "item_id": task.item_id,
             "line_type": task.line_type.value,
-            "knowledge_ids": ids[:10], "knowledge_origin": origin,
+            "knowledge_ids": ids[:10],
+            "knowledge_origin": origin,
             "top_k": self.config.bisheng_retrieve_top_k,
             "score_threshold": self.config.bisheng_retrieve_score_threshold,
         }
@@ -1700,25 +2198,38 @@ class ParallelSourcesFlow:
             # Gap retrieval is deliberately a single deterministic query per
             # missing slot.  The normal first round keeps its multi-query
             # variants; the second round must remain bounded and auditable.
-            query_variants = [{
-                "query_id": f"{task.task_id}:gap-kb:{stable_json_hash(query_override)[:12]}",
-                "variant": "gap",
-                "query": query_override[:500],
-            }]
+            query_variants = [
+                {
+                    "query_id": f"{task.task_id}:gap-kb:{stable_json_hash(query_override)[:12]}",
+                    "variant": "gap",
+                    "query": query_override[:500],
+                }
+            ]
         self.metrics["kb_query_variants"]["count"] += len(query_variants)
         self.metrics["kb_query_variants"]["tasks"] += 1
-        kb_task_metrics = self.metrics.setdefault("kb_task", {}).setdefault(task.task_id, {
-            "query_variant_count": 0, "query_result_count_by_query": {},
-            "raw_candidate_count": 0, "exact_duplicate_count": 0,
-            "adjacent_chunk_count": 0,
-        })
+        kb_task_metrics = self.metrics.setdefault("kb_task", {}).setdefault(
+            task.task_id,
+            {
+                "query_variant_count": 0,
+                "query_result_count_by_query": {},
+                "raw_candidate_count": 0,
+                "exact_duplicate_count": 0,
+                "adjacent_chunk_count": 0,
+            },
+        )
         kb_task_metrics["query_variant_count"] += len(query_variants)
-        metadata.update({"query_variant_count": len(query_variants), "query_variant_ids": [item["query_id"] for item in query_variants]})
+        metadata.update(
+            {
+                "query_variant_count": len(query_variants),
+                "query_variant_ids": [item["query_id"] for item in query_variants],
+            }
+        )
         async with self.trace.span(f"{label}.retrieve", metadata) as span:
             errors: list[ErrorDetail] = []
             candidates: list[EvidenceCandidate] = []
             missing: list[str] = []
             try:
+
                 async def retrieve_variant(variant: dict[str, str]):
                     # Each deterministic variant is an independent provider
                     # query; the semaphore and shared deadline bound fan-out.
@@ -1739,16 +2250,59 @@ class ParallelSourcesFlow:
                     if isinstance(value, BaseException):
                         if isinstance(value, asyncio.TimeoutError):
                             self.task_timeouts.add(task.task_id)
-                            errors.append(ErrorDetail(code=ErrorCode.KB_TIMEOUT.value, node="parallel_kb", tool="bisheng_vector_retrieve", retryable=True, reason="parallel KB query variant timed out"))
+                            errors.append(
+                                ErrorDetail(
+                                    code=ErrorCode.KB_TIMEOUT.value,
+                                    node="parallel_kb",
+                                    tool="bisheng_vector_retrieve",
+                                    retryable=True,
+                                    reason="parallel KB query variant timed out",
+                                )
+                            )
                         elif isinstance(value, RetrievalError):
-                            errors.append(ErrorDetail(code=value.code.value, node=value.node, tool=value.tool, retryable=value.retryable, reason=value.message, timeout_layer=value.timeout_layer))
+                            errors.append(
+                                ErrorDetail(
+                                    code=value.code.value,
+                                    node=value.node,
+                                    tool=value.tool,
+                                    retryable=value.retryable,
+                                    reason=value.message,
+                                    timeout_layer=value.timeout_layer,
+                                )
+                            )
                         else:
-                            errors.append(ErrorDetail(code=ErrorCode.KB_PROVIDER_ERROR.value, node="parallel_kb", tool="bisheng_vector_retrieve", retryable=True, reason=f"{type(value).__name__}: KB query variant failed"))
+                            errors.append(
+                                ErrorDetail(
+                                    code=ErrorCode.KB_PROVIDER_ERROR.value,
+                                    node="parallel_kb",
+                                    tool="bisheng_vector_retrieve",
+                                    retryable=True,
+                                    reason=f"{type(value).__name__}: KB query variant failed",
+                                )
+                            )
                         continue
                     variant, result = value
                     missing.extend(result.missing_knowledge_ids)
-                    errors.extend(ErrorDetail(code=ErrorCode.KB_NOT_FOUND.value, node="parallel_kb", tool="bisheng_vector_retrieve", retryable=False, reason=f"knowledge_id {m} was not resolved") for m in result.missing_knowledge_ids)
-                    errors.extend(ErrorDetail(code=ErrorCode.KB_PROVIDER_ERROR.value, node="parallel_kb", tool="bisheng_vector_retrieve", retryable=True, reason=provider_error) for provider_error in result.errors)
+                    errors.extend(
+                        ErrorDetail(
+                            code=ErrorCode.KB_NOT_FOUND.value,
+                            node="parallel_kb",
+                            tool="bisheng_vector_retrieve",
+                            retryable=False,
+                            reason=f"knowledge_id {m} was not resolved",
+                        )
+                        for m in result.missing_knowledge_ids
+                    )
+                    errors.extend(
+                        ErrorDetail(
+                            code=ErrorCode.KB_PROVIDER_ERROR.value,
+                            node="parallel_kb",
+                            tool="bisheng_vector_retrieve",
+                            retryable=True,
+                            reason=provider_error,
+                        )
+                        for provider_error in result.errors
+                    )
                     for doc in result.chunks:
                         key = (str(doc.knowledge_id), str(doc.file_id), str(doc.chunk_id))
                         if key in chunk_rows:
@@ -1757,20 +2311,42 @@ class ParallelSourcesFlow:
                             ids_seen = list(metadata_existing.get("query_variant_ids") or [])
                             if variant["query_id"] not in ids_seen:
                                 ids_seen.append(variant["query_id"])
-                            existing.metadata = {**metadata_existing, "query_variant_ids": ids_seen}
+                            existing.metadata = {
+                                **metadata_existing,
+                                "query_variant_ids": ids_seen,
+                            }
                             continue
                         chunk_rows[key] = EvidenceCandidate(
                             candidate_id=f"kb-{stable_json_hash([task.task_id, *key])[:20]}",
-                            task_id=task.task_id, source_type=SourceType.KNOWLEDGE_BASE, source_name="bisheng_vector_retrieve",
-                            source_ref=SourceRef(knowledge_id=key[0], knowledge_origin=origin, file_id=key[1], chunk_id=key[2], chunk_index=doc.chunk_index, query_id=variant["query_id"]),
-                            title=doc.file_name, content=doc.text, initial_score=float(doc.score),
-                            metadata={"page": doc.page, "chunk_index": doc.chunk_index, "rank": doc.rank, "query_variant_ids": [variant["query_id"]], **doc.metadata},
+                            task_id=task.task_id,
+                            source_type=SourceType.KNOWLEDGE_BASE,
+                            source_name="bisheng_vector_retrieve",
+                            source_ref=SourceRef(
+                                knowledge_id=key[0],
+                                knowledge_origin=origin,
+                                file_id=key[1],
+                                chunk_id=key[2],
+                                chunk_index=doc.chunk_index,
+                                query_id=variant["query_id"],
+                            ),
+                            title=doc.file_name,
+                            content=doc.text,
+                            initial_score=float(doc.score),
+                            metadata={
+                                "page": doc.page,
+                                "chunk_index": doc.chunk_index,
+                                "rank": doc.rank,
+                                "query_variant_ids": [variant["query_id"]],
+                                **doc.metadata,
+                            },
                         )
                 candidates = list(chunk_rows.values())
                 self.metrics["kb_query_variants"]["hits"] += len(candidates)
                 kb_task_metrics["raw_candidate_count"] += len(candidates)
                 for variant in query_variants:
-                    kb_task_metrics["query_result_count_by_query"].setdefault(variant["query_id"], 0)
+                    kb_task_metrics["query_result_count_by_query"].setdefault(
+                        variant["query_id"], 0
+                    )
                 for candidate in candidates:
                     for query_id in candidate.metadata.get("query_variant_ids", []):
                         kb_task_metrics["query_result_count_by_query"][query_id] = (
@@ -1780,74 +2356,124 @@ class ParallelSourcesFlow:
                 # retain a bounded context window for Judge without crossing
                 # document boundaries. Original chunk provenance remains in
                 # source_ref and metadata.
-                rows = [{"knowledge_id": c.source_ref.knowledge_id, "file_id": c.source_ref.file_id,
-                         "chunk_id": c.source_ref.chunk_id, "chunk_index": c.source_ref.chunk_index,
-                         "text": c.content} for c in candidates]
+                rows = [
+                    {
+                        "knowledge_id": c.source_ref.knowledge_id,
+                        "file_id": c.source_ref.file_id,
+                        "chunk_id": c.source_ref.chunk_id,
+                        "chunk_index": c.source_ref.chunk_index,
+                        "text": c.content,
+                    }
+                    for c in candidates
+                ]
                 for index, candidate in enumerate(candidates):
-                    context = build_adjacent_context(rows[index], rows, max_chars=self.config.parallel_judge_candidate_max_chars, window=1)
+                    context = build_adjacent_context(
+                        rows[index],
+                        rows,
+                        max_chars=self.config.parallel_judge_candidate_max_chars,
+                        window=1,
+                    )
                     if len(context.get("included_chunk_ids", [])) > 1:
                         kb_task_metrics["adjacent_chunk_count"] += 1
                         candidate.content = context["text"]
-                        candidate.metadata = {**candidate.metadata, "context_window": context,
-                                              "adjacent_chunk_ids": context["included_chunk_ids"][0:]}
+                        candidate.metadata = {
+                            **candidate.metadata,
+                            "context_window": context,
+                            "adjacent_chunk_ids": context["included_chunk_ids"][0:],
+                        }
                 metadata["query_variant_hits"] = len(candidates)
             except TimeoutError:
                 self.task_timeouts.add(task.task_id)
                 elapsed_ms = int((time.monotonic() - started) * 1000)
-                layer = "request_deadline" if time.monotonic() >= self.deadline else "searchagent_wait_for"
-                errors.append(ErrorDetail(
-                    code=ErrorCode.KB_TIMEOUT.value, node="parallel_kb",
-                    tool="bisheng_vector_retrieve", retryable=True,
-                    reason="parallel KB deadline reached", timeout_layer=layer,
-                    configured_timeout_ms=self.config.parallel_kb_timeout_ms,
-                    actual_elapsed_ms=elapsed_ms,
-                ))
+                layer = (
+                    "request_deadline"
+                    if time.monotonic() >= self.deadline
+                    else "searchagent_wait_for"
+                )
+                errors.append(
+                    ErrorDetail(
+                        code=ErrorCode.KB_TIMEOUT.value,
+                        node="parallel_kb",
+                        tool="bisheng_vector_retrieve",
+                        retryable=True,
+                        reason="parallel KB deadline reached",
+                        timeout_layer=layer,
+                        configured_timeout_ms=self.config.parallel_kb_timeout_ms,
+                        actual_elapsed_ms=elapsed_ms,
+                    )
+                )
                 span["_final_metadata"] = {
                     "timeout_layer": layer,
                     "configured_timeout_ms": self.config.parallel_kb_timeout_ms,
                     "elapsed_ms": elapsed_ms,
-                    "knowledge_ids": ids[:10], "task_id": task.task_id,
+                    "knowledge_ids": ids[:10],
+                    "task_id": task.task_id,
                 }
             except RetrievalError as exc:
                 elapsed_ms = int((time.monotonic() - started) * 1000)
-                errors.append(ErrorDetail(
-                    code=exc.code.value, node=exc.node, tool=exc.tool,
-                    retryable=exc.retryable, reason=exc.message,
-                    timeout_layer=exc.timeout_layer,
-                    configured_timeout_ms=self.config.parallel_kb_timeout_ms if exc.code == ErrorCode.KB_TIMEOUT else None,
-                    actual_elapsed_ms=elapsed_ms,
-                ))
+                errors.append(
+                    ErrorDetail(
+                        code=exc.code.value,
+                        node=exc.node,
+                        tool=exc.tool,
+                        retryable=exc.retryable,
+                        reason=exc.message,
+                        timeout_layer=exc.timeout_layer,
+                        configured_timeout_ms=self.config.parallel_kb_timeout_ms
+                        if exc.code == ErrorCode.KB_TIMEOUT
+                        else None,
+                        actual_elapsed_ms=elapsed_ms,
+                    )
+                )
                 if exc.code == ErrorCode.KB_TIMEOUT:
                     span["_final_metadata"] = {
                         "timeout_layer": exc.timeout_layer or "provider_timeout",
                         "configured_timeout_ms": self.config.parallel_kb_timeout_ms,
                         "elapsed_ms": elapsed_ms,
-                        "knowledge_ids": ids[:10], "task_id": task.task_id,
+                        "knowledge_ids": ids[:10],
+                        "task_id": task.task_id,
                     }
             except Exception as exc:
                 if is_timeout(exc):
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     layer = timeout_layer(exc) or "provider_timeout"
                     self.task_timeouts.add(task.task_id)
-                    errors.append(ErrorDetail(
-                        code=ErrorCode.KB_TIMEOUT.value, node="parallel_kb",
-                        tool="bisheng_vector_retrieve", retryable=True,
-                        reason="KB provider request timed out", timeout_layer=layer,
-                        configured_timeout_ms=self.config.parallel_kb_timeout_ms,
-                        actual_elapsed_ms=elapsed_ms,
-                    ))
+                    errors.append(
+                        ErrorDetail(
+                            code=ErrorCode.KB_TIMEOUT.value,
+                            node="parallel_kb",
+                            tool="bisheng_vector_retrieve",
+                            retryable=True,
+                            reason="KB provider request timed out",
+                            timeout_layer=layer,
+                            configured_timeout_ms=self.config.parallel_kb_timeout_ms,
+                            actual_elapsed_ms=elapsed_ms,
+                        )
+                    )
                     span["_final_metadata"] = {
                         "timeout_layer": layer,
                         "configured_timeout_ms": self.config.parallel_kb_timeout_ms,
                         "elapsed_ms": elapsed_ms,
-                        "knowledge_ids": ids[:10], "task_id": task.task_id,
+                        "knowledge_ids": ids[:10],
+                        "task_id": task.task_id,
                     }
                 else:
-                    errors.append(ErrorDetail(code=ErrorCode.KB_PROVIDER_ERROR.value, node="parallel_kb", tool="bisheng_vector_retrieve", retryable=True, reason=f"{type(exc).__name__}: KB failed"))
+                    errors.append(
+                        ErrorDetail(
+                            code=ErrorCode.KB_PROVIDER_ERROR.value,
+                            node="parallel_kb",
+                            tool="bisheng_vector_retrieve",
+                            retryable=True,
+                            reason=f"{type(exc).__name__}: KB failed",
+                        )
+                    )
             self.metrics["source_candidate_counts"][label] += len(candidates)
-            self.metrics["stage_timings_ms"][f"{label}_retrieve"] += int((time.monotonic() - started) * 1000)
+            self.metrics["stage_timings_ms"][f"{label}_retrieve"] += int(
+                (time.monotonic() - started) * 1000
+            )
             span["output"] = {
-                "candidate_count": len(candidates), "error_count": len(errors),
+                "candidate_count": len(candidates),
+                "error_count": len(errors),
                 "query_variant_count": len(query_variants),
                 "query_variant_hits": len(candidates),
                 "resolved_knowledge_ids": [kid for kid in ids if kid not in missing],
@@ -1857,27 +2483,37 @@ class ParallelSourcesFlow:
             }
             return candidates, errors
 
-    async def _structured(self, task: RetrievalTask, scenarios: dict[str, Any]) -> tuple[list[EvidenceCandidate], list[ErrorDetail], str]:
+    async def _structured(
+        self, task: RetrievalTask, scenarios: dict[str, Any]
+    ) -> tuple[list[EvidenceCandidate], list[ErrorDetail], str]:
         # V11+ main path: paragraph-level LLM Tool Calling has already selected,
         # validated and executed all tools. The old rule-based matcher is removed.
         await self.structured_ready.wait()
         if task.task_id in self.structured_status_by_task:
             candidates = list(self.structured_candidates_by_task.get(task.task_id, []))
             self.metrics["source_candidate_counts"]["structured"] += len(candidates)
-            self.metrics["call_counts"]["structured_query"] = self.metrics["structured_tool_calling"]["structured_query_count"]
+            self.metrics["call_counts"]["structured_query"] = self.metrics[
+                "structured_tool_calling"
+            ]["structured_query_count"]
             return candidates, [], self.structured_status_by_task[task.task_id]
         return [], [], "no_structured_query"
 
     async def _retrieve_task(self, task: RetrievalTask, scenarios: dict[str, Any]):
-        self.task_deadlines[task.task_id] = min(self.deadline, time.monotonic() + self.config.task_hard_timeout_ms / 1000)
+        self.task_deadlines[task.task_id] = min(
+            self.deadline, time.monotonic() + self.config.task_hard_timeout_ms / 1000
+        )
         metadata = {
-            "request_id": task.request_id, "task_id": task.task_id, "item_id": task.item_id,
-            "line_type": task.line_type.value, "node_id": task.node_id,
+            "request_id": task.request_id,
+            "task_id": task.task_id,
+            "item_id": task.item_id,
+            "line_type": task.line_type.value,
+            "node_id": task.node_id,
             "hypothesis_id": task.hypothesis_id if task.line_type == LineType.REVERSE else None,
             "flow_mode": "parallel_sources",
         }
         task_span = await self.trace.start_span(
-            f"task.{task.line_type.value}.{task.task_id}", metadata,
+            f"task.{task.line_type.value}.{task.task_id}",
+            metadata,
         )
         # Keep this one Task observation open through retrieval, merge, shared
         # Judge wait and Verification. Later children use its explicit ID.
@@ -1889,26 +2525,39 @@ class ParallelSourcesFlow:
             # they carry only bounded structured metadata, never raw prompts.
             async with self.trace.span(
                 "claim.atomize",
-                {**metadata, "claim_count": len(task.atomic_claims),
-                 "logic_operator": task.claim_logic_operator.value,
-                 "status": "SUCCESS"},
+                {
+                    **metadata,
+                    "claim_count": len(task.atomic_claims),
+                    "logic_operator": task.claim_logic_operator.value,
+                    "status": "SUCCESS",
+                },
                 parent_run_id=task_span.get("_child_id"),
             ) as claim_span:
-                claim_span["output"] = {"claim_count": len(task.atomic_claims), "logic_operator": task.claim_logic_operator.value}
+                claim_span["output"] = {
+                    "claim_count": len(task.atomic_claims),
+                    "logic_operator": task.claim_logic_operator.value,
+                }
             if task.line_type == LineType.REVERSE:
                 async with self.trace.span(
                     "hypothesis.normalize",
                     {**metadata, "status": "SUCCESS", "polarity": task.polarity},
                     parent_run_id=task_span.get("_child_id"),
                 ) as hypothesis_span:
-                    hypothesis_span["output"] = {"normalized": bool(task.normalized_hypothesis), "neutral_query": bool(task.neutral_retrieval_query)}
+                    hypothesis_span["output"] = {
+                        "normalized": bool(task.normalized_hypothesis),
+                        "neutral_query": bool(task.neutral_retrieval_query),
+                    }
             query_started = time.monotonic()
             query, query_terms = _parallel_query_details(task)
             task_metrics.stage("query_build", query_started)
-            self.metrics.setdefault("query_observations", []).append({
-                "task_id": task.task_id, "original_target": task.target_text,
-                "built_query": query.query, "retained_terms": query_terms,
-            })
+            self.metrics.setdefault("query_observations", []).append(
+                {
+                    "task_id": task.task_id,
+                    "original_target": task.target_text,
+                    "built_query": query.query,
+                    "retained_terms": query_terms,
+                }
+            )
             attempted = ["volcano_global_search"]
             if self.config.public_knowledge_ids or task.selected_knowledge_ids:
                 attempted.append("bisheng_knowledge_retrieve")
@@ -1929,8 +2578,13 @@ class ParallelSourcesFlow:
 
             web, public, selected, structured = await asyncio.gather(
                 measured("web", self._web(task, query)),
-                measured("public_kb", self._kb(task, self.config.public_knowledge_ids, "configured_public")),
-                measured("selected_kb", self._kb(task, task.selected_knowledge_ids, "upstream_selected")),
+                measured(
+                    "public_kb",
+                    self._kb(task, self.config.public_knowledge_ids, "configured_public"),
+                ),
+                measured(
+                    "selected_kb", self._kb(task, task.selected_knowledge_ids, "upstream_selected")
+                ),
                 measured("structured", self._structured(task, scenarios)),
             )
             usage.public_kb_calls = 1 if self.config.public_knowledge_ids else 0
@@ -1972,20 +2626,33 @@ class ParallelSourcesFlow:
                 errors = source_errors
             else:
                 errors = [
-                    error for error in source_errors
-                    if error.code != ErrorCode.WEB_NO_RESULT.value
+                    error for error in source_errors if error.code != ErrorCode.WEB_NO_RESULT.value
                 ]
             selected_ok = not task.selected_knowledge_ids or not selected[1]
-            return task, query, candidates, errors, usage, selected_ok, structured[2], task_metrics, task_span
+            return (
+                task,
+                query,
+                candidates,
+                errors,
+                usage,
+                selected_ok,
+                structured[2],
+                task_metrics,
+                task_span,
+            )
         except BaseException as exc:
             await self.trace.end_span(task_span, error=exc)
             raise
         finally:
             self.trace.deactivate_span(context_token)
 
-    async def _rank(self, task: RetrievalTask, candidates: list[EvidenceCandidate]) -> list[EvidenceCandidate]:
+    async def _rank(
+        self, task: RetrievalTask, candidates: list[EvidenceCandidate]
+    ) -> list[EvidenceCandidate]:
         metadata = {
-            "request_id": task.request_id, "task_id": task.task_id, "item_id": task.item_id,
+            "request_id": task.request_id,
+            "task_id": task.task_id,
+            "item_id": task.item_id,
             "line_type": task.line_type.value,
             "input_candidate_count": len(candidates),
             "ranked_candidate_input_count": len(candidates),
@@ -1996,7 +2663,9 @@ class ParallelSourcesFlow:
         # Parent candidate.merge under the already-opened task span to avoid
         # creating a duplicate task.* observation in the trace.
         parent_run_id = self.trace.task_span_id(task.task_id)
-        async with self.trace.span("candidate.merge", metadata, parent_run_id=parent_run_id) as span:
+        async with self.trace.span(
+            "candidate.merge", metadata, parent_run_id=parent_run_id
+        ) as span:
             started = time.monotonic()
             # Enforce a per-source budget before Judge. This preserves Web/KB/
             # Structured diversity while preventing one KB document or a Web
@@ -2009,9 +2678,7 @@ class ParallelSourcesFlow:
             selected: list[EvidenceCandidate] = []
             for source_type, limit in source_limits.items():
                 rows = [
-                    candidate
-                    for candidate in candidates
-                    if candidate.source_type == source_type
+                    candidate for candidate in candidates if candidate.source_type == source_type
                 ]
                 selected.extend(
                     _lexical_rank(
@@ -2027,7 +2694,9 @@ class ParallelSourcesFlow:
                 top_k=min(self.config.total_candidates_per_task, len(selected)),
                 preferred_domains=self.config.preferred_domains,
             )
-            self.metrics["stage_timings_ms"]["candidate_merge"] += int((time.monotonic() - started) * 1000)
+            self.metrics["stage_timings_ms"]["candidate_merge"] += int(
+                (time.monotonic() - started) * 1000
+            )
             span["output"] = {
                 "ranked_count": len(ranked),
                 "final_candidate_count": len(ranked),
@@ -2052,8 +2721,15 @@ class ParallelSourcesFlow:
         results: list[RetrievalTaskResult] = []
 
         for (
-            task, _query, candidates, errors, usage, selected_ok,
-            _structured_status, task_metrics, task_span,
+            task,
+            _query,
+            candidates,
+            errors,
+            usage,
+            selected_ok,
+            _structured_status,
+            task_metrics,
+            task_span,
         ) in retrieved:
             rank_started = time.monotonic()
             ranked = await self._rank(task, candidates)
@@ -2068,8 +2744,7 @@ class ParallelSourcesFlow:
             status, termination = derive_task_execution_state(
                 errors=all_errors,
                 deadline_reached=(
-                    self.metrics["deadline_reached"]
-                    or task.task_id in self.task_timeouts
+                    self.metrics["deadline_reached"] or task.task_id in self.task_timeouts
                 ),
                 selected_ok=selected_ok,
                 has_usable_evidence=bool(evidence),
@@ -2090,9 +2765,7 @@ class ParallelSourcesFlow:
                     claim.claim_id: "INCONCLUSIVE" for claim in task.atomic_claims
                 },
             )
-            source_fingerprints = {
-                item.source_evidence_fingerprint for item in evidence
-            }
+            source_fingerprints = {item.source_evidence_fingerprint for item in evidence}
             quality = EvidenceQuality(
                 effective_evidence_count=len(evidence),
                 independent_source_count=len(source_fingerprints),
@@ -2105,7 +2778,8 @@ class ParallelSourcesFlow:
             task_snapshot = self.collector.tasks[task.task_id]
             kb_task = self.metrics.get("kb_task", {}).get(task.task_id, {})
             kb_candidates = [
-                candidate for candidate in ranked
+                candidate
+                for candidate in ranked
                 if candidate.source_type == SourceType.KNOWLEDGE_BASE
             ]
             result = RetrievalTaskResult(
@@ -2176,7 +2850,17 @@ class ParallelSourcesFlow:
         groups = []
         ranked_by_task = {}
         task_spans: dict[str, dict[str, Any]] = {}
-        for task, _query, candidates, _errors, _usage, _selected_ok, _structured_status, task_metrics, task_span in retrieved:
+        for (
+            task,
+            _query,
+            candidates,
+            _errors,
+            _usage,
+            _selected_ok,
+            _structured_status,
+            task_metrics,
+            task_span,
+        ) in retrieved:
             rank_started = time.monotonic()
             ranked = await self._rank(task, candidates)
             task_metrics.stage("rank", rank_started)
@@ -2188,19 +2872,22 @@ class ParallelSourcesFlow:
         judge_failed_keys: set[tuple[str, str]] = set()
         plan = self.judge_planner.plan(groups)
         integrity = self.metrics["judge_integrity"]
-        integrity.update({
-            "judge_input_candidate_count": plan.input_candidate_count,
-            "judge_batched_candidate_count": plan.batched_candidate_count,
-            "judge_missing_candidate_count": plan.missing_candidate_count,
-            "judge_duplicate_candidate_count": plan.duplicate_candidate_count,
-        })
+        integrity.update(
+            {
+                "judge_input_candidate_count": plan.input_candidate_count,
+                "judge_batched_candidate_count": plan.batched_candidate_count,
+                "judge_missing_candidate_count": plan.missing_candidate_count,
+                "judge_duplicate_candidate_count": plan.duplicate_candidate_count,
+            }
+        )
         self.metrics["judge_candidate_batch_map"] = {
             f"{task_id}::{candidate_id}": batch_id
             for (task_id, candidate_id), batch_id in plan.candidate_to_batch.items()
         }
         candidate_lookup = {
             (task.task_id, candidate.candidate_id): candidate
-            for task, rows, _ in groups for candidate in rows
+            for task, rows, _ in groups
+            for candidate in rows
         }
         for key in plan.candidate_to_batch:
             self._increment_funnel(key[0], candidate_lookup[key], "judge_batched_count")
@@ -2234,9 +2921,7 @@ class ParallelSourcesFlow:
                 self._record_batch_judge_call()
                 async with batch_semaphore:
                     provider_started = time.monotonic()
-                    batch_record["queue_wait_ms"] = int(
-                        (provider_started - batch_started) * 1000
-                    )
+                    batch_record["queue_wait_ms"] = int((provider_started - batch_started) * 1000)
                     async with self._batch_judge_observation(
                         f"batch_judge.batch_{batch.batch_id.rsplit('-', 1)[-1]}",
                         {
@@ -2268,13 +2953,16 @@ class ParallelSourcesFlow:
                                     affected_ids = [
                                         candidate.candidate_id
                                         for task, candidates, _ in batch.groups
-                                        if task.task_id == task_id for candidate in candidates
+                                        if task.task_id == task_id
+                                        for candidate in candidates
                                     ]
                                     judge_errors_by_task[task_id].extend(
-                                        row.model_copy(update={
-                                            "batch_id": batch.batch_id,
-                                            "affected_candidate_ids": affected_ids,
-                                        })
+                                        row.model_copy(
+                                            update={
+                                                "batch_id": batch.batch_id,
+                                                "affected_candidate_ids": affected_ids,
+                                            }
+                                        )
                                         for row in rows
                                     )
                                 for diagnostic in value.diagnostics:
@@ -2287,68 +2975,107 @@ class ParallelSourcesFlow:
                                             diagnostic.get("neutral_completion_count", 0)
                                         )
                                         completed_candidate_ids.update(
-                                            str(value) for value in diagnostic.get("completed_candidate_ids", [])
+                                            str(value)
+                                            for value in diagnostic.get(
+                                                "completed_candidate_ids", []
+                                            )
                                         )
-                                    provider_meta = diagnostic.get("provider_response_metadata") or {}
+                                    provider_meta = (
+                                        diagnostic.get("provider_response_metadata") or {}
+                                    )
                                     if diagnostic.get("phase") == "initial":
                                         batch_record["raw_response_length"] = int(
                                             diagnostic.get("raw_response_length") or 0
                                         )
-                                    diagnostic_summary.append({
-                                        "phase": diagnostic.get("phase"),
-                                        "raw_response_type": diagnostic.get("raw_response_type"),
-                                        "raw_response_length": diagnostic.get("raw_response_length"),
-                                        "parse_status": "INVALID" if diagnostic.get("initial_parse_error") else "OK",
-                                        "repair_status": diagnostic.get("repair_retry_result") or "not_used",
-                                        "preview": str(diagnostic.get("raw_response_preview", ""))[:200],
-                                    })
+                                    diagnostic_summary.append(
+                                        {
+                                            "phase": diagnostic.get("phase"),
+                                            "raw_response_type": diagnostic.get(
+                                                "raw_response_type"
+                                            ),
+                                            "raw_response_length": diagnostic.get(
+                                                "raw_response_length"
+                                            ),
+                                            "parse_status": "INVALID"
+                                            if diagnostic.get("initial_parse_error")
+                                            else "OK",
+                                            "repair_status": diagnostic.get("repair_retry_result")
+                                            or "not_used",
+                                            "preview": str(
+                                                diagnostic.get("raw_response_preview", "")
+                                            )[:200],
+                                        }
+                                    )
                                     if isinstance(provider_meta, dict):
-                                        model_name = provider_meta.get("model") or provider_meta.get("model_name")
+                                        model_name = provider_meta.get(
+                                            "model"
+                                        ) or provider_meta.get("model_name")
                                         if model_name:
                                             judge_span["model"] = str(model_name)
                                             batch_record["provider_model"] = str(model_name)
                                         judge_span["provider"] = str(
-                                            provider_meta.get("model_provider") or "openai_compatible"
+                                            provider_meta.get("model_provider")
+                                            or "openai_compatible"
                                         )
                                         judge_span["finish_reason"] = str(
-                                            provider_meta.get("stop_reason") or provider_meta.get("finish_reason") or "unavailable"
+                                            provider_meta.get("stop_reason")
+                                            or provider_meta.get("finish_reason")
+                                            or "unavailable"
                                         )
                                         batch_record["finish_reason"] = judge_span["finish_reason"]
                                         raw_usage = provider_meta.get("usage")
                                         if isinstance(raw_usage, dict) and raw_usage:
                                             normalized_usage = {
-                                                "prompt_tokens": raw_usage.get("prompt_tokens") or raw_usage.get("input_tokens"),
-                                                "completion_tokens": raw_usage.get("completion_tokens") or raw_usage.get("output_tokens"),
+                                                "prompt_tokens": raw_usage.get("prompt_tokens")
+                                                or raw_usage.get("input_tokens"),
+                                                "completion_tokens": raw_usage.get(
+                                                    "completion_tokens"
+                                                )
+                                                or raw_usage.get("output_tokens"),
                                                 "total_tokens": raw_usage.get("total_tokens"),
                                             }
                                             judge_span["usage"] = {
-                                                key: token_value for key, token_value in normalized_usage.items()
+                                                key: token_value
+                                                for key, token_value in normalized_usage.items()
                                                 if token_value is not None
                                             }
-                                            batch_record["provider_usage"] = dict(judge_span["usage"])
-                                            batch_record["actual_prompt_tokens"] = normalized_usage.get("prompt_tokens")
-                                            batch_record["completion_tokens"] = normalized_usage.get("completion_tokens")
+                                            batch_record["provider_usage"] = dict(
+                                                judge_span["usage"]
+                                            )
+                                            batch_record["actual_prompt_tokens"] = (
+                                                normalized_usage.get("prompt_tokens")
+                                            )
+                                            batch_record["completion_tokens"] = (
+                                                normalized_usage.get("completion_tokens")
+                                            )
                             returned_keys = {
-                                key for key in batch.candidate_keys
+                                key
+                                for key in batch.candidate_keys
                                 if key in value and key[1] not in completed_candidate_ids
                             }
                             failed_keys = set(batch.candidate_keys) - returned_keys
                             mapping.update(value)
                             judge_failed_keys.update(failed_keys)
                             for key in returned_keys:
-                                self._increment_funnel(key[0], candidate_lookup[key], "judge_returned_count")
+                                self._increment_funnel(
+                                    key[0], candidate_lookup[key], "judge_returned_count"
+                                )
                             for key in failed_keys:
-                                self._increment_funnel(key[0], candidate_lookup[key], "judge_error_count")
+                                self._increment_funnel(
+                                    key[0], candidate_lookup[key], "judge_error_count"
+                                )
                             integrity["judge_returned_candidate_count"] += len(returned_keys)
                             integrity["judge_error_candidate_count"] += len(failed_keys)
-                            batch_record.update({
-                                "status": "SUCCESS" if not failed_keys else "PARTIAL",
-                                "returned_candidate_count": len(returned_keys),
-                                "error_candidate_count": len(failed_keys),
-                                "repair_retry_count": repair_retry_count,
-                                "repair_count": repair_retry_count,
-                                "neutral_completion_count": neutral_completion_count,
-                            })
+                            batch_record.update(
+                                {
+                                    "status": "SUCCESS" if not failed_keys else "PARTIAL",
+                                    "returned_candidate_count": len(returned_keys),
+                                    "error_candidate_count": len(failed_keys),
+                                    "repair_retry_count": repair_retry_count,
+                                    "repair_count": repair_retry_count,
+                                    "neutral_completion_count": neutral_completion_count,
+                                }
+                            )
                             judge_span["output_summary"] = (
                                 f"returned={len(returned_keys)} failed={len(failed_keys)}"
                             )
@@ -2368,15 +3095,17 @@ class ParallelSourcesFlow:
                             layer = timeout_layer(exc) or "provider_timeout"
                             elapsed_ms = int((time.monotonic() - batch_started) * 1000)
                             code = ErrorCode.JUDGE_TIMEOUT if timed_out else ErrorCode.JUDGE_ERROR
-                            batch_record.update({
-                                "status": "TIMEOUT" if timed_out else "ERROR",
-                                "error_code": code.value,
-                                "timeout_layer": layer if timed_out else None,
-                                "timeout_count": 1 if timed_out else 0,
-                                "timeout": timed_out,
-                                "returned_candidate_count": 0,
-                                "error_candidate_count": batch.candidate_count,
-                            })
+                            batch_record.update(
+                                {
+                                    "status": "TIMEOUT" if timed_out else "ERROR",
+                                    "error_code": code.value,
+                                    "timeout_layer": layer if timed_out else None,
+                                    "timeout_count": 1 if timed_out else 0,
+                                    "timeout": timed_out,
+                                    "returned_candidate_count": 0,
+                                    "error_candidate_count": batch.candidate_count,
+                                }
+                            )
                             judge_span["_error"] = True
                             judge_span["_error_message"] = f"{type(exc).__name__}: {code.value}"
                             judge_span["_final_metadata"] = {
@@ -2394,31 +3123,39 @@ class ParallelSourcesFlow:
                             judge_failed_keys.update(batch.candidate_keys)
                             integrity["judge_error_candidate_count"] += batch.candidate_count
                             for key in batch.candidate_keys:
-                                self._increment_funnel(key[0], candidate_lookup[key], "judge_error_count")
+                                self._increment_funnel(
+                                    key[0], candidate_lookup[key], "judge_error_count"
+                                )
                             for task, rows, _ in batch.groups:
                                 affected = [row.candidate_id for row in rows]
                                 if timed_out:
                                     self.task_timeouts.add(task.task_id)
-                                judge_errors_by_task[task.task_id].append(ErrorDetail(
-                                    code=code.value, node="batch_judge",
-                                    tool="llm_batch_evidence_judge", retryable=timed_out,
-                                    reason=(
-                                        f"{batch.batch_id} Evidence Judge 调用超时"
-                                        if timed_out else f"{batch.batch_id} Evidence Judge 调用失败"
-                                    ),
-                                    batch_id=batch.batch_id,
-                                    affected_candidate_ids=affected,
-                                    timeout_layer=layer if timed_out else None,
-                                    configured_timeout_ms=configured_timeout_ms,
-                                    actual_elapsed_ms=elapsed_ms,
-                                )
+                                judge_errors_by_task[task.task_id].append(
+                                    ErrorDetail(
+                                        code=code.value,
+                                        node="batch_judge",
+                                        tool="llm_batch_evidence_judge",
+                                        retryable=timed_out,
+                                        reason=(
+                                            f"{batch.batch_id} Evidence Judge 调用超时"
+                                            if timed_out
+                                            else f"{batch.batch_id} Evidence Judge 调用失败"
+                                        ),
+                                        batch_id=batch.batch_id,
+                                        affected_candidate_ids=affected,
+                                        timeout_layer=layer if timed_out else None,
+                                        configured_timeout_ms=configured_timeout_ms,
+                                        actual_elapsed_ms=elapsed_ms,
+                                    )
                                 )
                         finally:
                             if provider_started is not None:
                                 batch_record["provider_elapsed_ms"] = int(
                                     (time.monotonic() - provider_started) * 1000
                                 )
-                            batch_record["elapsed_ms"] = int((time.monotonic() - batch_started) * 1000)
+                            batch_record["elapsed_ms"] = int(
+                                (time.monotonic() - batch_started) * 1000
+                            )
                 return batch_record
 
             batch_records = await asyncio.gather(*(run_batch(batch) for batch in plan.batches))
@@ -2438,21 +3175,34 @@ class ParallelSourcesFlow:
         self.metrics["judge_timing_scope"] = "request_shared"
         verification_started = time.monotonic()
         results = []
-        for task, _query, candidates, errors, usage, selected_ok, _structured_status, task_metrics, task_span in retrieved:
+        for (
+            task,
+            _query,
+            candidates,
+            errors,
+            usage,
+            selected_ok,
+            _structured_status,
+            task_metrics,
+            task_span,
+        ) in retrieved:
             verification_task_started = time.monotonic()
             evidence: list[EvidenceItem] = []
             task_judge_errors = judge_errors_by_task.get(task.task_id, [])
             ranked = ranked_by_task[task.task_id]
             task_keys = [(task.task_id, candidate.candidate_id) for candidate in ranked]
-            judge_batch_ids = list(dict.fromkeys(
-                plan.candidate_to_batch[key] for key in task_keys if key in plan.candidate_to_batch
-            ))
+            judge_batch_ids = list(
+                dict.fromkeys(
+                    plan.candidate_to_batch[key]
+                    for key in task_keys
+                    if key in plan.candidate_to_batch
+                )
+            )
             judge_candidate_total = len(task_keys)
             judge_candidate_failed = sum(key in judge_failed_keys for key in task_keys)
             judge_candidate_completed = judge_candidate_total - judge_candidate_failed
             judge_completeness_ratio = (
-                judge_candidate_completed / judge_candidate_total
-                if judge_candidate_total else 1.0
+                judge_candidate_completed / judge_candidate_total if judge_candidate_total else 1.0
             )
             for candidate in ranked:
                 candidate_key = (task.task_id, candidate.candidate_id)
@@ -2477,7 +3227,9 @@ class ParallelSourcesFlow:
                         integrity[returned_key] += 1
                     if claim_row.relation == EvidenceRelation.NEUTRAL:
                         reason = str(claim_row.neutral_reason or "AMBIGUOUS_SCOPE")
-                        self.metrics["neutral_reason_distribution"][reason] = self.metrics["neutral_reason_distribution"].get(reason, 0) + 1
+                        self.metrics["neutral_reason_distribution"][reason] = (
+                            self.metrics["neutral_reason_distribution"].get(reason, 0) + 1
+                        )
                 for item in claim_items:
                     created_key = f"evidence_created_{item.relation.value.lower()}_count"
                     if created_key in integrity:
@@ -2488,37 +3240,61 @@ class ParallelSourcesFlow:
                         item.slot_evidence,
                         candidate_id=item.evidence_id,
                     )
-                    item = item.model_copy(update={
-                        "slot_evidence": merged_slot_evidence,
-                        "covered_slots": list(dict.fromkeys([
-                            *item.covered_slots, *merged_slot_evidence.keys(),
-                        ])),
-                    })
+                    item = item.model_copy(
+                        update={
+                            "slot_evidence": merged_slot_evidence,
+                            "covered_slots": list(
+                                dict.fromkeys(
+                                    [
+                                        *item.covered_slots,
+                                        *merged_slot_evidence.keys(),
+                                    ]
+                                )
+                            ),
+                        }
+                    )
                     evidence.append(item)
             evidence = deduplicate_evidence_items(evidence)
-            quality = analyze_evidence_quality(evidence, task.required_slots, len(candidates), self.config)
+            quality = analyze_evidence_quality(
+                evidence, task.required_slots, len(candidates), self.config
+            )
             aggregated_slots, coverage_conflicts = aggregate_slot_evidence(
                 [item.model_dump(mode="json") for item in evidence]
             )
             covered_slot_names = set(aggregated_slots)
-            quality = quality.model_copy(update={
-                "missing_slots": [slot for slot in task.required_slots if slot not in covered_slot_names],
-                "claim_coverage_score": (
-                    len(covered_slot_names & set(task.required_slots)) / max(1, len(task.required_slots))
-                    if task.required_slots else (1.0 if evidence else 0.0)
-                ),
-            })
+            quality = quality.model_copy(
+                update={
+                    "missing_slots": [
+                        slot for slot in task.required_slots if slot not in covered_slot_names
+                    ],
+                    "claim_coverage_score": (
+                        len(covered_slot_names & set(task.required_slots))
+                        / max(1, len(task.required_slots))
+                        if task.required_slots
+                        else (1.0 if evidence else 0.0)
+                    ),
+                }
+            )
             verification = aggregate_verification(
-                evidence, quality, task.line_type, self.config,
-                atomic_claim_verdicts=_atomic_claim_verdicts(task, evidence) if task.atomic_claims else None,
+                evidence,
+                quality,
+                task.line_type,
+                self.config,
+                atomic_claim_verdicts=_atomic_claim_verdicts(task, evidence)
+                if task.atomic_claims
+                else None,
                 claim_logic_operator=task.claim_logic_operator.value,
             )
-            verification = verification.model_copy(update={
-                "aggregated_slot_coverage": aggregated_slots,
-                "coverage_conflicts": coverage_conflicts,
-                "claim_logic_operator": task.claim_logic_operator.value,
-                "atomic_claim_verdicts": _atomic_claim_verdicts(task, evidence) if task.atomic_claims else {},
-            })
+            verification = verification.model_copy(
+                update={
+                    "aggregated_slot_coverage": aggregated_slots,
+                    "coverage_conflicts": coverage_conflicts,
+                    "claim_logic_operator": task.claim_logic_operator.value,
+                    "atomic_claim_verdicts": _atomic_claim_verdicts(task, evidence)
+                    if task.atomic_claims
+                    else {},
+                }
+            )
             all_errors = deduplicate_errors([*errors, *task_judge_errors])
             # Tool execution status is computed independently from verdict.
             # PARTIAL + TOOL_ERROR + REFUTED is a legitimate combination: a
@@ -2527,13 +3303,16 @@ class ParallelSourcesFlow:
             # selected mandatory KB failed (genuinely cannot close the task).
             status, termination = derive_task_execution_state(
                 errors=all_errors,
-                deadline_reached=self.metrics["deadline_reached"] or task.task_id in self.task_timeouts,
+                deadline_reached=self.metrics["deadline_reached"]
+                or task.task_id in self.task_timeouts,
                 selected_ok=selected_ok,
                 has_usable_evidence=bool(evidence),
             )
             if not selected_ok:
                 verification = VerificationResult(
-                    verdict=VerificationVerdict.INCONCLUSIVE, upstream_status="doubtful", confidence=0,
+                    verdict=VerificationVerdict.INCONCLUSIVE,
+                    upstream_status="doubtful",
+                    confidence=0,
                     reason="Mandatory selected knowledge retrieval failed; other sources cannot close the task.",
                     sufficiency_path="SELECTED_KB_FAIL_CLOSED",
                     override_applied=False,
@@ -2543,70 +3322,119 @@ class ParallelSourcesFlow:
             # SUCCESS/SUFFICIENT when no tool errors remain at all; otherwise
             # keep PARTIAL/TOOL_ERROR and let the verdict speak for itself.
             if (
-                verification.verdict in {VerificationVerdict.SUPPORTED, VerificationVerdict.REFUTED}
-                and not all_errors and selected_ok
-                and not self.metrics["deadline_reached"] and task.task_id not in self.task_timeouts
+                verification.verdict
+                in {VerificationVerdict.SUPPORTED, VerificationVerdict.REFUTED}
+                and not all_errors
+                and selected_ok
+                and not self.metrics["deadline_reached"]
+                and task.task_id not in self.task_timeouts
             ):
                 status, termination = ExecutionStatus.SUCCESS, TerminationReason.SUFFICIENT
             gap_reason = derive_evidence_gap_reason(
-                quality, verification, all_errors, self.config, selected_ok=selected_ok,
+                quality,
+                verification,
+                all_errors,
+                self.config,
+                selected_ok=selected_ok,
             )
             gap_plan = plan_gap_retrieval(
-                task, gap_reason=gap_reason,
-                missing_slots=list(quality.missing_slots), round_number=0,
+                task,
+                gap_reason=gap_reason,
+                missing_slots=list(quality.missing_slots),
+                round_number=0,
             )
             verification_parent = self.trace.task_span_id(task.task_id)
             async with self.trace.span(
                 "numeric.verify",
-                {"request_id": task.request_id, "task_id": task.task_id,
-                 "item_id": task.item_id, "line_type": task.line_type.value,
-                 "candidate_count": len(task_keys), "status": "SUCCESS"},
+                {
+                    "request_id": task.request_id,
+                    "task_id": task.task_id,
+                    "item_id": task.item_id,
+                    "line_type": task.line_type.value,
+                    "candidate_count": len(task_keys),
+                    "status": "SUCCESS",
+                },
                 parent_run_id=verification_parent,
             ) as numeric_span:
-                numeric_span["output"] = {"candidate_count": len(task_keys), "override_count": sum(1 for key in task_keys if key in mapping and mapping[key].override_reason)}
+                numeric_span["output"] = {
+                    "candidate_count": len(task_keys),
+                    "override_count": sum(
+                        1 for key in task_keys if key in mapping and mapping[key].override_reason
+                    ),
+                }
             async with self.trace.span(
                 "slot.aggregate",
-                {"request_id": task.request_id, "task_id": task.task_id,
-                 "item_id": task.item_id, "line_type": task.line_type.value,
-                 "candidate_count": len(evidence), "status": "SUCCESS"},
+                {
+                    "request_id": task.request_id,
+                    "task_id": task.task_id,
+                    "item_id": task.item_id,
+                    "line_type": task.line_type.value,
+                    "candidate_count": len(evidence),
+                    "status": "SUCCESS",
+                },
                 parent_run_id=verification_parent,
             ) as slot_span:
-                slot_span["output"] = {"covered_slot_count": len({slot for item in evidence for slot in item.covered_slots}), "missing_slot_count": len(quality.missing_slots)}
+                slot_span["output"] = {
+                    "covered_slot_count": len(
+                        {slot for item in evidence for slot in item.covered_slots}
+                    ),
+                    "missing_slot_count": len(quality.missing_slots),
+                }
             async with self.trace.span(
                 "gap.analyze",
-                {"request_id": task.request_id, "task_id": task.task_id,
-                 "item_id": task.item_id, "line_type": task.line_type.value,
-                 "status": "SUCCESS", "gap_reason": gap_reason},
+                {
+                    "request_id": task.request_id,
+                    "task_id": task.task_id,
+                    "item_id": task.item_id,
+                    "line_type": task.line_type.value,
+                    "status": "SUCCESS",
+                    "gap_reason": gap_reason,
+                },
                 parent_run_id=verification_parent,
             ) as gap_span:
-                gap_span["output"] = {"triggered": gap_plan.triggered, "query_count": len(gap_plan.queries)}
+                gap_span["output"] = {
+                    "triggered": gap_plan.triggered,
+                    "query_count": len(gap_plan.queries),
+                }
             dynamic_reason = build_verification_reason(
-                verification.verdict, status, termination, quality, all_errors, gap_reason, self.config,
+                verification.verdict,
+                status,
+                termination,
+                quality,
+                all_errors,
+                gap_reason,
+                self.config,
             )
             verification = verification.model_copy(update={"reason": dynamic_reason})
             if judge_candidate_failed:
-                verification = verification.model_copy(update={
-                    "reason": (
-                        f"{verification.reason} Judge 候选完成度为 "
-                        f"{judge_candidate_completed}/{judge_candidate_total}，"
-                        f"另有 {judge_candidate_failed} 条候选明确标记为 judge_unavailable。"
-                    )
-                })
+                verification = verification.model_copy(
+                    update={
+                        "reason": (
+                            f"{verification.reason} Judge 候选完成度为 "
+                            f"{judge_candidate_completed}/{judge_candidate_total}，"
+                            f"另有 {judge_candidate_failed} 条候选明确标记为 judge_unavailable。"
+                        )
+                    }
+                )
             # Verification is a real per-task operation: wrap it in a span
             # parented under the task span, with business metadata so the
             # verdict and weight can be diagnosed per task.
             async with self.trace.span(
                 f"verification.{task.line_type.value}",
                 {
-                    "request_id": task.request_id, "task_id": task.task_id, "item_id": task.item_id,
+                    "request_id": task.request_id,
+                    "task_id": task.task_id,
+                    "item_id": task.item_id,
                     "line_type": task.line_type.value,
                     "effective_evidence_count": len(evidence),
                     "support_weight": sum(
-                        it.scores.final for it in evidence
+                        it.scores.final
+                        for it in evidence
                         if it.relation.value == "SUPPORT" and it.scores
                     ),
                     "refute_weight": sum(
-                        it.scores.final for it in evidence
+                        it.scores.final
+                        for it in evidence
                         if it.relation.value == "REFUTE" and it.scores
                     ),
                     "verdict": verification.verdict.value,
@@ -2631,16 +3459,22 @@ class ParallelSourcesFlow:
             task_snapshot = self.collector.tasks[task.task_id]
             kb_task = self.metrics.get("kb_task", {}).get(task.task_id, {})
             kb_candidates = [
-                candidate for candidate in candidates
+                candidate
+                for candidate in candidates
                 if candidate.source_type == SourceType.KNOWLEDGE_BASE
             ]
             atomic_coverage = {
                 claim.claim_id: sum(
-                    1 for candidate in kb_candidates
-                    if any(token in candidate.content for token in re.findall(
-                        r"[\u3400-\u9fffA-Za-z]{2,}",
-                        getattr(claim, "source_text_span", "") or getattr(claim, "qualifier", ""),
-                    )[:4])
+                    1
+                    for candidate in kb_candidates
+                    if any(
+                        token in candidate.content
+                        for token in re.findall(
+                            r"[\u3400-\u9fffA-Za-z]{2,}",
+                            getattr(claim, "source_text_span", "")
+                            or getattr(claim, "qualifier", ""),
+                        )[:4]
+                    )
                 )
                 for claim in task.atomic_claims
             }
@@ -2649,12 +3483,21 @@ class ParallelSourcesFlow:
                 for slot in task.required_slots
             }
             result = RetrievalTaskResult(
-                task_id=task.task_id, item_id=task.item_id, line_type=task.line_type, node_id=task.node_id,
-                hypothesis_id=task.hypothesis_id, target_text=task.target_text, execution_status=status,
-                termination_reason=termination, verification=verification, evidence_items=evidence,
-                evidence_quality=quality, tool_usage=usage,
+                task_id=task.task_id,
+                item_id=task.item_id,
+                line_type=task.line_type,
+                node_id=task.node_id,
+                hypothesis_id=task.hypothesis_id,
+                target_text=task.target_text,
+                execution_status=status,
+                termination_reason=termination,
+                verification=verification,
+                evidence_items=evidence,
+                evidence_quality=quality,
+                tool_usage=usage,
                 evidence_gap=gap_reason,
-                errors=all_errors, elapsed_ms=elapsed_ms,
+                errors=all_errors,
+                elapsed_ms=elapsed_ms,
                 node_timings_ms=dict(task_snapshot["stage_timings_ms"]),
                 judge_batches=judge_batch_ids,
                 judge_candidate_total=judge_candidate_total,
@@ -2662,23 +3505,39 @@ class ParallelSourcesFlow:
                 judge_candidate_failed=judge_candidate_failed,
                 judge_completeness_ratio=judge_completeness_ratio,
                 retrieved_candidate_count=len(candidates),
-                support_count=sum(1 for item in evidence if item.relation == EvidenceRelation.SUPPORT),
-                refute_count=sum(1 for item in evidence if item.relation == EvidenceRelation.REFUTE),
-                supplement_count=sum(1 for item in evidence if item.relation == EvidenceRelation.SUPPLEMENT),
-                neutral_count=sum(1 for key in task_keys if key in mapping and mapping[key].relation == EvidenceRelation.NEUTRAL),
-                neutral_reasons=list(dict.fromkeys(
-                    mapping[key].neutral_reason or "AMBIGUOUS_SCOPE"
-                    for key in task_keys if key in mapping and mapping[key].relation == EvidenceRelation.NEUTRAL
-                )),
+                support_count=sum(
+                    1 for item in evidence if item.relation == EvidenceRelation.SUPPORT
+                ),
+                refute_count=sum(
+                    1 for item in evidence if item.relation == EvidenceRelation.REFUTE
+                ),
+                supplement_count=sum(
+                    1 for item in evidence if item.relation == EvidenceRelation.SUPPLEMENT
+                ),
+                neutral_count=sum(
+                    1
+                    for key in task_keys
+                    if key in mapping and mapping[key].relation == EvidenceRelation.NEUTRAL
+                ),
+                neutral_reasons=list(
+                    dict.fromkeys(
+                        mapping[key].neutral_reason or "AMBIGUOUS_SCOPE"
+                        for key in task_keys
+                        if key in mapping and mapping[key].relation == EvidenceRelation.NEUTRAL
+                    )
+                ),
                 missing_slots_before_gap_retrieval=list(quality.missing_slots),
                 missing_slots_after_gap_retrieval=list(quality.missing_slots),
                 gap_retrieval_triggered=gap_plan.triggered,
                 gap_queries=gap_plan.queries,
                 atomic_claim_count=len(task.atomic_claims),
                 kb_query_variant_count=int(kb_task.get("query_variant_count", 0)),
-                kb_query_result_count_by_query=dict(kb_task.get("query_result_count_by_query", {})),
+                kb_query_result_count_by_query=dict(
+                    kb_task.get("query_result_count_by_query", {})
+                ),
                 kb_query_zero_hit_count=sum(
-                    int(value == 0) for value in kb_task.get("query_result_count_by_query", {}).values()
+                    int(value == 0)
+                    for value in kb_task.get("query_result_count_by_query", {}).values()
                 ),
                 kb_raw_candidate_count=int(kb_task.get("raw_candidate_count", 0)),
                 kb_adjacent_chunk_count=int(kb_task.get("adjacent_chunk_count", 0)),
@@ -2739,15 +3598,21 @@ class ParallelSourcesFlow:
                 return False
             return True
 
-        gap_results = await asyncio.gather(*(
-            self._run_gap_round(task, result_by_task[task.task_id], retrieved_by_task[task.task_id])
-            for task, *_ in retrieved
-            if gap_eligible(result_by_task[task.task_id])
-        ))
+        gap_results = await asyncio.gather(
+            *(
+                self._run_gap_round(
+                    task, result_by_task[task.task_id], retrieved_by_task[task.task_id]
+                )
+                for task, *_ in retrieved
+                if gap_eligible(result_by_task[task.task_id])
+            )
+        )
         for updated in gap_results:
             result_by_task[updated.task_id] = updated
         results = [result_by_task[task.task_id] for task, *_ in retrieved]
-        self.metrics["stage_timings_ms"]["verification"] += int((time.monotonic() - verification_started) * 1000)
+        self.metrics["stage_timings_ms"]["verification"] += int(
+            (time.monotonic() - verification_started) * 1000
+        )
         return results
 
     async def _run_gap_round(
@@ -2784,15 +3649,23 @@ class ParallelSourcesFlow:
         self.metrics["gap_retrieval"].setdefault("triggered_task_count", 0)
         self.metrics["gap_retrieval"]["triggered_task_count"] += 1
         self.metrics["gap_retrieval"].setdefault("query_count", 0)
-        self.metrics["gap_retrieval"]["web_search_count"] = self.metrics["gap_retrieval"].get("web_search_count", 0)
-        self.metrics["gap_retrieval"]["kb_retrieve_count"] = self.metrics["gap_retrieval"].get("kb_retrieve_count", 0)
+        self.metrics["gap_retrieval"]["web_search_count"] = self.metrics["gap_retrieval"].get(
+            "web_search_count", 0
+        )
+        self.metrics["gap_retrieval"]["kb_retrieve_count"] = self.metrics["gap_retrieval"].get(
+            "kb_retrieve_count", 0
+        )
 
         _, _, original_candidates, original_errors, usage, selected_ok, _, _, _ = retrieved_row
-        existing_keys = {source_evidence_fingerprint(candidate) for candidate in original_candidates}
+        existing_keys = {
+            source_evidence_fingerprint(candidate) for candidate in original_candidates
+        }
         gap_candidates: list[EvidenceCandidate] = []
         gap_errors: list[ErrorDetail] = []
         query_items = [
-            QueryItem(query_id=f"{task.task_id}:gap:{index}", query=query, purpose="gap slot retrieval")
+            QueryItem(
+                query_id=f"{task.task_id}:gap:{index}", query=query, purpose="gap slot retrieval"
+            )
             for index, query in enumerate(plan.queries, 1)
         ]
         gap_started = time.monotonic()
@@ -2817,23 +3690,40 @@ class ParallelSourcesFlow:
                 # provider calls still obey their own semaphores/deadlines.
                 web_value, kb_value = await asyncio.gather(
                     self._web(task, query_item),
-                    self._kb(task, self.config.public_knowledge_ids, "configured_public", query_override=query_item.query),
+                    self._kb(
+                        task,
+                        self.config.public_knowledge_ids,
+                        "configured_public",
+                        query_override=query_item.query,
+                    ),
                     return_exceptions=True,
                 )
                 self.metrics["gap_retrieval"]["web_search_count"] += 1
-                self.metrics["gap_retrieval"]["kb_retrieve_count"] += int(bool(self.config.public_knowledge_ids))
+                self.metrics["gap_retrieval"]["kb_retrieve_count"] += int(
+                    bool(self.config.public_knowledge_ids)
+                )
                 for value in (web_value, kb_value):
                     if isinstance(value, BaseException):
-                        gap_errors.append(ErrorDetail(
-                            code=ErrorCode.WEB_PROVIDER_ERROR.value if value is web_value else ErrorCode.KB_PROVIDER_ERROR.value,
-                            node="gap_retrieve", tool="web_search" if value is web_value else "bisheng_vector_retrieve",
-                            retryable=True, reason=f"{type(value).__name__}: gap retrieval failed",
-                        ))
+                        gap_errors.append(
+                            ErrorDetail(
+                                code=ErrorCode.WEB_PROVIDER_ERROR.value
+                                if value is web_value
+                                else ErrorCode.KB_PROVIDER_ERROR.value,
+                                node="gap_retrieve",
+                                tool="web_search"
+                                if value is web_value
+                                else "bisheng_vector_retrieve",
+                                retryable=True,
+                                reason=f"{type(value).__name__}: gap retrieval failed",
+                            )
+                        )
                         continue
                     rows, errors = value
                     # Empty search results are a valid evidence gap, not a
                     # tool failure; preserve genuine provider/timeouts only.
-                    gap_errors.extend(error for error in errors if error.code not in {"WEB_NO_RESULT"})
+                    gap_errors.extend(
+                        error for error in errors if error.code not in {"WEB_NO_RESULT"}
+                    )
                     for candidate in rows:
                         key = source_evidence_fingerprint(candidate)
                         if key not in existing_keys:
@@ -2850,15 +3740,21 @@ class ParallelSourcesFlow:
         if not gap_candidates:
             self.metrics["gap_retrieval"].setdefault("unresolved_task_count", 0)
             self.metrics["gap_retrieval"]["unresolved_task_count"] += 1
-            return result.model_copy(update={
-                "gap_retrieval_triggered": True,
-                "gap_queries": plan.queries,
-                "gap_new_candidates": 0,
-                "gap_new_evidence": 0,
-                "missing_slots_before_gap_retrieval": list(result.evidence_quality.missing_slots),
-                "missing_slots_after_gap_retrieval": list(result.evidence_quality.missing_slots),
-                "errors": deduplicate_errors([*result.errors, *gap_errors]),
-            })
+            return result.model_copy(
+                update={
+                    "gap_retrieval_triggered": True,
+                    "gap_queries": plan.queries,
+                    "gap_new_candidates": 0,
+                    "gap_new_evidence": 0,
+                    "missing_slots_before_gap_retrieval": list(
+                        result.evidence_quality.missing_slots
+                    ),
+                    "missing_slots_after_gap_retrieval": list(
+                        result.evidence_quality.missing_slots
+                    ),
+                    "errors": deduplicate_errors([*result.errors, *gap_errors]),
+                }
+            )
 
         # Gap candidates use the exact same lossless token/candidate planner as
         # the initial round. This prevents per-task calls from bypassing batch
@@ -2869,8 +3765,12 @@ class ParallelSourcesFlow:
             [(task, gap_candidates, build_prepared_context(task))],
             batch_id_prefix=f"gap-judge-{task.task_id.rsplit(':', 1)[-1]}",
         )
-        self.metrics["judge_integrity"]["judge_input_candidate_count"] += gap_plan.input_candidate_count
-        self.metrics["judge_integrity"]["judge_batched_candidate_count"] += gap_plan.batched_candidate_count
+        self.metrics["judge_integrity"]["judge_input_candidate_count"] += (
+            gap_plan.input_candidate_count
+        )
+        self.metrics["judge_integrity"]["judge_batched_candidate_count"] += (
+            gap_plan.batched_candidate_count
+        )
         for candidate in gap_candidates:
             self._increment_funnel(task.task_id, candidate, "judge_ready_count")
             self._increment_funnel(task.task_id, candidate, "judge_batched_count")
@@ -2899,64 +3799,106 @@ class ParallelSourcesFlow:
                 record["queue_wait_ms"] = int((provider_started - queued_at) * 1000)
                 async with self._batch_judge_observation(
                     "gap.batch_judge",
-                    {"request_id": task.request_id, "task_id": task.task_id, "batch_id": batch.batch_id,
-                     "candidate_count": batch.candidate_count, "round": 1,
-                     "estimated_input_tokens": batch.estimated_input_tokens},
+                    {
+                        "request_id": task.request_id,
+                        "task_id": task.task_id,
+                        "batch_id": batch.batch_id,
+                        "candidate_count": batch.candidate_count,
+                        "round": 1,
+                        "estimated_input_tokens": batch.estimated_input_tokens,
+                    },
                     parent_run_id=self.trace.run_id_for(task.request_id),
                 ) as judge_span:
                     try:
                         value = await self._measured_deadline_call(
                             "llm_batch_evidence_judge",
                             self.deps.batch_judge.judge_many(batch.groups),
-                            self._remaining(self.config.parallel_batch_judge_timeout_ms, task.task_id),
+                            self._remaining(
+                                self.config.parallel_batch_judge_timeout_ms, task.task_id
+                            ),
                         )
-                        batch_values = {key: value[key] for key in batch.candidate_keys if key in value}
+                        batch_values = {
+                            key: value[key] for key in batch.candidate_keys if key in value
+                        }
                         gap_mapping.update(batch_values)
                         for rows in getattr(value, "errors_by_task", {}).values():
                             gap_judge_errors.extend(
                                 row.model_copy(update={"batch_id": batch.batch_id}) for row in rows
                             )
                         diagnostics = list(getattr(value, "diagnostics", []) or [])
-                        record["repair_count"] = sum(row.get("phase") == "repair_retry" for row in diagnostics)
+                        record["repair_count"] = sum(
+                            row.get("phase") == "repair_retry" for row in diagnostics
+                        )
                         for diagnostic in diagnostics:
                             provider_meta = diagnostic.get("provider_response_metadata") or {}
-                            usage_data = provider_meta.get("usage") if isinstance(provider_meta, dict) else None
+                            usage_data = (
+                                provider_meta.get("usage")
+                                if isinstance(provider_meta, dict)
+                                else None
+                            )
                             if isinstance(usage_data, dict):
-                                record["actual_prompt_tokens"] = usage_data.get("prompt_tokens") or usage_data.get("input_tokens")
-                                record["completion_tokens"] = usage_data.get("completion_tokens") or usage_data.get("output_tokens")
+                                record["actual_prompt_tokens"] = usage_data.get(
+                                    "prompt_tokens"
+                                ) or usage_data.get("input_tokens")
+                                record["completion_tokens"] = usage_data.get(
+                                    "completion_tokens"
+                                ) or usage_data.get("output_tokens")
                         failed = batch.candidate_count - len(batch_values)
-                        record.update({
-                            "status": "SUCCESS" if failed == 0 else "PARTIAL",
-                            "returned_candidate_count": len(batch_values),
-                            "error_candidate_count": failed,
-                        })
-                        judge_span["output_summary"] = f"returned={len(batch_values)} failed={failed}"
+                        record.update(
+                            {
+                                "status": "SUCCESS" if failed == 0 else "PARTIAL",
+                                "returned_candidate_count": len(batch_values),
+                                "error_candidate_count": failed,
+                            }
+                        )
+                        judge_span["output_summary"] = (
+                            f"returned={len(batch_values)} failed={failed}"
+                        )
                     except BaseException as exc:
                         timed_out = is_timeout(exc)
-                        record.update({
-                            "status": "TIMEOUT" if timed_out else "ERROR",
-                            "timeout": timed_out,
-                            "returned_candidate_count": 0,
-                            "error_candidate_count": batch.candidate_count,
-                        })
-                        gap_judge_errors.append(ErrorDetail(
-                            code=ErrorCode.JUDGE_TIMEOUT.value if timed_out else ErrorCode.JUDGE_ERROR.value,
-                            node="gap.batch_judge", tool="llm_batch_evidence_judge", retryable=timed_out,
-                            reason=f"{type(exc).__name__}: gap Judge failed", batch_id=batch.batch_id,
-                            affected_candidate_ids=batch.candidate_ids,
-                        ))
+                        record.update(
+                            {
+                                "status": "TIMEOUT" if timed_out else "ERROR",
+                                "timeout": timed_out,
+                                "returned_candidate_count": 0,
+                                "error_candidate_count": batch.candidate_count,
+                            }
+                        )
+                        gap_judge_errors.append(
+                            ErrorDetail(
+                                code=ErrorCode.JUDGE_TIMEOUT.value
+                                if timed_out
+                                else ErrorCode.JUDGE_ERROR.value,
+                                node="gap.batch_judge",
+                                tool="llm_batch_evidence_judge",
+                                retryable=timed_out,
+                                reason=f"{type(exc).__name__}: gap Judge failed",
+                                batch_id=batch.batch_id,
+                                affected_candidate_ids=batch.candidate_ids,
+                            )
+                        )
                         judge_span["_error"] = True
                         judge_span["_error_message"] = gap_judge_errors[-1].reason
                     finally:
-                        record["provider_elapsed_ms"] = int((time.monotonic() - provider_started) * 1000)
+                        record["provider_elapsed_ms"] = int(
+                            (time.monotonic() - provider_started) * 1000
+                        )
             return record
 
-        gap_batch_records = await asyncio.gather(*(run_gap_batch(batch) for batch in gap_plan.batches))
+        gap_batch_records = await asyncio.gather(
+            *(run_gap_batch(batch) for batch in gap_plan.batches)
+        )
 
         self.metrics["judge_integrity"]["judge_returned_candidate_count"] += len(gap_mapping)
-        self.metrics["judge_integrity"]["judge_error_candidate_count"] += max(0, len(gap_candidates) - len(gap_mapping))
+        self.metrics["judge_integrity"]["judge_error_candidate_count"] += max(
+            0, len(gap_candidates) - len(gap_mapping)
+        )
         for candidate in gap_candidates:
-            field = "judge_returned_count" if (task.task_id, candidate.candidate_id) in gap_mapping else "judge_error_count"
+            field = (
+                "judge_returned_count"
+                if (task.task_id, candidate.candidate_id) in gap_mapping
+                else "judge_error_count"
+            )
             self._increment_funnel(task.task_id, candidate, field)
         integrity = self.metrics["judge_integrity"]
         integrity["judge_missing_candidate_count"] = max(
@@ -2990,7 +3932,9 @@ class ParallelSourcesFlow:
                     neutral_count += 1
                     reason = str(claim_row.neutral_reason or "AMBIGUOUS_SCOPE")
                     neutral_reasons.append(reason)
-                    self.metrics["neutral_reason_distribution"][reason] = self.metrics["neutral_reason_distribution"].get(reason, 0) + 1
+                    self.metrics["neutral_reason_distribution"][reason] = (
+                        self.metrics["neutral_reason_distribution"].get(reason, 0) + 1
+                    )
             for extra_item in claim_items:
                 merged = normalize_slot_evidence(
                     task.required_slots,
@@ -2998,56 +3942,107 @@ class ParallelSourcesFlow:
                     extra_item.slot_evidence,
                     candidate_id=extra_item.evidence_id,
                 )
-                extra_evidence.append(extra_item.model_copy(update={
-                    "slot_evidence": merged,
-                    "covered_slots": list(dict.fromkeys([*extra_item.covered_slots, *merged.keys()])),
-                }))
+                extra_evidence.append(
+                    extra_item.model_copy(
+                        update={
+                            "slot_evidence": merged,
+                            "covered_slots": list(
+                                dict.fromkeys([*extra_item.covered_slots, *merged.keys()])
+                            ),
+                        }
+                    )
+                )
 
         combined_evidence = deduplicate_evidence_items([*result.evidence_items, *extra_evidence])
         new_evidence_ids = {item.evidence_id for item in combined_evidence} - {
             item.evidence_id for item in result.evidence_items
         }
-        extra_evidence = [item for item in combined_evidence if item.evidence_id in new_evidence_ids]
-        quality = analyze_evidence_quality(combined_evidence, task.required_slots, len(original_candidates) + len(gap_candidates), self.config)
+        extra_evidence = [
+            item for item in combined_evidence if item.evidence_id in new_evidence_ids
+        ]
+        quality = analyze_evidence_quality(
+            combined_evidence,
+            task.required_slots,
+            len(original_candidates) + len(gap_candidates),
+            self.config,
+        )
         aggregated_slots, coverage_conflicts = aggregate_slot_evidence(
             [item.model_dump(mode="json") for item in combined_evidence]
         )
         covered_slot_names = set(aggregated_slots)
-        quality = quality.model_copy(update={
-            "missing_slots": [slot for slot in task.required_slots if slot not in covered_slot_names],
-            "claim_coverage_score": (
-                len(covered_slot_names & set(task.required_slots)) / max(1, len(task.required_slots))
-                if task.required_slots else (1.0 if combined_evidence else 0.0)
-            ),
-        })
+        quality = quality.model_copy(
+            update={
+                "missing_slots": [
+                    slot for slot in task.required_slots if slot not in covered_slot_names
+                ],
+                "claim_coverage_score": (
+                    len(covered_slot_names & set(task.required_slots))
+                    / max(1, len(task.required_slots))
+                    if task.required_slots
+                    else (1.0 if combined_evidence else 0.0)
+                ),
+            }
+        )
         verification = aggregate_verification(
-            combined_evidence, quality, task.line_type, self.config,
-            atomic_claim_verdicts=_atomic_claim_verdicts(task, combined_evidence) if task.atomic_claims else None,
+            combined_evidence,
+            quality,
+            task.line_type,
+            self.config,
+            atomic_claim_verdicts=_atomic_claim_verdicts(task, combined_evidence)
+            if task.atomic_claims
+            else None,
             claim_logic_operator=task.claim_logic_operator.value,
         )
-        verification = verification.model_copy(update={
-            "aggregated_slot_coverage": aggregated_slots,
-            "coverage_conflicts": coverage_conflicts,
-            "claim_logic_operator": task.claim_logic_operator.value,
-            "atomic_claim_verdicts": _atomic_claim_verdicts(task, combined_evidence) if task.atomic_claims else {},
-        })
+        verification = verification.model_copy(
+            update={
+                "aggregated_slot_coverage": aggregated_slots,
+                "coverage_conflicts": coverage_conflicts,
+                "claim_logic_operator": task.claim_logic_operator.value,
+                "atomic_claim_verdicts": _atomic_claim_verdicts(task, combined_evidence)
+                if task.atomic_claims
+                else {},
+            }
+        )
         all_errors = deduplicate_errors([*result.errors, *gap_errors, *gap_judge_errors])
         gap_reason_after = derive_evidence_gap_reason(
-            quality, verification, all_errors, self.config, selected_ok=selected_ok,
+            quality,
+            verification,
+            all_errors,
+            self.config,
+            selected_ok=selected_ok,
         )
         status, termination = derive_task_execution_state(
             errors=all_errors,
-            deadline_reached=self.metrics["deadline_reached"] or task.task_id in self.task_timeouts,
+            deadline_reached=self.metrics["deadline_reached"]
+            or task.task_id in self.task_timeouts,
             selected_ok=selected_ok,
             has_usable_evidence=bool(combined_evidence),
         )
-        if verification.verdict in {VerificationVerdict.SUPPORTED, VerificationVerdict.REFUTED} and not all_errors and selected_ok:
+        if (
+            verification.verdict in {VerificationVerdict.SUPPORTED, VerificationVerdict.REFUTED}
+            and not all_errors
+            and selected_ok
+        ):
             status, termination = ExecutionStatus.SUCCESS, TerminationReason.SUFFICIENT
-        verification = verification.model_copy(update={
-            "reason": build_verification_reason(verification.verdict, status, termination, quality, all_errors, gap_reason_after, self.config),
-        })
-        resolved = not quality.missing_slots and verification.verdict != VerificationVerdict.INCONCLUSIVE
-        resolved_slot_count = len(set(result.evidence_quality.missing_slots) - set(quality.missing_slots))
+        verification = verification.model_copy(
+            update={
+                "reason": build_verification_reason(
+                    verification.verdict,
+                    status,
+                    termination,
+                    quality,
+                    all_errors,
+                    gap_reason_after,
+                    self.config,
+                ),
+            }
+        )
+        resolved = (
+            not quality.missing_slots and verification.verdict != VerificationVerdict.INCONCLUSIVE
+        )
+        resolved_slot_count = len(
+            set(result.evidence_quality.missing_slots) - set(quality.missing_slots)
+        )
         verdict_changed = verification.verdict != result.verification.verdict
         self.metrics["gap_retrieval"]["new_evidence_count"] += len(extra_evidence)
         self.metrics["gap_retrieval"]["new_valid_evidence_count"] += len(extra_evidence)
@@ -3058,35 +4053,48 @@ class ParallelSourcesFlow:
         self.metrics["gap_retrieval"].setdefault("unresolved_task_count", 0)
         self.metrics["gap_retrieval"]["resolved_task_count"] += int(resolved)
         self.metrics["gap_retrieval"]["unresolved_task_count"] += int(not resolved)
-        return result.model_copy(update={
-            "execution_status": status,
-            "termination_reason": termination,
-            "verification": verification,
-            "evidence_items": combined_evidence,
-            "evidence_quality": quality,
-            "evidence_gap": gap_reason_after,
-            "errors": all_errors,
-            "judge_batches": list(dict.fromkeys([*result.judge_batches, *gap_batch_ids])),
-            "judge_candidate_total": result.judge_candidate_total + len(gap_candidates),
-            "judge_candidate_completed": result.judge_candidate_completed + len(gap_mapping),
-            "judge_candidate_failed": result.judge_candidate_failed + max(0, len(gap_candidates) - len(gap_mapping)),
-            "judge_completeness_ratio": (result.judge_candidate_completed + len(gap_mapping)) / max(1, result.judge_candidate_total + len(gap_candidates)),
-            "retrieved_candidate_count": result.retrieved_candidate_count + len(gap_candidates),
-            "support_count": sum(item.relation == EvidenceRelation.SUPPORT for item in combined_evidence),
-            "refute_count": sum(item.relation == EvidenceRelation.REFUTE for item in combined_evidence),
-            "supplement_count": sum(item.relation == EvidenceRelation.SUPPLEMENT for item in combined_evidence),
-            "neutral_count": result.neutral_count + neutral_count,
-            "neutral_reasons": list(dict.fromkeys([*result.neutral_reasons, *neutral_reasons])),
-            "missing_slots_before_gap_retrieval": list(result.evidence_quality.missing_slots),
-            "missing_slots_after_gap_retrieval": list(quality.missing_slots),
-            "gap_retrieval_triggered": True,
-            "gap_queries": plan.queries,
-            "gap_new_candidates": len(gap_candidates),
-            "gap_new_evidence": len(extra_evidence),
-            "gap_resolved_slot_count": resolved_slot_count,
-            "gap_verdict_changed": verdict_changed,
-            "gap_resolved": resolved,
-        })
+        return result.model_copy(
+            update={
+                "execution_status": status,
+                "termination_reason": termination,
+                "verification": verification,
+                "evidence_items": combined_evidence,
+                "evidence_quality": quality,
+                "evidence_gap": gap_reason_after,
+                "errors": all_errors,
+                "judge_batches": list(dict.fromkeys([*result.judge_batches, *gap_batch_ids])),
+                "judge_candidate_total": result.judge_candidate_total + len(gap_candidates),
+                "judge_candidate_completed": result.judge_candidate_completed + len(gap_mapping),
+                "judge_candidate_failed": result.judge_candidate_failed
+                + max(0, len(gap_candidates) - len(gap_mapping)),
+                "judge_completeness_ratio": (result.judge_candidate_completed + len(gap_mapping))
+                / max(1, result.judge_candidate_total + len(gap_candidates)),
+                "retrieved_candidate_count": result.retrieved_candidate_count
+                + len(gap_candidates),
+                "support_count": sum(
+                    item.relation == EvidenceRelation.SUPPORT for item in combined_evidence
+                ),
+                "refute_count": sum(
+                    item.relation == EvidenceRelation.REFUTE for item in combined_evidence
+                ),
+                "supplement_count": sum(
+                    item.relation == EvidenceRelation.SUPPLEMENT for item in combined_evidence
+                ),
+                "neutral_count": result.neutral_count + neutral_count,
+                "neutral_reasons": list(
+                    dict.fromkeys([*result.neutral_reasons, *neutral_reasons])
+                ),
+                "missing_slots_before_gap_retrieval": list(result.evidence_quality.missing_slots),
+                "missing_slots_after_gap_retrieval": list(quality.missing_slots),
+                "gap_retrieval_triggered": True,
+                "gap_queries": plan.queries,
+                "gap_new_candidates": len(gap_candidates),
+                "gap_new_evidence": len(extra_evidence),
+                "gap_resolved_slot_count": resolved_slot_count,
+                "gap_verdict_changed": verdict_changed,
+                "gap_resolved": resolved,
+            }
+        )
 
     async def run(
         self,
@@ -3096,9 +4104,12 @@ class ParallelSourcesFlow:
         structured_healthy: bool = True,
     ) -> tuple[list[RetrievalTaskResult], dict[str, Any]]:
         self.started = time.monotonic()
-        execution_budget_ms = max(100, self.config.parallel_flow_timeout_ms - self.config.parallel_finalize_reserve_ms)
+        execution_budget_ms = max(
+            100, self.config.parallel_flow_timeout_ms - self.config.parallel_finalize_reserve_ms
+        )
         self.deadline = self.started + execution_budget_ms / 1000
         try:
+
             async def prepare_structured() -> None:
                 try:
                     await self._prepare_structured_tool_calling(
@@ -3131,20 +4142,42 @@ class ParallelSourcesFlow:
             # Pair forward/reverse items within each paragraph for an explicit
             # consistency diagnostic.  The check never rewrites a verdict;
             # it exposes contradictory independent conclusions for callers.
-            grouped: dict[str, dict[str, list[RetrievalTask]]] = defaultdict(lambda: {"forward": [], "reverse": []})
+            grouped: dict[str, dict[str, list[RetrievalTask]]] = defaultdict(
+                lambda: {"forward": [], "reverse": []}
+            )
             for task in tasks:
                 grouped[task.paragraph_id][task.line_type.value].append(task)
             for paragraph_id, pair in grouped.items():
                 for forward, reverse in zip(pair["forward"], pair["reverse"], strict=False):
-                    report = check_pair_consistency(by_task[forward.task_id].verification.verdict.value, by_task[reverse.task_id].verification.verdict.value)
+                    report = check_pair_consistency(
+                        by_task[forward.task_id].verification.verdict.value,
+                        by_task[reverse.task_id].verification.verdict.value,
+                    )
                     self.metrics["pair_consistency"]["pair_count"] += 1
-                    key = "consistent_count" if report["consistency_status"] == "CONSISTENT" else "conflict_count" if report["consistency_status"] == "CONFLICT" else "incomplete_count"
+                    key = (
+                        "consistent_count"
+                        if report["consistency_status"] == "CONSISTENT"
+                        else "conflict_count"
+                        if report["consistency_status"] == "CONFLICT"
+                        else "incomplete_count"
+                    )
                     if key:
                         self.metrics["pair_consistency"][key] += 1
-                    await self.trace.emit("pair.consistency", {"request_id": forward.request_id, "paragraph_id": paragraph_id, "forward_task_id": forward.task_id, "reverse_task_id": reverse.task_id, **report})
+                    await self.trace.emit(
+                        "pair.consistency",
+                        {
+                            "request_id": forward.request_id,
+                            "paragraph_id": paragraph_id,
+                            "forward_task_id": forward.task_id,
+                            "reverse_task_id": reverse.task_id,
+                            **report,
+                        },
+                    )
         finally:
             self.metrics["total_elapsed_ms"] = int((time.monotonic() - self.started) * 1000)
-            self.metrics["deadline_reached"] = self.metrics["deadline_reached"] or time.monotonic() >= self.deadline
+            self.metrics["deadline_reached"] = (
+                self.metrics["deadline_reached"] or time.monotonic() >= self.deadline
+            )
             web_tasks = self.metrics.get("web_task", {})
             self.metrics["web_request_funnel"] = {
                 "web_search_task_count": len(web_tasks),
@@ -3157,8 +4190,7 @@ class ParallelSourcesFlow:
                     for row in web_tasks.values()
                 ),
                 "tasks_with_web_errors": sum(
-                    int(bool(row.get("search_errors_by_query")))
-                    for row in web_tasks.values()
+                    int(bool(row.get("search_errors_by_query"))) for row in web_tasks.values()
                 ),
             }
             if "retrieved" in locals():
@@ -3167,16 +4199,21 @@ class ParallelSourcesFlow:
                 for row in retrieved:
                     task, _query, candidates = row[0], row[1], row[2]
                     kb_candidates = [
-                        candidate for candidate in candidates
+                        candidate
+                        for candidate in candidates
                         if candidate.source_type == SourceType.KNOWLEDGE_BASE
                     ]
                     kb_tasks += int(bool(kb_candidates))
                     for claim in task.atomic_claims:
                         matched = any(
-                            any(token in candidate.content for token in re.findall(
-                                r"[\u3400-\u9fffA-Za-z]{2,}",
-                                getattr(claim, "source_text_span", "") or getattr(claim, "qualifier", ""),
-                            )[:4])
+                            any(
+                                token in candidate.content
+                                for token in re.findall(
+                                    r"[\u3400-\u9fffA-Za-z]{2,}",
+                                    getattr(claim, "source_text_span", "")
+                                    or getattr(claim, "qualifier", ""),
+                                )[:4]
+                            )
                             for candidate in kb_candidates
                         )
                         if matched:
@@ -3195,11 +4232,17 @@ class ParallelSourcesFlow:
             for name, count in request_metrics["call_counts"].items():
                 self.metrics["call_counts"][name] = count
         trace_started = time.monotonic()
-        queued = self.trace.emit_nowait("parallel.finalize", {
-            "request_id": tasks[0].request_id if tasks else "", "flow_mode": "parallel_sources",
-            "total_elapsed_ms": self.metrics["total_elapsed_ms"], "call_counts": self.metrics["call_counts"],
-            "cache": self.metrics["cache"], "deadline_reached": self.metrics["deadline_reached"],
-        })
+        queued = self.trace.emit_nowait(
+            "parallel.finalize",
+            {
+                "request_id": tasks[0].request_id if tasks else "",
+                "flow_mode": "parallel_sources",
+                "total_elapsed_ms": self.metrics["total_elapsed_ms"],
+                "call_counts": self.metrics["call_counts"],
+                "cache": self.metrics["cache"],
+                "deadline_reached": self.metrics["deadline_reached"],
+            },
+        )
         self.metrics["langfuse_emit_ms"] = int((time.monotonic() - trace_started) * 1000)
         self.metrics["langfuse_event_queued"] = queued
         return results, self.metrics

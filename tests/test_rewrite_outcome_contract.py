@@ -29,6 +29,7 @@ from functools import partial
 from agents.rewrite_loop import (
     FakeRewriteLlmClient,
     RewriteLoopOutcome,
+    compute_rewrite_eligibilities,
     propose_rewrites,
 )
 from domain import (
@@ -157,6 +158,7 @@ def _gate_inputs(
             decisions[hypothesis_id] = EvidenceDecision(
                 item_id=hypothesis_id,
                 verdict=EvidenceVerdict.SUPPORTED,
+                effective_verdict=EvidenceVerdict.SUPPORTED,
                 confidence=0.9,
                 citation_ids=[source_id],
                 supporting_citation_ids=[source_id],
@@ -194,7 +196,28 @@ def test_rewrite_loop_outcome_model_shape_unchanged_after_migration():
     """
 
     fields = set(RewriteLoopOutcome.model_fields)
-    assert fields == {"proposed_rewrites", "errors"}
+    assert "argument_tree" not in fields
+    assert {
+        "proposed_rewrites",
+        "errors",
+        "paragraph_count",
+        "hypothesis_count",
+        "hypothesis_decision_count",
+        "supported_decision_count",
+        "admitted_citation_count",
+        "supported_hypothesis_count_after_apply",
+        "rewritable_merge_action_count",
+        "activated_hypothesis_count",
+        "eligible_hypothesis_count",
+        "eligible_paragraph_count",
+        "llm_call_count",
+        "rewrite_llm_call_count",
+        "generated_rewrite_count",
+        "skipped_paragraph_count",
+        "blocked_reason_counts",
+        "empty_generation_paragraph_ids",
+        "empty_generation_count",
+    }.issubset(fields)
 
     # 默认值形态：空 dict / 空 list（hitl2 见空 → 逐字节拷回原文）。
     empty = RewriteLoopOutcome()
@@ -304,14 +327,18 @@ def test_new_adapter_injection_produces_legal_outcome_with_marker():
     client = QwenRewriteLlmClient(chat, max_attempts=1)
     snapshot = [n.model_dump() for n in argument_tree]
 
+    paragraphs = _paragraph_list(store, argument_tree, {"p0002": "培养规格段。"})
     outcome = propose_rewrites(
         argument_tree,
         citations=citations,
         evidence_decisions=decisions,
-        paragraph_list=_paragraph_list(store, argument_tree, {"p0002": "培养规格段。"}),
+        paragraph_list=paragraphs,
         session_context=DEFAULT_SESSION_CONTEXT,
         query_time_range=DEFAULT_QUERY_TIME_RANGE,
         llm=client,
+        rewrite_eligibilities=compute_rewrite_eligibilities(
+            argument_tree, citations, decisions, paragraphs
+        )[0],
     )
 
     _assert_legal_outcome(outcome)
@@ -365,14 +392,18 @@ def test_proposed_rewrites_order_follows_paragraph_list_order():
         argument_tree,
         {"h1": "s1", "h2": "s2", "h3": "s3"},
     )
+    paragraphs = _paragraph_list(store, argument_tree)
     outcome = propose_rewrites(
         argument_tree,
         citations=citations,
         evidence_decisions=decisions,
-        paragraph_list=_paragraph_list(store, argument_tree),
+        paragraph_list=paragraphs,
         session_context=DEFAULT_SESSION_CONTEXT,
         query_time_range=DEFAULT_QUERY_TIME_RANGE,
         llm=llm,
+        rewrite_eligibilities=compute_rewrite_eligibilities(
+            argument_tree, citations, decisions, paragraphs
+        )[0],
     )
 
     _assert_legal_outcome(outcome)
@@ -405,13 +436,17 @@ def test_manifest_real_closure_six_param_wiring_unaffected_by_migration():
     rewrite_loop = partial(propose_rewrites, llm=FakeRewriteLlmClient(propose_factory=factory))
     snapshot = [n.model_dump() for n in argument_tree]
 
+    paragraphs = _paragraph_list(store, argument_tree, {"p0002": "培养规格段。"})
     outcome = rewrite_loop(
         argument_tree,
         citations=citations,
         evidence_decisions=decisions,
-        paragraph_list=_paragraph_list(store, argument_tree, {"p0002": "培养规格段。"}),
+        paragraph_list=paragraphs,
         session_context=DEFAULT_SESSION_CONTEXT,
         query_time_range=DEFAULT_QUERY_TIME_RANGE,
+        rewrite_eligibilities=compute_rewrite_eligibilities(
+            argument_tree, citations, decisions, paragraphs
+        )[0],
     )
 
     _assert_legal_outcome(outcome)

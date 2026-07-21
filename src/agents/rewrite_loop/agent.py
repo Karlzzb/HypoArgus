@@ -1,8 +1,7 @@
 """逐段重写提议 Agent：rewrite_loop 节点（PRD §12、ADR-0017）。
 
-对 judgment 之后的 ``argument_tree`` 逐段（按 ``paragraph_list`` 规范顺序）判定
-**触达**：段内任一 ``candidate_hypotheses`` 含 ``supported`` 假说，或 ``citations`` 命中
-该段任一 ``argument_id`` / 段内任一 ``hypothesis_id`` → 触达。触达段调
+消费 judgment 在最终 Merge / Impact / Consistency 之后生成的
+``rewrite_eligibilities`` 单一事实源；只把 ``eligible=true`` 的假说按段聚合后调用
 :meth:`RewriteLlmClient.propose_rewrite` 产提议重写文本；未触达段不进 ``proposed_rewrites``
 （→ hitl2 逐字节拷回原文，字节级忠实）。LLM 返回 ``None`` / 空串 = 选择不提议（省略、
 非失败）；LLM 抛错 = per-段失败（该段省略 + 记 ``[rewrite_loop]`` 日志、不杀全树）。
@@ -23,6 +22,7 @@ argument ``argument_type`` + 假说 ``text`` / ``relation`` + citation 片段 + 
 from __future__ import annotations
 
 import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
 
@@ -35,6 +35,8 @@ from domain import (
     HypothesisStatus,
     MergeAction,
     ParagraphRecord,
+    RewriteBlockReason,
+    RewriteEligibility,
     SessionContext,
     TimeRange,
 )
@@ -47,13 +49,6 @@ def _hypotheses_for(argument: Argument) -> list[Hypothesis]:
     """节点取假说候选（``candidate_hypotheses``——judgment 已落终态）。"""
 
     return argument.candidate_hypotheses
-
-
-_REWRITE_ACTIONS = {
-    MergeAction.REPLACE,
-    MergeAction.REWRITE,
-    MergeAction.SUPPLEMENT,
-}
 
 
 def _citations_for_paragraph(
@@ -80,8 +75,10 @@ def propose_rewrites(
     session_context: SessionContext,
     query_time_range: TimeRange,
     llm: RewriteLlmClient,
+    *,
+    rewrite_eligibilities: list[RewriteEligibility],
 ) -> RewriteLoopOutcome:
-    """逐段提议重写：触达段产 LLM 提议、未触达段省略、抛错段省略 + 记日志。
+    """逐段提议重写：合格段产 LLM 提议、阻断段省略、抛错段省略 + 记日志。
 
     T-02：遍历 ``paragraph_list``（规范段序，与终稿拼装同序）、按 ``argument_tree_ids``
     正向解析段内节点（不再反向 join ``Argument.paragraph_id``）。每段：未触达 → 跳过
@@ -96,7 +93,7 @@ def propose_rewrites(
     原文段打架」的连贯风险。该参数为子智能体契约、主图不可见（manifest ``real`` 闭包
     ``partial(propose_rewrites, llm=...)`` 不感知）。
 
-    不修改 ``argument_tree``（只读用于触达判定 + LLM 输入）。
+    不修改 ``argument_tree``；资格不在本节点重新推导，只用于组装已批准的 LLM 输入。
     """
 
     # 节点按 argument_id 索引一次，供 argument_tree_ids 正向解析（O(N) 而非逐段扫全树）。
@@ -104,11 +101,104 @@ def propose_rewrites(
         a.argument_id: a for a in argument_tree
     }
 
-    source_by_id = {
-        source.source_id: source
-        for sources in citations.values()
-        for source in sources
+    eligible_rows = [row for row in rewrite_eligibilities if row.eligible]
+    blocked_reason_counts: Counter[str] = Counter(
+        row.blocked_reason.value
+        for row in rewrite_eligibilities
+        if row.blocked_reason is not None
+    )
+    candidate_paragraph_ids = {
+        row.paragraph_id for row in rewrite_eligibilities if row.paragraph_id
     }
+    paragraphs_without_candidates = sum(
+        record.paragraph_id not in candidate_paragraph_ids for record in paragraph_list
+    )
+    if paragraphs_without_candidates:
+        blocked_reason_counts[RewriteBlockReason.NO_CANDIDATE_HYPOTHESIS.value] += (
+            paragraphs_without_candidates
+        )
+
+    hypothesis_ids = {row.hypothesis_id for row in rewrite_eligibilities}
+    hypothesis_decisions = [
+        decision
+        for item_id, decision in evidence_decisions.items()
+        if item_id in hypothesis_ids
+    ]
+    decision_counts = Counter(
+        decision.effective_verdict for decision in hypothesis_decisions
+    )
+    status_counts = Counter(row.hypothesis_status for row in rewrite_eligibilities)
+    action_counts = Counter(
+        argument.merge_decision.action
+        for argument in argument_tree
+        if argument.merge_decision is not None
+    )
+    supporting_ids = {
+        citation_id
+        for decision in hypothesis_decisions
+        for citation_id in decision.supporting_citation_ids
+    }
+    admitted_supporting = {
+        (row.hypothesis_id, citation_id)
+        for row in rewrite_eligibilities
+        for citation_id in set(row.supporting_citation_ids).intersection(
+            row.admitted_citation_ids
+        )
+    }
+    activated_ids = {
+        hypothesis_id
+        for argument in argument_tree
+        if argument.merge_decision is not None
+        for hypothesis_id in argument.merge_decision.activated_hypothesis_ids
+    }
+    diagnostics_base: dict[str, object] = {
+        "paragraph_count": len(paragraph_list),
+        "argument_count": len(argument_tree),
+        "hypothesis_count": len(rewrite_eligibilities),
+        "reverse_item_count": len(rewrite_eligibilities),
+        "task_decision_count": len(evidence_decisions),
+        "hypothesis_decision_count": len(hypothesis_decisions),
+        "supported_decision_count": decision_counts[EvidenceVerdict.SUPPORTED],
+        "refuted_decision_count": decision_counts[EvidenceVerdict.REFUTED],
+        "conflict_decision_count": decision_counts[EvidenceVerdict.CONFLICT],
+        "inconclusive_decision_count": decision_counts[EvidenceVerdict.INCONCLUSIVE],
+        "supporting_citation_id_count": len(supporting_ids),
+        "mapped_source_count": sum(len(sources) for sources in citations.values()),
+        "admitted_citation_count": len(admitted_supporting),
+        "supported_hypothesis_count": status_counts[HypothesisStatus.SUPPORTED],
+        "supported_hypothesis_count_after_apply": status_counts[
+            HypothesisStatus.SUPPORTED
+        ],
+        "pending_hypothesis_count": status_counts[HypothesisStatus.PENDING],
+        "pending_hypothesis_count_after_apply": status_counts[
+            HypothesisStatus.PENDING
+        ],
+        "refuted_hypothesis_count": status_counts[HypothesisStatus.REFUTED],
+        "refuted_hypothesis_count_after_apply": status_counts[
+            HypothesisStatus.REFUTED
+        ],
+        "doubtful_hypothesis_count": status_counts[HypothesisStatus.DOUBTFUL],
+        "doubtful_hypothesis_count_after_apply": status_counts[
+            HypothesisStatus.DOUBTFUL
+        ],
+        "rewritable_merge_action_count": sum(
+            action_counts[action]
+            for action in (
+                MergeAction.REPLACE,
+                MergeAction.REWRITE,
+                MergeAction.SUPPLEMENT,
+            )
+        ),
+        "replace_merge_action_count": action_counts[MergeAction.REPLACE],
+        "rewrite_merge_action_count": action_counts[MergeAction.REWRITE],
+        "supplement_merge_action_count": action_counts[MergeAction.SUPPLEMENT],
+        "keep_merge_action_count": action_counts[MergeAction.KEEP],
+        "conflict_merge_action_count": action_counts[MergeAction.CONFLICT],
+        "activated_hypothesis_count": len(activated_ids),
+    }
+    eligibility_by_paragraph: dict[str, list[RewriteEligibility]] = {}
+    for row in eligible_rows:
+        eligibility_by_paragraph.setdefault(row.paragraph_id, []).append(row)
     work: list[
         tuple[
             int,
@@ -120,53 +210,54 @@ def propose_rewrites(
         ]
     ] = []
     for index, record in enumerate(paragraph_list):
+        paragraph_eligibilities = eligibility_by_paragraph.get(record.paragraph_id, [])
+        if not paragraph_eligibilities:
+            continue
         arguments = [
             arguments_by_id[aid]
             for aid in record.argument_tree_ids
             if aid in arguments_by_id
         ]
-        approved_hypothesis_ids: set[str] = set()
-        approved_citation_ids: set[str] = set()
+        approved_hypothesis_ids = {
+            row.hypothesis_id for row in paragraph_eligibilities
+        }
+        approved_citation_ids: list[str] = []
         approved_decision_reasons: dict[str, str] = {}
-        for argument in arguments:
-            merge_decision = argument.merge_decision
-            if merge_decision is None or merge_decision.action not in _REWRITE_ACTIONS:
-                continue
-            for hypothesis_id in merge_decision.activated_hypothesis_ids:
-                decision = evidence_decisions.get(hypothesis_id)
-                if decision is None or decision.verdict is not EvidenceVerdict.SUPPORTED:
-                    continue
-                valid_support = {
-                    citation_id
-                    for citation_id in decision.supporting_citation_ids
-                    if citation_id in source_by_id
-                }
-                if decision.evidence_gap or not valid_support:
-                    continue
-                approved_hypothesis_ids.add(hypothesis_id)
-                approved_citation_ids.update(valid_support)
-                if decision.reason:
-                    approved_decision_reasons[hypothesis_id] = decision.reason
-        if not approved_hypothesis_ids:
-            continue
+        approved_source_by_id: dict[str, Source] = {}
+        for row in paragraph_eligibilities:
+            admitted = {
+                source.source_id: source for source in citations.get(row.hypothesis_id, [])
+            }
+            for citation_id in row.supporting_citation_ids:
+                if citation_id in admitted and citation_id not in approved_source_by_id:
+                    approved_source_by_id[citation_id] = admitted[citation_id]
+                    approved_citation_ids.append(citation_id)
+            decision = evidence_decisions.get(row.hypothesis_id)
+            if decision is not None and decision.reason:
+                approved_decision_reasons[row.hypothesis_id] = decision.reason
 
-        approved_arguments = [
-            argument.model_copy(
-                update={
-                    "candidate_hypotheses": [
-                        hypothesis.model_copy()
-                        for hypothesis in argument.candidate_hypotheses
-                        if hypothesis.hypothesis_id in approved_hypothesis_ids
-                        and hypothesis.status is HypothesisStatus.SUPPORTED
-                    ]
-                }
-            )
-            for argument in arguments
-        ]
+        approved_arguments = []
+        for argument in arguments:
+            approved_hypotheses = [
+                hypothesis.model_copy()
+                for hypothesis in argument.candidate_hypotheses
+                if hypothesis.hypothesis_id in approved_hypothesis_ids
+                and hypothesis.status is HypothesisStatus.SUPPORTED
+            ]
+            if approved_hypotheses:
+                approved_arguments.append(
+                    argument.model_copy(
+                        update={"candidate_hypotheses": approved_hypotheses}
+                    )
+                )
         approved_sources = [
-            source_by_id[citation_id]
-            for citation_id in sorted(approved_citation_ids)
+            approved_source_by_id[citation_id] for citation_id in approved_citation_ids
         ]
+        if not approved_arguments or not approved_sources:
+            raise AssertionError(
+                "eligible rewrite paragraph lost approved hypotheses or supporting sources: "
+                f"paragraph_id={record.paragraph_id}"
+            )
         previous_original = (
             paragraph_list[index - 1].original_content if index > 0 else None
         )
@@ -202,8 +293,24 @@ def propose_rewrites(
 
     proposed_rewrites: dict[str, str] = {}
     errors: list[str] = []
+    eligible_paragraph_count = len(eligibility_by_paragraph)
+    skipped_paragraph_count = max(0, len(paragraph_list) - eligible_paragraph_count)
+    if skipped_paragraph_count > 0 and not blocked_reason_counts:
+        raise AssertionError("skipped paragraphs require explicit blocked_reason_counts")
+    if eligible_paragraph_count > 0 and not work:
+        raise AssertionError("eligible paragraphs must produce Rewrite LLM work")
     if not work:
-        return RewriteLoopOutcome(proposed_rewrites={}, errors=[])
+        return RewriteLoopOutcome.model_validate(
+            {
+                "proposed_rewrites": {},
+                "errors": [],
+                **diagnostics_base,
+                "eligible_hypothesis_count": len(eligible_rows),
+                "eligible_paragraph_count": eligible_paragraph_count,
+                "skipped_paragraph_count": skipped_paragraph_count,
+                "blocked_reason_counts": dict(blocked_reason_counts),
+            }
+        )
     configured = int(os.environ.get("HYPOARGUS_REWRITE_CONCURRENCY", "4"))
     max_workers = max(1, min(configured, len(work)))
     completed: dict[int, tuple[str, str | None]] = {}
@@ -233,10 +340,40 @@ def propose_rewrites(
                 errors.append(
                     f"[rewrite_loop] {paragraph_id}: {type(exc).__name__}: {exc}"
                 )
+                blocked_reason_counts[RewriteBlockReason.REWRITE_LLM_ERROR.value] += 1
 
     for index in sorted(completed):
         paragraph_id, text = completed[index]
-        if text:
-            proposed_rewrites[paragraph_id] = text
+        if text and text.strip():
+            proposed_rewrites[paragraph_id] = text.strip()
 
-    return RewriteLoopOutcome(proposed_rewrites=proposed_rewrites, errors=errors)
+    empty_generation_paragraph_ids = [
+        paragraph_id
+        for _, (paragraph_id, text) in sorted(completed.items())
+        if not text or not text.strip()
+    ]
+    errors.extend(
+        f"[rewrite_loop] {paragraph_id}: REWRITE_LLM_EMPTY_OUTPUT"
+        for paragraph_id in empty_generation_paragraph_ids
+    )
+    if empty_generation_paragraph_ids:
+        blocked_reason_counts[RewriteBlockReason.REWRITE_LLM_EMPTY_OUTPUT.value] += len(
+            empty_generation_paragraph_ids
+        )
+
+    return RewriteLoopOutcome.model_validate(
+        {
+            "proposed_rewrites": proposed_rewrites,
+            "errors": errors,
+            **diagnostics_base,
+            "eligible_hypothesis_count": len(eligible_rows),
+            "eligible_paragraph_count": eligible_paragraph_count,
+            "llm_call_count": len(work),
+            "rewrite_llm_call_count": len(work),
+            "generated_rewrite_count": len(proposed_rewrites),
+            "skipped_paragraph_count": skipped_paragraph_count,
+            "blocked_reason_counts": dict(blocked_reason_counts),
+            "empty_generation_paragraph_ids": empty_generation_paragraph_ids,
+            "empty_generation_count": len(empty_generation_paragraph_ids),
+        }
+    )

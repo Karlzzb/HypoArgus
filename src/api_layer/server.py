@@ -35,6 +35,7 @@ import uvicorn
 from agents.assembly import MANIFEST, create_real_agents
 from agents.retrieval import lazy_search_agent_runtime
 from api_layer.app import create_app, default_visibility_path
+from api_layer.business_events import BusinessWSSenderService
 from api_layer.graph_view import load_visibility
 from api_layer.langfuse_wrap import wrap_langfuse_handler
 from api_layer.logging_setup import configure_logging
@@ -43,8 +44,10 @@ from api_layer.ops import OpsService
 from api_layer.redaction import Redactor, default_redaction_config
 from api_layer.run import RunService, RunServiceConfig
 from api_layer.session_cache import PostgresSessionCache
+from api_layer.talent_jobs import LangGraphBusinessEngine, TalentProgramJobService
 from api_layer.trace_store import PostgresTraceEventStore
 from api_layer.ws import WSSenderService
+from infra.doc_parse import parse_pdf_to_markdown
 from infra.llm_adapters import (
     QwenHypothesisLlmClient,
     QwenParseLlmClient,
@@ -61,7 +64,7 @@ __all__ = ["serve", "main"]
 _logger = logging.getLogger(__name__)
 
 
-def _real_agents() -> Any:
+def _real_agents(retrieval_runtime: Any | None = None) -> Any:
     """真实四 LLM seam + ``InterruptHitl*Gate`` + 真实检索后端（与
     :func:`runtime.run_real.arun_real_pipeline` 同源；retrieval runtime 进程级单例）。
 
@@ -76,7 +79,9 @@ def _real_agents() -> Any:
         hypothesis_llm=QwenHypothesisLlmClient(build_node_chat_model("HYPOTHESIS")),
         rewrite_llm=QwenRewriteLlmClient(build_node_chat_model("REWRITE")),
         hitl2_gate=InterruptHitl2Gate(),
-        retrieval_runtime=lazy_search_agent_runtime(),  # spine 进程级单例、daemon worker loop 承载、跨所有请求复用。
+        retrieval_runtime=(
+            retrieval_runtime or lazy_search_agent_runtime()
+        ),  # spine 进程级单例、daemon worker loop 承载、跨所有请求复用。
     )
 
 
@@ -115,7 +120,11 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
         PostgresTraceEventStore(resolve_pg_dsn()) as trace_store,
     ):
         await saver.setup()
-        orch = Orchestrator(agents=_real_agents(), checkpointer=saver)
+        retrieval_runtime = lazy_search_agent_runtime()
+        orch = Orchestrator(
+            agents=_real_agents(retrieval_runtime),
+            checkpointer=saver,
+        )
         vis_path = default_visibility_path()
         visibility = load_visibility(vis_path)  # 缺文件 → 全可见（VisibilityConfig()）
         run_service = RunService(
@@ -134,6 +143,16 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
             manifest=MANIFEST,
             visibility=visibility,
         )
+        talent_service = TalentProgramJobService(
+            LangGraphBusinessEngine(orch),
+            trace_store,
+            pdf_parser=parse_pdf_to_markdown,
+            session_cache=session_cache,
+        )
+        talent_ws_service = BusinessWSSenderService(
+            trace_store,
+            talent_service.authorize,
+        )
         ops = OpsService(
             session_cache,
             trace_store,
@@ -141,19 +160,17 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
             ws_service=ws_service,
             run_service=run_service,
         )
-        sweep_task = asyncio.create_task(
-            _sweep_loop(ops, ops.config.sweep_interval_seconds)
-        )
+        sweep_task = asyncio.create_task(_sweep_loop(ops, ops.config.sweep_interval_seconds))
         try:
             app = create_app(
                 run_service,
                 ws_service=ws_service,
                 visibility_path=vis_path,
                 ops_service=ops,
+                talent_service=talent_service,
+                talent_ws_service=talent_ws_service,
             )
-            server = uvicorn.Server(
-                uvicorn.Config(app, host=host, port=port, loop="asyncio")
-            )
+            server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, loop="asyncio"))
             await server.serve()
         finally:
             sweep_task.cancel()
@@ -161,6 +178,10 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
                 await sweep_task
             except (asyncio.CancelledError, Exception):
                 pass
+            try:
+                await retrieval_runtime.aclose()
+            except Exception:  # noqa: BLE001 — shutdown 尽力释放，不覆盖原退出原因
+                _logger.exception("SearchAgent runtime shutdown failed")
 
 
 def main() -> None:

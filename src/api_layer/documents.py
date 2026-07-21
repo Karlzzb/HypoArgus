@@ -64,12 +64,15 @@ def list_documents(doc_dir: Path | None) -> list[DocumentSummary]:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             text = raw.decode("utf-8", errors="replace")
+        text = text.replace("\r\n", "\n")
         first_line = text.splitlines()[0] if text else ""
         summaries.append(
             DocumentSummary(
                 id=f"paper_{idx:02d}_{_slug(path.name)}",
                 name=path.name,
-                size=len(raw),
+                # Report the UTF-8 size of the normalized text returned by the
+                # API, independent of Windows CRLF translation on disk.
+                size=len(text.encode("utf-8")),
                 preview=first_line,
             )
         )
@@ -88,5 +91,6 @@ def read_document(doc_dir: Path | None, doc_id: str) -> DocumentContent | None:
                 content = raw.decode("utf-8")
             except UnicodeDecodeError:
                 content = raw.decode("utf-8", errors="replace")
+            content = content.replace("\r\n", "\n")
             return DocumentContent(id=doc_id, name=path.name, content=content)
     return None

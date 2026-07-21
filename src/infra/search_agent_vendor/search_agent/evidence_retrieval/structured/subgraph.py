@@ -41,11 +41,19 @@ class StructuredSubgraphState(TypedDict, total=False):
 
 
 class StructuredToolCallingSubgraph:
-    def __init__(self, model: Any, client: Any, trace: Any, config: Any = None):
+    def __init__(
+        self,
+        model: Any,
+        client: Any,
+        trace: Any,
+        config: Any = None,
+        snapshot_repository: Any = None,
+    ):
         self.model = model
         self.client = client
         self.trace = trace
         self.config = config
+        self.snapshot_repository = snapshot_repository
 
     def _build_graph(self, registry: dict[str, StructuredToolDefinition]):
         intent = StructuredIntentAgent(self.model, registry, config=self.config)
@@ -149,6 +157,42 @@ class StructuredToolCallingSubgraph:
                         error_code="STRUCTURED_TOOL_MESSAGE_INVALID",
                         error_message=f"{type(exc).__name__}: {exc}",
                     )
+                if result.status == "SUCCESS" and result.rows:
+                    if self.snapshot_repository is None:
+                        result = result.model_copy(
+                            update={
+                                "status": "TOOL_ERROR",
+                                "error_code": "STRUCTURED_SNAPSHOT_NOT_CONFIGURED",
+                                "error_message": "Structured Redis snapshot repository is not configured",
+                                "structured_result_id": None,
+                            }
+                        )
+                    else:
+                        try:
+                            snapshot = await self.snapshot_repository.save_result(
+                                result.rows,
+                                result.columns,
+                            )
+                            result = result.model_copy(
+                                update={
+                                    "structured_result_id": snapshot.structured_result_id,
+                                    "structured_data_type": snapshot.data_type.value,
+                                    "structured_column_count": snapshot.column_count,
+                                    "structured_page_size": snapshot.page_size,
+                                    "structured_page_count": snapshot.page_count,
+                                }
+                            )
+                        except Exception as exc:
+                            # A dangling ID is worse than losing this candidate:
+                            # fail the Structured result before candidate mapping.
+                            result = result.model_copy(
+                                update={
+                                    "status": "TOOL_ERROR",
+                                    "error_code": "STRUCTURED_SNAPSHOT_FAILED",
+                                    "error_message": type(exc).__name__,
+                                    "structured_result_id": None,
+                                }
+                            )
                 parsed.append(result)
                 trace_meta = {
                     "request_id": state["request_id"],
@@ -160,6 +204,7 @@ class StructuredToolCallingSubgraph:
                     "row_count": result.row_count,
                     "dataset_id": result.dataset_id,
                     "query_execution_id": result.query_execution_id,
+                    "structured_result_id": result.structured_result_id,
                 }
                 async with self.trace.span("structured.tool_call", trace_meta):
                     async with self.trace.span("structured.tool_execute", trace_meta):

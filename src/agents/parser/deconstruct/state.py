@@ -5,7 +5,7 @@ parent_id / children_ids / depth(1-3) / chunk_id(align 回填)。
 """
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 from typing import Annotated, TypedDict
 
 from pydantic import BaseModel, Field
@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from .scoring import keep_best
 
 
-class NodeType(str, Enum):
+class NodeType(StrEnum):
     """核心逻辑节点 + 影子节点。与 CONTEXT.md / PRD 对齐。"""
 
     MAIN_CLAIM = "main_claim"
@@ -24,7 +24,7 @@ class NodeType(str, Enum):
     EVALUATION = "evaluation"  # 影子
 
 
-class ArgumentStatus(str, Enum):
+class ArgumentStatus(StrEnum):
     """节点状态机（STATE.md §2.2 / ADR-0011）。
 
     全状态机：unverified → pending_verification → (credible|doubtful|error) →

@@ -32,6 +32,8 @@ dependencies = [
     "psycopg-pool>=3.1",
     "fastapi>=0.110",
     "uvicorn>=0.29",
+    "python-multipart>=0.0.9",
+    "redis[hiredis]>=5.0,<6",
 ]
 
 [project.optional-dependencies]
@@ -58,6 +60,8 @@ dev = [
     "psycopg-pool>=3.1",
     "fastapi>=0.110",
     "uvicorn>=0.29",
+    "python-multipart>=0.0.9",
+    "redis[hiredis]>=5.0,<6",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "ruff>=0.6",
@@ -89,6 +93,7 @@ addopts = "-ra"
 asyncio_mode = "auto"
 markers = [
     "real_llm: tests that call the real DashScope LLM (skipped without DASHSCOPE_API_KEY)",
+    "smoke: optional tests that call explicitly configured test infrastructure",
 ]
 
 [tool.ruff]

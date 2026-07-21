@@ -105,3 +105,62 @@ python -m pytest tests/test_real_llm_retrieval.py -rsv
 python -m pytest tests/test_orchestrator_e2e.py -rsv
 python -m pytest tests/test_real_llm_pipeline_e2e.py -rsv
 ```
+
+## 7. V7 重写链路测试
+
+离线资格、裁决映射、重写与 API/WS 全链路：
+
+```bash
+python -m pytest tests/test_rewrite_eligibility.py tests/test_evidence_decision_apply.py tests/test_rewrite_loop_seam.py tests/test_rewrite_outcome_contract.py tests/test_result_projector.py tests/test_talent_program_api.py -rsv
+```
+
+真实正向验收（Doris + Web + KB + SearchAgent Evidence Judge + Rewrite LLM）：
+
+```bash
+python -m pytest tests/test_v7_real_rewrite.py -rsv
+python scripts/run_v7_real_rewrite_acceptance.py --output-dir docs
+```
+
+第二条命令额外导出 Langfuse 父级 Trace 与 `docs/v7-real-rewrite-acceptance.json`。验收必须同时满足：SUPPORTED hypothesis、准入 citation、可重写 MergeAction、`eligible=true`、Rewrite LLM 调用、非空 `proposed_rewrites` 和 HITL-2 `has_pending=true`；任一不满足即硬失败。
+
+对指定真实文档导出逐级 RewriteEligibility、阻塞原因和 Langfuse 父级 Trace：
+
+```bash
+python scripts/run_v7_document_rewrite_diagnostics.py markdown/04_leader_paper.md --output-dir docs
+```
+
+该命令允许文档因证据不足而没有自动重写，但强制 `skipped_paragraph_count > 0` 时
+`blocked_reason_counts` 非空，并强制存在 eligible paragraph 时必须真正调用 Rewrite LLM。
+
+## 8. V8 Result 三列数据与 HTTP/WS 回归
+
+先跑完全离线的结果投影、零可重写项恢复、真实路由/Job Runner/业务 WS 契约：
+
+```bash
+python -m pytest tests/test_result_projector.py tests/test_rewrite_recovery.py tests/test_talent_program_api.py tests/test_v8_api_result_contract.py -rsv
+```
+
+其中 `test_v8_api_result_contract.py` 会从真实 multipart 创建路由启动后台 Job，等待
+`RESULT_READY`，再断言：
+
+- `outline`、`document.blocks`、`diagnoses` 非空；正向用例的 `revisions`、`sources` 非空；
+- `summary` 数量与实际数组一致，修订、正文块和来源 ID 可相互关联；
+- 业务 WS 完整回放四阶段，并包含 Citation、Rewrite、Result Projection 日志；
+- `event_seq` 单调递增且最终收到 `result_ready`。
+
+真实服务回归（需要 PostgreSQL、Redis、PDF 解析、DashScope、Web、KB、Doris 配置均可用）：
+
+```bash
+python -m api_layer.server
+```
+
+随后按 [API_V1_TALENT_PROGRAM.md](API_V1_TALENT_PROGRAM.md) 的完整时序执行 multipart 创建、
+业务 WS、`GET /result`、Review 和 `GET /final-document`。真实正向重写仍用：
+
+```bash
+python -m pytest tests/test_v7_real_rewrite.py -rsv
+python scripts/run_v7_real_rewrite_acceptance.py --output-dir docs
+```
+
+离线 HTTP/WS 测试使用确定性外部 Fake，但不会绕过 API 路由、Job Runner、LangGraph、
+HITL-2 和 ResultProjector；真实命令负责验证 Web/KB/Doris/LLM 的在线能力。

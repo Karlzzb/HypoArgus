@@ -169,6 +169,7 @@ class Hitl2Reply(BaseModel):
 
     action: Hitl2Action
     text: str = ""
+    ops: list[Hitl2Op] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #

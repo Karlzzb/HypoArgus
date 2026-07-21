@@ -210,6 +210,7 @@ class RetrievalTask(StrictModel):
     polarity: str = "POSITIVE"
     argument_type: str = "QUALITATIVE_CLAIM"
     organization_context: dict[str, Any] = Field(default_factory=dict)
+    rewrite_evidence_recovery: bool = False
 
     @model_validator(mode="after")
     def reverse_has_hypothesis(self):
@@ -501,6 +502,9 @@ def build_retrieval_tasks(request: SearchAgentBatchInput) -> list[RetrievalTask]
             boundary=paragraph.argument_context.boundary,
             selected_knowledge_ids=request.knowledge_context.selected_knowledge_ids,
             organization_context=request.organization_context or {},
+            rewrite_evidence_recovery=bool(
+                request.retrieval_policy.get("rewrite_evidence_recovery", False)
+            ),
         )
         for item in paragraph.forward_items:
             ordinal += 1

@@ -24,7 +24,16 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
-from domain import Argument, EvidenceDecision, Hypothesis, ParagraphRecord, SessionContext, TimeRange
+from domain import (
+    Argument,
+    EvidenceDecision,
+    Hypothesis,
+    ParagraphRecord,
+    RewriteEligibility,
+    RewriteEligibilitySummary,
+    SessionContext,
+    TimeRange,
+)
 from infra.retrieval import Source
 
 __all__ = [
@@ -98,13 +107,18 @@ class JudgmentOutcome(BaseModel):
     """decision_apply 节点写回 state 的 channel：裁决后的整树 + 终态化后的假说 + 更新后的 EvidenceDecision。
 
     ``argument_tree`` 为经 merge/impact/consistency 串联后的整树；``hypotheses`` 为终态化后的假说；
-    ``evidence_decisions`` 为经 Scope Guard 处理后的 EvidenceDecision（含 raw_verdict / effective_verdict /
-    scope_verified / scope_mismatch_fields），供 API、Rewrite Gate 和 HITL-2 消费。
+    ``evidence_decisions`` 为经 Citation/evidence-gap/最低置信度契约校验后的 EvidenceDecision。
+    SearchAgent 已完成事实与 Scope 判断，decision_apply 不再二次判定语义；结果供 API、
+    Rewrite Gate 和 HITL-2 消费。
     """
 
     argument_tree: list[Argument]
     hypotheses: dict[str, list[Hypothesis]] = Field(default_factory=dict)
     evidence_decisions: dict[str, EvidenceDecision] = Field(default_factory=dict)
+    rewrite_eligibilities: list[RewriteEligibility] = Field(default_factory=list)
+    rewrite_eligibility_summary: RewriteEligibilitySummary = Field(
+        default_factory=RewriteEligibilitySummary
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -151,8 +165,14 @@ class FakeJudgmentLlmClient:
         self,
         *,
         judge_factory: Callable[
-            [list[Argument], dict[str, list[Hypothesis]], dict[str, list[Source]],
-             list[ParagraphRecord], SessionContext, TimeRange],
+            [
+                list[Argument],
+                dict[str, list[Hypothesis]],
+                dict[str, list[Source]],
+                list[ParagraphRecord],
+                SessionContext,
+                TimeRange,
+            ],
             JudgmentResult,
         ]
         | None = None,

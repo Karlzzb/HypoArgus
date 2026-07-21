@@ -47,6 +47,7 @@ class EvidenceRetrievalDependencies:
     judge: EvidenceJudge | None = None
     batch_judge: Any | None = None
     structured_intent_model: Any | None = None
+    structured_snapshot_repository: Any | None = None
 
     @classmethod
     def defaults(cls, config: EvidenceRetrievalConfig) -> "EvidenceRetrievalDependencies":
@@ -99,6 +100,10 @@ class EvidenceRetrievalDependencies:
             self.kb_client = BishengRetrieveClient(config)
         if self.structured_client is None:
             self.structured_client = DorisQueryClient(config)
+        if self.structured_snapshot_repository is None:
+            from infra.structured_snapshot_redis import StructuredSnapshotRepository
+
+            self.structured_snapshot_repository = StructuredSnapshotRepository.from_env()
         if self.judge is None:
             self.judge = DeterministicEvidenceJudge()
         if self.batch_judge is None:
@@ -111,6 +116,7 @@ class EvidenceRetrievalDependencies:
         dependencies = [
             self.web_search, self.web_fetcher, self.kb_client,
             self.structured_client,
+            self.structured_snapshot_repository,
         ]
         batch_model = getattr(self.batch_judge, "model", None)
         if self.structured_intent_model is not None and self.structured_intent_model is not batch_model:

@@ -7,41 +7,125 @@ PDF 需先转成 markdown。本模块封装外部解析服务（``POST /api/pars
 - **外网地址**经 ``DOC_PARSE_BASE_URL`` 环境变量配置（``.env``），默认占位值；
   endpoint 固定 ``/api/parse``（multipart 上传 PDF，返回 markdown）。
 - **响应格式自适应**：JSON 取 ``markdown``/``content``/``text``/``data.markdown`` 字段，
-  否则按纯文本 ``response.text``。若实际返回字段不同，在 :func:`_extract_markdown` 调整。
+  ZIP 包则按候选规则选 ``.md``，否则按纯文本 ``response.text``。
+- **ZIP 硬化**：过滤 ``__MACOSX`` 与隐藏文件；优先 ``hybrid_auto``；无则取最大 .md；
+  无候选抛错。
+- **结果校验**：提取后拒绝 ``PK`` 头、``\\x00`` 异常字符、空内容，防止 ZIP 二进制
+  被当作 Markdown 流入下游 Parse LLM。
 - 失败抛异常（由调用方兜底/提示）。
 """
 
 from __future__ import annotations
 
+import io
 import os
+import zipfile
 
 import requests
 
-__all__ = ["parse_pdf_to_markdown", "DEFAULT_DOC_PARSE_BASE_URL"]
+__all__ = ["parse_pdf_to_markdown", "DEFAULT_DOC_PARSE_BASE_URL", "PdfParseError"]
 
 DEFAULT_DOC_PARSE_BASE_URL = "https://shx1.dc.huixingyun.com:55243"
 DOC_PARSE_TIMEOUT = float(os.environ.get("DOC_PARSE_TIMEOUT", "300"))
 
 
-def _extract_markdown(resp: requests.Response) -> str:
-    """从 /api/parse 响应里取 markdown 文本（自适应 JSON / 纯文本）。"""
+class PdfParseError(RuntimeError):
+    """PDF 解析服务返回的内容无法转为合法 Markdown 文本。"""
 
+
+def _is_zip_payload(payload: bytes) -> bool:
+    return payload.startswith(b"PK\x03\x04") or zipfile.is_zipfile(io.BytesIO(payload))
+
+
+def _is_unwanted_zip_entry(name: str) -> bool:
+    """过滤 macOS 元数据、隐藏文件、非正文干扰项。"""
+    normalized = name.replace("\\", "/").casefold()
+    if normalized.startswith("__macosx/") or "/__macosx/" in normalized:
+        return True
+    parts = normalized.split("/")
+    if any(part.startswith(".") for part in parts if part):
+        return True
+    base = parts[-1] if parts else normalized
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    return stem in {"readme", "index", "license"}
+
+
+def _extract_markdown_from_zip(payload: bytes) -> str:
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(payload))
+    except zipfile.BadZipFile as exc:
+        raise PdfParseError(f"解析结果 ZIP 损坏或非合法 ZIP：{exc}") from exc
+    with archive:
+        candidates: list[tuple[str, int]] = []
+        for info in archive.infolist():
+            if info.is_dir() or info.file_size <= 0:
+                continue
+            name = info.filename
+            if not name.casefold().endswith((".md", ".markdown")):
+                continue
+            if _is_unwanted_zip_entry(name):
+                continue
+            candidates.append((name, info.file_size))
+        if not candidates:
+            raise PdfParseError("解析结果 ZIP 中未找到 Markdown 文件")
+        # 优先 hybrid_auto 路径；同优先级取最大文本；最后以路径稳定排序。
+        candidates.sort(
+            key=lambda item: (
+                0 if "/hybrid_auto/" in f"/{item[0].casefold()}" else 1,
+                -item[1],
+                item[0],
+            )
+        )
+        target = candidates[0][0]
+        markdown = archive.read(target).decode("utf-8-sig", errors="strict")
+        _validate_markdown_text(markdown, source=f"zip:{target}")
+        return markdown
+
+
+def _validate_markdown_text(markdown: str, *, source: str) -> None:
+    """提取后的最终 Markdown 不得是 ZIP 二进制或有损解码乱码。"""
+    if not markdown or not markdown.strip():
+        raise PdfParseError(f"{source}: Markdown 内容为空")
+    if markdown.startswith("PK"):
+        raise PdfParseError(f"{source}: Markdown 提取失败，当前内容仍为 ZIP 二进制")
+    head = markdown[:1000]
+    if "\x00" in head:
+        raise PdfParseError(f"{source}: 解析结果包含异常二进制字符（NUL）")
+    if markdown.lstrip().startswith("PK\x03\x04"):
+        raise PdfParseError(f"{source}: Markdown 头部疑似 ZIP 文件签名")
+
+
+def _extract_markdown(resp: requests.Response) -> str:
+    """从 /api/parse 响应里取 markdown（JSON / ZIP / 纯文本）。"""
     ctype = resp.headers.get("content-type", "").lower()
     if "json" in ctype:
         data = resp.json()
-        # 顶层常见字段
-        for key in ("markdown", "content", "text", "md"):
-            if isinstance(data, dict) and data.get(key):
-                return str(data[key])
-        # 嵌套 data.{markdown,content,text}
-        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        if isinstance(data, dict):
             for key in ("markdown", "content", "text", "md"):
-                if data["data"].get(key):
-                    return str(data["data"][key])
-        # JSON 但无已知字段 → 兜底用整个响应文本
-        return resp.text
-    # 非 JSON → 纯文本 markdown
-    return resp.text
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    _validate_markdown_text(value, source="json")
+                    return value
+            nested = data.get("data")
+            if isinstance(nested, dict):
+                for key in ("markdown", "content", "text", "md"):
+                    value = nested.get(key)
+                    if isinstance(value, str) and value.strip():
+                        _validate_markdown_text(value, source="json.data")
+                        return value
+        # JSON 但无已知字段 → 兜底用整个响应文本（仍校验）
+        text = resp.text
+        _validate_markdown_text(text, source="json-fallback")
+        return text
+
+    payload = bytes(resp.content or b"")
+    if _is_zip_payload(payload):
+        return _extract_markdown_from_zip(payload)
+
+    # 非 JSON 非 ZIP → 纯文本 markdown；仍防御 ZIP 头被 content-type 误判。
+    text = resp.text
+    _validate_markdown_text(text, source="text")
+    return text
 
 
 def parse_pdf_to_markdown(
@@ -60,6 +144,7 @@ def parse_pdf_to_markdown(
     :param timeout: 单次请求超时秒；默认 :data:`DOC_PARSE_TIMEOUT`（300s，大 PDF 解析慢）。
     :return: markdown 文本（供 ``partition_sections`` 切节段）。
     :raises requests.RequestException: 网络/HTTP 错误。
+    :raises PdfParseError: 响应体无法转为合法 Markdown（含 ZIP 无 .md、含二进制等）。
     """
 
     base = (base_url or os.environ.get("DOC_PARSE_BASE_URL") or DEFAULT_DOC_PARSE_BASE_URL).rstrip("/")

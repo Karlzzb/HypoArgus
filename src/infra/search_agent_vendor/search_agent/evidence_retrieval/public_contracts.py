@@ -90,6 +90,12 @@ class CitationProvenance(StrictModel):
     published_at: str | None = None
     content_fingerprint: str
     source_evidence_fingerprint: str
+    structured_result_id: str | None = None
+    structured_data_type: Literal["SCALAR", "LIST", "TABLE"] | None = None
+    structured_row_count: int | None = None
+    structured_column_count: int | None = None
+    structured_page_size: int | None = None
+    structured_page_count: int | None = None
 
 
 class CitationRecord(StrictModel):
@@ -180,10 +186,33 @@ class SearchAgentOutputState(StrictModel):
         task_ids = [row.task_id for row in self.results]
         if len(task_ids) != len(set(task_ids)):
             raise ValueError("results.task_id must be unique")
+        known_task_ids = set(task_ids)
         citations = {row.citation_id: row for row in self.citations}
         if len(citations) != len(self.citations):
             raise ValueError("citations.citation_id must be unique")
+        for citation in self.citations:
+            unknown_tasks = set(citation.task_ids) - known_task_ids
+            if unknown_tasks:
+                raise ValueError(
+                    f"citation {citation.citation_id} references unknown task_ids: "
+                    f"{sorted(unknown_tasks)}"
+                )
         for result in self.results:
+            typed_references = {
+                "citation_ids": result.citation_ids,
+                "supporting_citation_ids": result.supporting_citation_ids,
+                "refuting_citation_ids": result.refuting_citation_ids,
+                "supplementary_citation_ids": result.supplementary_citation_ids,
+            }
+            for field_name, reference_ids in typed_references.items():
+                for citation_id in reference_ids:
+                    citation = citations.get(citation_id)
+                    if citation is None:
+                        raise ValueError(f"unknown {field_name}: {citation_id}")
+                    if result.task_id not in citation.task_ids:
+                        raise ValueError(
+                            f"citation {citation_id} is not bound to task {result.task_id}"
+                        )
             for citation_id in result.citation_ids:
                 citation = citations.get(citation_id)
                 if citation is None:
@@ -192,9 +221,26 @@ class SearchAgentOutputState(StrictModel):
                     raise ValueError(
                         f"citation {citation_id} is not bound to task {result.task_id}"
                     )
+            public_ids = set(result.citation_ids)
+            typed_ids = {
+                *result.supporting_citation_ids,
+                *result.refuting_citation_ids,
+                *result.supplementary_citation_ids,
+            }
+            if not typed_ids.issubset(public_ids):
+                raise ValueError(
+                    f"task {result.task_id} typed citation ids must be a subset of citation_ids"
+                )
             for claim in result.atomic_claim_results:
-                if any(citation_id not in citations for citation_id in claim.citation_ids):
-                    raise ValueError(f"claim {claim.claim_id} references an unknown citation")
+                for citation_id in claim.citation_ids:
+                    citation = citations.get(citation_id)
+                    if citation is None:
+                        raise ValueError(f"claim {claim.claim_id} references an unknown citation")
+                    if result.task_id not in citation.task_ids:
+                        raise ValueError(
+                            f"claim {claim.claim_id} citation {citation_id} is not bound "
+                            f"to task {result.task_id}"
+                        )
         return self
 
 

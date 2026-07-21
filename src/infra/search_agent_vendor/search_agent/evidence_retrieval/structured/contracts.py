@@ -25,6 +25,11 @@ class StructuredToolResult(StrictModel):
     target_task_ids: list[str] = Field(default_factory=list)
     error_code: str | None = None
     error_message: str | None = None
+    structured_result_id: str | None = None
+    structured_data_type: Literal["SCALAR", "LIST", "TABLE"] | None = None
+    structured_column_count: int | None = None
+    structured_page_size: int | None = None
+    structured_page_count: int | None = None
 
 
 class StructuredToolCallRecord(StrictModel):

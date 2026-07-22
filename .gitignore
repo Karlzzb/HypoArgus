@@ -321,3 +321,9 @@ celerybeat.pid
 .teach*
 markdown/
 standby_agents/
+
+# promptfoo 本地/派生物（评测结果、抽出的文本、原始样本 docx/pdf 留本地）
+promptfoo/rewrite/result.json
+promptfoo_doc/rewrite/_txt/
+promptfoo_doc/rewrite/*.docx
+promptfoo_doc/rewrite/*.pdf

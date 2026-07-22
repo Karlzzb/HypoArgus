@@ -1,0 +1,169 @@
+# promptfoo 配置 — HypoArgus rewrite（重写）节点
+#
+# 测什么：真实生产重写 prompt（QwenRewriteLlmClient.draft）+ 产品给的新规范
+#         （《报告智能体文档类型目录范例》）的产出文风符合度。
+#
+# 怎么测：custom python SUT provider（provider_rewrite.py）调真实 draft，把 spec_*.md
+#         作为 style_guide_prose 喂进去；断言 = 非空 / 无模糊词 / llm-rubric 文风符合。
+#
+# 运行（在 promptfoo/rewrite/ 目录下）：
+#   npx promptfoo@latest eval --no-cache
+#   npx promptfoo@latest view      # 打开看板对比
+
+description: "HypoArgus rewrite 节点 — 真实 draft prompt + 新规范文风符合度"
+
+# SUT 生成器：custom python provider（id 语法因 promptfoo 版本而异，见 README 排错）
+prompts:
+  - "{{original_content}}"   # 占位；SUT provider 走 options.vars，不取 prompt 文本
+
+providers:
+  - id: python:./provider_rewrite.py
+    config:
+      # promptfoo 默认用系统 python（没装本仓库依赖）。改用 conda 环境 HypoArgus 的 python，
+      # 它有 dotenv / langchain / infra / tests fixtures 全套。
+      pythonExecutable: /opt/homebrew/Caskroom/miniconda/base/envs/HypoArgus/bin/python
+
+# llm-rubric 的 grader：复用 DashScope（OpenAI-compatible 端点）。
+# apiKey 不在此显式写——promptfoo openai provider 默认读 OPENAI_API_KEY 环境变量。
+# 跑前先（见 README）：
+#   set -a; source ../../.env; set +a; export OPENAI_API_KEY="$DASHSCOPE_API_KEY"
+_grader: &grader
+  id: openai:qwen-turbo
+  config:
+    apiBaseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+
+tests:
+  # ───────────────────────────────────────────────────────────
+  # 用例 1：人才培养方案 · 培养目标（粗糙稿 → 规定性公文）
+  # ───────────────────────────────────────────────────────────
+  - description: 培养方案-培养目标（粗糙稿→规定性/动词精准/三维度）
+    vars:
+      doc_type: 人才培养方案
+      spec_file: spec_人才培养方案.md
+      tier: 本科
+      paragraph_id: p_test_001
+      paragraph_summary: 培养目标与培养规格章段
+      original_content: |
+        本专业培养的学生应该能够掌握软件技术开发的相关知识，具备比较强的编程能力，毕业后可以去互联网公司从事软件开发工作，也能够继续深造。学生需要学习各种编程语言和软件开发流程，了解云计算等新技术。
+    assert:
+      - type: python
+        value: "len(output.strip()) > 30"
+      - type: python
+        value: "not any(w in output for w in ['大约','许多','比较好','比较好地','深感','令人振奋'])"
+      - type: llm-rubric
+        provider: *grader
+        value: |
+          【只评语言文风，不评章节结构】是否条目化/表格化/三维度分条由章节级决定，非单段重写职责，不得据此判 FAIL。
+          符合则 PASS：(1) 动词精准可测（掌握/具备/能够/了解/熟悉等），无空泛形容词；
+          (2) 无模糊词（大约/许多/比较好）；(3) 中性客观不抒情（无"深感""令人振奋"）；
+          (4) 行政公文语感（第三人称/无主语祈使、无讲客体、密集长句）。
+          具体岗位名/课程名/数字不同不扣分。只看这 4 条文风维度。
+
+  # ───────────────────────────────────────────────────────────
+  # 用例 2：人才培养方案 · 职业面向（粗糙稿 → 表格化/对标岗位）
+  # ───────────────────────────────────────────────────────────
+  - description: 培养方案-职业面向（粗糙稿→表格化/对标岗位）
+    vars:
+      doc_type: 人才培养方案
+      spec_file: spec_人才培养方案.md
+      tier: 本科
+      paragraph_id: p_test_002
+      paragraph_summary: 职业面向章段
+      original_content: |
+        本专业的毕业生主要去互联网公司上班，做一些软件开发、写代码、做测试之类的工作，也可以去搞云计算。对应的工作岗位比较多，能力要求是会编程。
+    assert:
+      - type: python
+        value: "len(output.strip()) > 30"
+      - type: python
+        value: "not any(w in output for w in ['大约','许多','比较好','比较好地','做一些','搞'])"
+      - type: llm-rubric
+        provider: *grader
+        value: |
+          【只评语言文风，不评章节结构】是否用表格/列出专业大类/行业/岗位/证书由章节级决定，非单段重写职责，不得据此判 FAIL。
+          符合则 PASS：(1) 动词规范、对标《职业分类大典》口径，无空泛形容词；
+          (2) 无模糊/口语化词（大约/许多/比较好/做一些/搞/比较多）；
+          (3) 中性客观不抒情；(4) 行政公文语感（第三人称、密集长句）。
+          具体岗位名/数字不同不扣分。只看文风维度。
+
+  # ───────────────────────────────────────────────────────────
+  # 用例 3：汇报材料 · 项目目标（真实段，自《"智物"产教融合分析平台论证报告》）
+  # ───────────────────────────────────────────────────────────
+  - description: 汇报材料-项目目标（真实段→决策性公文/观点前置/数据锚定）
+    vars:
+      doc_type: 汇报材料
+      spec_file: spec_汇报材料.md
+      tier: 本科
+      paragraph_id: p_test_003
+      paragraph_summary: 议题简介与项目目标段
+      prev_paragraph_text: '本次汇报是关于申报"智物"产教融合服务平台的可行性论证。'
+      original_content: |
+        项目旨在打造一个"培养-实习-就业-反馈"全链条贯通的数字化产教融合与人才发展平台。平台不仅响应国家深化产教融合的战略要求，更核心的目标是将校企合作做实、做深，通过整合实习与就业管理，形成以人才高质量培养与输送为核心、以数据反馈驱动教育优化的闭环生态。
+    assert:
+      - type: python
+        value: "len(output.strip()) > 30"
+      - type: python
+        value: "not any(w in output for w in ['大约','许多','比较好','比较好地','深感','令人振奋'])"
+      - type: llm-rubric
+        provider: *grader
+        value: |
+          【只评语言文风，不评章节结构】观点前置/数据补全由章节级与原文素材决定，非单段重写职责，不得据此判 FAIL。
+          符合则 PASS：(1) 夹叙夹议（写了做什么 + 解决什么痛点/带来什么效果）；
+          (2) 中性客观不抒情（无"深感""令人振奋"）；(3) 无模糊词（大约/许多/比较好）；
+          (4) 决策性公文语感（行政公文长句、不口语化、不抒情）。
+          具体项目名/数字不同不扣分。只看文风维度。
+
+  # ───────────────────────────────────────────────────────────
+  # 用例 4：调研报告 · 空间下沉章引子（真实段，自《浙江同济…乡村振兴人才培育大数据监测报告》）
+  # ───────────────────────────────────────────────────────────
+  - description: 调研报告-空间下沉章引子（真实段→实证分析语体/对比叙事/数据锚定）
+    vars:
+      doc_type: 调研报告
+      spec_file: spec_调研报告.md
+      tier: 本科
+      paragraph_id: p_test_004
+      paragraph_summary: 空间下沉维度章引子段
+      prev_paragraph_text: '学院构建"乡村工匠贡献评价模型（SVR-Model）"，从空间下沉度/产业匹配度/社会认可度/价值留存度四维度做数据穿透。'
+      original_content: |
+        本章节基于工学云实习就业一体化系统与地理信息监测中台，对学院近五年实习生的空间流向进行深度穿透分析。数据表明，在"乡村工匠"培养模式下，学院人才输出呈现出极强的"下沉驱动力"，有效破解了基层人才荒难题。
+    assert:
+      - type: python
+        value: "len(output.strip()) > 30"
+      - type: python
+        value: "not any(w in output for w in ['大约','许多','比较好','比较好地','深感','令人振奋'])"
+      - type: llm-rubric
+        provider: *grader
+        value: |
+          【只评语言文风，不评章节结构】是否配图表/列全四维度由章节级决定，非单段重写职责，不得据此判 FAIL。
+          符合则 PASS：(1) 实证分析语体——数据驱动、文字精简（不堆冗长散文）；
+          (2) 中性客观不抒情（无"令人振奋""深感担忧"，只"数据显示…"）；
+          (3) 无模糊词（大约/许多/比较好），涉及数字精确到百分比/人数；
+          (4) 强逻辑链条感（数据呈现→现象归纳→归因→对策的递进口吻）。
+          具体数字/院校名不同不扣分。只看文风维度。
+
+  # ───────────────────────────────────────────────────────────
+  # 用例 5：调研报告 · 监测背景与目的（真实段，同源文档）
+  # ───────────────────────────────────────────────────────────
+  - description: 调研报告-监测背景与目的（真实段→中性客观/可溯源表述）
+    vars:
+      doc_type: 调研报告
+      spec_file: spec_调研报告.md
+      tier: 本科
+      paragraph_id: p_test_005
+      paragraph_summary: 监测背景与调研目的段
+      prev_paragraph_text: '在深化"千万工程"与全面推进乡村振兴的时代背景下，学院开展了"厚植乡土情怀，赋能乡村振兴"教育教学改革。'
+      original_content: |
+        本评价报告旨在发挥"工学云实习就业一体化系统"的数字化底座优势，通过提取近五年的人才轨迹数据，客观评估该模式在"人才下沉、技术赋能、基层留存"等核心指标上的实施成效，为学院申报国家级教学成果奖提供真实、独立、可溯源的第三方实证支撑。
+    assert:
+      - type: python
+        value: "len(output.strip()) > 30"
+      - type: python
+        value: "not any(w in output for w in ['大约','许多','比较好','比较好地','深感','令人振奋'])"
+      - type: llm-rubric
+        provider: *grader
+        value: |
+          【只评语言文风，不评章节结构】是否列全数据来源/样本量/覆盖率由章节级决定，非单段重写职责，不得据此判 FAIL。
+          符合则 PASS：(1) 实证分析语体——客观中立、去主观化；
+          (2) 中性客观不抒情（无"令人振奋""深感担忧"）；
+          (3) 无模糊词（大约/许多/比较好），数字精确；
+          (4) 强调"真实/独立/可溯源"第三方实证口吻。
+          具体数字/系统名不同不扣分。只看文风维度。

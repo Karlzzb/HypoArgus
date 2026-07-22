@@ -11,9 +11,11 @@ from .config import EvidenceRetrievalConfig
 from .public_contracts import (
     AgentRunStatus,
     AtomicClaimDecision,
+    CitationGateAudit,
     CitationJudgment,
     CitationProvenance,
     CitationRecord,
+    CitationRejectionReason,
     EvidenceGap,
     PublicWarning,
     SearchAgentInputState,
@@ -29,7 +31,6 @@ from .schemas import (
     SearchAgentBatchInput,
     SourceType,
     build_retrieval_tasks,
-    stable_json_hash,
 )
 
 
@@ -213,133 +214,62 @@ def _citation_summary(relation: str, claim_text: str) -> str:
     return f"该来源提供了与“{claim}”相关的背景信息。"
 
 
-def _citation(
+def _candidate_id(item: EvidenceItem) -> str:
+    return str(item.metadata.get("candidate_id") or item.evidence_id)
+
+
+def _expanded_fact_quote(item: EvidenceItem) -> str:
+    """Expand a short Judge quote to its containing factual sentence.
+
+    The public gate remains strict; this only restores subject/predicate/time/
+    metric context that already exists in the retrieved candidate body.
+    """
+
+    quoted = " ".join(span.strip() for span in item.quoted_spans if span.strip()).strip()
+    body = " ".join(str(item.content or "").split()).strip()
+    if not body:
+        return quoted[:600]
+    anchors = [span.strip() for span in item.quoted_spans if span.strip()]
+    for sentence in re.split(r"(?<=[。！？!?；;])\s*|\n+", body):
+        sentence = sentence.strip()
+        if sentence and any(anchor in sentence for anchor in anchors):
+            if _complete_fact_sentence(sentence):
+                return sentence[:600]
+    if _complete_fact_sentence(quoted):
+        return quoted[:600]
+    return (quoted or body[:600]).strip()
+
+
+def _citation_record(
     item: EvidenceItem,
     claim_text_by_id: dict[str, str],
-    config: EvidenceRetrievalConfig,
-) -> CitationRecord | None:
-    content = " ".join(span.strip() for span in item.quoted_spans if span.strip())[:600]
-    if item.metadata.get("retrieval_candidate_passthrough") is True:
-        if not content:
-            return None
-        source_type = {
-            SourceType.WEB: "WEB",
-            SourceType.KNOWLEDGE_BASE: "KNOWLEDGE_BASE",
-            SourceType.STRUCTURED: "STRUCTURED_DATA",
-        }[item.source_type]
-        citation_id = f"cit-{stable_json_hash([item.evidence_id, 'CANDIDATE_PASSTHROUGH'])[:20]}"
-        retrieved_at = str(
-            item.metadata.get("retrieved_at")
-            or datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        )
-        return CitationRecord(
-            citation_id=citation_id,
-            task_ids=[item.task_id],
-            content=content,
-            summary="未裁决的检索候选素材，交由上层 HypoArgus Judgment 判断。",
-            title=item.title or None,
-            source_type=source_type,
-            source_name=item.source_name,
-            url=item.source_ref.url,
-            document_id=_optional_str(item.metadata.get("document_id")),
-            knowledge_id=_optional_str(item.source_ref.knowledge_id),
-            file_id=_optional_str(item.source_ref.file_id),
-            chunk_id=_optional_str(item.source_ref.chunk_id),
-            page=_optional_int(item.metadata.get("page")),
-            # Compatibility-only public value. No relation was judged.
-            relation="SUPPLEMENT",
-            status="DEGRADED" if item.snippet_only else "ACCEPTED",
-            judgment=CitationJudgment(
-                confidence=0.0,
-                directness=0.0,
-                supported_claim_ids=[],
-                refuted_claim_ids=[],
-                reason="RETRIEVAL_CANDIDATE_PASSTHROUGH: unjudged material",
-                scope_compatible=True,
-                scope_mismatch_reasons=[],
-                quote_match_mode=_quote_mode(item),
-            ),
-            provenance=CitationProvenance(
-                query_ids=_query_ids(item),
-                tool_call_id=item.metadata.get("tool_call_id"),
-                scenario_key=item.metadata.get("scenario_key") or item.source_ref.scenario_name,
-                dataset_id=item.source_ref.dataset_id,
-                query_execution_id=item.source_ref.query_execution_id,
-                retrieved_at=retrieved_at,
-                published_at=item.metadata.get("published_at"),
-                content_fingerprint=item.content_fingerprint,
-                source_evidence_fingerprint=item.source_evidence_fingerprint,
-                structured_result_id=item.metadata.get("structured_result_id"),
-                structured_data_type=item.metadata.get("structured_data_type"),
-                structured_row_count=item.metadata.get("row_count"),
-                structured_column_count=item.metadata.get("structured_column_count"),
-                structured_page_size=item.metadata.get("structured_page_size"),
-                structured_page_count=item.metadata.get("structured_page_count"),
-            ),
-        )
-
-    if item.relation == EvidenceRelation.NEUTRAL:
-        return None
-    if not _complete_fact_sentence(content):
-        return None
-    if any(reason in _PUBLIC_CITATION_BLOCKERS for reason in item.scope_mismatch_reasons):
-        return None
-    if re.search(
-        r"无法直接(?:支持|确认|反驳|否定)|cannot directly (?:support|refute)",
-        item.reason or "",
-        re.I,
-    ):
-        return None
-
-    supported = (
-        list(item.metadata.get("supported_claim_ids") or [])
-        if item.relation == EvidenceRelation.SUPPORT
-        else []
-    )
-    refuted = (
-        list(item.metadata.get("refuted_claim_ids") or [])
-        if item.relation == EvidenceRelation.REFUTE
-        else []
-    )
-    mapped_ids = supported or refuted
-    if item.relation in {EvidenceRelation.SUPPORT, EvidenceRelation.REFUTE}:
-        if not mapped_ids or any(value not in claim_text_by_id for value in mapped_ids):
-            return None
-        if not item.scope_compatible:
-            return None
-        if item.judge_confidence < config.public_citation_min_confidence:
-            return None
-        if item.scores.directness < config.public_citation_min_directness:
-            return None
-        if any(
-            not _complete_fact_sentence(content, claim_text_by_id[claim_id])
-            for claim_id in mapped_ids
-        ):
-            return None
-    elif item.relation == EvidenceRelation.SUPPLEMENT:
-        matched_claim_id = str(item.metadata.get("matched_claim_id") or "")
-        if matched_claim_id not in claim_text_by_id:
-            return None
-        if item.judge_confidence < config.public_supplement_min_confidence:
-            return None
-        supported, refuted, mapped_ids = [], [], [matched_claim_id]
-    else:
-        return None
-
+    *,
+    content: str,
+    supported: list[str],
+    refuted: list[str],
+    mapped_ids: list[str],
+    status: str,
+    rejection_reason: CitationRejectionReason | None,
+) -> CitationRecord:
     source_type = {
         SourceType.WEB: "WEB",
         SourceType.KNOWLEDGE_BASE: "KNOWLEDGE_BASE",
         SourceType.STRUCTURED: "STRUCTURED_DATA",
     }[item.source_type]
-    citation_id = f"cit-{stable_json_hash([item.evidence_id, item.relation.value])[:20]}"
+    candidate_id = _candidate_id(item)
+    claim_text = next(
+        (claim_text_by_id[value] for value in mapped_ids if value in claim_text_by_id),
+        next(iter(claim_text_by_id.values()), "该主张"),
+    )
     retrieved_at = str(
         item.metadata.get("retrieved_at") or datetime.now(UTC).isoformat().replace("+00:00", "Z")
     )
     return CitationRecord(
-        citation_id=citation_id,
+        citation_id=candidate_id,
+        candidate_id=candidate_id,
         task_ids=[item.task_id],
         content=content,
-        summary=_citation_summary(item.relation.value, claim_text_by_id[mapped_ids[0]]),
+        summary=_citation_summary(item.relation.value, claim_text),
         title=item.title or None,
         source_type=source_type,
         source_name=item.source_name,
@@ -350,7 +280,7 @@ def _citation(
         chunk_id=_optional_str(item.source_ref.chunk_id),
         page=_optional_int(item.metadata.get("page")),
         relation=item.relation.value,
-        status="DEGRADED" if item.snippet_only else "ACCEPTED",
+        status=status,
         judgment=CitationJudgment(
             confidence=item.judge_confidence,
             directness=item.scores.directness,
@@ -360,6 +290,7 @@ def _citation(
             scope_compatible=item.scope_compatible,
             scope_mismatch_reasons=item.scope_mismatch_reasons,
             quote_match_mode=_quote_mode(item),
+            rejection_reason=rejection_reason.value if rejection_reason else None,
         ),
         provenance=CitationProvenance(
             query_ids=_query_ids(item),
@@ -378,6 +309,100 @@ def _citation(
             structured_page_size=item.metadata.get("structured_page_size"),
             structured_page_count=item.metadata.get("structured_page_count"),
         ),
+    )
+
+
+def _citation(
+    item: EvidenceItem,
+    claim_text_by_id: dict[str, str],
+    config: EvidenceRetrievalConfig,
+) -> tuple[CitationRecord | None, CitationRejectionReason | None]:
+    content = _expanded_fact_quote(item)
+    if item.metadata.get("retrieval_candidate_passthrough") is True:
+        if not content:
+            return None, CitationRejectionReason.INCOMPLETE_FACT_SENTENCE
+        reason = CitationRejectionReason.UNSUPPORTED_REASON
+        return (
+            _citation_record(
+                item,
+                claim_text_by_id,
+                content=content,
+                supported=[],
+                refuted=[],
+                mapped_ids=[],
+                status="DEGRADED",
+                rejection_reason=reason,
+            ),
+            reason,
+        )
+
+    if item.relation == EvidenceRelation.NEUTRAL:
+        return None, CitationRejectionReason.NEUTRAL_RELATION
+    if not _complete_fact_sentence(content):
+        return None, CitationRejectionReason.INCOMPLETE_FACT_SENTENCE
+    if any(reason in _PUBLIC_CITATION_BLOCKERS for reason in item.scope_mismatch_reasons):
+        rejection = CitationRejectionReason.PUBLIC_CITATION_BLOCKER
+    elif re.search(
+        r"无法直接(?:支持|确认|反驳|否定)|cannot directly (?:support|refute)",
+        item.reason or "",
+        re.I,
+    ):
+        rejection = CitationRejectionReason.UNSUPPORTED_REASON
+    else:
+        rejection = None
+
+    supported = (
+        list(item.metadata.get("supported_claim_ids") or [])
+        if item.relation == EvidenceRelation.SUPPORT
+        else []
+    )
+    refuted = (
+        list(item.metadata.get("refuted_claim_ids") or [])
+        if item.relation == EvidenceRelation.REFUTE
+        else []
+    )
+    mapped_ids = supported or refuted
+    if item.relation in {EvidenceRelation.SUPPORT, EvidenceRelation.REFUTE}:
+        if not mapped_ids:
+            rejection = rejection or CitationRejectionReason.MISSING_SUPPORTED_CLAIM_ID
+        elif any(value not in claim_text_by_id for value in mapped_ids):
+            rejection = rejection or CitationRejectionReason.CLAIM_ID_NOT_FOUND
+        elif not item.scope_compatible:
+            rejection = rejection or CitationRejectionReason.SCOPE_INCOMPATIBLE
+        elif item.judge_confidence < config.public_citation_min_confidence:
+            rejection = rejection or CitationRejectionReason.LOW_CONFIDENCE
+        elif item.scores.directness < config.public_citation_min_directness:
+            rejection = rejection or CitationRejectionReason.LOW_DIRECTNESS
+        elif any(
+            not _complete_fact_sentence(content, claim_text_by_id[claim_id])
+            for claim_id in mapped_ids
+        ):
+            rejection = rejection or CitationRejectionReason.CLAIM_QUOTE_MISMATCH
+    elif item.relation == EvidenceRelation.SUPPLEMENT:
+        matched_claim_id = str(item.metadata.get("matched_claim_id") or "")
+        if not matched_claim_id:
+            rejection = rejection or CitationRejectionReason.MISSING_SUPPORTED_CLAIM_ID
+        elif matched_claim_id not in claim_text_by_id:
+            rejection = rejection or CitationRejectionReason.CLAIM_ID_NOT_FOUND
+        elif item.judge_confidence < config.public_supplement_min_confidence:
+            rejection = rejection or CitationRejectionReason.LOW_CONFIDENCE
+        supported, refuted, mapped_ids = [], [], [matched_claim_id]
+    else:
+        return None, CitationRejectionReason.NEUTRAL_RELATION
+
+    status = "DEGRADED" if rejection is not None or item.snippet_only else "ACCEPTED"
+    return (
+        _citation_record(
+            item,
+            claim_text_by_id,
+            content=content,
+            supported=supported,
+            refuted=refuted,
+            mapped_ids=mapped_ids,
+            status=status,
+            rejection_reason=rejection,
+        ),
+        rejection,
     )
 
 
@@ -419,6 +444,7 @@ def build_public_output(
     ]
     results = [RetrievalTaskResult.model_validate(raw) for raw in raw_results]
     citations: dict[str, CitationRecord] = {}
+    citation_audits: list[CitationGateAudit] = []
     decisions: list[TaskDecision] = []
     public_warnings: dict[tuple[str, str], PublicWarning] = {}
     web_task_metrics = diagnostic.get("flow_metrics", {}).get("web_task", {})
@@ -431,12 +457,40 @@ def build_public_output(
         }
         task_citations: list[CitationRecord] = []
         for item in result.evidence_items:
-            citation = _citation(item, claim_text_by_id, config)
+            citation, rejection_reason = _citation(item, claim_text_by_id, config)
+            citation_audits.append(
+                CitationGateAudit(
+                    evidence_id=item.evidence_id,
+                    task_id=item.task_id,
+                    item_id=result.item_id,
+                    relation=item.relation.value,
+                    candidate_id=_candidate_id(item),
+                    judge_confidence=item.judge_confidence,
+                    directness=item.scores.directness,
+                    scope_compatible=item.scope_compatible,
+                    supported_claim_ids=list(
+                        dict.fromkeys(
+                            [
+                                *(item.metadata.get("supported_claim_ids") or []),
+                                *(item.metadata.get("refuted_claim_ids") or []),
+                            ]
+                        )
+                    ),
+                    rejection_reason=rejection_reason,
+                    citation_id=citation.citation_id if citation else None,
+                    citation_status=citation.status if citation else None,
+                )
+            )
             if citation is None:
                 continue
             previous = citations.get(citation.citation_id)
             if previous:
-                citation = citation.model_copy(
+                preferred = (
+                    citation
+                    if citation.status == "ACCEPTED" and previous.status != "ACCEPTED"
+                    else previous
+                )
+                citation = preferred.model_copy(
                     update={
                         "task_ids": list(dict.fromkeys([*previous.task_ids, *citation.task_ids])),
                     }
@@ -444,14 +498,21 @@ def build_public_output(
             citations[citation.citation_id] = citation
             task_citations.append(citation)
 
-        supporting = [row.citation_id for row in task_citations if row.relation == "SUPPORT"]
-        refuting = [row.citation_id for row in task_citations if row.relation == "REFUTE"]
-        supplementary = [row.citation_id for row in task_citations if row.relation == "SUPPLEMENT"]
+        accepted_task_citations = [row for row in task_citations if row.status == "ACCEPTED"]
+        supporting = [
+            row.citation_id for row in accepted_task_citations if row.relation == "SUPPORT"
+        ]
+        refuting = [
+            row.citation_id for row in accepted_task_citations if row.relation == "REFUTE"
+        ]
+        supplementary = [
+            row.citation_id for row in accepted_task_citations if row.relation == "SUPPLEMENT"
+        ]
         atomic: list[AtomicClaimDecision] = []
         for claim in task.atomic_claims:
             claim_citations = [
                 row
-                for row in task_citations
+                for row in accepted_task_citations
                 if claim.claim_id
                 in (row.judgment.supported_claim_ids + row.judgment.refuted_claim_ids)
             ]
@@ -573,7 +634,11 @@ def build_public_output(
                 conclusion_summary=_conclusion_summary(
                     verdict, task.target_text, atomic, decisive_and_refuted
                 ),
-                citation_ids=list(dict.fromkeys([*supporting, *refuting, *supplementary])),
+                citation_ids=list(
+                    dict.fromkeys(
+                        [row.citation_id for row in task_citations]
+                    )
+                ),
                 supporting_citation_ids=list(dict.fromkeys(supporting)),
                 refuting_citation_ids=list(dict.fromkeys(refuting)),
                 supplementary_citation_ids=list(dict.fromkeys(supplementary)),
@@ -622,6 +687,7 @@ def build_public_output(
         ),
         results=decisions,
         citations=list(citations.values()),
+        citation_audits=citation_audits,
         warnings=list(public_warnings.values()),
         trace=TraceReference(trace_id=diagnostic.get("trace_id"), trace_url=None),
     )

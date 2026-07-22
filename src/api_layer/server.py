@@ -185,9 +185,19 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
 
 
 def main() -> None:
-    """CLI 入口（``python -m api_layer.server``）。"""
+    """CLI 入口（``python -m api_layer.server``）。
+
+    环境变量覆盖默认 host/port：
+
+    - ``HYPOARGUS_BACKEND_HOST``（默认 ``127.0.0.1``，仅本机）
+    - ``HYPOARGUS_BACKEND_PORT``（默认 ``8000``）
+
+    ``dev-serve.sh`` 默认会把后端绑到 ``0.0.0.0``（与 vite 同可见性），同事可经
+    本机 LAN IP 直连 8000；``--local`` 模式下两者都回退到 ``127.0.0.1``。
+    """
 
     import asyncio
+    import os
     import sys
 
     # Windows 上 Python 默认用 ProactorEventLoop,但 psycopg async 模式跟它不兼容
@@ -197,7 +207,9 @@ def main() -> None:
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
-    asyncio.run(serve())
+    host = os.environ.get("HYPOARGUS_BACKEND_HOST") or "127.0.0.1"
+    port = int(os.environ.get("HYPOARGUS_BACKEND_PORT") or "8000")
+    asyncio.run(serve(host=host, port=port))
 
 
 if __name__ == "__main__":

@@ -1,8 +1,7 @@
 """Typed public contract for the talent-program revision V1 API.
 
-V8 Result 轻量化：删除整篇原文返回，改为 `content_fragments` 只投影受诊断/修订影响的
-段落原文片段。删除 HITL-2 Review 相关 DTO 与 final-document DTO（V1 业务自动穿透 HITL-2，
-Java/前端不感知；旧 `/api/agent/*` 仍走自己的控制面）。
+V10 exposes every parsed paragraph plus complete outline/linkage at the existing
+HITL-2 pause as ``RESULT_READY``. The V1 runner never auto-confirms rewrites.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ from enum import StrEnum
 from pydantic import BaseModel, Field
 
 from domain import ProgramContext
-from infra.retrieval import StructuredResultReference
 
 
 class RevisionJobStatus(StrEnum):
@@ -49,13 +47,18 @@ class RevisionAction(StrEnum):
     DELETE = "DELETE"
 
 
-class FragmentType(StrEnum):
-    """受影响段落的片段类型。表格行/列表项/标题/普通段落/其它。"""
+class RewriteType(StrEnum):
+    EVIDENCE_BACKED = "EVIDENCE_BACKED"
+    SAFE_EDITORIAL = "SAFE_EDITORIAL"
 
+
+class ParagraphType(StrEnum):
     PARAGRAPH = "PARAGRAPH"
-    TABLE_ROWS = "TABLE_ROWS"
-    LIST_ITEMS = "LIST_ITEMS"
+    LIST = "LIST"
+    TABLE = "TABLE"
+    IMAGE = "IMAGE"
     HEADING = "HEADING"
+    SECTION_BLOCK = "SECTION_BLOCK"
     OTHER = "OTHER"
 
 
@@ -87,36 +90,30 @@ class OutlineSection(BaseModel):
     title: str
     order: int = Field(ge=0)
     paragraph_ids: list[str] = Field(default_factory=list)
-    fragment_ids: list[str] = Field(default_factory=list)
     status: DiagnosisStatus = DiagnosisStatus.PASS
     diagnosis_count: int = 0
 
 
-class ContentFragment(BaseModel):
-    """受诊断/修订影响的段落原文片段 + 建议修改内容。
+class ResultParagraph(BaseModel):
+    """One lossless row for every parsed paragraph in document order."""
 
-    `original_excerpt` 必须来自 `ParagraphRecord.original_content` 真实原文（可前后裁剪、
-    可长度截断），不得由 LLM 概括或改写。`proposed_text` 来自 rewrite_loop 的
-    `proposed_rewrites[paragraph_id]`，未触达段落不产片段。
-    """
-
-    fragment_id: str
-    section_id: str | None = None
     paragraph_id: str
+    section_id: str | None = None
     order: int = Field(ge=0)
-    fragment_type: FragmentType
-    original_excerpt: str = Field(min_length=1)
-    proposed_text: str | None = None
+    paragraph_type: ParagraphType
+    original_content: str
+    status: DiagnosisStatus = DiagnosisStatus.PASS
     diagnosis_ids: list[str] = Field(default_factory=list)
     revision_id: str | None = None
+    proposed_content: str | None = None
 
 
 class DiagnosisItem(BaseModel):
     diagnosis_id: str
     section_id: str | None = None
     paragraph_id: str
-    fragment_id: str
     argument_id: str
+    target_text: str
     finding_type: FindingType
     tag: DiagnosisTag
     status: DiagnosisStatus
@@ -131,9 +128,10 @@ class DiagnosisItem(BaseModel):
 
 class RevisionSuggestion(BaseModel):
     revision_id: str
-    fragment_id: str
     section_id: str | None = None
     paragraph_id: str
+    hypothesis_id: str | None = None
+    rewrite_type: RewriteType
     action: RevisionAction
     target: str
     original_text: str
@@ -146,20 +144,40 @@ class RevisionSuggestion(BaseModel):
 class EvidenceSource(BaseModel):
     source_id: str
     source_type: str
+    admission_status: str
     title: str | None = None
     url: str | None = None
     snippet: str
     file_id: str | None = None
     chunk_id: str | None = None
-    summary: str | None = None
-    structured_result: StructuredResultReference | None = None
+    structured_result_id: str | None = None
+
+
+class StructuredSnapshotResult(BaseModel):
+    """Redis snapshot created by a successful Structured Query execution."""
+
+    structured_result_id: str
+    paragraph_id: str
+    scenario_key: str
+    data_type: str
+    row_count: int = 0
+    column_count: int = 0
+    page_size: int = 100
+    page_count: int = 0
+
+
+class ResultWarning(BaseModel):
+    code: str
+    message: str
+    stage: BusinessStageCode = BusinessStageCode.FULL_DIAGNOSIS
+    paragraph_ids: list[str] = Field(default_factory=list)
+    details: dict[str, int | str | list[str]] = Field(default_factory=dict)
 
 
 class ResultSummary(BaseModel):
+    paragraph_count: int = 0
     diagnosis_count: int = 0
-    pass_count: int = 0
-    optimize_count: int = 0
-    fix_count: int = 0
+    affected_paragraph_count: int = 0
     revision_count: int = 0
     warning_count: int = 0
 
@@ -170,28 +188,34 @@ class RevisionJobResult(BaseModel):
     scheme: ProgramContext
     diagnosed_at: datetime
     summary: ResultSummary
+    timings_ms: dict[str, int] = Field(default_factory=dict)
     outline: list[OutlineSection] = Field(default_factory=list)
-    content_fragments: list[ContentFragment] = Field(default_factory=list)
+    paragraphs: list[ResultParagraph] = Field(default_factory=list)
     diagnoses: list[DiagnosisItem] = Field(default_factory=list)
     revisions: list[RevisionSuggestion] = Field(default_factory=list)
     sources: list[EvidenceSource] = Field(default_factory=list)
+    structured_snapshots: list[StructuredSnapshotResult] = Field(default_factory=list)
+    warnings: list[ResultWarning] = Field(default_factory=list)
 
 
 __all__ = [
     "BusinessStageCode",
-    "ContentFragment",
     "CreateRevisionJobResponse",
     "DiagnosisItem",
     "DiagnosisStatus",
     "DiagnosisTag",
     "EvidenceSource",
     "FindingType",
-    "FragmentType",
     "OutlineSection",
+    "ParagraphType",
+    "ResultParagraph",
     "ResultSummary",
+    "ResultWarning",
     "RevisionAction",
     "RevisionJobResult",
     "RevisionJobStatus",
     "RevisionJobStatusResponse",
     "RevisionSuggestion",
+    "StructuredSnapshotResult",
+    "RewriteType",
 ]

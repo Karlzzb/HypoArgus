@@ -11,12 +11,10 @@ agentkit 原型（``agents.parser.deconstruct``，全特性保留）为引擎，
   LLM 时间识别、段落总结（``config.make_llm`` 改线读 parser 的 ``DASHSCOPE_API_KEY``、
   langfuse 用 agentkit 自己的）。deconstruct 内对 ``parse_tree`` prompt、``_local_split``、
   ``ChunkScores``、``planner`` 等做了多处源头质量加固（见各文件 docstring），其余原样驱动。
-- **进 state channel 时按 T-04 折损**（用户已确认接受）：agentkit 的
-  ``ArgumentationNode`` 富字段 ``content`` / ``text_anchor`` / ``depth`` / ``paragraph_id``
-  在翻译为扁平 :class:`domain.Argument` 时丢弃——``Argument`` 只存推理字段
-  (``argument_id`` / ``argument_type`` / ``parent_id`` / ``children_ids`` /
-  ``argument_weight`` / ``status``)。节点→段落归属由 agentkit 的 ``text_anchor``
-  在**字节级只读段落表**上重对齐（agentkit 自身的 chunk 分段是它内部的事，
+- **进 state channel 时建立 canonical 位置**：agentkit 的内部 ``paragraph_id`` 仅是
+  chunk id；适配器使用精确 ``text_anchor`` 在**字节级只读段落表**上重对齐，并把
+  canonical ``paragraph_id`` 与 ``source_anchor`` 写入 :class:`domain.Argument`
+  （agentkit 自身的 chunk 分段是它内部的事，
   不外溢——回写真相源仍是字节级 :class:`OriginalParagraphs`，由 build 闭包产出）。
 - **字节级不变式不动**：build 闭包 (:func:`agents.assembly._parse_partition_node`)
   仍做 ``OriginalParagraphs.from_text`` + ``assert rebuilt == original_doc`` 硬停自检，
@@ -52,7 +50,11 @@ from tree_invariants import (
     validate_tree,
 )
 
-__all__ = ["parse"]
+__all__ = ["ArgumentLocationError", "parse"]
+
+
+class ArgumentLocationError(ValueError):
+    """An Argument cannot be bound uniquely to exact source text."""
 
 
 def _decode(paragraph_bytes: bytes) -> str:
@@ -126,8 +128,8 @@ def _translate_argument_tree(tree) -> list[Argument]:
     保留、``argument_weight`` clamp、``status`` 强制 ``UNVERIFIED``。``children_ids``
     不在此填——由 :func:`tree_invariants.rebuild_children` 据 ``parent_id`` 重算。
     ``content`` 保留（供检索适配器按节点级 claim text 构造 target_text，避免
-    同段多 Argument 共用整段原文导致重复检索）。``text_anchor`` / ``depth`` /
-    ``paragraph_id`` 丢弃（anchor 用于段落到段落的重对齐，检索不直接用）。
+    同段多 Argument 共用整段原文导致重复检索）。``depth`` 丢弃；``text_anchor``
+    在精确重对齐后写为 ``source_anchor``，canonical ``paragraph_id`` 同时写入 Argument。
     """
 
     if tree is None:
@@ -157,9 +159,9 @@ def _build_paragraph_list(
     """把 agentkit 节点/摘要重对齐到**字节级段落**，产 ``list[ParagraphRecord]``。
 
     - ``original_content``：逐字节取自只读表解码（LLM 永不撰写原文）。
-    - ``argument_tree_ids``：agentkit 节点按 ``text_anchor`` 在字节级段落里子串定位
-      （去空白）；anchor 落空则依次回落到「节点所在 agentkit chunk 文本」「节点
-      content」；仍落空则归首段（保证每个节点恰属一段，过 ``validate_paragraph_consistency``）。
+    - ``argument_tree_ids``：agentkit 节点按 ``text_anchor`` 在字节级段落里精确子串定位
+      （去空白）；重复 anchor 仅可用精确 content/chunk 文本消歧。禁止按 chunk id、数组
+      下标、顺序或模糊相似度猜测；不能唯一定位就直接失败。
     - ``summary``：agentkit chunk 摘要按 chunk 文本↔字节级段落重叠映射；无映射则空。
 
     agentkit 自身的分段（``original_paragraphs: list[dict]``）仅用于上述重对齐的桥梁，
@@ -179,43 +181,63 @@ def _build_paragraph_list(
     }
     summaries: dict = result.get("paragraph_summaries", {}) or {}
 
-    # 节点 → 字节级段落
+    # 节点 → 字节级段落。AgentKit paragraph_id 是它自己的 chunk id，不能
+    # 当作 OriginalParagraphs 的 canonical paragraph_id 使用。
     nodes_by_pid: dict[str, list[str]] = {pid: [] for pid in pids}
-    orphans: list[str] = []
+    argument_by_id = {argument.argument_id: argument for argument in arguments}
     for n in nodes:
-        target: str | None = None
         anchor = _normalize(n.text_anchor)
-        if anchor:
-            for pid in pids:
-                if anchor in para_norm[pid]:
-                    target = pid
-                    break
-        if target is None:
-            cid = n.paragraph_id  # agentkit chunk_id（align 后回填）
-            ctext = chunk_norm.get(cid, "")
-            if ctext:
-                for pid in pids:
-                    nhay, nnee = para_norm[pid], ctext
-                    if nnee in nhay or nhay in nnee:
-                        target = pid
-                        break
-        if target is None:
-            content = _normalize(n.content)
-            if content:
-                for pid in pids:
-                    if content in para_norm[pid]:
-                        target = pid
-                        break
-        if target is None:
-            orphans.append(n.node_id)
-        else:
-            nodes_by_pid[target].append(n.node_id)
+        content = _normalize(n.content)
+        cid = n.paragraph_id
+        ctext = chunk_norm.get(cid, "")
 
-    # 孤儿归首段（每个 argument_id 恰出现于一段——过 validate_paragraph_consistency）
-    if pids:
-        first = pids[0]
-        for nid in orphans:
-            nodes_by_pid[first].append(nid)
+        anchor_matches = {
+            pid
+            for pid, paragraph_text in para_norm.items()
+            if anchor and anchor in paragraph_text
+        }
+        content_matches = {
+            pid
+            for pid, paragraph_text in para_norm.items()
+            if content and content in paragraph_text
+        }
+        chunk_matches = {
+            pid
+            for pid, paragraph_text in para_norm.items()
+            if ctext and (ctext in paragraph_text or paragraph_text in ctext)
+        }
+
+        candidates = set(anchor_matches or content_matches)
+        if len(candidates) > 1 and content_matches:
+            narrowed = candidates & content_matches
+            if narrowed:
+                candidates = narrowed
+        if len(candidates) > 1 and chunk_matches:
+            narrowed = candidates & chunk_matches
+            if narrowed:
+                candidates = narrowed
+        if len(candidates) != 1:
+            raise ArgumentLocationError(
+                f"argument {n.node_id} cannot be uniquely located by exact source text; "
+                f"agentkit_chunk_id={cid!r}, candidates={sorted(candidates)}"
+            )
+
+        target = next(iter(candidates))
+        source_anchor = (n.text_anchor or "").strip()
+        if not anchor or anchor not in para_norm[target]:
+            source_anchor = (n.content or "").strip()
+        if not source_anchor or _normalize(source_anchor) not in para_norm[target]:
+            raise ArgumentLocationError(
+                f"argument {n.node_id} has no exact source anchor in paragraph {target}"
+            )
+        argument = argument_by_id.get(n.node_id)
+        if argument is None:
+            raise ArgumentLocationError(
+                f"argument tree node {n.node_id} was not translated"
+            )
+        argument.paragraph_id = target
+        argument.source_anchor = source_anchor
+        nodes_by_pid[target].append(n.node_id)
 
     # chunk 摘要 → 字节级段落（按 chunk 文本↔段落文本重叠）
     summary_by_pid: dict[str, str] = {pid: "" for pid in pids}

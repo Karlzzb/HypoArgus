@@ -164,14 +164,20 @@ class PipelineState(TypedDict, total=False):
     citations: Annotated[dict[str, list[Source]], _merge_dict]
     evidence_decisions: Annotated[dict[str, EvidenceDecision], _merge_dict]
     retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]
+    timings_ms: Annotated[dict[str, Any], _merge_dict]
     rewrite_eligibilities: list[RewriteEligibility]
     rewrite_eligibility_summary: RewriteEligibilitySummary
     rewrite_recovery_attempted: bool
     rewrite_recovery_hypothesis_ids: list[str]
     rewrite_recovery_decision_count: int
     rewrite_recovery_supported_count: int
+    recovery_candidate_count: int
+    recovery_raw_citation_record_count: int
+    recovery_accepted_citation_count: int
+    recovery_supported_decision_count: int
     rewrite_diagnostics: Annotated[dict[str, Any], _merge_dict]
     proposed_rewrites: Annotated[dict[str, str], _merge_dict]
+    rewrite_metadata: Annotated[dict[str, Any], _merge_dict]
     partition_retry_count: int
     hitl1_route: str
     final_document: bytes

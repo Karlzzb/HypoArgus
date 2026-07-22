@@ -6,7 +6,7 @@ ADR-0014 子包拆分：``contract.py`` 放 Protocol + Fake 桩 + 结构化 I/O 
 路径不变（拆分硬约束）。
 """
 
-from agents.parser.agent import parse
+from agents.parser.agent import ArgumentLocationError, parse
 from agents.parser.contract import (
     WEIGHT_RUBRIC,
     FakeLlmClient,
@@ -30,4 +30,5 @@ __all__ = [
     "LlmClient",
     "FakeLlmClient",
     "parse",
+    "ArgumentLocationError",
 ]

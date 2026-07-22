@@ -53,12 +53,16 @@ def _case(
     source_id = f"s-{suffix}"
     hypothesis = Hypothesis(
         hypothesis_id=hypothesis_id,
+        argument_id=f"a-{suffix}",
+        paragraph_id=f"p-{suffix}",
         text=f"需要写入的已证实修订 {suffix}",
         relation=HypothesisRelation.ADVANCE,
         status=HypothesisStatus.SUPPORTED,
     )
     argument = Argument(
         argument_id=f"a-{suffix}",
+        paragraph_id=f"p-{suffix}",
+        source_anchor=f"原文 {suffix}",
         argument_type=ArgumentType.EVIDENCE,
         candidate_hypotheses=[hypothesis],
         merge_decision=MergeDecision(
@@ -75,6 +79,8 @@ def _case(
     citations = {hypothesis_id: [_source(source_id)]} if include_source else {}
     decision = EvidenceDecision(
         item_id=hypothesis_id,
+        paragraph_id=f"p-{suffix}",
+        target_text=hypothesis.text,
         verdict=EvidenceVerdict.SUPPORTED,
         effective_verdict=(
             EvidenceVerdict.INCONCLUSIVE if evidence_gap else EvidenceVerdict.SUPPORTED
@@ -218,9 +224,12 @@ def test_one_rewrite_failure_does_not_abort_other_paragraphs() -> None:
     )
 
     assert outcome.proposed_rewrites == {"p-2": "成功[[s-2]]"}
-    assert len(outcome.errors) == 1
-    assert "[rewrite_loop] p-1: RuntimeError: boom" in outcome.errors[0]
-    assert outcome.llm_call_count == 2
+    assert len(outcome.errors) == 2
+    assert any(
+        "[rewrite_loop] p-1: RuntimeError: boom" in error
+        for error in outcome.errors
+    )
+    assert outcome.llm_call_count == 3
     assert outcome.generated_rewrite_count == 1
 
 
@@ -241,7 +250,7 @@ def test_eligible_empty_llm_output_is_observable(empty: str | None) -> None:
         ),
     )
     assert outcome.eligible_paragraph_count == 1
-    assert outcome.llm_call_count == 1
+    assert outcome.llm_call_count == 2
     assert outcome.generated_rewrite_count == 0
     assert outcome.empty_generation_paragraph_ids == ["p-empty"]
     assert outcome.empty_generation_count == 1

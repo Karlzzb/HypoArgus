@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+import re
+
 from domain import Argument, ParagraphRecord
 
 __all__ = [
@@ -127,6 +129,7 @@ def validate_paragraph_consistency(
     """
 
     tree_ids: set[str] = {a.argument_id for a in argument_tree}
+    argument_by_id = {a.argument_id: a for a in argument_tree}
     seen: set[str] = set()
     for record in paragraph_list:
         for aid in record.argument_tree_ids:
@@ -139,6 +142,26 @@ def validate_paragraph_consistency(
                 raise TreeInvariantError(
                     f"段落 {record.paragraph_id} 的 argument_tree_ids 含 argument_tree 不存在的节点 {aid}"
                 )
+    for record in paragraph_list:
+        for aid in record.argument_tree_ids:
+            argument = argument_by_id[aid]
+            if not argument.paragraph_id:
+                raise TreeInvariantError(f"argument {aid} is missing canonical paragraph_id")
+            if argument.paragraph_id != record.paragraph_id:
+                raise TreeInvariantError(
+                    f"argument {aid} paragraph_id={argument.paragraph_id!r} does not "
+                    f"match owner paragraph {record.paragraph_id!r}"
+                )
+            normalized_anchor = re.sub(r"\s+", "", argument.source_anchor or "")
+            normalized_original = re.sub(r"\s+", "", record.original_content or "")
+            if not normalized_anchor:
+                raise TreeInvariantError(f"argument {aid} is missing source_anchor")
+            if normalized_anchor not in normalized_original:
+                raise TreeInvariantError(
+                    f"argument {aid} source_anchor is not present in paragraph "
+                    f"{record.paragraph_id} original_content"
+                )
+
     missing = tree_ids - seen
     if missing:
         raise TreeInvariantError(

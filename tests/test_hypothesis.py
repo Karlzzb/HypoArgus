@@ -33,8 +33,12 @@ def _argument(
     paragraph_id: str = "p0001",
     content: str = "原文论据",
 ) -> Argument:
-    arg = Argument(argument_id=argument_id, argument_type=argument_type)
-    object.__setattr__(arg, "_test_paragraph_id", paragraph_id)
+    arg = Argument(
+        argument_id=argument_id,
+        paragraph_id=paragraph_id,
+        source_anchor=content,
+        argument_type=argument_type,
+    )
     object.__setattr__(arg, "_test_content", content)
     return arg
 
@@ -58,7 +62,7 @@ def _paragraph_list(
     summaries = summaries or {}
     by_para: dict[str, list[Argument]] = {}
     for a in argument_tree:
-        by_para.setdefault(getattr(a, "_test_paragraph_id", "p0001"), []).append(a)
+        by_para.setdefault(a.paragraph_id, []).append(a)
     return [
         ParagraphRecord(
             paragraph_id=pid,
@@ -129,7 +133,8 @@ def _full_tree() -> list[Argument]:
         ["主论点", "分论点", "论据", "限定", "背景"],
         strict=True,
     ):
-        object.__setattr__(n, "_test_paragraph_id", pid)
+        n.paragraph_id = pid
+        n.source_anchor = content
         object.__setattr__(n, "_test_content", content)
     return nodes
 
@@ -174,8 +179,8 @@ def test_propose_passes_per_node_paragraph_summary():
     assert seen == {"s": "分论点摘要", "e": "论据摘要"}
 
 
-def test_propose_missing_summary_fed_as_empty_no_hang():
-    """paragraph_list 缺该段时喂空串、不抛、流程继续。"""
+def test_propose_missing_paragraph_is_rejected():
+    """Argument 缺失其 canonical paragraph 时直接失败，禁止回退。"""
 
     argument_tree = [_argument()]
     seen: list[str] = []
@@ -185,10 +190,11 @@ def test_propose_missing_summary_fed_as_empty_no_hang():
         return [HypothesisProposal(text="x", relation=HypothesisRelation.OPPOSE)]
 
     llm = FakeHypothesisLlmClient(propose_factory=propose)
-    updates = propose_hypotheses(argument_tree, [], llm)  # 空 paragraph_list → 缺段喂空
-    assert seen == [""]
-    assert len(updates["n0"]) == 1
-    assert updates["n0"][0].status is HypothesisStatus.PENDING
+    import pytest
+
+    with pytest.raises(ValueError, match="not owned by any paragraph"):
+        propose_hypotheses(argument_tree, [], llm)
+    assert seen == []
 
 
 # --------------------------------------------------------------------------- #
@@ -315,7 +321,8 @@ def test_propose_does_not_read_verification_status():
         argument_tree, ["p1", "p2"], ["论据", "论据2"],
         strict=True,
     ):
-        object.__setattr__(n, "_test_paragraph_id", pid)
+        n.paragraph_id = pid
+        n.source_anchor = content
         object.__setattr__(n, "_test_content", content)
     seen_arguments: list[str] = []
 
@@ -351,7 +358,8 @@ def test_propose_seam_receives_paragraph_original_content():
     argument_tree = [
         Argument(argument_id="e", argument_type=ArgumentType.EVIDENCE),
     ]
-    object.__setattr__(argument_tree[0], "_test_paragraph_id", "p1")
+    argument_tree[0].paragraph_id = "p1"
+    argument_tree[0].source_anchor = "论据原文ABC"
     object.__setattr__(argument_tree[0], "_test_content", "论据原文ABC")
     captured: dict[str, str] = {}
 

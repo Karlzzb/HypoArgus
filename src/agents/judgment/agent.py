@@ -158,7 +158,12 @@ def apply_evidence_decisions(
     """
 
     accepted_ids_by_item = {
-        item_id: {source.source_id for source in sources} for item_id, sources in citations.items()
+        item_id: {
+            source.source_id
+            for source in sources
+            if source.admission_status == "ACCEPTED"
+        }
+        for item_id, sources in citations.items()
     }
     argument_ids = {argument.argument_id for argument in argument_tree}
     hypothesis_ids = {

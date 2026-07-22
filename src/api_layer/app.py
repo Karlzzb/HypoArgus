@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from agents.assembly import MANIFEST
+from agents.hitl2.contract import Hitl2GateError
 from api_layer.business_events import BusinessWSSenderService
 from api_layer.documents import DocumentContent, DocumentSummary, list_documents, read_document
 from api_layer.errors import ERROR_HTTP_STATUS, ApiError, ErrorCode
@@ -196,6 +197,16 @@ def create_app(
         return JSONResponse(
             status_code=400,
             content={"error": ErrorCode.PARAM_ERROR.value, "message": "请求参数不完整或格式错误"},
+        )
+
+    @app.exception_handler(Hitl2GateError)
+    async def _hitl2_gate_error_handler(_req: Request, exc: Hitl2GateError) -> JSONResponse:
+        return JSONResponse(
+            status_code=ERROR_HTTP_STATUS[ErrorCode.HITL2_GATE_REJECTED],
+            content={
+                "error": ErrorCode.HITL2_GATE_REJECTED.value,
+                "message": str(exc) or ErrorCode.HITL2_GATE_REJECTED.value,
+            },
         )
 
     @app.get("/api/agent/graph", response_model=GraphResponse)

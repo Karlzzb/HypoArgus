@@ -30,13 +30,27 @@ __all__ = [
     "RewriteLlmClient",
     "FakeRewriteLlmClient",
     "RewriteLlmCall",
+    "SafeEditorialLlmCall",
     "RewriteLoopOutcome",
+    "RewriteMetadata",
 ]
 
 
 # --------------------------------------------------------------------------- #
 # outcome 模型（rewrite_loop 节点的产出）
 # --------------------------------------------------------------------------- #
+
+
+class RewriteMetadata(BaseModel):
+    """Product/audit metadata for one generated paragraph rewrite."""
+
+    paragraph_id: str
+    rewrite_type: str
+    hypothesis_ids: list[str] = Field(default_factory=list)
+    diagnosis_ids: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
+    argument_ids: list[str] = Field(default_factory=list)
+    decision_reason: str = ""
 
 
 class RewriteLoopOutcome(BaseModel):
@@ -51,6 +65,7 @@ class RewriteLoopOutcome(BaseModel):
     """
 
     proposed_rewrites: dict[str, str] = Field(default_factory=dict)
+    rewrite_metadata: dict[str, RewriteMetadata] = Field(default_factory=dict)
     errors: list[str] = Field(default_factory=list)
     paragraph_count: int = 0
     argument_count: int = 0
@@ -85,10 +100,21 @@ class RewriteLoopOutcome(BaseModel):
     llm_call_count: int = 0
     rewrite_llm_call_count: int = 0
     generated_rewrite_count: int = 0
+    evidence_backed_rewrite_count: int = 0
+    safe_editorial_rewrite_count: int = 0
+    safe_rewrite_llm_call_count: int = 0
+    safe_generated_rewrite_count: int = 0
+    safe_candidate_paragraph_count: int = 0
     skipped_paragraph_count: int = 0
     blocked_reason_counts: dict[str, int] = Field(default_factory=dict)
     empty_generation_paragraph_ids: list[str] = Field(default_factory=list)
     empty_generation_count: int = 0
+    retry_attempted_paragraph_ids: list[str] = Field(default_factory=list)
+    failed_paragraph_ids: list[str] = Field(default_factory=list)
+    fallback_generated_paragraph_ids: list[str] = Field(default_factory=list)
+    failure_reasons: dict[str, str] = Field(default_factory=dict)
+    evidence_backed_rewrite_ms: int = 0
+    safe_editorial_rewrite_ms: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -131,6 +157,19 @@ class RewriteLlmClient(Protocol):
         decision_reasons: dict[str, str] | None = None,
     ) -> str | None: ...
 
+    def propose_safe_editorial(
+        self,
+        paragraph_id: str,
+        paragraph_summary: str,
+        original_content: str,
+        arguments: list[Argument],
+        diagnosis: str,
+        decision_reason: str,
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+        prev_paragraph_text: str | None,
+    ) -> str | None: ...
+
 
 @dataclass(frozen=True)
 class RewriteLlmCall:
@@ -150,6 +189,19 @@ class RewriteLlmCall:
     query_time_range: TimeRange
     prev_paragraph_text: str | None
     decision_reasons: dict[str, str]
+
+
+@dataclass(frozen=True)
+class SafeEditorialLlmCall:
+    paragraph_id: str
+    paragraph_summary: str
+    original_content: str
+    arguments: list[Argument]
+    diagnosis: str
+    decision_reason: str
+    session_context: SessionContext
+    query_time_range: TimeRange
+    prev_paragraph_text: str | None
 
 
 class FakeRewriteLlmClient:
@@ -173,9 +225,16 @@ class FakeRewriteLlmClient:
             str | None,
         ]
         | None = None,
+        safe_propose_factory: Callable[
+            [str, str, str, list[Argument], str, str, SessionContext, TimeRange],
+            str | None,
+        ]
+        | None = None,
     ) -> None:
         self._propose_factory = propose_factory
+        self._safe_propose_factory = safe_propose_factory
         self.calls: list[RewriteLlmCall] = []
+        self.safe_calls: list[SafeEditorialLlmCall] = []
 
     def propose_rewrite(
         self,
@@ -210,6 +269,44 @@ class FakeRewriteLlmClient:
                 original_content,
                 arguments,
                 citations,
+                session_context,
+                query_time_range,
+            )
+        return None
+
+    def propose_safe_editorial(
+        self,
+        paragraph_id: str,
+        paragraph_summary: str,
+        original_content: str,
+        arguments: list[Argument],
+        diagnosis: str,
+        decision_reason: str,
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+        prev_paragraph_text: str | None,
+    ) -> str | None:
+        self.safe_calls.append(
+            SafeEditorialLlmCall(
+                paragraph_id=paragraph_id,
+                paragraph_summary=paragraph_summary,
+                original_content=original_content,
+                arguments=arguments,
+                diagnosis=diagnosis,
+                decision_reason=decision_reason,
+                session_context=session_context,
+                query_time_range=query_time_range,
+                prev_paragraph_text=prev_paragraph_text,
+            )
+        )
+        if self._safe_propose_factory is not None:
+            return self._safe_propose_factory(
+                paragraph_id,
+                paragraph_summary,
+                original_content,
+                arguments,
+                diagnosis,
+                decision_reason,
                 session_context,
                 query_time_range,
             )

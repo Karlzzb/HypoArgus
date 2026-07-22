@@ -76,6 +76,7 @@ class Source(BaseModel):
     snippet: str
     locator: str | None = None
     structured_result: StructuredResultReference | None = None
+    admission_status: Literal["ACCEPTED", "DEGRADED", "SELF_SOURCE"] = "ACCEPTED"
 
 
 class RetrievalResponse(BaseModel):

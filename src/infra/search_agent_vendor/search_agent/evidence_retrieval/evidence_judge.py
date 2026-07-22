@@ -1665,6 +1665,7 @@ def to_evidence(candidate: EvidenceCandidate, judgement: JudgeResult) -> Evidenc
         source_evidence_fingerprint=source_fingerprint,
         metadata={
             **candidate.metadata,
+            "candidate_id": candidate.candidate_id,
             "slot_evidence": judgement.slot_evidence,
             "numeric_facts": judgement.numeric_facts,
             "supported_claim_ids": judgement.supported_claim_ids,

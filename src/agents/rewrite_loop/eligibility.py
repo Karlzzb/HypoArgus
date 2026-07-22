@@ -63,7 +63,9 @@ def compute_rewrite_eligibilities(
             decision = decisions.get(hypothesis.hypothesis_id)
             admitted = list(
                 dict.fromkeys(
-                    source.source_id for source in citations.get(hypothesis.hypothesis_id, [])
+                    source.source_id
+                    for source in citations.get(hypothesis.hypothesis_id, [])
+                    if source.admission_status == "ACCEPTED"
                 )
             )
             supporting = list(

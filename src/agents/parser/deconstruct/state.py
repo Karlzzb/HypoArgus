@@ -19,6 +19,7 @@ class NodeType(StrEnum):
     MAIN_CLAIM = "main_claim"
     SUB_CLAIM = "sub_claim"
     EVIDENCE = "evidence"
+    NUMERIC_EVIDENCE = "numeric_evidence"
     QUALIFICATION = "qualification"
     BACKGROUND = "background"  # 影子
     EVALUATION = "evaluation"  # 影子
@@ -47,8 +48,13 @@ class ArgumentationNode(BaseModel):
     node_id: str = Field(description="全局唯一节点 id，如 node_001")
     node_type: NodeType
     content: str = Field(description="节点自身的论点/论据原话（一句/一小段，非整篇）")
+    numeric_value: float | None = Field(
+        default=None,
+        description="仅 numeric_evidence 节点填：论据的具体数值（如 38.0、50.0、18.18）。"
+        "其他类型一律 null",
+    )
     text_anchor: str = Field(
-        description="该节点在原文中对应的片段，用于 chunk↔节点对齐"
+        description="该节点在原文中对应的片段，用于 chunk↔节点对齐（LLM 提示，repair_anchors 会修成原文逐字切片）"
     )
     parent_id: str | None = Field(default=None, description="父节点 id；根为 null")
     children_ids: list[str] = Field(default_factory=list)

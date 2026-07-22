@@ -83,13 +83,13 @@ def parse_tree_node(state: dict) -> dict:
     doc_text = read_doc_text(state["doc_path"])
     llm = config.make_llm().with_structured_output(ArgumentationTree)
     prompt = f"""你是论证结构解析智能体。把下面的文档解构为论证树，最多 3 层：
-L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
+L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence / numeric_evidence)。
 限定条件(qualification)挂在论点上、不计层级；背景(background)/评价(evaluation)作为只读影子节点。
 
 【严格限量——控输出 token，务必遵守】
 - 全树**最多 {config.PARSE_MAX_NODES} 个节点**：1 主论点 + 2-3 分论点 + 每个分论点 2-3 条直接支撑论据。优先选有原文依据、层级清晰的；舍弃细枝末节、纯页码、表格残片。
 - content：节点自身那一句论点/论据，**不超过 50 字**。
-- text_anchor：原文对应片段，**不超过 60 字**（照抄原文，用于后续对齐）。
+- text_anchor：原文对应片段，**不超过 60 字**（尽量照抄原文，用于后续对齐；代码会再修成逐字，不必逐字苛求）。
 - argument_weight：0-100 整数，按以下 rubric 打分：
   - 90-100：带具体数据/统计/权威引源的论据（如"实践教学学时不低于总课时量的50%"）
   - 60-89：有原文直接依据但无具体数据（如"采用工学结合·理实一体课程体系"）
@@ -103,15 +103,23 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 - evidence 的 text_anchor 必须指向与父节点**不同的原文片段**（更具体、更下位），不得复用父节点 anchor。
 - 若某分论点在原文中找不到独立的具体论据，**宁可给 0 条 evidence，也不要用复述凑数**。
 
+【numeric_evidence——数值型论据，单独一类】
+- 当 evidence 的支撑材料是**具体数值/统计/百分比/指标值**（如"实践教学学时占比38.00%""县域实习率18.18%""成本差距约50%"），用 `numeric_evidence` 而非普通 evidence。
+- `numeric_value` 字段：抽出该论据的**具体数值**（纯数字，如 38.0 / 18.18 / 50.0；百分比去 %，保留小数）。
+- 挂法、层级、权重 rubric 与 evidence 完全一致（depth=3、挂 sub_claim 下、weight 90-100）。
+- text_anchor 仍写原文出处（代码会按 numeric_value 在原文定位、修成逐字）。
+
 【示例】（仅示形状，非本文内容）
 - node_001 [main_claim] depth=1 parent=null content="有必要构建实习质量评价指标体系" text_anchor="有必要构建本科院校实习质量评价指标体系" argument_weight=70
 - node_002 [sub_claim] depth=2 parent=node_001 content="通过递阶层次模型分层分析影响因素" text_anchor="通过建立递阶层次结构模型，分析所有影响实习质量评价的因素" argument_weight=65
-- node_003 [evidence] depth=3 parent=node_002 content="实践学时占比不低于50%" text_anchor="实践教学学时不低于总课时量的50%" argument_weight=95
+- node_003 [numeric_evidence] depth=3 parent=node_002 content="实践学时占比不低于50%" text_anchor="实践教学学时不低于总课时量的50%" numeric_value=50.0 argument_weight=95
+- node_004 [evidence] depth=3 parent=node_002 content="采用工学结合课程体系" text_anchor="采用工学结合·理实一体课程体系" argument_weight=70
 
 规则：
 - node_id 形如 node_001、node_002…全局唯一且稳定。
 - parent_id 指向上层论点；根为 null。
 - depth ∈ {{1,2,3}}；qualification/background/evaluation 的 depth 按其所属论点。
+- numeric_evidence 的 numeric_value 必填；其他类型一律 null。
 - 不得为无论点的段落硬造论点（归为 background 影子节点）。
 
 只输出 JSON（结构遵循 schema）。原文：
@@ -357,7 +365,9 @@ def _clean_chunk_id(v) -> str:
 def align_node(state: dict) -> dict:
     print("🔗 [3] 对齐 节点→chunk（LLM，一次性）…", flush=True)
     tree: ArgumentationTree = state["argument_tree"]
-    chunks = state["chunks"]
+    # ① 防御：喂给对齐 LLM 前剔除空/纯空白 chunk（_local_split 已滤，此处兜底，
+    #    防 chunks 来自别处时空段混入，导致 LLM 把节点分到空 chunk、下游定位失败）
+    chunks = [c for c in state["chunks"] if c.get("text", "").strip()]
     llm = config.make_llm().with_structured_output(AlignmentResult)
     nodes_desc = "\n".join(
         f"- {n.node_id}：anchor=「{n.text_anchor[:config.SUMMARY_MAX_CHARS]}」"

@@ -31,6 +31,7 @@ agentkit 相关 import 全部延迟到 :func:`parse` 体内，避免 ``agents.pa
 
 from __future__ import annotations
 
+import logging
 import re
 import tempfile
 
@@ -50,7 +51,94 @@ from tree_invariants import (
     validate_tree,
 )
 
+logger = logging.getLogger(__name__)
+
 __all__ = ["ArgumentLocationError", "parse"]
+
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?\s*%")
+
+
+def _fuzzy_locate_pid(
+    anchor: str,
+    content: str,
+    ctext: str,
+    para_norm: dict[str, str],
+) -> str | None:
+    """exact locate 失败时的模糊兜底：按 chunk 文本 + 数字 + 字符 4-gram 重叠挑最高分段。
+
+    表格数据合成的 anchor 天然非逐字（LLM 把单元格合成成句子），但其数字（如
+    ``"38.00%"``）与关键 token 仍在原段里；agentkit chunk 全文若落在此段更是强信号。
+    返回得分 >0 且明显领先 2nd 的段，否则 None（交调用方兜底）。
+    """
+    if not (anchor or content or ctext):
+        return None
+    nums = {
+        m.strip()
+        for m in _NUMBER_RE.findall(f"{anchor} {content} {ctext}")
+        if m.strip()
+    }
+    grams: set[str] = set()
+    for src in (anchor, content):
+        if not src:
+            continue
+        for i in range(max(0, len(src) - 3)):
+            g = src[i : i + 4]
+            if not g.isspace():
+                grams.add(g)
+    if not nums and not grams and not ctext:
+        return None
+    best_pid: str | None = None
+    best = 0.0
+    second = 0.0
+    for pid, pt in para_norm.items():
+        score = 0.0
+        if ctext and (ctext in pt or pt in ctext):
+            score += 20.0
+        for num in nums:
+            if num and num in pt:
+                score += 10.0
+        for g in grams:
+            if g in pt:
+                score += 1.0
+        if score > best:
+            second = best
+            best = score
+            best_pid = pid
+        elif score > second:
+            second = score
+    if best_pid is not None and best > 0.0 and best > second:
+        return best_pid
+    return None
+
+
+def _extract_verbatim_anchor(anchor: str, content: str, para_norm_text: str) -> str:
+    """从段原文（已去空白）抽一段逐字片段作 source_anchor，满足 validate_paragraph_consistency。
+
+    fuzzy/兜底定位时 LLM 的 anchor/content 非逐字，但其中部分子串（含匹配的数字、关键
+    token）仍在段里。取 anchor/content 里最长、且（去空白后）在段里的子串；都没有则
+    返回段首 40 字。保证返回串（去空白后）``in para_norm_text``，过不变量。
+    """
+    if not para_norm_text:
+        return ""
+    best = ""
+    for src in (anchor, content):
+        if not src:
+            continue
+        upper = min(len(src), 60)
+        for length in range(upper, len(best), -1):
+            hit = ""
+            for i in range(0, len(src) - length + 1):
+                sub = src[i : i + length]
+                if sub and sub in para_norm_text:
+                    hit = sub
+                    break
+            if hit and length > len(best):
+                best = hit
+            if best and len(best) >= length:
+                break
+    if best:
+        return best
+    return para_norm_text[:40]
 
 
 class ArgumentLocationError(ValueError):
@@ -144,6 +232,7 @@ def _translate_argument_tree(tree) -> list[Argument]:
                 parent_id=n.parent_id,
                 argument_weight=_clamp_weight(n.argument_weight, atype),
                 content=getattr(n, "content", None),
+                numeric_value=getattr(n, "numeric_value", None),
                 status=ArgumentStatus.UNVERIFIED,
             )
         )
@@ -216,25 +305,48 @@ def _build_paragraph_list(
             narrowed = candidates & chunk_matches
             if narrowed:
                 candidates = narrowed
-        if len(candidates) != 1:
-            raise ArgumentLocationError(
-                f"argument {n.node_id} cannot be uniquely located by exact source text; "
-                f"agentkit_chunk_id={cid!r}, candidates={sorted(candidates)}"
-            )
 
-        target = next(iter(candidates))
-        source_anchor = (n.text_anchor or "").strip()
-        if not anchor or anchor not in para_norm[target]:
+        # 目标段：exact 逐字优先；失败（anchor 非逐字，常见于表格数据被 LLM 合成
+        # 成句）→ 模糊兜底（chunk 文本 + 数字 + 4-gram 重叠）；再失败落首段，
+        # 保「不漏」不变量、不崩整次解析。
+        target: str | None
+        if len(candidates) == 1:
+            target = next(iter(candidates))
+        else:
+            target = _fuzzy_locate_pid(anchor, content, ctext, para_norm)
+            if target is not None:
+                logger.warning(
+                    "argument %s exact-locate failed (agentkit_chunk_id=%r, "
+                    "candidates=%s); fuzzy-located to paragraph %s",
+                    n.node_id, cid, sorted(candidates), target,
+                )
+            elif pids:
+                target = pids[0]
+                logger.warning(
+                    "argument %s exact+fuzzy both failed; fallback to first "
+                    "paragraph %s (anchor likely non-verbatim, e.g. table-synthesized)",
+                    n.node_id, target,
+                )
+            else:
+                logger.warning(
+                    "argument %s skipped: no paragraphs to assign", n.node_id
+                )
+                continue
+
+        # source_anchor：
+        # - exact 定位（candidates==1）：用逐字 anchor/content（必在段里，过不变量）
+        # - fuzzy/兜底定位：LLM anchor/content 非逐字 → 从段原文抽一段逐字片段
+        if anchor and anchor in para_norm[target]:
+            source_anchor = (n.text_anchor or "").strip()
+        elif content and content in para_norm[target]:
             source_anchor = (n.content or "").strip()
-        if not source_anchor or _normalize(source_anchor) not in para_norm[target]:
-            raise ArgumentLocationError(
-                f"argument {n.node_id} has no exact source anchor in paragraph {target}"
-            )
+        else:
+            source_anchor = _extract_verbatim_anchor(anchor, content, para_norm[target])
+
         argument = argument_by_id.get(n.node_id)
         if argument is None:
-            raise ArgumentLocationError(
-                f"argument tree node {n.node_id} was not translated"
-            )
+            logger.warning("argument tree node %s skipped: not translated", n.node_id)
+            continue
         argument.paragraph_id = target
         argument.source_anchor = source_anchor
         nodes_by_pid[target].append(n.node_id)

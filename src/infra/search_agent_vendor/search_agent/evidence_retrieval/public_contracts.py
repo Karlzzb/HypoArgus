@@ -6,6 +6,7 @@ candidates, raw Judge responses, funnels and timings remain diagnostic data.
 
 from __future__ import annotations
 
+from enum import StrEnum
 from typing import Any, Literal, TypedDict
 
 from pydantic import Field, model_validator
@@ -78,6 +79,39 @@ class CitationJudgment(StrictModel):
     scope_compatible: bool
     scope_mismatch_reasons: list[str] = Field(default_factory=list)
     quote_match_mode: Literal["EXACT", "NORMALIZED", "SNIPPET", "STRUCTURED_ROW"]
+    rejection_reason: str | None = None
+
+
+class CitationRejectionReason(StrEnum):
+    """Stable, machine-readable reasons emitted by the public citation gate."""
+
+    NEUTRAL_RELATION = "NEUTRAL_RELATION"
+    INCOMPLETE_FACT_SENTENCE = "INCOMPLETE_FACT_SENTENCE"
+    PUBLIC_CITATION_BLOCKER = "PUBLIC_CITATION_BLOCKER"
+    UNSUPPORTED_REASON = "UNSUPPORTED_REASON"
+    MISSING_SUPPORTED_CLAIM_ID = "MISSING_SUPPORTED_CLAIM_ID"
+    CLAIM_ID_NOT_FOUND = "CLAIM_ID_NOT_FOUND"
+    SCOPE_INCOMPATIBLE = "SCOPE_INCOMPATIBLE"
+    LOW_CONFIDENCE = "LOW_CONFIDENCE"
+    LOW_DIRECTNESS = "LOW_DIRECTNESS"
+    CLAIM_QUOTE_MISMATCH = "CLAIM_QUOTE_MISMATCH"
+
+
+class CitationGateAudit(StrictModel):
+    """One audit row for every EvidenceItem presented to the citation gate."""
+
+    evidence_id: str
+    task_id: str
+    item_id: str
+    relation: str
+    candidate_id: str
+    judge_confidence: float = Field(ge=0, le=1)
+    directness: float = Field(ge=0, le=1)
+    scope_compatible: bool
+    supported_claim_ids: list[str] = Field(default_factory=list)
+    rejection_reason: CitationRejectionReason | None = None
+    citation_id: str | None = None
+    citation_status: Literal["ACCEPTED", "DEGRADED"] | None = None
 
 
 class CitationProvenance(StrictModel):
@@ -100,6 +134,7 @@ class CitationProvenance(StrictModel):
 
 class CitationRecord(StrictModel):
     citation_id: str
+    candidate_id: str = ""
     task_ids: list[str]
     content: str = Field(min_length=1)
     summary: str = Field(min_length=1)
@@ -178,6 +213,7 @@ class SearchAgentOutputState(StrictModel):
     run_status: AgentRunStatus
     results: list[TaskDecision]
     citations: list[CitationRecord]
+    citation_audits: list[CitationGateAudit] = Field(default_factory=list)
     warnings: list[PublicWarning] = Field(default_factory=list)
     trace: TraceReference = Field(default_factory=TraceReference)
 
@@ -212,6 +248,14 @@ class SearchAgentOutputState(StrictModel):
                     if result.task_id not in citation.task_ids:
                         raise ValueError(
                             f"citation {citation_id} is not bound to task {result.task_id}"
+                        )
+                    if field_name in {
+                        "supporting_citation_ids",
+                        "refuting_citation_ids",
+                        "supplementary_citation_ids",
+                    } and citation.status != "ACCEPTED":
+                        raise ValueError(
+                            f"{field_name} cannot reference DEGRADED citation {citation_id}"
                         )
             for citation_id in result.citation_ids:
                 citation = citations.get(citation_id)
@@ -256,8 +300,10 @@ __all__ = [
     "AgentRunStatus",
     "AtomicClaimDecision",
     "CitationJudgment",
+    "CitationGateAudit",
     "CitationProvenance",
     "CitationRecord",
+    "CitationRejectionReason",
     "EvidenceGap",
     "OrganizationContext",
     "ParagraphInput",

@@ -1,7 +1,7 @@
 """Structured Tool Calling schemas shared by registry, executor and tracing."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import Field
@@ -36,6 +36,7 @@ class StructuredToolCallRecord(StrictModel):
     tool_call_id: str
     tool_name: str
     scenario_key: str
+    paragraph_id: str | None = None
     arguments: dict[str, Any] = Field(default_factory=dict)
     status: str = "PENDING"
     target_task_ids: list[str] = Field(default_factory=list)
@@ -47,6 +48,11 @@ class StructuredToolCallRecord(StrictModel):
     dataset_id: str | None = None
     query_execution_id: str | None = None
     server_elapsed_ms: int | None = None
+    structured_result_id: str | None = None
+    structured_data_type: Literal["SCALAR", "LIST", "TABLE"] | None = None
+    structured_column_count: int | None = None
+    structured_page_size: int | None = None
+    structured_page_count: int | None = None
 
 
 class StructuredQueryResponse(StrictModel):
@@ -77,7 +83,7 @@ class NoStructuredQueryArgs(StrictModel):
 
 
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 __all__ = [

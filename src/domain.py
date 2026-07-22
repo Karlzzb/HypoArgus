@@ -120,6 +120,8 @@ class EvidenceDecision(BaseModel):
     """
 
     item_id: str
+    paragraph_id: str = ""
+    target_text: str = ""
     verdict: EvidenceVerdict
     raw_verdict: EvidenceVerdict = EvidenceVerdict.INCONCLUSIVE
     effective_verdict: EvidenceVerdict = EvidenceVerdict.INCONCLUSIVE
@@ -237,6 +239,8 @@ class Hypothesis(BaseModel):
     """
 
     hypothesis_id: str
+    argument_id: str = ""
+    paragraph_id: str = ""
     text: str
     relation: HypothesisRelation
     status: HypothesisStatus = HypothesisStatus.PENDING
@@ -246,12 +250,10 @@ class Hypothesis(BaseModel):
 class Argument(BaseModel):
     """论证树节点（纯推理结构）。
 
-    节点**不再持有段落原文与段落归属**——原文每段唯一一份存于段落聚合根
-    :class:`ParagraphRecord.original_content`，段落↔节点的一对多关系正向存储于
-    ``ParagraphRecord.argument_tree_ids``（PRD §Solution / 取代 ADR-0005 决策 2 的新 ADR）。
-    本类只承载推理字段：身份、类型、父子指针、权重、状态机、批注、假设、合并裁决、采纳链。
-    一个节点不可跨段（ADR-0001）——该约束现由 ``argument_tree_ids`` 归属判定（每
-    ``argument_id`` 恰出现于一个段落），不再由本类字段表达。
+    原文每段唯一一份存于 :class:`ParagraphRecord.original_content`；Argument 不复制整段
+    原文，但必须直接携带 canonical ``paragraph_id`` 与可在原段落定位的 ``source_anchor``。
+    ``ParagraphRecord.argument_tree_ids`` 保留反向索引，二者必须一致。一个节点不可跨段，
+    且禁止通过数组顺序、下标或 fallback 推断归属。
 
     ``argument_weight`` (0-100) 由解析智能体建树时按明文 rubric 赋值（带数据/引源的
     直接论据高分、泛泛断言低分），供影响传导计算剩余支撑率（ADR-0013）。影子节点
@@ -268,6 +270,8 @@ class Argument(BaseModel):
     """
 
     argument_id: str
+    paragraph_id: str = ""
+    source_anchor: str = ""
     argument_type: ArgumentType
     parent_id: str | None = None
     children_ids: list[str] = Field(default_factory=list)

@@ -4,11 +4,10 @@
 / result dict），喂给 ``agent.py`` 的纯翻译函数（``_translate_argument_tree`` /
 ``_translate_query_time_range`` / ``_build_paragraph_list``），锁定其代码不变式：
 
-- T-04 折损：``content`` / ``text_anchor`` / ``depth`` / ``paragraph_id`` 丢弃，仅保留
-  ``argument_id`` / ``argument_type`` / ``parent_id`` / ``argument_weight`` / ``status=UNVERIFIED``。
+- canonical ``paragraph_id`` 与 ``source_anchor`` 在原文精确定位后写入 Argument。
 - 影子节点 weight 恒 0；越界 weight clamp 到 [0,100]。
 - ``query_time_range`` 串解析失败 / 缺失 → 回落桩 ``DEFAULT_QUERY_TIME_RANGE``。
-- 节点→字节级段落按 ``text_anchor`` 重对齐；落空孤儿 → 归首段；每个节点恰属一段
+- 节点→字节级段落按 ``text_anchor`` 精确重对齐；落空或不唯一直接失败；每个节点恰属一段
   （过 ``validate_paragraph_consistency``）；``original_content`` 逐字节来自只读表。
 
 这些是「LLM 不可信、必须代码兜底」的硬约束在适配器层的延续——agentkit 的 LLM 节点
@@ -21,6 +20,8 @@ import datetime
 
 import pytest
 
+from agents.assembly import _guarded
+from agents.parser import ArgumentLocationError
 from agents.parser.agent import (
     _build_paragraph_list,
     _clamp_weight,
@@ -102,8 +103,8 @@ def _result(
 # --------------------------------------------------------------------------- #
 
 
-def test_translate_tree_drops_rich_fields_keeps_inference_fields():
-    """content 保留（供检索 target_text）、text_anchor/depth/paragraph_id 丢弃；id/type/parent/weight/status 保留。"""
+def test_translate_tree_initializes_canonical_location_fields():
+    """翻译先保留推理字段；canonical 位置由 _build_paragraph_list 精确写入。"""
 
     tree = ArgumentationTree(
         nodes=[
@@ -127,10 +128,11 @@ def test_translate_tree_drops_rich_fields_keeps_inference_fields():
     assert a0.argument_weight == 70
     assert a1.argument_id == "node_002"
     assert a1.parent_id == "node_001"
-    # T-04：Argument 不含 text_anchor/depth/paragraph_id；content 保留（检索 target_text 用，
-    # merge 进来的改动：adapter 经 getattr(n,"content",None) 传给 Argument.content）
-    for field in ("text_anchor", "depth", "paragraph_id"):
-        assert field not in Argument.model_fields
+    assert "depth" not in Argument.model_fields
+    assert "paragraph_id" in Argument.model_fields
+    assert "source_anchor" in Argument.model_fields
+    assert a0.paragraph_id == ""
+    assert a0.source_anchor == ""
     assert "content" in Argument.model_fields
     assert a0.content == "主论点内容"
 
@@ -264,8 +266,8 @@ def test_build_paragraph_list_original_content_byte_equals_store():
         )
 
 
-def test_build_paragraph_list_orphans_go_to_first_paragraph():
-    """text_anchor 落空、chunk/content 也落不到的孤儿节点 → 归首段，不悬空。"""
+def test_build_paragraph_list_rejects_unlocatable_argument():
+    """text_anchor/content 都不在原文时必须失败，禁止猜测或归首段。"""
 
     op = _store("第一段。\n\n第二段。\n")
     pids = list(op.paragraph_ids())
@@ -277,11 +279,45 @@ def test_build_paragraph_list_orphans_go_to_first_paragraph():
             _ak_node("node_003", NodeType.EVIDENCE, text_anchor="不存在的锚点C", parent_id="node_001"),
         ]
     )
-    pl = _build_paragraph_list(op, pids, _result(tree), _translate_argument_tree(tree))
-    by_pid = {r.paragraph_id: r for r in pl}
-    # 全部孤儿归首段 p0001
-    assert sorted(by_pid["p0001"].argument_tree_ids) == ["node_001", "node_002", "node_003"]
-    assert by_pid["p0002"].argument_tree_ids == []
+    with pytest.raises(ValueError, match="cannot be uniquely located"):
+        _build_paragraph_list(op, pids, _result(tree), _translate_argument_tree(tree))
+
+
+def test_argument_location_error_is_not_swallowed_by_stage_fallback() -> None:
+    """位置完整性错误必须让任务失败，不能降级成空树后继续。"""
+
+    with pytest.raises(ArgumentLocationError, match="bad ownership"):
+        _guarded(
+            "parse+partition",
+            lambda: (_ for _ in ()).throw(ArgumentLocationError("bad ownership")),
+            lambda: {"argument_tree": []},
+        )
+
+
+def test_build_paragraph_list_ignores_colliding_agentkit_chunk_id():
+    """AgentKit chunk 17 不得把实际位于 canonical paragraph 29 的节点挂到 17。"""
+
+    paragraphs = [f"普通段落 {index}。\n\n" for index in range(1, 29)]
+    paragraphs.append("中国制造总成本较法国产品低50%。\n")
+    op = _store(*paragraphs)
+    pids = list(op.paragraph_ids())
+    tree = ArgumentationTree(
+        nodes=[
+            _ak_node(
+                "node_cost",
+                NodeType.EVIDENCE,
+                text_anchor="中国制造总成本较法国产品低50%",
+                paragraph_id="p0017",
+            )
+        ]
+    )
+    arguments = _translate_argument_tree(tree)
+    records = _build_paragraph_list(op, pids, _result(tree), arguments)
+
+    assert arguments[0].paragraph_id == "p0029"
+    assert arguments[0].source_anchor == "中国制造总成本较法国产品低50%"
+    assert "node_cost" not in records[16].argument_tree_ids
+    assert records[28].argument_tree_ids == ["node_cost"]
 
 
 def test_build_paragraph_list_empty_tree_all_empty_ids():
@@ -342,7 +378,7 @@ def test_build_paragraph_list_summary_empty_when_no_chunk_overlap():
 def test_full_translation_pipeline_passes_invariants():
     """复刻 parse() 的翻译流水线（合成 agentkit 输入）：translate + rebuild + validate 全过。
 
-    覆盖：含跨段父子树 + 一个孤儿 + 一个影子节点；断言三道自检（validate_tree /
+    覆盖：含跨段父子树 + 一个影子节点；断言三道自检（validate_tree /
     validate_paragraph_consistency / 字节级原文）均通过。
     """
 
@@ -359,8 +395,7 @@ def test_full_translation_pipeline_passes_invariants():
                 "node_003", NodeType.EVIDENCE, text_anchor="支撑段",
                 parent_id="node_002", argument_weight=90,
             ),
-            # 孤儿：anchor 不存在、无 chunk 兜底
-            _ak_node("node_004", NodeType.BACKGROUND, text_anchor="幽灵锚点", argument_weight=50),
+            _ak_node("node_004", NodeType.BACKGROUND, text_anchor="无锚点段", argument_weight=50),
         ]
     )
     arguments = _translate_argument_tree(tree)
@@ -379,8 +414,7 @@ def test_full_translation_pipeline_passes_invariants():
     assert by_id["node_002"].parent_id == "node_001"
     assert "node_002" in by_id["node_001"].children_ids
 
-    # 孤儿 node_004 归首段 p0001、且为影子 weight=0
-    assert "node_004" in by_pid["p0001"].argument_tree_ids
+    assert "node_004" in by_pid["p0003"].argument_tree_ids
     assert by_id["node_004"].argument_weight == 0
 
     # 字节级原文逐段等于只读表

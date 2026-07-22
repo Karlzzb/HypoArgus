@@ -639,6 +639,8 @@ def _build_rewrite_prompt(
         "重写后的完整段落文本，使其论证更稳健 / 更准确。本调用只会发生在证据、合并动作和"
         "引用准入均已通过的段落；必须返回非空的完整修订段落，不得再次判断为无需修订。\n"
         "写作约束：\n"
+        "- 替换单位是完整 paragraph_id：只修改诊断涉及的句子，未涉及部分尽量逐字保留；"
+        "必须原样保留标题、图片 Markdown、表格行数与结构、列表编号、脚注和原始换行，禁止删除章节标题；\n"
         "- 忠实于段落原文 ``段落原文`` 既有的层次与章型结构（本科/高职的章型术语、编号范式、"
         "表格与密集长段口径），重写保真而非从零强制 tier 结构；\n"
         "- 支撑论点 / 数据 / 结论的句子须内嵌 `[[source_id]]` 中性双括号标记（内为下方"
@@ -659,7 +661,7 @@ REWRITE_SYSTEM_INSTRUCTIONS = """\
 你必须严格遵循下方「风格指南」：公文范式、对应层次（本科/高职）的子风格、术语与 _Avoid_、boilerplate、few-shot 范例章。
 机械规则（中文数字编号、禁讲客体、意识形态逐字与归位、引用查臆造等）由 linter 兜底；下方只列风格指南散文未覆盖、模型须主动遵守的写作约束。
 
-1. 重写保真：忠实于「段落原文」既有的层次与章型结构（本科/高职的章型术语、编号范式、表格与密集长段口径），重写而非从零强制 tier 结构——原文是表则保表、是密集长段则保密集长段、是子节序号则保子节序号，不得把长段拆成无序 bullet、亦不得把表压成散文。
+1. 重写保真：替换单位是完整 paragraph_id，只修改诊断涉及的句子，未涉及部分尽量逐字保留；原样保留标题、图片 Markdown、表格行数与结构、列表编号、脚注和原始换行，禁止删除章节标题。忠实于「段落原文」既有的层次与章型结构（本科/高职的章型术语、编号范式、表格与密集长段口径），重写而非从零强制 tier 结构——原文是表则保表、是密集长段则保密集长段、是子节序号则保子节序号，不得把长段拆成无序 bullet、亦不得把表压成散文。
 2. 衔接与开篇：经 ``prev_paragraph_text`` 与上一段衔接；段开头不加独立前言段、不加「如下表所示」式导引句——以公文短语织入正文首句，禁讲客体（无「我们」「接下来」等）。
 3. 章型细结构（风格指南散文未细化、且 linter 不强制、模型易漂移者，重写时须忠实保留原文已有的细结构）：
    - 本科「培养目标与培养规格」合章的 `### （二）培养规格` = `#### 1.思政要求` `#### 2.素质要求` `#### 3.知识要求` `#### 4.能力要求` 四子节（思政独立成项）；`#### 1.思政要求` = **密集长段**（boilerplate 政治理论串整段论述，逐字串织入正文长句，不以 `1)2)3)` 编号条目拆散、亦不以无序 bullet 替）；`#### 4.能力要求` = `|职业能力|职业能力解构|` 式表（思政素质/通用基础/专业核心能力合并入表综合解构，多值单元格 `<br>` 编号密集列表）；素质/知识子节以密集长段或 `1)xxx<br>2)xxx` 编号条目展开。**本科培养规格不用无序 bullet 列表**（bullet 是高职合章口径）。
@@ -775,6 +777,53 @@ def _build_rewrite_audit_prompt(rewritten_text: str, citations: list[Source]) ->
         f"重写段：\n{rewritten_text}\n\n"
         "判断并返回 violations（无违规时为空数组，不要臆造）。"
     )
+
+
+def _build_safe_editorial_prompt(
+    paragraph_id: str,
+    paragraph_summary: str,
+    original_content: str,
+    arguments: list[Argument],
+    diagnosis: str,
+    decision_reason: str,
+    session_context: SessionContext,
+    query_time_range: TimeRange,
+    prev_paragraph_text: str | None,
+) -> str:
+    program = (
+        session_context.program_context.model_dump(mode="json")
+        if session_context.program_context is not None
+        else {}
+    )
+    argument_block = "\n".join(
+        f"- {row.argument_id}（{row.argument_type.value}）" for row in arguments
+    ) or "（无）"
+    return f"""你是人才培养方案的保守修订编辑。当前没有形成可准入的外部证据，但产品需要一段真实、完整、可直接替换的审慎修订建议。
+
+硬性边界：
+1. 不得新增原文不存在的事实、数字、年份、比例、机构、企业案例、政策结论或来源；
+2. 不得伪造 Citation，不得输出 [[source_id]] 或任何引用标记；
+3. 不得把不确定结论改成确定结论，不得声称已获证据支持；
+4. 只允许降低确定性、删除绝对化表达、改善结构与可读性、增加“建议补充权威来源后核验”之类的待核验提示；
+5. 保留原文核心方向、文体、段落结构与原文已有数字/年份/机构；
+6. rewritten_text 必须是非空的完整替换段落，不要解释过程。
+7. 只修改 Diagnosis 涉及的句子；未涉及部分尽量逐字保留，原样保留标题、图片 Markdown、表格行数与结构、列表编号、脚注和原始换行，禁止删除章节标题。
+
+[段落 {paragraph_id}]
+段落摘要：{paragraph_summary or '（无）'}
+段落原文：
+{original_content}
+
+当前 Argument：
+{argument_block}
+
+Diagnosis：{diagnosis}
+EvidenceDecision.reason：{decision_reason or '当前未形成确定证据结论。'}
+准入 Citation：无
+ProgramContext：{program}
+查询时间窗：{query_time_range.start}~{query_time_range.end}
+上一段文本：{prev_paragraph_text or '（无）'}
+"""
 
 
 class QwenRewriteLlmClient:
@@ -947,3 +996,49 @@ class QwenRewriteLlmClient:
             decision_reasons=dict(decision_reasons or {}),
         )
         return run_rewrite_full_loop(inp, self, STYLE_GUIDE_PATH)
+
+    def propose_safe_editorial(
+        self,
+        paragraph_id: str,
+        paragraph_summary: str,
+        original_content: str,
+        arguments: list[Argument],
+        diagnosis: str,
+        decision_reason: str,
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+        prev_paragraph_text: str | None,
+    ) -> str | None:
+        """Call the Rewrite LLM with the citation-free SAFE_EDITORIAL contract."""
+
+        prompt = _build_safe_editorial_prompt(
+            paragraph_id,
+            paragraph_summary,
+            original_content,
+            arguments,
+            diagnosis,
+            decision_reason,
+            session_context,
+            query_time_range,
+            prev_paragraph_text,
+        )
+        chain = self._get_draft_chain()
+        last_exc: BaseException | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                result = chain.invoke(prompt, config={"callbacks": self._callbacks})
+            except BaseException as exc:  # noqa: BLE001 - outer loop records failure
+                last_exc = exc
+                logger.warning(
+                    "rewrite[safe_editorial] 尝试 %d/%d 失败: %s: %s",
+                    attempt,
+                    self._max_attempts,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
+            if isinstance(result, RewriteDraftEnvelope) and result.rewritten_text.strip():
+                return result.rewritten_text.strip()
+        if last_exc is not None:
+            raise last_exc
+        return None

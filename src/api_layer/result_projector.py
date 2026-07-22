@@ -1,53 +1,46 @@
-"""Deterministic product projection from PipelineState to the three-column V1 DTO.
-
-V8 Result 轻量化：不再投影整篇原文到 ``document.blocks``；只为有诊断/修订的段落产
-``ContentFragment``。``original_excerpt`` 直接来自 ``ParagraphRecord.original_content``
-真实原文（可裁剪），不得由 LLM 概括或改写。
-"""
+"""Deterministic V10 projection from PipelineState to the public Result DTO."""
 
 from __future__ import annotations
 
-import os
 import re
 from datetime import UTC, datetime
 from typing import Any
 
+from agents.rewrite_loop.contract import RewriteMetadata
 from api_layer.talent_models import (
-    ContentFragment,
     DiagnosisItem,
     DiagnosisStatus,
     DiagnosisTag,
     EvidenceSource,
     FindingType,
-    FragmentType,
     OutlineSection,
+    ParagraphType,
+    ResultParagraph,
     ResultSummary,
+    ResultWarning,
     RevisionAction,
     RevisionJobResult,
     RevisionJobStatus,
     RevisionSuggestion,
+    RewriteType,
+    StructuredSnapshotResult,
 )
 from domain import (
+    Argument,
     EvidenceDecision,
     EvidenceVerdict,
     Hypothesis,
-    MergeAction,
     ParagraphRecord,
     ProgramContext,
     RewriteEligibility,
 )
 from infra.retrieval import RetrievalKind, Source
 
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
 _CHINESE_HEADING_RE = re.compile(r"^\s*([一二三四五六七八九十百]+)[、.．]\s*(.+?)\s*$")
 _CHINESE_SUBHEADING_RE = re.compile(
     r"^\s*[（(]([一二三四五六七八九十百]+)[）)]\s*(.+?)\s*$"
 )
 _NUMBERED_HEADING_RE = re.compile(r"^\s*(\d+(?:\.\d+){0,5})[、.．]?\s+(.+?)\s*$")
-
-_HYPOARGUS_RESULT_FRAGMENT_MAX_CHARS = int(
-    os.environ.get("HYPOARGUS_RESULT_FRAGMENT_MAX_CHARS", "2000")
-)
 
 
 class ResultProjectionError(RuntimeError):
@@ -59,11 +52,9 @@ def _heading_info(text: str) -> tuple[int, str] | None:
     markdown = re.match(r"^(#{1,6})\s+(.+?)\s*$", first_line)
     if markdown is not None:
         return len(markdown.group(1)), markdown.group(2).strip()
-    chinese = _CHINESE_HEADING_RE.match(first_line)
-    if chinese is not None:
+    if _CHINESE_HEADING_RE.match(first_line):
         return 1, first_line
-    chinese_sub = _CHINESE_SUBHEADING_RE.match(first_line)
-    if chinese_sub is not None:
+    if _CHINESE_SUBHEADING_RE.match(first_line):
         return 2, first_line
     numbered = _NUMBERED_HEADING_RE.match(first_line)
     if numbered is not None:
@@ -79,28 +70,17 @@ def _paragraphs_from_state(
     state: dict[str, Any],
     eligibilities: list[RewriteEligibility],
 ) -> list[ParagraphRecord]:
-    """Return renderable paragraphs even for a checkpoint-recovered job.
-
-    ``paragraph_list`` is the preferred parsed representation.  The immutable
-    ``original_paragraphs`` store is the byte-level source of truth and remains
-    in the checkpoint even when a partial/legacy checkpoint has lost the parsed
-    projection.  Falling back to it restores document rendering without
-    inventing any content or diagnosis.
-    """
-
     rows = [
         row if isinstance(row, ParagraphRecord) else ParagraphRecord.model_validate(row)
         for row in (state.get("paragraph_list") or [])
     ]
     if rows:
         return rows
-
     original = state.get("original_paragraphs")
     paragraph_ids = getattr(original, "paragraph_ids", None)
     get_paragraph = getattr(original, "get", None)
     if not callable(paragraph_ids) or not callable(get_paragraph):
         return []
-
     argument_ids_by_paragraph: dict[str, list[str]] = {}
     for eligibility in eligibilities:
         if eligibility.paragraph_id and eligibility.argument_id:
@@ -117,14 +97,14 @@ def _paragraphs_from_state(
     ]
 
 
+def _arguments_from_state(state: dict[str, Any]) -> list[Argument]:
+    return [
+        row if isinstance(row, Argument) else Argument.model_validate(row)
+        for row in (state.get("argument_tree") or [])
+    ]
+
+
 def _hypotheses_from_state(state: dict[str, Any]) -> dict[str, list[Hypothesis]]:
-    """Read the unpruned hypothesis channel used by decision_apply.
-
-    Merge intentionally removes non-activated candidates from ``argument_tree``.
-    Product projection must therefore use the independent ``hypotheses`` state
-    channel to retain their decision, paragraph and audit trail.
-    """
-
     return {
         str(argument_id): [
             row if isinstance(row, Hypothesis) else Hypothesis.model_validate(row)
@@ -134,11 +114,62 @@ def _hypotheses_from_state(state: dict[str, Any]) -> dict[str, list[Hypothesis]]
     }
 
 
+def _normalized_text(value: str) -> str:
+    return re.sub(r"\s+", "", value or "")
+
+
+def _argument_owner_map(
+    arguments: list[Argument], paragraphs: list[ParagraphRecord]
+) -> dict[str, str]:
+    paragraph_by_id = {paragraph.paragraph_id: paragraph for paragraph in paragraphs}
+    referenced_owners: dict[str, str] = {}
+    for paragraph in paragraphs:
+        for argument_id in paragraph.argument_tree_ids:
+            previous = referenced_owners.get(argument_id)
+            if previous is not None and previous != paragraph.paragraph_id:
+                raise ResultProjectionError(
+                    f"argument {argument_id} 同时属于段落 {previous} 和 {paragraph.paragraph_id}"
+                )
+            referenced_owners[argument_id] = paragraph.paragraph_id
+
+    owners: dict[str, str] = {}
+    for argument in arguments:
+        paragraph_id = argument.paragraph_id
+        if not paragraph_id:
+            raise ResultProjectionError(
+                f"Argument {argument.argument_id} 缺少 canonical paragraph_id"
+            )
+        paragraph = paragraph_by_id.get(paragraph_id)
+        if paragraph is None:
+            raise ResultProjectionError(
+                f"Argument {argument.argument_id} 引用了不存在的段落 {paragraph_id}"
+            )
+        if referenced_owners.get(argument.argument_id) != paragraph_id:
+            raise ResultProjectionError(
+                f"Argument {argument.argument_id} 的直接 paragraph_id 与 "
+                "ParagraphRecord.argument_tree_ids 不一致"
+            )
+        anchor = _normalized_text(argument.source_anchor)
+        if not anchor:
+            raise ResultProjectionError(
+                f"Argument {argument.argument_id} 缺少可核验的 source_anchor"
+            )
+        if anchor not in _normalized_text(paragraph.original_content):
+            raise ResultProjectionError(
+                f"Argument {argument.argument_id} 的 source_anchor 无法在段落 "
+                f"{paragraph_id} 的 original_content 中定位"
+            )
+        owners[argument.argument_id] = paragraph_id
+    return owners
+
+
 def _verdict(decision: EvidenceDecision) -> EvidenceVerdict:
     return decision.effective_verdict or decision.verdict
 
 
-def _diagnosis_shape(verdict: EvidenceVerdict) -> tuple[DiagnosisStatus, FindingType, str, str]:
+def _diagnosis_shape(
+    verdict: EvidenceVerdict,
+) -> tuple[DiagnosisStatus, FindingType, str, str]:
     if verdict is EvidenceVerdict.SUPPORTED:
         return DiagnosisStatus.PASS, FindingType.STRENGTH, "政策匹配", "核验通过"
     if verdict is EvidenceVerdict.REFUTED:
@@ -148,32 +179,28 @@ def _diagnosis_shape(verdict: EvidenceVerdict) -> tuple[DiagnosisStatus, Finding
     return DiagnosisStatus.OPTIMIZE, FindingType.OPTIMIZATION, "证据不足", "证据尚不充分"
 
 
-def _fragment_type(text: str) -> FragmentType:
-    """Map a paragraph's original content to a fragment type for the UI."""
+def _paragraph_type(text: str) -> ParagraphType:
     stripped = text.lstrip()
     if _heading_info(stripped) is not None:
-        return FragmentType.HEADING
-    if stripped.startswith("```"):
-        return FragmentType.OTHER
+        nonempty = [line for line in stripped.splitlines() if line.strip()]
+        return ParagraphType.HEADING if len(nonempty) == 1 else ParagraphType.SECTION_BLOCK
+    images = re.findall(r"!\[[^\]]*\]\([^\)]+\)", stripped)
+    if images and not re.sub(r"!\[[^\]]*\]\([^\)]+\)", "", stripped).strip():
+        return ParagraphType.IMAGE
     if stripped.startswith("|") and "|" in stripped[1:]:
-        return FragmentType.TABLE_ROWS
+        return ParagraphType.TABLE
     if stripped.startswith(("- ", "* ", "+ ")) or re.match(r"\d+[.)]\s", stripped):
-        return FragmentType.LIST_ITEMS
-    return FragmentType.PARAGRAPH if stripped else FragmentType.OTHER
-
-
-def _excerpt(original_content: str) -> str:
-    """Trim to the configured fragment max chars; never empty (caller filters)."""
-    text = original_content.strip()
-    if len(text) <= _HYPOARGUS_RESULT_FRAGMENT_MAX_CHARS:
-        return text
-    return text[:_HYPOARGUS_RESULT_FRAGMENT_MAX_CHARS]
+        return ParagraphType.LIST
+    if stripped.startswith("```"):
+        return ParagraphType.OTHER
+    return ParagraphType.PARAGRAPH if stripped else ParagraphType.OTHER
 
 
 def _outline(
     paragraphs: list[ParagraphRecord],
 ) -> tuple[list[OutlineSection], dict[str, str]]:
     sections: list[OutlineSection] = []
+    by_id: dict[str, OutlineSection] = {}
     paragraph_section: dict[str, str] = {}
     stack: list[tuple[int, str]] = []
     current: str | None = None
@@ -184,33 +211,31 @@ def _outline(
             while stack and stack[-1][0] >= level:
                 stack.pop()
             section_id = f"section_{len(sections) + 1:03d}"
-            parent_id = stack[-1][1] if stack else None
-            sections.append(
-                OutlineSection(
-                    section_id=section_id,
-                    parent_id=parent_id,
-                    level=level,
-                    title=title,
-                    order=len(sections) + 1,
-                    paragraph_ids=[paragraph.paragraph_id],
-                )
+            section = OutlineSection(
+                section_id=section_id,
+                parent_id=stack[-1][1] if stack else None,
+                level=level,
+                title=title,
+                order=len(sections) + 1,
+                paragraph_ids=[paragraph.paragraph_id],
             )
+            sections.append(section)
+            by_id[section_id] = section
             stack.append((level, section_id))
             current = section_id
         else:
             if current is None:
                 current = "section_root"
-                sections.append(
-                    OutlineSection(
-                        section_id=current,
-                        level=1,
-                        title="正文",
-                        order=1,
-                    )
+                section = OutlineSection(
+                    section_id=current,
+                    level=1,
+                    title="正文",
+                    order=1,
                 )
+                sections.append(section)
+                by_id[current] = section
                 stack = [(1, current)]
-            section = next(row for row in sections if row.section_id == current)
-            section.paragraph_ids.append(paragraph.paragraph_id)
+            by_id[current].paragraph_ids.append(paragraph.paragraph_id)
         paragraph_section[paragraph.paragraph_id] = current
     return sections, paragraph_section
 
@@ -225,152 +250,198 @@ def _source_dto(source: Source) -> EvidenceSource:
     if source.kind is RetrievalKind.KNOWLEDGE_BASE and source.locator:
         parts = source.locator.removeprefix("kb://").split("/")
         if len(parts) >= 2:
-            file_id = parts[-2]
-            chunk_id = parts[-1]
+            file_id, chunk_id = parts[-2], parts[-1]
     return EvidenceSource(
         source_id=source.source_id,
         source_type=source_type,
+        admission_status=source.admission_status,
         title=source.title,
         url=source.locator if source.kind is RetrievalKind.NETWORK else None,
         snippet=source.snippet,
         file_id=file_id,
         chunk_id=chunk_id,
-        summary=source.snippet[:160] if source.kind is RetrievalKind.STRUCTURED else None,
-        structured_result=source.structured_result,
+        structured_result_id=(
+            source.structured_result.structured_result_id
+            if source.kind is RetrievalKind.STRUCTURED and source.structured_result is not None
+            else None
+        ),
     )
 
 
-def validate_result_integrity(
-    result: RevisionJobResult,
-    state: dict[str, Any],
-) -> None:
-    """Reject a product DTO that lost truth already present in graph state.
-
-    V8 改为基于 ``content_fragments`` 校验：受诊断/修订的段落必须产片段；片段
-    ``original_excerpt`` 必须是真实原文、不得为 ZIP 二进制；``diagnosis.fragment_id``
-    与 ``revision.fragment_id`` 必须命中片段集合。
-    """
-
-    original_doc = state.get("original_doc")
-    if isinstance(original_doc, bytes):
-        has_original_doc = bool(original_doc.strip())
-    else:
-        has_original_doc = bool(str(original_doc or "").strip())
-
-    paragraph_rows = list(state.get("paragraph_list") or [])
-    original_paragraphs = state.get("original_paragraphs")
-    paragraph_ids = getattr(original_paragraphs, "paragraph_ids", None)
-    has_paragraphs = bool(paragraph_rows) or bool(
-        list(paragraph_ids()) if callable(paragraph_ids) else []
+def _warnings_from_state(state: dict[str, Any]) -> list[ResultWarning]:
+    diagnostics = dict(state.get("rewrite_diagnostics") or {})
+    retry_ids = list(dict.fromkeys(diagnostics.get("retry_attempted_paragraph_ids") or []))
+    failed_ids = list(dict.fromkeys(diagnostics.get("failed_paragraph_ids") or []))
+    fallback_ids = list(
+        dict.fromkeys(diagnostics.get("fallback_generated_paragraph_ids") or [])
     )
+    warnings: list[ResultWarning] = []
+    if retry_ids:
+        warnings.append(
+            ResultWarning(
+                code="REWRITE_LLM_PARTIAL_FAILED",
+                message=f"{len(retry_ids)}个问题段落第一次重写失败，已执行重试。",
+                paragraph_ids=retry_ids,
+                details={"retry_count": 1},
+            )
+        )
+    if failed_ids:
+        recovered_ids = [paragraph_id for paragraph_id in failed_ids if paragraph_id in fallback_ids]
+        warnings.append(
+            ResultWarning(
+                code="REWRITE_LLM_RETRY_FAILED",
+                message=(
+                    f"{len(failed_ids)}个问题段落重试后仍未生成合规文本，"
+                    f"其中{len(recovered_ids)}个已使用结构保全的保守兜底建议。"
+                ),
+                paragraph_ids=failed_ids,
+                details={
+                    "retry_count": 1,
+                    "fallback_generated_paragraph_ids": recovered_ids,
+                    "failure_reasons": [
+                        f"{paragraph_id}: {dict(diagnostics.get('failure_reasons') or {}).get(paragraph_id, 'unknown')}"
+                        for paragraph_id in failed_ids
+                    ],
+                },
+            )
+        )
+    return warnings
+
+
+def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) -> None:
+    eligibilities = [
+        row if isinstance(row, RewriteEligibility) else RewriteEligibility.model_validate(row)
+        for row in (state.get("rewrite_eligibilities") or [])
+    ]
+    state_paragraphs = _paragraphs_from_state(state, eligibilities)
+    state_paragraph_by_id = {row.paragraph_id: row for row in state_paragraphs}
+    if state_paragraphs and not result.outline:
+        raise ResultProjectionError("paragraph_list 非空，但 Result.outline 为空")
+    if len(result.paragraphs) != len(state_paragraphs):
+        raise ResultProjectionError("Result.paragraphs 未完整返回 paragraph_list")
+
+    paragraph_by_id = {row.paragraph_id: row for row in result.paragraphs}
+    if len(paragraph_by_id) != len(result.paragraphs):
+        raise ResultProjectionError("Result.paragraphs 存在重复 paragraph_id")
+    for paragraph_id, state_paragraph in state_paragraph_by_id.items():
+        paragraph = paragraph_by_id.get(paragraph_id)
+        if paragraph is None or paragraph.original_content != state_paragraph.original_content:
+            raise ResultProjectionError(f"段落 {paragraph_id} 未保留真实 original_content")
+        if paragraph.original_content.startswith("PK") or "\x00" in paragraph.original_content[:1000]:
+            raise ResultProjectionError(f"段落 {paragraph_id} 疑似二进制内容")
+
+    outline_paragraph_ids = {
+        paragraph_id for section in result.outline for paragraph_id in section.paragraph_ids
+    }
+    if not outline_paragraph_ids.issubset(paragraph_by_id):
+        raise ResultProjectionError("outline.paragraph_ids 引用了不存在的 paragraph_id")
+
+    arguments = _arguments_from_state(state)
+    argument_by_id = {row.argument_id: row for row in arguments}
+    owner_by_argument = _argument_owner_map(arguments, state_paragraphs)
     decisions = dict(state.get("evidence_decisions") or {})
-    citation_count = sum(len(rows or []) for rows in dict(state.get("citations") or {}).values())
-    proposed_rewrites = dict(state.get("proposed_rewrites") or {})
+    argument_decision_ids = set(argument_by_id).intersection(decisions)
+    if len(result.diagnoses) != len(argument_decision_ids):
+        raise ResultProjectionError("原文 Argument Decision 未完整投影")
 
-    if has_original_doc and not result.outline:
-        raise ResultProjectionError("原文非空，但 Result 中没有生成 outline")
-    if has_paragraphs and not result.outline:
-        raise ResultProjectionError("paragraph_list 非空，但 Result 中没有生成 outline")
-    if decisions and not result.diagnoses:
-        raise ResultProjectionError("evidence_decisions 非空，但 Result 中没有生成 diagnoses")
-    if len(result.diagnoses) != len(decisions):
-        raise ResultProjectionError(
-            "EvidenceDecision 未完整投影："
-            f"state={len(decisions)}, result={len(result.diagnoses)}"
-        )
-    if citation_count and not result.sources:
-        raise ResultProjectionError("citations 非空，但 Result 中没有生成 sources")
-
-    fragment_ids = {row.fragment_id for row in result.content_fragments}
-    if len(fragment_ids) != len(result.content_fragments):
-        raise ResultProjectionError("Result.content_fragments 存在重复 fragment_id")
-    if proposed_rewrites and not result.content_fragments:
-        raise ResultProjectionError(
-            "proposed_rewrites 非空，但 Result 中没有生成 content_fragments"
-        )
-    if decisions and not result.content_fragments:
-        raise ResultProjectionError(
-            "evidence_decisions 非空，但 Result 中没有生成 content_fragments"
-        )
-    for fragment in result.content_fragments:
-        excerpt = fragment.original_excerpt.strip()
-        if not excerpt:
-            raise ResultProjectionError(
-                f"片段 {fragment.fragment_id} original_excerpt 为空"
-            )
-        if excerpt.startswith("PK"):
-            raise ResultProjectionError(
-                f"片段 {fragment.fragment_id} 疑似 ZIP 二进制内容"
-            )
-        if "\x00" in excerpt[:1000]:
-            raise ResultProjectionError(
-                f"片段 {fragment.fragment_id} 含异常二进制字符"
-            )
-
-    if result.summary.diagnosis_count != len(result.diagnoses):
-        raise ResultProjectionError("summary.diagnosis_count 与 diagnoses 数量不一致")
-    if result.summary.revision_count != len(result.revisions):
-        raise ResultProjectionError("summary.revision_count 与 revisions 数量不一致")
-    expected_status_counts = {
-        status: sum(row.status is status for row in result.diagnoses)
-        for status in DiagnosisStatus
-    }
-    if result.summary.pass_count != expected_status_counts[DiagnosisStatus.PASS]:
-        raise ResultProjectionError("summary.pass_count 与 diagnoses 不一致")
-    if result.summary.optimize_count != expected_status_counts[DiagnosisStatus.OPTIMIZE]:
-        raise ResultProjectionError("summary.optimize_count 与 diagnoses 不一致")
-    if result.summary.fix_count != expected_status_counts[DiagnosisStatus.FIX]:
-        raise ResultProjectionError("summary.fix_count 与 diagnoses 不一致")
-
-    source_ids = {row.source_id for row in result.sources}
-    if len(source_ids) != len(result.sources):
-        raise ResultProjectionError("Result.sources 存在重复 source_id")
-    if any(not set(row.source_ids).issubset(source_ids) for row in result.diagnoses):
-        raise ResultProjectionError("diagnoses 引用了 Result.sources 中不存在的 source_id")
-    if any(not set(row.source_ids).issubset(source_ids) for row in result.revisions):
-        raise ResultProjectionError("revisions 引用了 Result.sources 中不存在的 source_id")
-
-    revisions = {row.revision_id: row for row in result.revisions}
-    if len(revisions) != len(result.revisions):
+    diagnosis_by_id = {row.diagnosis_id: row for row in result.diagnoses}
+    revision_by_id = {row.revision_id: row for row in result.revisions}
+    if len(diagnosis_by_id) != len(result.diagnoses):
+        raise ResultProjectionError("Result.diagnoses 存在重复 diagnosis_id")
+    if len(revision_by_id) != len(result.revisions):
         raise ResultProjectionError("Result.revisions 存在重复 revision_id")
-    fragments_by_paragraph = {row.paragraph_id: row for row in result.content_fragments}
-    for revision in result.revisions:
-        fragment = fragments_by_paragraph.get(revision.paragraph_id)
-        if (
-            fragment is None
-            or fragment.revision_id != revision.revision_id
-            or not (fragment.proposed_text or "").strip()
-        ):
+
+    source_by_id = {row.source_id: row for row in result.sources}
+    if len(source_by_id) != len(result.sources):
+        raise ResultProjectionError("Result.sources 存在重复 source_id")
+    referenced_source_ids = {
+        source_id for diagnosis in result.diagnoses for source_id in diagnosis.source_ids
+    } | {source_id for revision in result.revisions for source_id in revision.source_ids}
+    if set(source_by_id) != referenced_source_ids:
+        raise ResultProjectionError("Result.sources 必须且只能包含被诊断或修订引用的来源")
+    for source in result.sources:
+        if source.source_type == "STRUCTURED" and not source.structured_result_id:
+            raise ResultProjectionError("STRUCTURED Source 缺少 structured_result_id")
+        if source.source_type != "STRUCTURED" and source.structured_result_id is not None:
+            raise ResultProjectionError("非 STRUCTURED Source 不得返回 structured_result_id")
+
+    snapshot_ids = [row.structured_result_id for row in result.structured_snapshots]
+    if len(snapshot_ids) != len(set(snapshot_ids)):
+        raise ResultProjectionError("Result.structured_snapshots 存在重复 structured_result_id")
+    for snapshot in result.structured_snapshots:
+        if not snapshot.structured_result_id:
+            raise ResultProjectionError("Structured snapshot 缺少 structured_result_id")
+        if snapshot.paragraph_id not in paragraph_by_id:
             raise ResultProjectionError(
-                f"修订 {revision.revision_id} 未完整投影到 content_fragments"
-            )
-    for fragment in result.content_fragments:
-        if fragment.revision_id and fragment.revision_id not in revisions:
-            raise ResultProjectionError(
-                f"片段 {fragment.fragment_id} 引用了不存在的 revision_id"
-            )
-    for diagnosis in result.diagnoses:
-        if diagnosis.fragment_id not in fragment_ids:
-            raise ResultProjectionError(
-                f"诊断 {diagnosis.diagnosis_id} 引用了不存在的 fragment_id"
-            )
-    for revision in result.revisions:
-        if revision.fragment_id not in fragment_ids:
-            raise ResultProjectionError(
-                f"修订 {revision.revision_id} 引用了不存在的 fragment_id"
+                f"Structured snapshot 引用了不存在的段落 {snapshot.paragraph_id}"
             )
 
-    outline_fragment_ids = {
-        fragment_id
-        for section in result.outline
-        for fragment_id in section.fragment_ids
-    }
-    if not outline_fragment_ids.issubset(fragment_ids):
-        raise ResultProjectionError("outline.fragment_ids 引用了不存在的 fragment_id")
+    for diagnosis in result.diagnoses:
+        expected_paragraph_id = owner_by_argument.get(diagnosis.argument_id)
+        if expected_paragraph_id is None or diagnosis.paragraph_id != expected_paragraph_id:
+            raise ResultProjectionError(
+                f"诊断 {diagnosis.diagnosis_id} 未按 Argument 原始归属定位"
+            )
+        paragraph = paragraph_by_id[diagnosis.paragraph_id]
+        if not _normalized_text(diagnosis.target_text) or _normalized_text(
+            diagnosis.target_text
+        ) not in _normalized_text(paragraph.original_content):
+            raise ResultProjectionError(
+                f"诊断 {diagnosis.diagnosis_id} 的 target_text 无法在对应段落原文中定位"
+            )
+        if diagnosis.section_id != paragraph.section_id:
+            raise ResultProjectionError(f"诊断 {diagnosis.diagnosis_id} section_id 错误")
+        if not set(diagnosis.source_ids).issubset(source_by_id):
+            raise ResultProjectionError(f"诊断 {diagnosis.diagnosis_id} 引用了不存在的 Source")
+
+    for paragraph in result.paragraphs:
+        if not set(paragraph.diagnosis_ids).issubset(diagnosis_by_id):
+            raise ResultProjectionError(f"段落 {paragraph.paragraph_id} diagnosis_ids 无效")
+        for diagnosis_id in paragraph.diagnosis_ids:
+            if diagnosis_by_id[diagnosis_id].paragraph_id != paragraph.paragraph_id:
+                raise ResultProjectionError(f"诊断 {diagnosis_id} 归档到错误段落")
+        if paragraph.revision_id:
+            revision = revision_by_id.get(paragraph.revision_id)
+            if revision is None or revision.paragraph_id != paragraph.paragraph_id:
+                raise ResultProjectionError(f"段落 {paragraph.paragraph_id} revision_id 无效")
+            if not paragraph.proposed_content:
+                raise ResultProjectionError(f"段落 {paragraph.paragraph_id} proposed_content 为空")
+        elif paragraph.proposed_content is not None:
+            raise ResultProjectionError(f"段落 {paragraph.paragraph_id} 有建议但没有 revision_id")
+
+    for revision in result.revisions:
+        paragraph = paragraph_by_id[revision.paragraph_id]
+        state_paragraph = state_paragraph_by_id[revision.paragraph_id]
+        if revision.action is not RevisionAction.REPLACE:
+            raise ResultProjectionError("V10 Revision.action 必须为 REPLACE")
+        if revision.original_text != state_paragraph.original_content:
+            raise ResultProjectionError(f"修订 {revision.revision_id} original_text 不完整")
+        if revision.proposed_text != paragraph.proposed_content:
+            raise ResultProjectionError(f"修订 {revision.revision_id} proposed_text 不一致")
+        if not set(revision.source_ids).issubset(source_by_id):
+            raise ResultProjectionError(f"修订 {revision.revision_id} 引用了不存在的 Source")
+
+    affected = [
+        row for row in result.paragraphs if row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
+    ]
+    if any(not row.diagnosis_ids or not row.revision_id or not row.proposed_content for row in affected):
+        raise ResultProjectionError("存在 OPTIMIZE/FIX 段落但没有完整段落修改建议")
+    if len(affected) != len(result.revisions):
+        raise ResultProjectionError("affected_paragraph_count 必须等于 revision_count")
+    if result.summary.paragraph_count != len(result.paragraphs):
+        raise ResultProjectionError("summary.paragraph_count 不一致")
+    if result.summary.diagnosis_count != len(result.diagnoses):
+        raise ResultProjectionError("summary.diagnosis_count 不一致")
+    if result.summary.affected_paragraph_count != len(affected):
+        raise ResultProjectionError("summary.affected_paragraph_count 不一致")
+    if result.summary.revision_count != len(result.revisions):
+        raise ResultProjectionError("summary.revision_count 不一致")
+    if result.summary.warning_count != len(result.warnings):
+        raise ResultProjectionError("summary.warning_count 不一致")
 
 
 class DiagnosisResultProjector:
-    """Pure projection; never changes a verdict or invents a source/revision."""
+    """Pure projection; never changes a verdict or invents evidence."""
 
     def project(
         self,
@@ -383,139 +454,110 @@ class DiagnosisResultProjector:
         decisions: dict[str, EvidenceDecision] = dict(state.get("evidence_decisions") or {})
         citations: dict[str, list[Source]] = dict(state.get("citations") or {})
         proposed: dict[str, str] = dict(state.get("proposed_rewrites") or {})
-        arguments = list(state.get("argument_tree") or [])
+        rewrite_metadata = {
+            str(paragraph_id): (
+                value if isinstance(value, RewriteMetadata) else RewriteMetadata.model_validate(value)
+            )
+            for paragraph_id, value in dict(state.get("rewrite_metadata") or {}).items()
+        }
         eligibilities = [
             row if isinstance(row, RewriteEligibility) else RewriteEligibility.model_validate(row)
             for row in (state.get("rewrite_eligibilities") or [])
         ]
         paragraphs = _paragraphs_from_state(state, eligibilities)
-        hypotheses_by_argument = _hypotheses_from_state(state)
+        arguments = _arguments_from_state(state)
+        argument_by_id = {row.argument_id: row for row in arguments}
+        owner_by_argument = _argument_owner_map(arguments, paragraphs)
+        missing_owners = set(argument_by_id).difference(owner_by_argument)
+        if missing_owners:
+            raise ResultProjectionError(
+                f"Argument 缺少原始段落归属: {sorted(missing_owners)}"
+            )
         outline, paragraph_section = _outline(paragraphs)
-        item_to_paragraph: dict[str, str] = {}
-        hypothesis_to_argument: dict[str, str] = {}
-        for paragraph in paragraphs:
-            for argument_id in paragraph.argument_tree_ids:
-                item_to_paragraph[argument_id] = paragraph.paragraph_id
+
+        hypotheses_by_argument = _hypotheses_from_state(state)
+        hypothesis_by_id = {
+            row.hypothesis_id: row
+            for rows in hypotheses_by_argument.values()
+            for row in rows
+        }
+        hypothesis_owner: dict[str, tuple[str, str]] = {}
+        for argument_id, rows in hypotheses_by_argument.items():
+            argument = argument_by_id.get(argument_id)
+            if argument is None:
+                raise ResultProjectionError(
+                    f"Hypothesis 集合引用了不存在的 Argument {argument_id}"
+                )
+            for hypothesis in rows:
+                if hypothesis.argument_id != argument_id:
+                    raise ResultProjectionError(
+                        f"Hypothesis {hypothesis.hypothesis_id} 的 argument_id 未原样传递"
+                    )
+                if hypothesis.paragraph_id != argument.paragraph_id:
+                    raise ResultProjectionError(
+                        f"Hypothesis {hypothesis.hypothesis_id} 的 paragraph_id 未原样传递"
+                    )
+                hypothesis_owner[hypothesis.hypothesis_id] = (
+                    argument_id,
+                    hypothesis.paragraph_id,
+                )
         for argument in arguments:
             for hypothesis in argument.candidate_hypotheses:
-                hypothesis_to_argument[hypothesis.hypothesis_id] = argument.argument_id
-                paragraph_id = item_to_paragraph.get(argument.argument_id)
-                if paragraph_id:
-                    item_to_paragraph[hypothesis.hypothesis_id] = paragraph_id
+                if hypothesis.argument_id != argument.argument_id:
+                    raise ResultProjectionError(
+                        f"Hypothesis {hypothesis.hypothesis_id} 的 argument_id 未原样传递"
+                    )
+                if hypothesis.paragraph_id != argument.paragraph_id:
+                    raise ResultProjectionError(
+                        f"Hypothesis {hypothesis.hypothesis_id} 的 paragraph_id 未原样传递"
+                    )
+                hypothesis_by_id.setdefault(hypothesis.hypothesis_id, hypothesis)
+                hypothesis_owner.setdefault(
+                    hypothesis.hypothesis_id,
+                    (argument.argument_id, hypothesis.paragraph_id),
+                )
 
-        for row in eligibilities:
-            if row.argument_id and row.paragraph_id:
-                item_to_paragraph.setdefault(row.argument_id, row.paragraph_id)
-            if row.hypothesis_id:
-                hypothesis_to_argument.setdefault(row.hypothesis_id, row.argument_id)
-                if row.paragraph_id:
-                    item_to_paragraph.setdefault(row.hypothesis_id, row.paragraph_id)
-
-        for argument_id, hypotheses in hypotheses_by_argument.items():
-            paragraph_id = item_to_paragraph.get(argument_id)
-            for hypothesis in hypotheses:
-                hypothesis_to_argument.setdefault(hypothesis.hypothesis_id, argument_id)
-                if paragraph_id:
-                    item_to_paragraph.setdefault(hypothesis.hypothesis_id, paragraph_id)
+        for item_id, decision in decisions.items():
+            expected_paragraph_id = owner_by_argument.get(item_id)
+            if expected_paragraph_id is None and item_id in hypothesis_owner:
+                expected_paragraph_id = hypothesis_owner[item_id][1]
+            if expected_paragraph_id is None:
+                raise ResultProjectionError(
+                    f"EvidenceDecision {item_id} 无法追溯到 Argument/Hypothesis"
+                )
+            if not decision.paragraph_id or decision.paragraph_id != expected_paragraph_id:
+                raise ResultProjectionError(
+                    f"EvidenceDecision {item_id} 的 paragraph_id 未原样传递；"
+                    f"expected={expected_paragraph_id!r}, actual={decision.paragraph_id!r}"
+                )
 
         source_by_id = {source.source_id: source for rows in citations.values() for source in rows}
-        paragraph_by_id = {row.paragraph_id: row for row in paragraphs}
-        hypothesis_by_id: dict[str, Hypothesis] = {
-            hypothesis.hypothesis_id: hypothesis
-            for argument in arguments
-            for hypothesis in argument.candidate_hypotheses
+        renderable_source_by_id = {
+            source_id: source
+            for source_id, source in source_by_id.items()
+            if source.kind is not RetrievalKind.STRUCTURED or source.structured_result is not None
         }
-        hypothesis_by_id.update(
-            {
-                hypothesis.hypothesis_id: hypothesis
-                for hypotheses in hypotheses_by_argument.values()
-                for hypothesis in hypotheses
-            }
-        )
+        admitted_source_by_id = {
+            source_id: source
+            for source_id, source in renderable_source_by_id.items()
+            if source.admission_status == "ACCEPTED"
+        }
 
-        # --- 先构造 revisions（需 revision_id 以供 fragment 反向引用）---
-        revisions: list[RevisionSuggestion] = []
-        revision_by_paragraph: dict[str, str] = {}
-        eligible_rows_by_paragraph: dict[str, list[RewriteEligibility]] = {}
-        for row in eligibilities:
-            if row.eligible and row.paragraph_id:
-                eligible_rows_by_paragraph.setdefault(row.paragraph_id, []).append(row)
-        for paragraph_id, proposed_text in proposed.items():
-            paragraph = paragraph_by_id.get(paragraph_id)
-            if paragraph is None or not proposed_text.strip():
-                continue
-            eligible_rows = eligible_rows_by_paragraph.get(paragraph_id, [])
-            source_ids = list(dict.fromkeys(
-                source_id
-                for row in eligible_rows
-                for source_id in row.supporting_citation_ids
-                if source_id in row.admitted_citation_ids and source_id in source_by_id
-            ))
-            if not source_ids:
-                continue
-            revision_id = f"rev_{len(revisions) + 1:03d}"
-            revision_by_paragraph[paragraph_id] = revision_id
-            hypotheses_for_revision = [
-                hypothesis_by_id[row.hypothesis_id]
-                for row in eligible_rows
-                if row.hypothesis_id in hypothesis_by_id
-            ]
-            reasons = [
-                decisions[row.hypothesis_id].reason.strip()
-                for row in eligible_rows
-                if row.hypothesis_id in decisions and decisions[row.hypothesis_id].reason.strip()
-            ]
-            basis_parts = [
-                (
-                    source_by_id[source_id].snippet
-                    or source_by_id[source_id].title
-                    or source_by_id[source_id].origin
-                ).strip()
-                for source_id in source_ids
-            ]
-            merge_actions = {row.merge_action for row in eligible_rows}
-            revision_action = (
-                RevisionAction.INSERT
-                if merge_actions == {MergeAction.SUPPLEMENT}
-                else RevisionAction.REPLACE
-            )
-            revisions.append(
-                RevisionSuggestion(
-                    revision_id=revision_id,
-                    fragment_id="",  # 填在片段构造后
-                    section_id=paragraph_section.get(paragraph_id),
-                    paragraph_id=paragraph_id,
-                    action=revision_action,
-                    target="；".join(h.text for h in hypotheses_for_revision),
-                    original_text=paragraph.original_content,
-                    proposed_text=proposed_text,
-                    reason=(
-                        "；".join(reasons)
-                        or "；".join(
-                            f"{row.hypothesis_id} 经证据判定为 SUPPORTED，合并动作为 {row.merge_action.value}"
-                            for row in eligible_rows
-                            if row.merge_action is not None
-                        )
-                    ),
-                    basis="；".join(part for part in basis_parts if part),
-                    source_ids=source_ids,
-                )
-            )
-
-        # --- 先构造 diagnoses（需 diagnosis_id 以供 fragment 反向引用）---
         diagnoses: list[DiagnosisItem] = []
         diagnosis_ids_by_paragraph: dict[str, list[str]] = {}
-        for item_id, decision in decisions.items():
-            paragraph_id = item_to_paragraph.get(item_id)
-            if paragraph_id is None:
+        for argument_id in [row.argument_id for row in arguments]:
+            decision = decisions.get(argument_id)
+            if decision is None:
                 continue
+            paragraph_id = owner_by_argument[argument_id]
+            argument = argument_by_id[argument_id]
             verdict = _verdict(decision)
             status, finding, tag_name, title = _diagnosis_shape(verdict)
             source_ids = list(
                 dict.fromkeys(
-                    sid
-                    for sid in [*decision.supporting_citation_ids, *decision.citation_ids]
-                    if sid in source_by_id
+                    source_id
+                    for source_id in [*decision.supporting_citation_ids, *decision.citation_ids]
+                    if source_id in renderable_source_by_id
                 )
             )
             content = (decision.reason or title).strip()
@@ -527,8 +569,8 @@ class DiagnosisResultProjector:
                     diagnosis_id=diagnosis_id,
                     section_id=paragraph_section.get(paragraph_id),
                     paragraph_id=paragraph_id,
-                    fragment_id="",  # 填在片段构造后
-                    argument_id=hypothesis_to_argument.get(item_id, item_id),
+                    argument_id=argument_id,
+                    target_text=argument.source_anchor,
                     finding_type=finding,
                     tag=DiagnosisTag(code=tag_name, name=tag_name[:6]),
                     status=status,
@@ -537,102 +579,195 @@ class DiagnosisResultProjector:
                         DiagnosisStatus.OPTIMIZE: "优化",
                         DiagnosisStatus.FIX: "修改",
                     }[status],
-                    title=title[:20],
-                    content=content[:150],
+                    title=title[:40],
+                    content=content[:300],
                     effective_verdict=verdict.value.upper(),
                     confidence=decision.confidence,
                     source_ids=source_ids,
-                    revision_id=revision_by_paragraph.get(paragraph_id),
                 )
             )
             diagnosis_ids_by_paragraph.setdefault(paragraph_id, []).append(diagnosis_id)
 
-        # --- 构造 content_fragments：只投影受诊断/修订影响的段落 ---
-        affected_paragraph_ids = set(diagnosis_ids_by_paragraph.keys()) | set(
-            revision_by_paragraph.keys()
-        )
-        fragments: list[ContentFragment] = []
-        fragment_by_paragraph: dict[str, ContentFragment] = {}
-        for index, paragraph in enumerate(paragraphs, start=1):
-            if paragraph.paragraph_id not in affected_paragraph_ids:
+        eligible_by_paragraph: dict[str, list[RewriteEligibility]] = {}
+        for row in eligibilities:
+            if row.eligible:
+                eligible_by_paragraph.setdefault(row.paragraph_id, []).append(row)
+        revisions: list[RevisionSuggestion] = []
+        revision_by_paragraph: dict[str, str] = {}
+        revision_text_by_paragraph: dict[str, str] = {}
+        for paragraph in paragraphs:
+            paragraph_id = paragraph.paragraph_id
+            proposed_text = (proposed.get(paragraph_id) or "").strip()
+            if not proposed_text:
                 continue
-            original_content = paragraph.original_content
-            if not original_content.strip():
-                continue
-            fragment_id = f"fragment_{len(fragments) + 1:03d}"
-            fragment = ContentFragment(
-                fragment_id=fragment_id,
-                section_id=paragraph_section.get(paragraph.paragraph_id),
-                paragraph_id=paragraph.paragraph_id,
-                order=index,
-                fragment_type=_fragment_type(original_content),
-                original_excerpt=_excerpt(original_content),
-                proposed_text=proposed.get(paragraph.paragraph_id),
-                diagnosis_ids=list(diagnosis_ids_by_paragraph.get(paragraph.paragraph_id, [])),
-                revision_id=revision_by_paragraph.get(paragraph.paragraph_id),
+            metadata = rewrite_metadata.get(paragraph_id)
+            if metadata is not None:
+                for argument_id in metadata.argument_ids:
+                    argument = argument_by_id.get(argument_id)
+                    if argument is None or argument.paragraph_id != paragraph_id:
+                        raise ResultProjectionError(
+                            f"Revision metadata argument {argument_id} 不属于段落 {paragraph_id}"
+                        )
+                for metadata_hypothesis_id in metadata.hypothesis_ids:
+                    owner = hypothesis_owner.get(metadata_hypothesis_id)
+                    if owner is None or owner[1] != paragraph_id:
+                        raise ResultProjectionError(
+                            f"Revision metadata hypothesis {metadata_hypothesis_id} "
+                            f"不属于段落 {paragraph_id}"
+                        )
+            rewrite_type = RewriteType(
+                metadata.rewrite_type if metadata is not None else "EVIDENCE_BACKED"
             )
-            fragments.append(fragment)
-            fragment_by_paragraph[paragraph.paragraph_id] = fragment
-
-        # --- 回填 diagnosis.fragment_id 与 revision.fragment_id ---
-        for diagnosis in diagnoses:
-            fragment = fragment_by_paragraph.get(diagnosis.paragraph_id)
-            if fragment is not None:
-                diagnosis.fragment_id = fragment.fragment_id
-        for revision in revisions:
-            fragment = fragment_by_paragraph.get(revision.paragraph_id)
-            if fragment is not None:
-                revision.fragment_id = fragment.fragment_id
-
-        # --- 回填 outline.fragment_ids ---
-        fragment_ids_by_section: dict[str, list[str]] = {}
-        for fragment in fragments:
-            if fragment.section_id:
-                fragment_ids_by_section.setdefault(fragment.section_id, []).append(
-                    fragment.fragment_id
+            eligible_rows = eligible_by_paragraph.get(paragraph_id, [])
+            source_ids = list(
+                dict.fromkeys(
+                    metadata.source_ids
+                    if metadata is not None
+                    else [
+                        source_id
+                        for row in eligible_rows
+                        for source_id in row.supporting_citation_ids
+                    ]
                 )
-        for section in outline:
-            section.fragment_ids = list(
-                dict.fromkeys(fragment_ids_by_section.get(section.section_id, []))
             )
+            source_ids = [source_id for source_id in source_ids if source_id in admitted_source_by_id]
+            if rewrite_type is RewriteType.EVIDENCE_BACKED and not source_ids:
+                continue
+            if rewrite_type is RewriteType.SAFE_EDITORIAL:
+                source_ids = []
+            hypothesis_id = (
+                metadata.hypothesis_ids[0]
+                if metadata is not None and metadata.hypothesis_ids
+                else eligible_rows[0].hypothesis_id
+                if eligible_rows
+                else None
+            )
+            reasons = [
+                decisions[row.hypothesis_id].reason
+                for row in eligible_rows
+                if row.hypothesis_id in decisions and decisions[row.hypothesis_id].reason
+            ]
+            basis = (
+                "当前未形成准入外部证据，建议降低表述确定性并补充权威来源。"
+                if rewrite_type is RewriteType.SAFE_EDITORIAL
+                else "；".join(
+                    (admitted_source_by_id[source_id].snippet or "").strip()
+                    for source_id in source_ids
+                    if admitted_source_by_id[source_id].snippet
+                )
+            )
+            revision_id = f"rev_{len(revisions) + 1:03d}"
+            revision_by_paragraph[paragraph_id] = revision_id
+            revision_text_by_paragraph[paragraph_id] = proposed_text
+            revisions.append(
+                RevisionSuggestion(
+                    revision_id=revision_id,
+                    section_id=paragraph_section.get(paragraph_id),
+                    paragraph_id=paragraph_id,
+                    hypothesis_id=hypothesis_id,
+                    rewrite_type=rewrite_type,
+                    action=RevisionAction.REPLACE,
+                    target=f"完整段落 {paragraph_id}",
+                    original_text=paragraph.original_content,
+                    proposed_text=proposed_text,
+                    reason=(
+                        metadata.decision_reason
+                        if metadata is not None and metadata.decision_reason
+                        else "；".join(reasons)
+                        or "根据段落诊断生成完整段落修改建议。"
+                    ),
+                    basis=basis,
+                    source_ids=source_ids,
+                )
+            )
+
+        diagnosis_by_id = {row.diagnosis_id: row for row in diagnoses}
+        for diagnosis in diagnoses:
+            diagnosis.revision_id = revision_by_paragraph.get(diagnosis.paragraph_id)
 
         status_rank = {
             DiagnosisStatus.PASS: 0,
             DiagnosisStatus.OPTIMIZE: 1,
             DiagnosisStatus.FIX: 2,
         }
-        for section in outline:
-            section_diagnoses = [row for row in diagnoses if row.section_id == section.section_id]
-            section.diagnosis_count = len(section_diagnoses)
-            section.status = max(
-                (row.status for row in section_diagnoses),
+        result_paragraphs: list[ResultParagraph] = []
+        for index, paragraph in enumerate(paragraphs, start=1):
+            diagnosis_ids = diagnosis_ids_by_paragraph.get(paragraph.paragraph_id, [])
+            status = max(
+                (diagnosis_by_id[value].status for value in diagnosis_ids),
                 key=lambda value: status_rank[value],
                 default=DiagnosisStatus.PASS,
             )
+            paragraph_revision_id = revision_by_paragraph.get(paragraph.paragraph_id)
+            if paragraph_revision_id and status is DiagnosisStatus.PASS:
+                status = DiagnosisStatus.OPTIMIZE
+            result_paragraphs.append(
+                ResultParagraph(
+                    paragraph_id=paragraph.paragraph_id,
+                    section_id=paragraph_section.get(paragraph.paragraph_id),
+                    order=index,
+                    paragraph_type=_paragraph_type(paragraph.original_content),
+                    original_content=paragraph.original_content,
+                    status=status,
+                    diagnosis_ids=diagnosis_ids,
+                    revision_id=paragraph_revision_id,
+                    proposed_content=revision_text_by_paragraph.get(paragraph.paragraph_id),
+                )
+            )
 
-        unique_sources = [_source_dto(source) for source in source_by_id.values()]
-        counts = {status: 0 for status in DiagnosisStatus}
-        for row in diagnoses:
-            counts[row.status] += 1
-        warnings = list(state.get("errors") or [])
+        result_paragraph_by_id = {row.paragraph_id: row for row in result_paragraphs}
+        for section in outline:
+            section_rows = [
+                result_paragraph_by_id[paragraph_id]
+                for paragraph_id in section.paragraph_ids
+                if paragraph_id in result_paragraph_by_id
+            ]
+            section.status = max(
+                (row.status for row in section_rows),
+                key=lambda value: status_rank[value],
+                default=DiagnosisStatus.PASS,
+            )
+            section.diagnosis_count = sum(len(row.diagnosis_ids) for row in section_rows)
+
+        referenced_source_ids = {
+            source_id for diagnosis in diagnoses for source_id in diagnosis.source_ids
+        } | {source_id for revision in revisions for source_id in revision.source_ids}
+        sources = [
+            _source_dto(source)
+            for source_id, source in renderable_source_by_id.items()
+            if source_id in referenced_source_ids
+        ]
+        warnings = _warnings_from_state(state)
+        raw_retrieval_diagnostics = state.get("retrieval_diagnostics") or {}
+        if hasattr(raw_retrieval_diagnostics, "model_dump"):
+            raw_retrieval_diagnostics = raw_retrieval_diagnostics.model_dump(mode="json")
+        structured_snapshots = [
+            StructuredSnapshotResult.model_validate(row)
+            for row in dict(raw_retrieval_diagnostics).get("structured_snapshots", [])
+        ]
+        affected_count = sum(
+            row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
+            for row in result_paragraphs
+        )
         result = RevisionJobResult(
             job_id=job_id,
             status=RevisionJobStatus.RESULT_READY,
             scheme=program_context,
             diagnosed_at=diagnosed_at or datetime.now(tz=UTC),
             summary=ResultSummary(
+                paragraph_count=len(result_paragraphs),
                 diagnosis_count=len(diagnoses),
-                pass_count=counts[DiagnosisStatus.PASS],
-                optimize_count=counts[DiagnosisStatus.OPTIMIZE],
-                fix_count=counts[DiagnosisStatus.FIX],
+                affected_paragraph_count=affected_count,
                 revision_count=len(revisions),
                 warning_count=len(warnings),
             ),
             outline=outline,
-            content_fragments=fragments,
+            paragraphs=result_paragraphs,
             diagnoses=diagnoses,
             revisions=revisions,
-            sources=unique_sources,
+            sources=sources,
+            structured_snapshots=structured_snapshots,
+            warnings=warnings,
         )
         validate_result_integrity(result, state)
         return result

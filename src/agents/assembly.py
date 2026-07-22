@@ -27,6 +27,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Protocol
 
 from langgraph.errors import GraphBubbleUp
@@ -43,7 +44,7 @@ from agents.hitl2 import confirm as hitl2_confirm
 from agents.hypothesis import HypothesisLlmClient
 from agents.hypothesis import propose_hypotheses as propose_hypotheses_fn
 from agents.judgment import JudgmentOutcome, apply_evidence_decisions
-from agents.parser import LlmClient
+from agents.parser import ArgumentLocationError, LlmClient
 from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
 from agents.rewrite_loop import (
@@ -70,6 +71,7 @@ from domain import (
 from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
 from status_machine import mark_argument_error
+from tree_invariants import TreeInvariantError
 
 _logger = logging.getLogger(__name__)
 
@@ -282,14 +284,20 @@ def _stub_parse(original_paragraphs: OriginalParagraphs) -> ParseOutput:
     真实解析（#2）将在此识别 main_claim/sub_claim/evidence/qualification 并建父子树、
     并顺产段落摘要（折叠进 paragraph_list.summary）。query_time_range 恒为桩（真实 LLM 时间识别属后续切片）。
     paragraph_list 与真实 parse 同形：按规范段序每段一条、original_content 取自该段 bytes
-    解码、argument_tree_ids 为该段影子节点 id（PRD §22）。T-04：Argument 不存 paragraph_id/content，
-    桩亦不产 paragraph_summaries（摘要单一定义点为 paragraph_list.summary）。
+    解码、argument_tree_ids 为该段影子节点 id（PRD §22）。Argument 同时携带 canonical
+    paragraph_id 与可定位的 source_anchor；桩不产 paragraph_summaries。
     """
 
     pids = list(original_paragraphs.paragraph_ids())
+    contents = {
+        pid: original_paragraphs.get(pid).decode("utf-8", errors="surrogateescape")
+        for pid in pids
+    }
     argument_tree = [
         Argument(
             argument_id=f"n-{pid}",
+            paragraph_id=pid,
+            source_anchor=contents[pid],
             argument_type=ArgumentType.BACKGROUND,
         )
         for pid in pids
@@ -298,9 +306,7 @@ def _stub_parse(original_paragraphs: OriginalParagraphs) -> ParseOutput:
         ParagraphRecord(
             paragraph_id=pid,
             summary="",
-            original_content=original_paragraphs.get(pid).decode(
-                "utf-8", errors="surrogateescape"
-            ),
+            original_content=contents[pid],
             argument_tree_ids=[f"n-{pid}"],
         )
         for pid in pids
@@ -486,7 +492,12 @@ def _guarded(
 
     try:
         return body()
-    except (Hitl2GateError, GraphBubbleUp):
+    except (
+        ArgumentLocationError,
+        TreeInvariantError,
+        Hitl2GateError,
+        GraphBubbleUp,
+    ):
         raise
     except Exception as exc:
         # 完整 traceback 落日志——stage 异常兜底不可静默（PRD §13 / e2e 不吞错），
@@ -512,6 +523,7 @@ def _parse_partition_node(agents: Agents) -> NodeFn:
         产空 argument_tree + 默认 query_time_range + 空 paragraph_list 向前推进。
         """
 
+        started = perf_counter()
         original_doc: bytes = state["original_doc"]
         original_paragraphs = OriginalParagraphs.from_sections(original_doc)
         # original_paragraphs 自检：分区不变式（字节级还原是代码级确定的，不依赖任何模型）。
@@ -525,7 +537,11 @@ def _parse_partition_node(agents: Agents) -> NodeFn:
             lambda: _parse_output_patch(agents.parse(original_paragraphs)),
             lambda: _parse_output_patch(ParseOutput()),
         )
-        return {**out, "original_paragraphs": original_paragraphs}
+        return {
+            **out,
+            "original_paragraphs": original_paragraphs,
+            "timings_ms": {"structure_analysis_ms": int((perf_counter() - started) * 1000)},
+        }
 
     return parse_partition_node
 
@@ -677,6 +693,9 @@ def _merge_retrieval_diagnostics(initial: dict[str, Any], recovery: Any) -> dict
         "candidate_count_after_dedup",
         "candidate_count_before_judge",
         "accepted_citation_count",
+        "citation_accepted_count",
+        "citation_degraded_count",
+        "citation_audit_count",
         "retrieval_candidate_count",
         "raw_citation_record_count",
         "citation_with_task_ids_count",
@@ -701,7 +720,13 @@ def _merge_retrieval_diagnostics(initial: dict[str, Any], recovery: Any) -> dict
         }:
             merged[key] = list(dict.fromkeys([*(merged.get(key) or []), *(value or [])]))
         elif isinstance(value, dict):
-            merged[key] = {**dict(merged.get(key) or {}), **value}
+            if key == "citation_rejection_reason_counts":
+                current = dict(merged.get(key) or {})
+                for reason, count in value.items():
+                    current[str(reason)] = int(current.get(str(reason), 0)) + int(count or 0)
+                merged[key] = current
+            else:
+                merged[key] = {**dict(merged.get(key) or {}), **value}
         elif value not in (None, "", []):
             merged[key] = value
     return merged
@@ -737,7 +762,11 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
             recovery_ids: list[str] = []
             recovery_decision_count = 0
             recovery_supported_count = 0
+            recovery_candidate_count = 0
+            recovery_raw_citation_record_count = 0
+            recovery_accepted_citation_count = 0
             recovery_error: str | None = None
+            recovery_ms = 0
             combined_citations = citations
             combined_diagnostics = dict(state.get("retrieval_diagnostics") or {})
             if (
@@ -751,6 +780,7 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
                     outcome.evidence_decisions,
                 )
                 if recovery_ids:
+                    recovery_started = perf_counter()
                     try:
                         recovery = agents.rewrite_recovery(
                             argument_tree,
@@ -766,6 +796,13 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
                             **recovery.decisions,
                         }
                         recovery_decision_count = len(recovery.decisions)
+                        recovery_candidate_count = recovery.diagnostics.retrieval_candidate_count
+                        recovery_raw_citation_record_count = (
+                            recovery.diagnostics.raw_citation_record_count
+                        )
+                        recovery_accepted_citation_count = (
+                            recovery.diagnostics.citation_accepted_count
+                        )
                         outcome = agents.judgment(
                             argument_tree,
                             outcome.hypotheses,
@@ -797,6 +834,8 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
                                 ]
                             )
                         )
+                    finally:
+                        recovery_ms = int((perf_counter() - recovery_started) * 1000)
             patch: dict[str, object] = {
                 "argument_tree": outcome.argument_tree,
                 "hypotheses": outcome.hypotheses,
@@ -809,6 +848,11 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
                 "rewrite_recovery_hypothesis_ids": recovery_ids,
                 "rewrite_recovery_decision_count": recovery_decision_count,
                 "rewrite_recovery_supported_count": recovery_supported_count,
+                "recovery_candidate_count": recovery_candidate_count,
+                "recovery_raw_citation_record_count": recovery_raw_citation_record_count,
+                "recovery_accepted_citation_count": recovery_accepted_citation_count,
+                "recovery_supported_decision_count": recovery_supported_count,
+                "timings_ms": {"recovery_ms": recovery_ms},
             }
             if recovery_error is not None:
                 patch["errors"] = [recovery_error]
@@ -837,11 +881,16 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
 
         argument_tree = state["argument_tree"]
         paragraph_list = state.get("paragraph_list", [])
-        return _guarded(
+        started = perf_counter()
+        patch = _guarded(
             "hypothesis_propose",
             lambda: {"hypotheses": agents.hypothesis_propose(argument_tree, paragraph_list)},
             lambda: {},
         )
+        return {
+            **patch,
+            "timings_ms": {"hypothesis_generation_ms": int((perf_counter() - started) * 1000)},
+        }
 
     return hypothesis_propose_node
 
@@ -977,9 +1026,21 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
                 "decision_supporting_citation_id_count",
                 "missing_supporting_source_id_count",
                 "missing_supporting_source_ids",
+                "citation_accepted_count",
+                "citation_degraded_count",
+                "citation_rejection_reason_counts",
+                "citation_audit_count",
+                "accepted_citation_count",
+                "mapped_source_count",
+                "admitted_citation_count",
             ):
                 diagnostics[field] = retrieval_diagnostics.get(
-                    field, [] if field.endswith("_ids") else 0
+                    field,
+                    []
+                    if field.endswith("_ids")
+                    else {}
+                    if field.endswith("_counts")
+                    else 0,
                 )
             diagnostics.update(
                 {
@@ -995,11 +1056,31 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
                     "rewrite_recovery_supported_count": int(
                         state.get("rewrite_recovery_supported_count", 0)
                     ),
+                    "recovery_candidate_count": int(
+                        state.get("recovery_candidate_count", 0)
+                    ),
+                    "recovery_raw_citation_record_count": int(
+                        state.get("recovery_raw_citation_record_count", 0)
+                    ),
+                    "recovery_accepted_citation_count": int(
+                        state.get("recovery_accepted_citation_count", 0)
+                    ),
+                    "recovery_supported_decision_count": int(
+                        state.get("recovery_supported_decision_count", 0)
+                    ),
                 }
             )
             patch: dict[str, object] = {
                 "proposed_rewrites": outcome.proposed_rewrites,
+                "rewrite_metadata": {
+                    key: value.model_dump(mode="json")
+                    for key, value in outcome.rewrite_metadata.items()
+                },
                 "rewrite_diagnostics": diagnostics,
+                "timings_ms": {
+                    "evidence_backed_rewrite_ms": outcome.evidence_backed_rewrite_ms,
+                    "safe_editorial_rewrite_ms": outcome.safe_editorial_rewrite_ms,
+                },
             }
             if outcome.errors:
                 patch["errors"] = outcome.errors
@@ -1010,6 +1091,7 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
             body,
             lambda: {
                 "proposed_rewrites": {},
+                "rewrite_metadata": {},
                 "rewrite_diagnostics": RewriteLoopOutcome(
                     errors=["[rewrite_loop] node failed before outcome"]
                 ).model_dump(mode="json"),

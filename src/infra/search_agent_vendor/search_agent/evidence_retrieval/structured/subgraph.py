@@ -215,6 +215,7 @@ class StructuredToolCallingSubgraph:
                     tool_call_id=result.tool_call_id,
                     tool_name=result.tool_name,
                     scenario_key=result.scenario_key,
+                    paragraph_id=state["paragraph_id"],
                     arguments=result.arguments,
                     status=result.status,
                     target_task_ids=result.target_task_ids,
@@ -226,6 +227,11 @@ class StructuredToolCallingSubgraph:
                     dataset_id=result.dataset_id,
                     query_execution_id=result.query_execution_id,
                     server_elapsed_ms=result.server_elapsed_ms,
+                    structured_result_id=result.structured_result_id,
+                    structured_data_type=result.structured_data_type,
+                    structured_column_count=result.structured_column_count,
+                    structured_page_size=result.structured_page_size,
+                    structured_page_count=result.structured_page_count,
                 ))
                 if result.status not in {"SUCCESS", "NO_DATA"}:
                     warnings.append(f"STRUCTURED_{result.status}:{result.tool_call_id}")

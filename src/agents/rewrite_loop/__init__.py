@@ -16,6 +16,8 @@ from agents.rewrite_loop.contract import (
     RewriteLlmCall,
     RewriteLlmClient,
     RewriteLoopOutcome,
+    RewriteMetadata,
+    SafeEditorialLlmCall,
 )
 from agents.rewrite_loop.eligibility import compute_rewrite_eligibilities
 
@@ -24,6 +26,8 @@ __all__ = [
     "FakeRewriteLlmClient",
     "RewriteLlmCall",
     "RewriteLoopOutcome",
+    "RewriteMetadata",
+    "SafeEditorialLlmCall",
     "propose_rewrites",
     "compute_rewrite_eligibilities",
 ]

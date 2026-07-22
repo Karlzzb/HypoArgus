@@ -410,11 +410,15 @@ def test_search_agent_output_reaches_rewrite_without_manual_state_injection() ->
 
     hypothesis = Hypothesis(
         hypothesis_id="h-reverse",
+        argument_id="a1",
+        paragraph_id="p1",
         text="以可核验行业数据补充原段结论。",
         relation=HypothesisRelation.ADVANCE,
     )
     argument = Argument(
         argument_id="a1",
+        paragraph_id="p1",
+        source_anchor="原段",
         argument_type=ArgumentType.EVIDENCE,
         candidate_hypotheses=[hypothesis],
     )
@@ -440,6 +444,7 @@ def test_search_agent_output_reaches_rewrite_without_manual_state_injection() ->
                 content="公开数据直接支持该补充结论。",
             )
         ],
+        paragraph_id="p1",
     )
 
     citations = map_citations(output)
@@ -514,7 +519,10 @@ def test_build_payload_forward_item_uses_paragraph_original_content() -> None:
         original_content="本段需要核验的事实陈述。",
         argument_tree_ids=["n0001"],
     )
-    argument = Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM)
+    argument = Argument(
+        argument_id="n0001", paragraph_id="p0", source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.SUB_CLAIM,
+    )
 
     payloads = build_search_agent_payload([argument], {}, _session(), [paragraph])
 
@@ -542,7 +550,10 @@ def test_build_payload_redacts_pii_in_target_text_and_paragraph_text() -> None:
         original_content=pii_content,
         argument_tree_ids=["n0001"],
     )
-    argument = Argument(argument_id="n0001", argument_type=ArgumentType.EVIDENCE)
+    argument = Argument(
+        argument_id="n0001", paragraph_id="p0", source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.EVIDENCE,
+    )
 
     payloads = build_search_agent_payload([argument], {}, _session(), [paragraph])
 
@@ -563,16 +574,23 @@ def test_build_payload_reverse_items_from_hypotheses() -> None:
         original_content="原段。",
         argument_tree_ids=["n0001"],
     )
-    argument = Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM)
+    argument = Argument(
+        argument_id="n0001", paragraph_id="p0", source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.SUB_CLAIM,
+    )
     hypotheses = {
         "n0001": [
             Hypothesis(
                 hypothesis_id="h_n0001",
+                argument_id="n0001",
+                paragraph_id="p0",
                 text="对立假说 john@example.com",
                 relation=HypothesisRelation.OPPOSE,
             ),
             Hypothesis(
                 hypothesis_id="h_n0001b",
+                argument_id="n0001",
+                paragraph_id="p0",
                 text="递进假说",
                 relation=HypothesisRelation.ADVANCE,
             ),
@@ -602,7 +620,10 @@ def test_build_payload_document_id_is_stable_content_fingerprint() -> None:
         original_content="确定性原文 A。",
         argument_tree_ids=["n0001"],
     )
-    argument = Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM)
+    argument = Argument(
+        argument_id="n0001", paragraph_id="p0", source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.SUB_CLAIM,
+    )
 
     payloads_a = build_search_agent_payload([argument], {}, _session(), [paragraph])
     payloads_b = build_search_agent_payload([argument], {}, _session(), [paragraph])
@@ -622,7 +643,10 @@ def test_build_payload_request_id_mints_uuid_when_session_empty() -> None:
         original_content="x",
         argument_tree_ids=["n0001"],
     )
-    argument = Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM)
+    argument = Argument(
+        argument_id="n0001", paragraph_id="p0", source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.SUB_CLAIM,
+    )
 
     # 空 session_id → mint uuid 兜底（非空、确定性合法）。
     payloads = build_search_agent_payload(
@@ -654,9 +678,18 @@ def test_build_payload_multiple_paragraphs_yield_one_payload_each() -> None:
         ),
     ]
     arguments = [
-        Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM),
-        Argument(argument_id="n0002", argument_type=ArgumentType.EVIDENCE),
-        Argument(argument_id="n0003", argument_type=ArgumentType.SUB_CLAIM),
+        Argument(
+            argument_id="n0001", paragraph_id="p0", source_anchor="第一段事实",
+            argument_type=ArgumentType.SUB_CLAIM,
+        ),
+        Argument(
+            argument_id="n0002", paragraph_id="p0", source_anchor="第一段事实",
+            argument_type=ArgumentType.EVIDENCE,
+        ),
+        Argument(
+            argument_id="n0003", paragraph_id="p1", source_anchor="第二段事实",
+            argument_type=ArgumentType.SUB_CLAIM,
+        ),
     ]
 
     payloads = build_search_agent_payload(arguments, {}, _session(), paragraphs)
@@ -708,7 +741,10 @@ def test_real_retrieval_bridges_async_runtime_via_worker_loop_without_caller_loo
         original_content="需要核验的事实陈述。",
         argument_tree_ids=["n0001"],
     )
-    argument = Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM)
+    argument = Argument(
+        argument_id="n0001", paragraph_id="p0", source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.SUB_CLAIM,
+    )
 
     holder: dict[str, object] = {}
 
@@ -783,8 +819,14 @@ def test_real_retrieval_maps_across_multiple_paragraphs_and_dedupes_per_item() -
         ),
     ]
     arguments = [
-        Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM),
-        Argument(argument_id="n0002", argument_type=ArgumentType.SUB_CLAIM),
+        Argument(
+            argument_id="n0001", paragraph_id="p0", source_anchor="第一段",
+            argument_type=ArgumentType.SUB_CLAIM,
+        ),
+        Argument(
+            argument_id="n0002", paragraph_id="p1", source_anchor="第二段",
+            argument_type=ArgumentType.SUB_CLAIM,
+        ),
     ]
 
     holder: dict[str, object] = {}
@@ -822,7 +864,10 @@ def test_real_retrieval_empty_output_keeps_citations_empty() -> None:
         original_content="未触达段。",
         argument_tree_ids=["n0001"],
     )
-    argument = Argument(argument_id="n0001", argument_type=ArgumentType.SUB_CLAIM)
+    argument = Argument(
+        argument_id="n0001", paragraph_id="p0", source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.SUB_CLAIM,
+    )
 
     holder: dict[str, object] = {}
 

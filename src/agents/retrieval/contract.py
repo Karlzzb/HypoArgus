@@ -108,6 +108,10 @@ class RetrievalDiagnostics(BaseModel):
     candidate_count_after_dedup: int = 0
     candidate_count_before_judge: int = 0
     accepted_citation_count: int = 0
+    citation_accepted_count: int = 0
+    citation_degraded_count: int = 0
+    citation_rejection_reason_counts: dict[str, int] = Field(default_factory=dict)
+    citation_audit_count: int = 0
     retrieval_candidate_count: int = 0
     raw_citation_record_count: int = 0
     citation_with_task_ids_count: int = 0
@@ -129,6 +133,7 @@ class RetrievalDiagnostics(BaseModel):
     errors: list[str] = Field(default_factory=list)
     structured_selected_scenarios: list[str] = Field(default_factory=list)
     structured_fallback_reason: str | None = None
+    structured_snapshots: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class RetrievalOutcome(BaseModel):
@@ -191,9 +196,8 @@ def map_citations(output: SearchAgentOutputState) -> dict[str, list[Source]]:
     真实证据片段 ``" ".join(quoted_spans)[:600]``、本就是 snippet 语义；``summary`` 是关系
     模板句、零证据原文，喂给 judgment 等于没给证据可读）、``locator←url``。
 
-    全映射（ACCEPTED + DEGRADED）：``status`` 非拒（DEGRADED 是「仅片段」提取但已过 V12 全部
-    质量闸）的 citation 全落 ``citations``；``Source`` schema 无 status 字段（Q2 不动），
-    故全映射让 judgment 按内容自加权。verdict 丢弃（Q1：judgment 重判、无双倍 LLM 成本）。
+    全映射（ACCEPTED + DEGRADED）用于审计和展示，但 ``Source.admission_status`` 保留准入
+    边界；decision_apply / rewrite eligibility 只认 ACCEPTED，DEGRADED 不能解锁自动重写。
     """
 
     task_id_to_item_id: dict[str, str] = {
@@ -202,6 +206,24 @@ def map_citations(output: SearchAgentOutputState) -> dict[str, list[Source]]:
     out: dict[str, list[Source]] = {}
     for citation in output.citations:
         kind = SOURCE_TYPE_TO_KIND[citation.source_type]
+        structured_result = (
+            StructuredResultReference(
+                structured_result_id=citation.provenance.structured_result_id,
+                data_type=citation.provenance.structured_data_type,
+                row_count=citation.provenance.structured_row_count or 0,
+                column_count=citation.provenance.structured_column_count or 0,
+                page_size=citation.provenance.structured_page_size or 100,
+                page_count=citation.provenance.structured_page_count or 0,
+            )
+            if citation.provenance.structured_result_id
+            and citation.provenance.structured_data_type
+            else None
+        )
+        admission_status = citation.status
+        if citation.document_id and citation.document_id == output.document_id:
+            admission_status = "SELF_SOURCE"
+        if kind is RetrievalKind.STRUCTURED and structured_result is None:
+            admission_status = "DEGRADED"
         source = Source(
             source_id=citation.citation_id,
             kind=kind,
@@ -209,19 +231,8 @@ def map_citations(output: SearchAgentOutputState) -> dict[str, list[Source]]:
             title=citation.title,
             snippet=citation.content,
             locator=_citation_locator(citation),
-            structured_result=(
-                StructuredResultReference(
-                    structured_result_id=citation.provenance.structured_result_id,
-                    data_type=citation.provenance.structured_data_type,
-                    row_count=citation.provenance.structured_row_count or 0,
-                    column_count=citation.provenance.structured_column_count or 0,
-                    page_size=citation.provenance.structured_page_size or 100,
-                    page_count=citation.provenance.structured_page_count or 0,
-                )
-                if citation.provenance.structured_result_id
-                and citation.provenance.structured_data_type
-                else None
-            ),
+            admission_status=admission_status,
+            structured_result=structured_result,
         )
         for task_id in citation.task_ids:
             item_id = task_id_to_item_id.get(task_id)
@@ -242,6 +253,8 @@ def map_decisions(output: SearchAgentOutputState) -> dict[str, EvidenceDecision]
         verdict_val = EvidenceVerdict(decision.verdict.casefold())
         mapped[decision.item_id] = EvidenceDecision(
             item_id=decision.item_id,
+            paragraph_id=output.paragraph_id,
+            target_text=decision.target_text,
             verdict=verdict_val,
             raw_verdict=verdict_val,
             effective_verdict=verdict_val,
@@ -305,6 +318,22 @@ def map_retrieval_diagnostics(
         and row.get("scenario_key")
         and row.get("scenario_key") != "no_structured_query"
     ]
+    structured_snapshots = [
+        {
+            "structured_result_id": str(row["structured_result_id"]),
+            "paragraph_id": str(row.get("paragraph_id") or ""),
+            "scenario_key": str(row.get("scenario_key") or ""),
+            "data_type": str(row.get("structured_data_type") or "TABLE"),
+            "row_count": int(row.get("row_count") or 0),
+            "column_count": int(row.get("structured_column_count") or 0),
+            "page_size": int(row.get("structured_page_size") or 100),
+            "page_count": int(row.get("structured_page_count") or 0),
+        }
+        for row in structured.get("calls", [])
+        if isinstance(row, dict)
+        and row.get("status") == "SUCCESS"
+        and row.get("structured_result_id")
+    ]
     structured_warnings = [str(value) for value in structured.get("warnings", [])]
     fallback = next(
         (
@@ -324,11 +353,24 @@ def map_retrieval_diagnostics(
         for row in diagnostic.get("errors", [])
         if isinstance(row, dict)
     ] + [str(value) for value in metrics.get("errors", [])]
-    citations = {
+    accepted_citations = {
         citation.citation_id
         for output in outputs
         for citation in output.citations
+        if citation.status == "ACCEPTED"
     }
+    degraded_citations = {
+        citation.citation_id
+        for output in outputs
+        for citation in output.citations
+        if citation.status == "DEGRADED"
+    }
+    rejection_counts: dict[str, int] = {}
+    for output in outputs:
+        for audit in output.citation_audits:
+            if audit.rejection_reason is not None:
+                key = audit.rejection_reason.value
+                rejection_counts[key] = rejection_counts.get(key, 0) + 1
     task_ids = {
         decision.task_id for output in outputs for decision in output.results
     }
@@ -365,7 +407,7 @@ def map_retrieval_diagnostics(
         for citation in output.citations
         if any(task_id in task_ids for task_id in citation.task_ids)
     }
-    admitted_supporting = supporting_ids.intersection(mapped_sources)
+    admitted_supporting = supporting_ids.intersection(accepted_citations)
     stage_timings = dict(metrics.get("stage_timings_ms") or {})
     stage_timings["retrieval_total"] = int(metrics.get("total_elapsed_ms", 0))
     stage_timings["critical_path"] = int(metrics.get("critical_path_ms", 0))
@@ -422,7 +464,11 @@ def map_retrieval_diagnostics(
         candidate_count_before_judge=int(
             judge_integrity.get("judge_input_candidate_count", 0)
         ),
-        accepted_citation_count=len(citations),
+        accepted_citation_count=len(accepted_citations),
+        citation_accepted_count=len(accepted_citations),
+        citation_degraded_count=len(degraded_citations),
+        citation_rejection_reason_counts=rejection_counts,
+        citation_audit_count=sum(len(output.citation_audits) for output in outputs),
         retrieval_candidate_count=after_dedup,
         raw_citation_record_count=sum(len(output.citations) for output in outputs),
         citation_with_task_ids_count=sum(
@@ -452,6 +498,7 @@ def map_retrieval_diagnostics(
         errors=list(dict.fromkeys(errors)),
         structured_selected_scenarios=list(dict.fromkeys(scenarios)),
         structured_fallback_reason=fallback,
+        structured_snapshots=structured_snapshots,
     )
 
 
@@ -602,7 +649,14 @@ def build_search_agent_payload(
         for argument_id in record.argument_tree_ids:
             argument = argument_ids_by_para.get(argument_id)
             if argument is None:
-                continue
+                raise ValueError(
+                    f"paragraph {record.paragraph_id} references unknown argument {argument_id}"
+                )
+            if not argument.paragraph_id or argument.paragraph_id != record.paragraph_id:
+                raise ValueError(
+                    f"argument {argument.argument_id} paragraph_id={argument.paragraph_id!r} "
+                    f"does not match payload paragraph {record.paragraph_id!r}"
+                )
             forward_items.append(
                 ForwardItem(
                     item_id=argument.argument_id,
@@ -618,6 +672,17 @@ def build_search_agent_payload(
                 )
             )
             for hypothesis in hypotheses.get(argument.argument_id, []):
+                if not hypothesis.argument_id or hypothesis.argument_id != argument.argument_id:
+                    raise ValueError(
+                        f"hypothesis {hypothesis.hypothesis_id} has invalid argument_id "
+                        f"{hypothesis.argument_id!r}"
+                    )
+                if not hypothesis.paragraph_id or hypothesis.paragraph_id != record.paragraph_id:
+                    raise ValueError(
+                        f"hypothesis {hypothesis.hypothesis_id} paragraph_id="
+                        f"{hypothesis.paragraph_id!r} does not match payload paragraph "
+                        f"{record.paragraph_id!r}"
+                    )
                 reverse_items.append(
                     ReverseItem(
                         item_id=hypothesis.hypothesis_id,

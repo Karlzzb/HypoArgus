@@ -1,26 +1,26 @@
 """Background job runner for the V1 business API.
 
-V8 Result 轻量化：V1 业务 Job Runner 自动穿透 HITL-2（Java/前端不感知），流程为
-``rewrite_loop → result_project → hitl2 → 自动 ConfirmRewriteOp → End``。图到达 End
-后才将任务状态设为 ``COMPLETED`` 并发送 ``result_ready``。``final_document`` 仅作
-内部图终态产物、不对外返回、不视为用户确认、不覆盖业务原文。V1 路由删除
-``/review`` 与 ``/final-document``；旧 ``/api/agent/*`` 人工 HITL-2 行为不受影响。
+V9 stops after result projection at the existing HITL-2 pause.  The business
+result is exposed as ``RESULT_READY`` for the Java downstream; this runner does
+not auto-confirm rewrites or mark the graph ``COMPLETED``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from time import perf_counter
 from typing import Any, Protocol
 
 from langgraph.types import Command
 
 from agents.hitl1 import Hitl1Action, Hitl1Reply
-from agents.hitl2 import ConfirmRewriteOp, Hitl2Action, Hitl2Reply
+from agents.hitl2 import Hitl2Reply
 from api_layer.business_events import business_trace_id
 from api_layer.errors import ApiError, ErrorCode
 from api_layer.result_projector import (
@@ -42,6 +42,7 @@ from runtime.orchestrator import Orchestrator
 
 MAX_PDF_BYTES = 50 * 1024 * 1024
 _HYPOARGUS_RESULT_MAX_BYTES = int(os.environ.get("HYPOARGUS_RESULT_MAX_BYTES", "2097152"))
+_logger = logging.getLogger(__name__)
 
 STAGES: dict[BusinessStageCode, tuple[str, int, int, int]] = {
     BusinessStageCode.DOCUMENT_PARSE: ("解析原文", 1, 0, 20),
@@ -49,6 +50,34 @@ STAGES: dict[BusinessStageCode, tuple[str, int, int, int]] = {
     BusinessStageCode.COMPLIANCE_CHECK: ("合规性检测", 3, 35, 90),
     BusinessStageCode.FULL_DIAGNOSIS: ("全文诊断", 4, 90, 100),
 }
+
+
+def _result_timing_metrics(
+    state: dict[str, Any],
+    *,
+    pdf_parse_ms: int,
+    result_projection_ms: int,
+    total_ms: int,
+) -> dict[str, int]:
+    node = dict(state.get("timings_ms") or {})
+    retrieval = dict(state.get("retrieval_diagnostics") or {})
+    sources = dict(retrieval.get("source_timings_ms") or {})
+    stages = dict(retrieval.get("stage_timings_ms") or {})
+    return {
+        "pdf_parse_ms": pdf_parse_ms,
+        "structure_analysis_ms": int(node.get("structure_analysis_ms", 0)),
+        "hypothesis_generation_ms": int(node.get("hypothesis_generation_ms", 0)),
+        "web_retrieval_ms": int(sources.get("web", 0)),
+        "kb_retrieval_ms": int(sources.get("knowledge_base", 0)),
+        "structured_retrieval_ms": int(sources.get("structured", 0)),
+        "evidence_judge_ms": int(sources.get("evidence_judge", 0)),
+        "citation_projection_ms": int(stages.get("citation_projection", 0)),
+        "recovery_ms": int(node.get("recovery_ms", 0)),
+        "evidence_backed_rewrite_ms": int(node.get("evidence_backed_rewrite_ms", 0)),
+        "safe_editorial_rewrite_ms": int(node.get("safe_editorial_rewrite_ms", 0)),
+        "result_projection_ms": result_projection_ms,
+        "total_ms": total_ms,
+    }
 
 
 StageCallback = Callable[[str], Awaitable[None]]
@@ -67,13 +96,7 @@ class BusinessPipelineEngine(Protocol):
 
 
 class LangGraphBusinessEngine:
-    """Drive the existing checkpointed graph; V1 auto-passthrough HITL-2.
-
-    保留主图 HITL-2 节点不变；仅 V1 业务 Job Runner 自动构造真实
-    ``ConfirmRewriteOp`` 并 Resume。``final_document`` 留在 LangGraph checkpoint
-    作为图终态产物，不对外返回。旧 ``/api/agent/*`` 的 ``run_until_review`` +
-    ``resume_review`` 仍可独立提供（此处未删，保留给旧控制面使用）。
-    """
+    """Drive the existing checkpointed graph to the HITL-2 result pause."""
 
     def __init__(self, orchestrator: Orchestrator) -> None:
         self._orchestrator = orchestrator
@@ -106,11 +129,7 @@ class LangGraphBusinessEngine:
         session_context: SessionContext,
         on_node_started: StageCallback,
     ) -> dict[str, Any]:
-        """Drive rewrite_loop → result_project → hitl2 → auto-Confirm → End.
-
-        HITL-2 pause 处由调用方（``TalentProgramJobService._run``）先做 result_project
-        再回填到本方法 resume；本方法只负责图驱动。
-        """
+        """Drive the graph through rewrite_loop and stop at the HITL-2 pause."""
 
         config = self._config(job_id)
         await self._drive(
@@ -133,7 +152,7 @@ class LangGraphBusinessEngine:
         state = await self._orchestrator.graph.aget_state(config)
         if not state.next or state.next[0] != "hitl2":
             raise RuntimeError(f"expected HITL-2 pause, got {state.next!r}")
-        # result_project 在调用方进行；调用方写 record.result 后回来 resume hitl2。
+        # result_project 由调用方在该暂停点执行；V1 不自动 resume HITL-2。
         return dict(state.values)
 
     async def resume_hitl2(
@@ -276,7 +295,9 @@ class TalentProgramJobService:
             raise ApiError(ErrorCode.JOB_NOT_FOUND, "任务事件不存在")
         event_types = {event.event_type for event in events}
         status = (
-            RevisionJobStatus.COMPLETED
+            RevisionJobStatus.RESULT_READY
+            if EventType.RESULT_READY in event_types
+            else RevisionJobStatus.COMPLETED
             if EventType.JOB_COMPLETED in event_types
             else RevisionJobStatus.FAILED
             if EventType.JOB_FAILED in event_types
@@ -308,7 +329,7 @@ class TalentProgramJobService:
             completed_at=(events[-1].ts if status is RevisionJobStatus.COMPLETED else None),
             event_seq=max(event.event_seq for event in events),
         )
-        if status is RevisionJobStatus.COMPLETED:
+        if status in {RevisionJobStatus.RESULT_READY, RevisionJobStatus.COMPLETED}:
             result_ready_event = next(
                 (event for event in events if event.event_type is EventType.RESULT_READY),
                 None,
@@ -338,7 +359,10 @@ class TalentProgramJobService:
 
     async def result(self, job_id: str, user_id: str) -> RevisionJobResult:
         record = await self._owned(job_id, user_id)
-        if record.status is not RevisionJobStatus.COMPLETED or record.result is None:
+        if record.status not in {
+            RevisionJobStatus.RESULT_READY,
+            RevisionJobStatus.COMPLETED,
+        } or record.result is None:
             raise ApiError(ErrorCode.RESULT_NOT_READY, "诊断结果尚未准备完成")
         return record.result.model_copy(update={"status": record.status}, deep=True)
 
@@ -460,7 +484,7 @@ class TalentProgramJobService:
             {
                 "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
                 "level": "INFO",
-                "code": "CITATION_MAPPING_COMPLETED",
+                "code": "CITATION_GATE_COMPLETED",
                 "message": (
                     f"已映射{int(retrieval.get('mapped_source_count', 0))}条来源，"
                     f"其中{int(retrieval.get('admitted_citation_count', 0))}条进入支持证据。"
@@ -477,6 +501,9 @@ class TalentProgramJobService:
                         "missing_supporting_source_id_count",
                         "mapped_source_count",
                         "admitted_citation_count",
+                        "citation_accepted_count",
+                        "citation_degraded_count",
+                        "citation_rejection_reason_counts",
                     )
                 },
             },
@@ -489,7 +516,7 @@ class TalentProgramJobService:
                 {
                     "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
                     "level": "INFO",
-                    "code": "REWRITE_EVIDENCE_RECOVERY_STARTED",
+                    "code": "EVIDENCE_RECOVERY_STARTED",
                     "message": f"已对{len(recovery_ids)}条高优先级假设执行一次定向补证。",
                     "metrics": {"hypothesis_ids": recovery_ids},
                 },
@@ -500,7 +527,7 @@ class TalentProgramJobService:
                 {
                     "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
                     "level": "INFO",
-                    "code": "REWRITE_EVIDENCE_RECOVERY_COMPLETED",
+                    "code": "EVIDENCE_RECOVERY_COMPLETED",
                     "message": (
                         "定向补证完成："
                         f"{int(state.get('rewrite_recovery_supported_count', 0))}条获得支持。"
@@ -518,6 +545,10 @@ class TalentProgramJobService:
         eligible_hypotheses = int(summary.get("eligible_hypotheses", 0))
         eligible_paragraphs = int(summary.get("eligible_paragraphs", 0))
         generated = int(diagnostics.get("generated_rewrite_count", 0))
+        evidence_backed = int(diagnostics.get("evidence_backed_rewrite_count", 0))
+        safe_generated = int(diagnostics.get("safe_editorial_rewrite_count", 0))
+        safe_calls = int(diagnostics.get("safe_rewrite_llm_call_count", 0))
+        safe_candidates = int(diagnostics.get("safe_candidate_paragraph_count", 0))
         await self._emit(
             record,
             EventType.LOG,
@@ -547,21 +578,21 @@ class TalentProgramJobService:
                     "message": "本次没有通过全部证据准入条件的可修订假设。",
                 },
             )
-            return
-        await self._emit(
-            record,
-            EventType.LOG,
-            {
-                "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
-                "level": "INFO",
-                "code": "REWRITE_LLM_STARTED",
-                "message": "正在生成段落级修订建议。",
-                "metrics": {
-                    "eligible_hypothesis_count": eligible_hypotheses,
-                    "eligible_paragraph_count": eligible_paragraphs,
+        if eligible_paragraphs > 0:
+            await self._emit(
+                record,
+                EventType.LOG,
+                {
+                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                    "level": "INFO",
+                    "code": "REWRITE_LLM_STARTED",
+                    "message": "正在生成证据支持型段落修订建议。",
+                    "metrics": {
+                        "eligible_hypothesis_count": eligible_hypotheses,
+                        "eligible_paragraph_count": eligible_paragraphs,
+                    },
                 },
-            },
-        )
+            )
         await self._emit(
             record,
             EventType.LOG,
@@ -573,12 +604,59 @@ class TalentProgramJobService:
                 "metrics": diagnostics,
             },
         )
+        await self._emit(
+            record,
+            EventType.LOG,
+            {
+                "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                "level": "INFO",
+                "code": "EVIDENCE_BACKED_REWRITE_COMPLETED",
+                "message": f"已生成{evidence_backed}条证据支持型修订建议。",
+                "metrics": {
+                    "evidence_backed_rewrite_count": evidence_backed,
+                    "rewrite_llm_call_count": int(
+                        diagnostics.get("rewrite_llm_call_count", 0)
+                    ),
+                },
+            },
+        )
+        if safe_candidates or safe_calls:
+            await self._emit(
+                record,
+                EventType.LOG,
+                {
+                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                    "level": "INFO",
+                    "code": "SAFE_EDITORIAL_REWRITE_STARTED",
+                    "message": f"正在为{safe_candidates}个证据不足段落生成保守修订建议。",
+                    "metrics": {
+                        "safe_candidate_paragraph_count": safe_candidates,
+                    },
+                },
+            )
+            await self._emit(
+                record,
+                EventType.LOG,
+                {
+                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                    "level": "INFO",
+                    "code": "SAFE_EDITORIAL_REWRITE_COMPLETED",
+                    "message": f"未形成可准入外部证据，已生成{safe_generated}条保守修订建议。",
+                    "metrics": {
+                        "safe_candidate_paragraph_count": safe_candidates,
+                        "safe_rewrite_llm_call_count": safe_calls,
+                        "safe_generated_rewrite_count": safe_generated,
+                    },
+                },
+            )
         empty_ids = list(diagnostics.get("empty_generation_paragraph_ids") or [])
         errors = list(diagnostics.get("errors") or [])
         if generated == 0 or empty_ids or errors:
             record.warning_count += 1
             code = (
-                "REWRITE_LLM_EMPTY_OUTPUT"
+                "SAFE_REWRITE_EMPTY_OUTPUT"
+                if safe_calls and safe_generated == 0
+                else "REWRITE_LLM_EMPTY_OUTPUT"
                 if empty_ids or generated == 0
                 else "REWRITE_LLM_PARTIAL_FAILED"
             )
@@ -588,18 +666,24 @@ class TalentProgramJobService:
                 {
                     "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
                     "code": code,
-                    "message": "已形成可修订依据，但自动重写未完整生成。",
+                    "message": (
+                        "存在可操作诊断，但保守修订建议未能生成。"
+                        if safe_calls and safe_generated == 0
+                        else "已形成可修订依据，但自动重写未完整生成。"
+                    ),
                     "metrics": diagnostics,
                 },
             )
 
     async def _run(self, record: RevisionJobRecord) -> None:
+        total_started = perf_counter()
         record.status = RevisionJobStatus.RUNNING
         try:
             await self._emit(record, EventType.JOB_STARTED, {"progress": 0})
             await self._transition(record, BusinessStageCode.DOCUMENT_PARSE)
             pdf_bytes = record.pdf_bytes
             record.pdf_bytes = b""
+            pdf_parse_started = perf_counter()
             try:
                 markdown = await asyncio.to_thread(
                     self._pdf_parser,
@@ -612,6 +696,7 @@ class TalentProgramJobService:
                 raise ApiError(ErrorCode.PDF_PARSE_FAILED, "PDF 解析结果为空")
             if markdown.startswith("PK"):
                 raise ApiError(ErrorCode.PDF_PARSE_FAILED, "PDF 解析结果疑似 ZIP 二进制")
+            pdf_parse_ms = int((perf_counter() - pdf_parse_started) * 1000)
             await self._progress(
                 record,
                 15,
@@ -665,12 +750,16 @@ class TalentProgramJobService:
                 },
             )
             try:
+                result_projection_started = perf_counter()
                 result = self._projector.project(
                     job_id=record.job_id,
                     program_context=record.program_context,
                     state=state,
                 )
                 validate_result_integrity(result, state)
+                result_projection_ms = int(
+                    (perf_counter() - result_projection_started) * 1000
+                )
             except Exception as exc:
                 await self._emit(
                     record,
@@ -683,6 +772,13 @@ class TalentProgramJobService:
                     },
                 )
                 raise
+            timings_ms = _result_timing_metrics(
+                state,
+                pdf_parse_ms=pdf_parse_ms,
+                result_projection_ms=result_projection_ms,
+                total_ms=int((perf_counter() - total_started) * 1000),
+            )
+            result.timings_ms = timings_ms
             # 3) Result 响应体大小闸门
             payload_bytes = result.model_dump_json().encode("utf-8")
             if len(payload_bytes) > _HYPOARGUS_RESULT_MAX_BYTES:
@@ -712,34 +808,22 @@ class TalentProgramJobService:
                     "code": "RESULT_PROJECTION_COMPLETED",
                     "message": (
                         f"结果已生成：{len(result.outline)}个章节、"
-                        f"{len(result.content_fragments)}个问题片段、"
+                        f"{len(result.paragraphs)}个全文段落、"
                         f"{len(result.diagnoses)}条诊断、"
                         f"{len(result.revisions)}条修订建议。"
                     ),
                     "metrics": {
                         "outline_count": len(result.outline),
-                        "fragment_count": len(result.content_fragments),
+                        "paragraph_count": len(result.paragraphs),
+                        "affected_paragraph_count": result.summary.affected_paragraph_count,
                         "diagnosis_count": len(result.diagnoses),
                         "revision_count": len(result.revisions),
                         "response_bytes": len(payload_bytes),
+                        **timings_ms,
                     },
                 },
             )
-            # 4) 自动穿透 HITL-2：构造真实 ConfirmRewriteOp 并 Resume
-            proposed = dict(state.get("proposed_rewrites") or {})
-            if proposed:
-                reply = Hitl2Reply(
-                    action=Hitl2Action.DECIDE,
-                    ops=[
-                        ConfirmRewriteOp(paragraph_id=pid) for pid in proposed.keys()
-                    ],
-                )
-            else:
-                reply = Hitl2Reply(action=Hitl2Action.PASS)
-            resume_coro = getattr(self._engine, "resume_hitl2", None)
-            if callable(resume_coro):
-                state = await resume_coro(record.job_id, reply)
-            # 5) 图到达 End 后，将任务状态设为 COMPLETED 并发送 result_ready
+            # 4) V9 在 HITL-2 pause 停止：结果交给 Java 下游继续处理。
             _, _, _, end = STAGES[BusinessStageCode.FULL_DIAGNOSIS]
             record.progress = end
             await self._emit(
@@ -750,18 +834,7 @@ class TalentProgramJobService:
                     "progress": 100,
                 },
             )
-            record.status = RevisionJobStatus.COMPLETED
-            record.completed_at = datetime.now(tz=UTC)
-            if self._session_cache is not None:
-                await self._session_cache.delete_pause_meta(record.job_id)
-            await self._emit(
-                record,
-                EventType.JOB_COMPLETED,
-                {
-                    "progress": 100,
-                    "completed_at": record.completed_at.isoformat(),
-                },
-            )
+            record.status = RevisionJobStatus.RESULT_READY
             await self._emit(
                 record,
                 EventType.RESULT_READY,
@@ -769,7 +842,8 @@ class TalentProgramJobService:
                     "progress": 100,
                     "diagnosis_count": result.summary.diagnosis_count,
                     "revision_count": result.summary.revision_count,
-                    "fragment_count": len(result.content_fragments),
+                    "paragraph_count": len(result.paragraphs),
+                    "affected_paragraph_count": result.summary.affected_paragraph_count,
                 },
             )
         except asyncio.CancelledError:
@@ -785,6 +859,11 @@ class TalentProgramJobService:
             record.status = RevisionJobStatus.FAILED
             record.error_count += 1
             code = exc.code.value if isinstance(exc, ApiError) else ErrorCode.JOB_FAILED.value
+            _logger.exception(
+                "talent revision job failed job_id=%s error_code=%s",
+                record.job_id,
+                code,
+            )
             await self._emit(
                 record,
                 EventType.JOB_FAILED,

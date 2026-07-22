@@ -119,8 +119,17 @@ def propose_hypotheses(
 
     def _propose_one(argument: Argument) -> tuple[str, list[Hypothesis]]:
         record = paragraph_by_argument_id.get(argument.argument_id)
-        paragraph_summary = record.summary if record is not None else ""
-        original_content = record.original_content if record is not None else ""
+        if record is None:
+            raise ValueError(
+                f"argument {argument.argument_id} is not owned by any paragraph"
+            )
+        if not argument.paragraph_id or argument.paragraph_id != record.paragraph_id:
+            raise ValueError(
+                f"argument {argument.argument_id} has invalid paragraph_id "
+                f"{argument.paragraph_id!r}; expected {record.paragraph_id!r}"
+            )
+        paragraph_summary = record.summary
+        original_content = record.original_content
         try:
             proposals = llm.propose(argument, paragraph_summary, original_content)
         except Exception:
@@ -130,6 +139,8 @@ def propose_hypotheses(
                 hypothesis_id=_hypothesis_id(
                     argument.argument_id, proposal.relation, proposal.text, idx
                 ),
+                argument_id=argument.argument_id,
+                paragraph_id=argument.paragraph_id,
                 text=proposal.text,
                 relation=proposal.relation,
                 status=HypothesisStatus.PENDING,

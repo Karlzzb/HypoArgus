@@ -25,6 +25,7 @@ import atexit
 import os
 import threading
 from functools import partial
+from time import perf_counter
 from typing import Any, cast
 
 from search_agent.evidence_retrieval.public_contracts import SearchAgentOutputState
@@ -317,6 +318,7 @@ def real_retrieval(
     outputs = [
         SearchAgentOutputState.model_validate(raw) for raw in batch_output.get("outputs", [])
     ]
+    citation_projection_started = perf_counter()
     citations: dict[str, list[Source]] = {}
     decisions = {}
     for output in outputs:
@@ -327,6 +329,9 @@ def real_retrieval(
         dict(batch_output.get("diagnostic_output") or {}),
         outputs,
         active_paragraph_count=len(payloads),
+    )
+    diagnostics.stage_timings_ms["citation_projection"] = int(
+        (perf_counter() - citation_projection_started) * 1000
     )
     return RetrievalOutcome(
         citations=citations,
@@ -408,6 +413,7 @@ def real_rewrite_recovery(
     outputs = [
         SearchAgentOutputState.model_validate(raw) for raw in batch_output.get("outputs", [])
     ]
+    citation_projection_started = perf_counter()
     citations: dict[str, list[Source]] = {}
     decisions: dict[str, Any] = {}
     for output in outputs:
@@ -418,6 +424,9 @@ def real_rewrite_recovery(
         dict(batch_output.get("diagnostic_output") or {}),
         outputs,
         active_paragraph_count=len(targeted),
+    )
+    diagnostics.stage_timings_ms["citation_projection"] = int(
+        (perf_counter() - citation_projection_started) * 1000
     )
     return RetrievalOutcome(
         citations=citations,

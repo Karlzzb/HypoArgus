@@ -319,7 +319,7 @@ def test_new_adapter_injection_produces_legal_outcome_with_marker():
     from infra.llm_adapters import QwenRewriteLlmClient
 
     store, argument_tree, citations, decisions = _touched_tree_and_citations()
-    marked = "重写段含社会主义核心价值观与工匠精神。[[s1]]"
+    marked = "## 五、培养目标与培养规格\n\n重写段含社会主义核心价值观与工匠精神。[[s1]]"
     chat = _NewAdapterChat(
         draft_env=RewriteDraftEnvelope(rewritten_text=marked),
         audit_env=AuditEnvelope(),
@@ -430,7 +430,7 @@ def test_manifest_real_closure_six_param_wiring_unaffected_by_migration():
 
     def factory(pid, summary, original_content, arguments, c, sc, qtr):  # type: ignore[no-untyped-def]
         assert pid == "p0002"
-        return "REWRITTEN[[s1]]"
+        return "## 五、培养目标与培养规格\n\nREWRITTEN[[s1]]"
 
     # manifest real 工厂之形：partial(propose_rewrites, llm=...)。
     rewrite_loop = partial(propose_rewrites, llm=FakeRewriteLlmClient(propose_factory=factory))
@@ -450,6 +450,8 @@ def test_manifest_real_closure_six_param_wiring_unaffected_by_migration():
     )
 
     _assert_legal_outcome(outcome)
-    assert outcome.proposed_rewrites == {"p0002": "REWRITTEN[[s1]]"}
+    assert outcome.proposed_rewrites == {
+        "p0002": "## 五、培养目标与培养规格\n\nREWRITTEN[[s1]]"
+    }
     assert outcome.errors == []
     assert [n.model_dump() for n in argument_tree] == snapshot

@@ -24,7 +24,6 @@ class ArgumentType(StrEnum):
     MAIN_CLAIM = "main_claim"
     SUB_CLAIM = "sub_claim"
     EVIDENCE = "evidence"
-    NUMERIC_EVIDENCE = "numeric_evidence"
     QUALIFICATION = "qualification"
     BACKGROUND = "background"
     EVALUATION = "evaluation"
@@ -278,7 +277,6 @@ class Argument(BaseModel):
     children_ids: list[str] = Field(default_factory=list)
     argument_weight: int = Field(default=0, ge=0, le=100)
     content: str | None = None
-    numeric_value: float | None = None
     status: ArgumentStatus = ArgumentStatus.UNVERIFIED
     issue_tags: list[str] = Field(default_factory=list)
     candidate_hypotheses: list[Hypothesis] = Field(default_factory=list)

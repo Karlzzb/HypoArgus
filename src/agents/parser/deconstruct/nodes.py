@@ -83,7 +83,7 @@ def parse_tree_node(state: dict) -> dict:
     doc_text = read_doc_text(state["doc_path"])
     llm = config.make_llm().with_structured_output(ArgumentationTree)
     prompt = f"""你是论证结构解析智能体。把下面的文档解构为论证树，最多 3 层：
-L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence / numeric_evidence)。
+L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 限定条件(qualification)挂在论点上、不计层级；背景(background)/评价(evaluation)作为只读影子节点。
 
 【严格限量——控输出 token，务必遵守】
@@ -103,23 +103,15 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence / nu
 - evidence 的 text_anchor 必须指向与父节点**不同的原文片段**（更具体、更下位），不得复用父节点 anchor。
 - 若某分论点在原文中找不到独立的具体论据，**宁可给 0 条 evidence，也不要用复述凑数**。
 
-【numeric_evidence——数值型论据，单独一类】
-- 当 evidence 的支撑材料是**具体数值/统计/百分比/指标值**（如"实践教学学时占比38.00%""县域实习率18.18%""成本差距约50%"），用 `numeric_evidence` 而非普通 evidence。
-- `numeric_value` 字段：抽出该论据的**具体数值**（纯数字，如 38.0 / 18.18 / 50.0；百分比去 %，保留小数）。
-- 挂法、层级、权重 rubric 与 evidence 完全一致（depth=3、挂 sub_claim 下、weight 90-100）。
-- text_anchor 仍写原文出处（代码会按 numeric_value 在原文定位、修成逐字）。
-
 【示例】（仅示形状，非本文内容）
 - node_001 [main_claim] depth=1 parent=null content="有必要构建实习质量评价指标体系" text_anchor="有必要构建本科院校实习质量评价指标体系" argument_weight=70
 - node_002 [sub_claim] depth=2 parent=node_001 content="通过递阶层次模型分层分析影响因素" text_anchor="通过建立递阶层次结构模型，分析所有影响实习质量评价的因素" argument_weight=65
-- node_003 [numeric_evidence] depth=3 parent=node_002 content="实践学时占比不低于50%" text_anchor="实践教学学时不低于总课时量的50%" numeric_value=50.0 argument_weight=95
-- node_004 [evidence] depth=3 parent=node_002 content="采用工学结合课程体系" text_anchor="采用工学结合·理实一体课程体系" argument_weight=70
+- node_003 [evidence] depth=3 parent=node_002 content="实践学时占比不低于50%" text_anchor="实践教学学时不低于总课时量的50%" argument_weight=95
 
 规则：
 - node_id 形如 node_001、node_002…全局唯一且稳定。
 - parent_id 指向上层论点；根为 null。
 - depth ∈ {{1,2,3}}；qualification/background/evaluation 的 depth 按其所属论点。
-- numeric_evidence 的 numeric_value 必填；其他类型一律 null。
 - 不得为无论点的段落硬造论点（归为 background 影子节点）。
 
 只输出 JSON（结构遵循 schema）。原文：

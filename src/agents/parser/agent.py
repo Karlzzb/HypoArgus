@@ -232,7 +232,6 @@ def _translate_argument_tree(tree) -> list[Argument]:
                 parent_id=n.parent_id,
                 argument_weight=_clamp_weight(n.argument_weight, atype),
                 content=getattr(n, "content", None),
-                numeric_value=getattr(n, "numeric_value", None),
                 status=ArgumentStatus.UNVERIFIED,
             )
         )

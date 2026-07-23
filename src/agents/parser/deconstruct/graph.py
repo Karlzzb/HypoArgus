@@ -30,7 +30,7 @@ def build_graph():
 
     graph.add_edge(START, "parse_tree")
     # parse_tree 后、segment 前修 anchor：把 LLM 写的 text_anchor 修成原文逐字切片
-    # （numeric_evidence 按 numeric_value 定位；其他按 LCS/信号），下游 locate 回归 exact
+    # （LCS 优先，太短按数字+4-gram 信号抽原文窗口），下游 locate 回归 exact
     graph.add_edge("parse_tree", "repair_anchors")
     graph.add_edge("repair_anchors", "segment")
     graph.add_edge("segment", "align")

@@ -3,13 +3,11 @@
 LLM 写 text_anchor 时常压缩/改写（尤其表格数据合成句），非逐字 → 下游 locate 摔倒。
 本模块在 parse_tree 之后、align 之前，对每个节点用代码从原文抽一段逐字片段当 anchor：
 
-- numeric_evidence：按 ``numeric_value`` 在原文定位（数字几乎唯一），抽含该数值的句/行窗口。
-  数值型论据最不易 anchor 失败——数字在原文命中率高。
-- 其他：与 LLM anchor 做最长公共子串（LCS），LCS 够长就用它（LLM 指哪句就抽哪句、
+- 与 LLM anchor 做最长公共子串（LCS），LCS 够长就用它（LLM 指哪句就抽哪句、
   只把"差几字"修成纯逐字）；LCS 太短按 content 的数字 + 4-gram 信号在原文找密度最高窗口。
 - 都抽不出：保留 LLM 原值 + warning（交下游模糊兜底）。
 
-返回的 anchor 是原文的逐字切片（或去空白后的数值串），保证 ``validate_paragraph_consistency``
+返回的 anchor 是原文的逐字切片，保证 ``validate_paragraph_consistency``
 的"source_anchor 必在段原文里"校验通过。
 """
 from __future__ import annotations
@@ -18,7 +16,7 @@ import difflib
 import logging
 import re
 
-from .state import ArgumentationTree, NodeType
+from .state import ArgumentationTree
 
 logger = logging.getLogger(__name__)
 
@@ -29,25 +27,6 @@ _BOUND_CHARS = "。！？；\n"  # 句/行边界（不含 |，让表格数字扩
 
 def _normalize(s: str) -> str:
     return re.sub(r"\s+", "", s or "")
-
-
-def _candidate_number_strings(value: float) -> list[str]:
-    """把 numeric_value 展开成原文里可能出现的几种写法（去重、长写法优先）。"""
-    raw: list[str] = [f"{value}", f"{value:g}", f"{value:.2f}", f"{value:.1f}"]
-    if value == int(value):
-        raw.append(f"{int(value)}")
-    with_pct: list[str] = []
-    for s in raw:
-        with_pct.append(s)
-        with_pct.append(f"{s}%")
-    seen: set[str] = set()
-    uniq: list[str] = []
-    for s in with_pct:
-        if s and s not in seen:
-            seen.add(s)
-            uniq.append(s)
-    uniq.sort(key=len, reverse=True)  # 长写法优先，避免 "38" 误命 "388"
-    return uniq
 
 
 def _sentence_window(doc_text: str, pos: int, max_len: int = 60) -> str:
@@ -122,20 +101,6 @@ def _repair_one(node, doc_text: str, doc_norm: str) -> tuple[str, str | None]:
     anchor = node.text_anchor or ""
     content = node.content or ""
 
-    # numeric_evidence：按 numeric_value 在原文定位（数字几乎唯一，最准）
-    nv = getattr(node, "numeric_value", None)
-    if node.node_type == NodeType.NUMERIC_EVIDENCE and nv is not None:
-        for cand in _candidate_number_strings(float(nv)):
-            pos = doc_text.find(cand)
-            if pos >= 0:
-                win = _sentence_window(doc_text, pos)
-                if win:
-                    return win, f"numeric_value={nv}"
-            # 原文表格可能有 <br>/空白打断，去空白找
-            npos = doc_norm.find(_normalize(cand))
-            if npos >= 0:
-                return _normalize(cand), f"numeric_value={nv}(norm)"
-
     # LCS：LLM anchor 与原文的最长公共子串（LLM 指哪句抽哪句，只修成纯逐字）
     lcs = _lcs_slice(doc_text, anchor)
     if len(_normalize(lcs)) >= _LCS_MIN:
@@ -176,6 +141,6 @@ def repair_anchors_node(state: dict) -> dict:
             from .nodes import read_doc_text
 
             doc_text = read_doc_text(doc_path)
-    print("🔧 修 anchor（numeric_value/LCS/信号）…", flush=True)
+    print("🔧 修 anchor（LCS/信号）…", flush=True)
     repaired = repair_anchors(tree, doc_text)
     return {"argument_tree": repaired, "doc_text": doc_text}

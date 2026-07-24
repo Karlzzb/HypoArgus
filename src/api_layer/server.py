@@ -47,7 +47,7 @@ from api_layer.session_cache import PostgresSessionCache
 from api_layer.talent_jobs import LangGraphBusinessEngine, TalentProgramJobService
 from api_layer.trace_store import PostgresTraceEventStore
 from api_layer.ws import WSSenderService
-from infra.doc_parse import parse_pdf_to_markdown
+from infra.doc_parse import parse_file_to_markdown
 from infra.llm_adapters import (
     QwenHypothesisLlmClient,
     QwenParseLlmClient,
@@ -146,7 +146,7 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
         talent_service = TalentProgramJobService(
             LangGraphBusinessEngine(orch),
             trace_store,
-            pdf_parser=parse_pdf_to_markdown,
+            file_parser=parse_file_to_markdown,
             session_cache=session_cache,
         )
         talent_ws_service = BusinessWSSenderService(

@@ -23,10 +23,21 @@ import zipfile
 
 import requests
 
-__all__ = ["parse_pdf_to_markdown", "DEFAULT_DOC_PARSE_BASE_URL", "PdfParseError"]
+__all__ = [
+    "parse_pdf_to_markdown",
+    "parse_file_to_markdown",
+    "DEFAULT_DOC_PARSE_BASE_URL",
+    "PdfParseError",
+]
 
 DEFAULT_DOC_PARSE_BASE_URL = "https://shx1.dc.huixingyun.com:55243"
 DOC_PARSE_TIMEOUT = float(os.environ.get("DOC_PARSE_TIMEOUT", "300"))
+
+# 按 extension 选 multipart content-type；未知扩展名当 PDF（兜底）。
+_DOC_CONTENT_TYPES: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 
 
 class PdfParseError(RuntimeError):
@@ -128,6 +139,27 @@ def _extract_markdown(resp: requests.Response) -> str:
     return text
 
 
+def _post_to_parse(
+    file_bytes: bytes,
+    *,
+    filename: str,
+    content_type: str,
+    base_url: str | None,
+    timeout: float | None,
+) -> str:
+    """POST /api/parse 上传文件 bytes、取 markdown（content-type 由调用方按类型定）。"""
+
+    base = (base_url or os.environ.get("DOC_PARSE_BASE_URL") or DEFAULT_DOC_PARSE_BASE_URL).rstrip("/")
+    url = f"{base}/api/parse"
+    resp = requests.post(
+        url,
+        files={"file": (filename, file_bytes, content_type)},
+        timeout=timeout or DOC_PARSE_TIMEOUT,
+    )
+    resp.raise_for_status()
+    return _extract_markdown(resp)
+
+
 def parse_pdf_to_markdown(
     pdf_bytes: bytes,
     *,
@@ -135,7 +167,7 @@ def parse_pdf_to_markdown(
     base_url: str | None = None,
     timeout: float | None = None,
 ) -> str:
-    """调外部 ``POST /api/parse`` 把 PDF bytes 转 markdown 文本。
+    """调外部 ``POST /api/parse`` 把 PDF bytes 转 markdown 文本（content-type 固定 pdf）。
 
     :param pdf_bytes: PDF 文件原始 bytes。
     :param filename: 上传文件名（仅用于 multipart，不影响解析）。
@@ -147,12 +179,40 @@ def parse_pdf_to_markdown(
     :raises PdfParseError: 响应体无法转为合法 Markdown（含 ZIP 无 .md、含二进制等）。
     """
 
-    base = (base_url or os.environ.get("DOC_PARSE_BASE_URL") or DEFAULT_DOC_PARSE_BASE_URL).rstrip("/")
-    url = f"{base}/api/parse"
-    resp = requests.post(
-        url,
-        files={"file": (filename, pdf_bytes, "application/pdf")},
-        timeout=timeout or DOC_PARSE_TIMEOUT,
+    return _post_to_parse(
+        pdf_bytes,
+        filename=filename,
+        content_type="application/pdf",
+        base_url=base_url,
+        timeout=timeout,
     )
-    resp.raise_for_status()
-    return _extract_markdown(resp)
+
+
+def parse_file_to_markdown(
+    file_bytes: bytes,
+    *,
+    filename: str = "doc.pdf",
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> str:
+    """调外部 ``POST /api/parse`` 把 PDF/DOCX bytes 转 markdown（按 extension 选 content-type）。
+
+    与 :func:`parse_pdf_to_markdown` 的区别：按 ``filename`` 扩展名选 content-type
+    （``.pdf``→application/pdf、``.docx``→docx 类型），未知扩展名兜底当 PDF。
+    供 revision-jobs 上传 pdf/docx 走转换服务用。
+
+    :param file_bytes: 文件原始 bytes（PDF 或 DOCX）。
+    :param filename: 文件名（决定 content-type）。
+    :raises requests.RequestException: 网络/HTTP 错误。
+    :raises PdfParseError: 响应体无法转为合法 Markdown。
+    """
+
+    ext = os.path.splitext(filename)[1].lower()
+    content_type = _DOC_CONTENT_TYPES.get(ext, "application/pdf")
+    return _post_to_parse(
+        file_bytes,
+        filename=filename,
+        content_type=content_type,
+        base_url=base_url,
+        timeout=timeout,
+    )

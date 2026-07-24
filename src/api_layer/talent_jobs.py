@@ -179,8 +179,10 @@ class RevisionJobRecord:
     job_id: str
     user_id: str
     filename: str
-    pdf_bytes: bytes
     program_context: ProgramContext
+    file_bytes: bytes = b""  # pdf/docx 原始 bytes（file 路径）；text 路径为空
+    file_kind: str = ""  # "pdf" / "docx"；text 路径为空
+    markdown: str = ""  # text 路径直传的 markdown（不转换）；file 路径为空
     status: RevisionJobStatus = RevisionJobStatus.CREATED
     current_stage: BusinessStageCode | None = None
     progress: int = 0
@@ -201,13 +203,13 @@ class TalentProgramJobService:
         engine: BusinessPipelineEngine,
         trace_store: TraceEventStoreBase,
         *,
-        pdf_parser: Callable[..., str],
+        file_parser: Callable[..., str],
         projector: DiagnosisResultProjector | None = None,
         session_cache: SessionCacheBase | None = None,
     ) -> None:
         self._engine = engine
         self._trace_store = trace_store
-        self._pdf_parser = pdf_parser
+        self._file_parser = file_parser
         self._projector = projector or DiagnosisResultProjector()
         self._session_cache = session_cache
         self._jobs: dict[str, RevisionJobRecord] = {}
@@ -217,23 +219,29 @@ class TalentProgramJobService:
         *,
         user_id: str,
         filename: str,
-        pdf_bytes: bytes,
         program_context: ProgramContext,
+        file_bytes: bytes = b"",
+        file_kind: str = "",
+        markdown: str = "",
     ) -> CreateRevisionJobResponse:
         if not user_id.strip():
             raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
-        if not pdf_bytes:
-            raise ApiError(ErrorCode.FILE_EMPTY, "PDF 文件不能为空")
-        if not filename.lower().endswith(".pdf") or b"%PDF-" not in pdf_bytes[:1024]:
-            raise ApiError(ErrorCode.UNSUPPORTED_FILE_TYPE, "仅支持有效的 PDF 文件")
-        if len(pdf_bytes) > MAX_PDF_BYTES:
-            raise ApiError(ErrorCode.FILE_TOO_LARGE, "PDF 文件超过 50MB")
+        # file 与 markdown 至少一个非空：file 走转换服务，markdown 直传不转换
+        if not file_bytes and not markdown.strip():
+            raise ApiError(ErrorCode.PARAM_ERROR, "file 与 text(markdown) 至少传一个")
+        if file_bytes:
+            if file_kind not in ("pdf", "docx"):
+                raise ApiError(ErrorCode.UNSUPPORTED_FILE_TYPE, "file_kind 必须为 pdf 或 docx")
+            if len(file_bytes) > MAX_PDF_BYTES:
+                raise ApiError(ErrorCode.FILE_TOO_LARGE, "文件超过 50MB")
         job_id = f"job_{uuid.uuid4().hex}"
         record = RevisionJobRecord(
             job_id=job_id,
             user_id=user_id,
             filename=filename,
-            pdf_bytes=pdf_bytes,
+            file_bytes=file_bytes,
+            file_kind=file_kind,
+            markdown=markdown,
             program_context=program_context,
         )
         self._jobs[job_id] = record
@@ -318,7 +326,9 @@ class TalentProgramJobService:
             job_id=job_id,
             user_id=owner,
             filename="",
-            pdf_bytes=b"",
+            file_bytes=b"",
+            file_kind="",
+            markdown="",
             program_context=program_context,
             status=status,
             current_stage=BusinessStageCode(last_stage) if last_stage else None,
@@ -681,38 +691,64 @@ class TalentProgramJobService:
         try:
             await self._emit(record, EventType.JOB_STARTED, {"progress": 0})
             await self._transition(record, BusinessStageCode.DOCUMENT_PARSE)
-            pdf_bytes = record.pdf_bytes
-            record.pdf_bytes = b""
             pdf_parse_started = perf_counter()
-            try:
-                markdown = await asyncio.to_thread(
-                    self._pdf_parser,
-                    pdf_bytes,
-                    filename=record.filename,
+            if record.file_bytes:
+                # file 路径：pdf/docx 经转换服务 → markdown
+                file_bytes = record.file_bytes
+                file_kind = record.file_kind or "pdf"
+                record.file_bytes = b""
+                try:
+                    markdown = await asyncio.to_thread(
+                        self._file_parser,
+                        file_bytes,
+                        filename=record.filename,
+                    )
+                except Exception as exc:
+                    raise ApiError(ErrorCode.PDF_PARSE_FAILED, f"{file_kind} 文件解析失败") from exc
+                if not markdown.strip():
+                    raise ApiError(ErrorCode.PDF_PARSE_FAILED, f"{file_kind} 解析结果为空")
+                if markdown.startswith("PK"):
+                    raise ApiError(ErrorCode.PDF_PARSE_FAILED, f"{file_kind} 解析结果疑似 ZIP 二进制")
+                pdf_parse_ms = int((perf_counter() - pdf_parse_started) * 1000)
+                await self._progress(
+                    record,
+                    15,
+                    code="FILE_PARSED",
+                    message=f"{file_kind} 文件解析完成。",
                 )
-            except Exception as exc:
-                raise ApiError(ErrorCode.PDF_PARSE_FAILED, "PDF 文件解析失败") from exc
-            if not markdown.strip():
-                raise ApiError(ErrorCode.PDF_PARSE_FAILED, "PDF 解析结果为空")
-            if markdown.startswith("PK"):
-                raise ApiError(ErrorCode.PDF_PARSE_FAILED, "PDF 解析结果疑似 ZIP 二进制")
-            pdf_parse_ms = int((perf_counter() - pdf_parse_started) * 1000)
-            await self._progress(
-                record,
-                15,
-                code="PDF_PARSED",
-                message="PDF 解析完成。",
-            )
-            await self._emit(
-                record,
-                EventType.LOG,
-                {
-                    "stage_code": BusinessStageCode.DOCUMENT_PARSE.value,
-                    "level": "INFO",
-                    "code": "PDF_PARSE_COMPLETED",
-                    "message": "PDF 已转换为 Markdown。",
-                },
-            )
+                await self._emit(
+                    record,
+                    EventType.LOG,
+                    {
+                        "stage_code": BusinessStageCode.DOCUMENT_PARSE.value,
+                        "level": "INFO",
+                        "code": "FILE_PARSE_COMPLETED",
+                        "message": f"{file_kind} 已转换为 Markdown。",
+                    },
+                )
+            else:
+                # text 路径：markdown 直传，不走转换服务
+                markdown = record.markdown
+                record.markdown = ""
+                if not markdown.strip():
+                    raise ApiError(ErrorCode.FILE_EMPTY, "markdown 文本为空")
+                pdf_parse_ms = 0
+                await self._progress(
+                    record,
+                    15,
+                    code="MARKDOWN_LOADED",
+                    message="Markdown 文本已加载。",
+                )
+                await self._emit(
+                    record,
+                    EventType.LOG,
+                    {
+                        "stage_code": BusinessStageCode.DOCUMENT_PARSE.value,
+                        "level": "INFO",
+                        "code": "MARKDOWN_LOADED",
+                        "message": "Markdown 文本直接加载（未走转换服务）。",
+                    },
+                )
             await self._transition(record, BusinessStageCode.STRUCTURE_ANALYSIS)
             session_context = SessionContext(
                 session_id=record.job_id,

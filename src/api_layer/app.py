@@ -47,6 +47,7 @@ from api_layer.talent_models import (
     RevisionJobStatusResponse,
 )
 from api_layer.ws import WSSenderService
+from api_layer.evidence_api import register_evidence_routes
 from domain import ProgramContext
 
 if TYPE_CHECKING:
@@ -398,5 +399,9 @@ def create_app(
             return PlainTextResponse(
                 await ops.metrics_text(), media_type="text/plain; version=0.0.4"
             )
+
+    # 段落论据提取（evidence_extraction）HTTP 接口——独立于 talent/ops service，
+    # 自带 chat_model（build_node_chat_model("EVIDENCE_EXTRACTION")），始终挂载
+    register_evidence_routes(app)
 
     return app

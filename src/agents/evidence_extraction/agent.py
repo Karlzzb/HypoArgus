@@ -30,23 +30,28 @@ from agents.parser.deconstruct.anchor_repair import (
 
 from .contract import EvidenceExtraction, EvidenceItem, ParagraphEvidenceResult
 
-__all__ = ["extract_paragraph_evidence", "extract_evidence_batch"]
+__all__ = ["extract_paragraph_evidence", "extract_evidence_batch", "dedup_evidence"]
 
 logger = logging.getLogger(__name__)
 
 
-_EVIDENCE_EXTRACTION_PROMPT = """你是论据提取智能体。提取下面这**一个段落**里的**所有**真实论据（0..N 条）。
+_EVIDENCE_EXTRACTION_PROMPT = """你是论据提取智能体。提取下面这**一个段落**里**支撑论点的真实论据**（0..N 条）。
 
-【真实论据的判定】（满足任一即算一条真实论据）
-- 具体数据/统计/百分比/指标值（如"实践教学学时占比38.00%""县域实习率18.18%"）
-- 权威引源/文件依据/标准条款（如"依据《职业教育专业目录（2021年）》""对照《职业分类大典》"）
-- 具体事实/事例/案例（如"普渡机器人贝拉在日本餐厅场景畅销"）
-- 原文中更下位、更具体的表述（支撑某上层论点的具象材料，非该论点本身的复述）
+【核心原则——什么是论据】
+论据 = **支撑某个论点/主张的具象材料**（数据/引源/事实/下位表述），不是文档里的任意具体项。
+判断标准：这条材料能用来**佐证或反驳一个观点**吗？能→论据；不能（只是描述/罗列）→不是。
+
+【算真实论据】（满足任一，且能支撑某论点）
+- 具体数据/统计/百分比/指标值（如"实践教学学时占比38.00%""县域实习率18.18%"）——支撑"重视实践""下沉成效"等论点
+- 权威引源/文件依据/标准条款（如"依据《职业教育专业目录（2021年）》""对照《职业分类大典》"）——支撑"合规""有据"等论点
+- 具体事实/事例/案例（如"普渡机器人贝拉在日本餐厅场景畅销"）——支撑某成效/现状论点
+- 原文中更下位、更具体的表述——支撑其上层论点（非该论点本身的复述）
 
 【不算真实论据】（不要提取）
 - 叙述性/前言/过渡句（如"本专业立足…培养…"）
 - 泛泛断言/政策口号（如"增强学生实践能力"）
-- 纯页码/目录项/表格表头残片/无实质内容的罗列
+- 纯页码/目录项/表格表头残片
+- **岗位/课程/证书/技能/课程学时等列表或表格行的罗列**：一段若是此类列表或表格（职业面向的岗位清单、课程设置的课程名清单、证书清单、教学进程的课程学时表——每行"课程+学时/学分"），**不逐行/逐项提取**。每个岗位名、课程名、证书名、"XX课程64学时"单独不成论据（**即便带数字**，表格里每行的学时/学分是罗列项、不是支撑论点的材料）。最多提该段的**一个汇总事实**（如"对接5个职业岗位""专业基础课共X门、总学时Y"），不把每行/每项当一条论据。
 
 【输出】
 - items：该段所有真实论据，每条一个 {{content, text_anchor}}。
@@ -149,3 +154,23 @@ async def extract_evidence_batch(
         *(_one(pid, ptext) for pid, ptext in paragraphs)
     )
     return [item for sub in per_paragraph for item in sub]
+
+
+def dedup_evidence(items: list[EvidenceItem]) -> list[EvidenceItem]:
+    """跨段按 content 去重，保留首次出现。
+
+    逐段独立提取会产生跨段重复（如多个课程段都提"平时40%考试60%"考核规则）。
+    按**归一化 content（去空白后完全相同）**去重，保留首次（其 evidence_id /
+    paragraph_id / source_anchor 不变），丢弃后续重复项。仅精确去重；措辞略异的
+    近似重复不合并（需模糊去重时另加）。
+    """
+
+    seen: set[str] = set()
+    out: list[EvidenceItem] = []
+    for it in items:
+        key = _normalize(it.content or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(it)
+    return out

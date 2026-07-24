@@ -4,12 +4,13 @@
 judgment 裁决。详见 :mod:`agents.evidence_extraction.agent`。
 """
 
-from .agent import extract_evidence_batch, extract_paragraph_evidence
+from .agent import dedup_evidence, extract_evidence_batch, extract_paragraph_evidence
 from .contract import EvidenceExtraction, EvidenceItem, ParagraphEvidenceResult
 
 __all__ = [
     "extract_paragraph_evidence",
     "extract_evidence_batch",
+    "dedup_evidence",
     "EvidenceItem",
     "EvidenceExtraction",
     "ParagraphEvidenceResult",

@@ -324,12 +324,12 @@ def create_app(
             response_model=CreateRevisionJobResponse,
         )
         async def create_revision_job(
-            file: Annotated[UploadFile | None, File()] = None,
-            text: Annotated[str | None, Form()] = None,
             scheme_name: Annotated[str, Form()],
             major_name: Annotated[str, Form()],
             enrollment_year: Annotated[int, Form()],
             employment_region: Annotated[str, Form()],
+            file: Annotated[UploadFile | None, File()] = None,
+            text: Annotated[str | None, Form()] = None,
             x_user_id: str | None = Header(default=None, alias="X-User-Id"),
         ) -> CreateRevisionJobResponse:
             values = {

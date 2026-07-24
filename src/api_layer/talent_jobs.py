@@ -179,10 +179,10 @@ class RevisionJobRecord:
     job_id: str
     user_id: str
     filename: str
+    program_context: ProgramContext
     file_bytes: bytes = b""  # pdf/docx 原始 bytes（file 路径）；text 路径为空
     file_kind: str = ""  # "pdf" / "docx"；text 路径为空
     markdown: str = ""  # text 路径直传的 markdown（不转换）；file 路径为空
-    program_context: ProgramContext
     status: RevisionJobStatus = RevisionJobStatus.CREATED
     current_stage: BusinessStageCode | None = None
     progress: int = 0

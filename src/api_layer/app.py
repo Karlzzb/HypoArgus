@@ -324,7 +324,8 @@ def create_app(
             response_model=CreateRevisionJobResponse,
         )
         async def create_revision_job(
-            file: Annotated[UploadFile, File()],
+            file: Annotated[UploadFile | None, File()] = None,
+            text: Annotated[str | None, Form()] = None,
             scheme_name: Annotated[str, Form()],
             major_name: Annotated[str, Form()],
             enrollment_year: Annotated[int, Form()],
@@ -340,17 +341,47 @@ def create_app(
                 raise ApiError(ErrorCode.PARAM_ERROR, "业务文本参数不能为空")
             if enrollment_year < 1900 or enrollment_year > 2200:
                 raise ApiError(ErrorCode.PARAM_ERROR, "enrollment_year 必须为合理四位年份")
-            raw = await file.read(MAX_PDF_BYTES + 1)
+
+            # file（pdf/docx）与 text（markdown）至少一个非空。
+            # - file 走转换服务（pdf/docx→md）；text 直传 markdown 不转换。
+            # - 同时传 file 优先（text 忽略）。
+            file_bytes = b""
+            file_kind = ""
+            filename = ""
+            markdown = ""
+            if file is not None:
+                raw = await file.read(MAX_PDF_BYTES + 1)
+                if len(raw) > MAX_PDF_BYTES:
+                    raise ApiError(ErrorCode.FILE_TOO_LARGE, "文件超过 50MB")
+                filename = file.filename or "upload"
+                ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+                if ext == "pdf":
+                    if b"%PDF-" not in raw[:1024]:
+                        raise ApiError(ErrorCode.UNSUPPORTED_FILE_TYPE, "非有效 PDF 文件")
+                    file_kind = "pdf"
+                elif ext == "docx":
+                    file_kind = "docx"
+                else:
+                    raise ApiError(ErrorCode.UNSUPPORTED_FILE_TYPE, "file 仅支持 .pdf / .docx")
+                file_bytes = raw
+            elif text is not None and text.strip():
+                markdown = text
+
+            if not file_bytes and not markdown:
+                raise ApiError(ErrorCode.PARAM_ERROR, "file 与 text(markdown) 至少传一个")
+
             return await talent.create_job(
                 user_id=x_user_id or "",
-                filename=file.filename or "upload.pdf",
-                pdf_bytes=raw,
+                filename=filename,
                 program_context=ProgramContext(
                     scheme_name=values["scheme_name"],
                     major_name=values["major_name"],
                     enrollment_year=enrollment_year,
                     employment_region=values["employment_region"],
                 ),
+                file_bytes=file_bytes,
+                file_kind=file_kind,
+                markdown=markdown,
             )
 
         @app.get(

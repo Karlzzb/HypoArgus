@@ -406,7 +406,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.input and args.input != "-" and args.input.lower().endswith(".pdf"):
         from infra.doc_parse import parse_pdf_to_markdown
 
-        md = parse_pdf_to_markdown(raw, filename=os.path.basename(args.input))
+        result = parse_pdf_to_markdown(raw, filename=os.path.basename(args.input))
+        md = result.markdown
         raw = md.encode("utf-8")
         print(f"📥 PDF→markdown：{len(raw)} 字节，经 {os.environ.get('DOC_PARSE_BASE_URL', '默认')} /api/parse", file=sys.stderr)
     session_id = os.environ.get("HYPOARGUS_SESSION_ID") or str(uuid.uuid4())

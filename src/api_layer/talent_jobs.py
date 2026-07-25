@@ -698,11 +698,12 @@ class TalentProgramJobService:
                 file_kind = record.file_kind or "pdf"
                 record.file_bytes = b""
                 try:
-                    markdown = await asyncio.to_thread(
+                    parse_result = await asyncio.to_thread(
                         self._file_parser,
                         file_bytes,
                         filename=record.filename,
                     )
+                    markdown = parse_result.markdown
                 except Exception as exc:
                     raise ApiError(ErrorCode.PDF_PARSE_FAILED, f"{file_kind} 文件解析失败") from exc
                 if not markdown.strip():

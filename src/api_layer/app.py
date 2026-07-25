@@ -269,7 +269,7 @@ def create_app(
         if lower.endswith(".pdf"):
             from infra.doc_parse import parse_pdf_to_markdown
 
-            md_text = parse_pdf_to_markdown(raw, filename=filename)
+            md_text = parse_pdf_to_markdown(raw, filename=filename).markdown
             save_name = PathSync(filename).stem + ".md"
             save_path = doc_dir / save_name
             save_path.write_text(md_text, encoding="utf-8")

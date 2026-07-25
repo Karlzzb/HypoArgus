@@ -20,17 +20,19 @@ from __future__ import annotations
 import io
 import os
 import zipfile
+from dataclasses import dataclass
 
 import requests
 
 __all__ = [
     "parse_pdf_to_markdown",
     "parse_file_to_markdown",
+    "ParseResult",
     "DEFAULT_DOC_PARSE_BASE_URL",
     "PdfParseError",
 ]
 
-DEFAULT_DOC_PARSE_BASE_URL = "https://shx1.dc.huixingyun.com:55243"
+DEFAULT_DOC_PARSE_BASE_URL = "https://shx1.dc.huixingyun.com:58302"
 DOC_PARSE_TIMEOUT = float(os.environ.get("DOC_PARSE_TIMEOUT", "300"))
 
 # 按 extension 选 multipart content-type；未知扩展名当 PDF（兜底）。
@@ -42,6 +44,19 @@ _DOC_CONTENT_TYPES: dict[str, str] = {
 
 class PdfParseError(RuntimeError):
     """PDF 解析服务返回的内容无法转为合法 Markdown 文本。"""
+
+
+@dataclass(frozen=True)
+class ParseResult:
+    """PDF/DOCX 解析结果：markdown + MinIO 图片 task_id（MinerU 响应头 ``X-Task-Id``）。
+
+    MinerU 服务解析后把图片上传 MinIO，响应头 ``X-Task-Id`` 是图片的 task_id
+    （MinIO 路径前缀）。markdown 正文里引用图片用相对路径，前端可据 ``task_id``
+    拼 MinIO 图片 URL。无图片时 ``task_id`` 为 ``None``。
+    """
+
+    markdown: str
+    task_id: str | None = None
 
 
 def _is_zip_payload(payload: bytes) -> bool:
@@ -146,8 +161,8 @@ def _post_to_parse(
     content_type: str,
     base_url: str | None,
     timeout: float | None,
-) -> str:
-    """POST /api/parse 上传文件 bytes、取 markdown（content-type 由调用方按类型定）。"""
+) -> ParseResult:
+    """POST /api/parse 上传文件 bytes、取 markdown + MinIO 图片 task_id（响应头）。"""
 
     base = (base_url or os.environ.get("DOC_PARSE_BASE_URL") or DEFAULT_DOC_PARSE_BASE_URL).rstrip("/")
     url = f"{base}/api/parse"
@@ -157,7 +172,10 @@ def _post_to_parse(
         timeout=timeout or DOC_PARSE_TIMEOUT,
     )
     resp.raise_for_status()
-    return _extract_markdown(resp)
+    markdown = _extract_markdown(resp)
+    # MinerU 把图片上传 MinIO 后，响应头带 X-Task-Id（图片路径前缀）
+    task_id = resp.headers.get("X-Task-Id")
+    return ParseResult(markdown=markdown, task_id=task_id)
 
 
 def parse_pdf_to_markdown(
@@ -166,8 +184,8 @@ def parse_pdf_to_markdown(
     filename: str = "doc.pdf",
     base_url: str | None = None,
     timeout: float | None = None,
-) -> str:
-    """调外部 ``POST /api/parse`` 把 PDF bytes 转 markdown 文本（content-type 固定 pdf）。
+) -> ParseResult:
+    """调外部 ``POST /api/parse`` 把 PDF bytes 转 markdown + MinIO 图片 task_id（content-type 固定 pdf）。
 
     :param pdf_bytes: PDF 文件原始 bytes。
     :param filename: 上传文件名（仅用于 multipart，不影响解析）。
@@ -194,8 +212,8 @@ def parse_file_to_markdown(
     filename: str = "doc.pdf",
     base_url: str | None = None,
     timeout: float | None = None,
-) -> str:
-    """调外部 ``POST /api/parse`` 把 PDF/DOCX bytes 转 markdown（按 extension 选 content-type）。
+) -> ParseResult:
+    """调外部 ``POST /api/parse`` 把 PDF/DOCX bytes 转 markdown + MinIO 图片 task_id（按 extension 选 content-type）。
 
     与 :func:`parse_pdf_to_markdown` 的区别：按 ``filename`` 扩展名选 content-type
     （``.pdf``→application/pdf、``.docx``→docx 类型），未知扩展名兜底当 PDF。

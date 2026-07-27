@@ -184,6 +184,7 @@ class EvidenceRetrievalConfig(BaseModel):
         default_factory=lambda: [
             "csdn.net",
             "51cto.com",
+            "zpedu.com",
             "toutiao.com",
             "sohu.com",
             "baike.com",

@@ -7,7 +7,6 @@ the business decision to edit a paragraph.
 
 from __future__ import annotations
 
-import math
 import os
 import re
 from collections import Counter
@@ -17,7 +16,10 @@ from dataclasses import dataclass, field
 from time import perf_counter
 
 from agents.rewrite_loop.contract import (
+    EpistemicOperation,
+    JudgmentActionExecutionEnvelope,
     ParagraphRewritePlan,
+    RewriteActionUnit,
     RewriteLlmClient,
     RewriteLoopOutcome,
     RewriteMetadata,
@@ -28,25 +30,27 @@ from agents.rewrite_loop.quality import (
     RewriteQualityResult,
     classify_paragraph_role,
     content_paragraph,
+    detect_epistemic_shift,
     deterministic_editorial_fallback,
-    editorial_opportunity_score,
+    deterministic_editorial_rewrite,
     extract_protected_assertions,
     quality_review,
-    sanitize_editorial_candidate,
 )
 from domain import (
     Argument,
     ClaimDirection,
+    ClaimType,
     EvidenceDecision,
     EvidenceVerdict,
     HypothesisStatus,
-    MergeAction,
     ParagraphRecord,
     ParagraphRole,
     RewriteBlockReason,
     RewriteCertainty,
     RewriteEligibility,
+    RewriteExecutionKind,
     RewriteMode,
+    RewritePolicy,
     SessionContext,
     TimeRange,
     VerificationRoute,
@@ -141,6 +145,7 @@ def _review_candidate(
     plan: ParagraphRewritePlan,
     sources: list[Source],
     deterministic_change_type: str | None = None,
+    action_execution: JudgmentActionExecutionEnvelope | None = None,
 ) -> RewriteQualityResult:
     """Run structural and semantic quality gates as one final decision."""
 
@@ -158,7 +163,36 @@ def _review_candidate(
         paragraph_role=plan.paragraph_role,
         certainty_level=plan.certainty_level,
         claim_evidence_map=plan.claim_evidence_map,
+        source_closed_cautious=bool(
+            plan.primary_mode is RewriteMode.CAUTIOUS_REWRITE
+            and any(
+                unit.effective_verdict is EvidenceVerdict.INCONCLUSIVE
+                for unit in plan.action_units
+            )
+            and not any(
+                [
+                    *plan.positive_citation_ids,
+                    *plan.negative_citation_ids,
+                    *plan.conflicting_citation_ids,
+                ]
+            )
+        ),
         deterministic_change_type=deterministic_change_type,
+        epistemic_operation=(
+            action_execution.epistemic_operation.value
+            if action_execution is not None
+            and action_execution.epistemic_operation
+            is not EpistemicOperation.NO_SAFE_OPERATION
+            else None
+        ),
+        epistemic_target=(
+            action_execution.target_before if action_execution is not None else ""
+        ),
+        epistemic_replacement=(
+            action_execution.replacement_text if action_execution is not None else ""
+        ),
+        claim_type=plan.primary_claim_type,
+        rewrite_policy=plan.primary_policy,
     )
     if not proposed.strip():
         return result
@@ -193,6 +227,8 @@ def _review_candidate(
         assertions_added=result.assertions_added,
         assertion_citation_map=result.assertion_citation_map,
         quality_grade=result.quality_grade,
+        epistemic_shift_detected=result.epistemic_shift_detected,
+        only_degree_word_change=result.only_degree_word_change,
     )
 
 
@@ -221,10 +257,148 @@ class _ParagraphRunResult:
     applied_mode: RewriteMode | None = None
     action_executor_calls: int = 0
     action_executor_successes: int = 0
+    attempted_inconclusive_ids: list[str] = field(default_factory=list)
+    inconclusive_quality_rejections: list[str] = field(default_factory=list)
+    epistemic_shift_detected: bool = False
+    action_executor_rejection_events: list[str] = field(default_factory=list)
+    quality_review_count: int = 0
+    paragraph_consistency_failure_count: int = 0
+    attempted_hypothesis_ids: list[str] = field(default_factory=list)
 
 
 def _unique(values: list[str]) -> list[str]:
     return list(dict.fromkeys(value for value in values if value))
+
+
+def _apply_action_execution(
+    original: str,
+    unit: RewriteActionUnit,
+    result: JudgmentActionExecutionEnvelope | str | None,
+) -> tuple[str, str | None]:
+    """Validate and apply one exact-target executor result in code."""
+
+    target = unit.target_text
+    occurrences = original.count(target) if target else 0
+    if occurrences == 0:
+        return "", RewriteBlockReason.TARGET_NOT_FOUND.value
+    if occurrences != 1:
+        return "", RewriteBlockReason.TARGET_NOT_UNIQUE.value
+    if result is None:
+        return "", "ACTION_EXECUTOR_EMPTY_OUTPUT"
+    if isinstance(result, str):
+        # Backward compatibility for test/third-party adapters that still
+        # return a full paragraph.  Production uses the structured envelope.
+        candidate = result.strip()
+        return (
+            (candidate, None)
+            if candidate
+            else ("", "ACTION_EXECUTOR_EMPTY_OUTPUT")
+        )
+    if result.hypothesis_id != unit.hypothesis_id:
+        return "", "HYPOTHESIS_ID_MISMATCH"
+    if result.target_before != target:
+        return "", "TARGET_TEXT_MISMATCH"
+    if not result.executed:
+        return "", result.skip_reason.strip() or "ACTION_EXECUTOR_SKIPPED"
+    if result.assertions_added or result.used_citation_ids:
+        return "", "INCONCLUSIVE_ACTION_NOT_SOURCE_CLOSED"
+    replacement = result.replacement_text.strip()
+    if not replacement:
+        return "", "ACTION_EXECUTOR_EMPTY_REPLACEMENT"
+    if replacement == target:
+        return "", RewriteBlockReason.NO_OP_REWRITE.value
+    allowed_operations = {
+        RewritePolicy.CAUTIOUS_OUTCOME_REWRITE: {
+            EpistemicOperation.FACT_TO_GOAL,
+            EpistemicOperation.FACT_TO_PLAN,
+            EpistemicOperation.FACT_TO_CONDITION,
+            EpistemicOperation.ADD_VERIFICATION_BOUNDARY,
+        },
+        RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE: {
+            EpistemicOperation.FACT_TO_GOAL,
+            EpistemicOperation.FACT_TO_CONDITION,
+            EpistemicOperation.ADD_SCOPE_LIMITATION,
+            EpistemicOperation.ADD_VERIFICATION_BOUNDARY,
+        },
+        RewritePolicy.WEAKEN_CAUSALITY: {
+            EpistemicOperation.WEAKEN_CAUSALITY,
+            EpistemicOperation.FACT_TO_CONDITION,
+        },
+        RewritePolicy.CLARIFY_QUANTIFIED_SCOPE: {
+            EpistemicOperation.CLARIFY_STATISTICAL_SCOPE,
+            EpistemicOperation.ADD_SCOPE_LIMITATION,
+        },
+        RewritePolicy.PRESERVE_NORMATIVE_STRENGTH: {
+            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+        },
+        RewritePolicy.PRESERVE_CONFIGURATION: {
+            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+        },
+        RewritePolicy.PRESERVE_METADATA: {
+            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+        },
+        RewritePolicy.PRESERVE_FORM_FIELD: {
+            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+        },
+        RewritePolicy.PRESERVE_AND_CLARIFY: {
+            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+        },
+    }.get(unit.rewrite_policy)
+    shift = detect_epistemic_shift(
+        target,
+        replacement,
+        result.epistemic_operation.value,
+    )
+    if shift.only_degree_word_change:
+        return "", "ONLY_DEGREE_WORD_CHANGE"
+    if allowed_operations is None:
+        return "", "REWRITE_POLICY_NOT_EXECUTABLE"
+    if (
+        result.epistemic_operation is not EpistemicOperation.NO_SAFE_OPERATION
+        and result.epistemic_operation not in allowed_operations
+    ):
+        return "", "EPISTEMIC_OPERATION_POLICY_MISMATCH"
+    if (
+        result.epistemic_operation is not EpistemicOperation.NO_SAFE_OPERATION
+        and not shift.detected
+    ):
+        return "", "EPISTEMIC_OPERATION_NOT_VISIBLE"
+    return original.replace(target, replacement, 1), None
+
+
+def _format_calculation_value(value: float) -> str:
+    return f"{value:g}"
+
+
+def _apply_internal_calculation_correction(
+    original: str,
+    unit: RewriteActionUnit,
+) -> tuple[str, str | None]:
+    """Apply one calculator-proven total correction without an LLM."""
+
+    target = unit.target_text
+    expected = unit.internal_expected_value
+    observed = unit.internal_observed_value
+    if expected is None or observed is None:
+        return "", "INTERNAL_CALCULATION_VALUE_MISSING"
+    if original.count(target) != 1:
+        return "", (
+            RewriteBlockReason.TARGET_NOT_FOUND.value
+            if target not in original
+            else RewriteBlockReason.TARGET_NOT_UNIQUE.value
+        )
+    observed_text = _format_calculation_value(observed)
+    expected_text = _format_calculation_value(expected)
+    pattern = re.compile(
+        rf"(?<![\d.]){re.escape(observed_text)}(?:\.0+)?(?![\d.])"
+    )
+    matches = list(pattern.finditer(target))
+    if len(matches) != 1:
+        return "", "INTERNAL_CALCULATION_TARGET_AMBIGUOUS"
+    corrected_target = pattern.sub(expected_text, target, count=1)
+    if corrected_target == target:
+        return "", "NO_OP_REWRITE"
+    return original.replace(target, corrected_target, 1), None
 
 
 def _build_plan(
@@ -314,6 +488,47 @@ def _build_plan(
     conflicting_ids = _unique(
         [value for row in rows for value in row.conflicting_citation_ids]
     )
+    related_ids = _unique(
+        [value for row in rows for value in row.related_citation_ids]
+    )
+    action_units: list[RewriteActionUnit] = []
+    seen_targets: set[str] = set()
+    for row in rows:
+        if (
+            not row.hypothesis_id
+            or not row.eligible
+            or row.effective_verdict is None
+            or row.rewrite_mode is None
+            or not row.target_text
+            or row.target_text in seen_targets
+        ):
+            continue
+        seen_targets.add(row.target_text)
+        action_units.append(
+            RewriteActionUnit(
+                item_id=row.item_id,
+                hypothesis_id=row.hypothesis_id,
+                target_text=row.target_text,
+                effective_verdict=row.effective_verdict,
+                rewrite_mode=row.rewrite_mode,
+                selected_action=row.selected_action,
+                allowed_assertions=row.allowed_assertions,
+                forbidden_assertions=row.forbidden_assertions,
+                supporting_citation_ids=row.positive_citation_ids,
+                refuting_citation_ids=row.negative_citation_ids,
+                conflicting_citation_ids=row.conflicting_citation_ids,
+                related_citation_ids=row.related_citation_ids,
+                claim_type=row.claim_type,
+                rewrite_policy=row.rewrite_policy,
+                rewrite_execution_kind=row.rewrite_execution_kind,
+                internal_check_status=row.internal_check_status,
+                internal_check_reason=row.internal_check_reason,
+                internal_check_expression=row.internal_check_expression,
+                internal_expected_value=row.internal_expected_value,
+                internal_observed_value=row.internal_observed_value,
+                internal_value_unit=row.internal_value_unit,
+            )
+        )
     claim_evidence_map: dict[str, dict[str, object]] = {}
     for row in rows:
         decision = (decisions or {}).get(row.item_id)
@@ -334,6 +549,7 @@ def _build_plan(
             ),
             "claim_direction": row.claim_direction.value,
             "allowed_citation_ids": allowed_ids,
+            "related_citation_ids": list(row.related_citation_ids),
             "judgment_mode": (
                 decision.judgment_mode.value if decision is not None else ""
             ),
@@ -346,6 +562,15 @@ def _build_plan(
             "selected_action": row.selected_action,
             "evidence_requirement": row.evidence_requirement,
             "verification_route": row.verification_route.value,
+            "claim_type": row.claim_type.value,
+            "rewrite_policy": row.rewrite_policy.value,
+            "rewrite_execution_kind": row.rewrite_execution_kind.value,
+            "internal_check_status": row.internal_check_status,
+            "internal_check_reason": row.internal_check_reason,
+            "internal_check_expression": row.internal_check_expression,
+            "internal_expected_value": row.internal_expected_value,
+            "internal_observed_value": row.internal_observed_value,
+            "internal_value_unit": row.internal_value_unit,
         }
     return ParagraphRewritePlan(
         paragraph_id=paragraph_id,
@@ -373,6 +598,8 @@ def _build_plan(
         positive_citation_ids=positive_ids,
         negative_citation_ids=negative_ids,
         conflicting_citation_ids=conflicting_ids,
+        related_citation_ids=related_ids,
+        action_units=action_units,
         rejected_hypothesis_ids=_unique(
             [
                 row.hypothesis_id
@@ -417,6 +644,34 @@ def _build_plan(
                 and (decision := (decisions or {}).get(row.item_id)) is not None
                 and decision.target_text
             ]
+            + [
+                _format_calculation_value(row.internal_observed_value)
+                for row in rows
+                if row.rewrite_policy
+                is RewritePolicy.INTERNAL_CALCULATION_CORRECTION
+                and row.internal_observed_value is not None
+            ]
+        ),
+        primary_claim_type=(
+            action_units[0].claim_type
+            if action_units
+            else rows[0].claim_type
+            if rows
+            else ClaimType.DESCRIPTIVE_CONTENT
+        ),
+        primary_policy=(
+            action_units[0].rewrite_policy
+            if action_units
+            else rows[0].rewrite_policy
+            if rows
+            else RewritePolicy.NO_OP
+        ),
+        primary_execution_kind=(
+            action_units[0].rewrite_execution_kind
+            if action_units
+            else rows[0].rewrite_execution_kind
+            if rows
+            else RewriteExecutionKind.PRESERVE_EXACT
         ),
     )
 
@@ -431,6 +686,7 @@ def _sources_for_plan(
             *plan.positive_citation_ids,
             *plan.negative_citation_ids,
             *plan.conflicting_citation_ids,
+            *plan.related_citation_ids,
         ]
     )
     wanted = set(wanted_order)
@@ -545,6 +801,9 @@ def _metadata(
         conflicting_source_ids=plan.conflicting_citation_ids,
         rejected_hypothesis_ids=plan.rejected_hypothesis_ids,
         decision_reason="；".join(_unique(list(reasons.values()))),
+        claim_type=plan.primary_claim_type,
+        rewrite_policy=plan.primary_policy,
+        rewrite_execution_kind=plan.primary_execution_kind,
     )
 
 
@@ -559,13 +818,11 @@ def propose_rewrites(
     *,
     rewrite_eligibilities: list[RewriteEligibility],
 ) -> RewriteLoopOutcome:
-    """Generate substantive text only from judged, actionable hypotheses.
+    """Generate text only from judged, actionable hypotheses.
 
-    There is no paragraph quota recovery in this function. Every substantive
-    candidate must use ``VerificationRoute.EXTERNAL_SEARCH``, have a real
-    SearchAgent decision, and be consumed through the corresponding Judgment
-    action. A paragraph without that complete chain cannot enter
-    ``proposed_rewrites``.
+    External claims require a complete SearchAgent decision. Document-internal
+    claims require a deterministic semantic-lock or calculation decision. Both
+    routes remain hypothesis-driven and pass the same quality gate.
     """
 
     started = perf_counter()
@@ -576,19 +833,6 @@ def propose_rewrites(
     rows = list(deduped.values())
 
     hypothesis_rows_for_gate = [row for row in rows if row.hypothesis_id]
-    internal_hypothesis_ids_for_gate = sorted(
-        {
-            row.hypothesis_id
-            for row in hypothesis_rows_for_gate
-            if row.verification_route is not VerificationRoute.EXTERNAL_SEARCH
-        }
-    )
-    if internal_hypothesis_ids_for_gate:
-        raise RuntimeError(
-            "DOCUMENT_INTERNAL_HYPOTHESIS_DISABLED: "
-            + ",".join(internal_hypothesis_ids_for_gate)
-        )
-
     external_hypothesis_ids_for_gate = {
         row.hypothesis_id for row in hypothesis_rows_for_gate
     }
@@ -706,7 +950,6 @@ def propose_rewrites(
         selected = [
             row
             for row in actionable_by_paragraph.get(record.paragraph_id, [])
-            if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
         ]
         arguments = [
             argument_by_id[value]
@@ -719,17 +962,259 @@ def propose_rewrites(
         final_violations: list[str] = []
         action_executor_calls = 0
         action_executor_successes = 0
+        attempted_inconclusive_ids: list[str] = []
+        inconclusive_quality_rejections: list[str] = []
+        action_executor_rejection_events: list[str] = []
+        quality_review_count = 0
+        paragraph_consistency_failure_count = 0
+        attempted_hypothesis_ids: list[str] = []
 
         # Try ranked, independently searched/judged hypotheses one by one.  A
         # paragraph is counted once and the first quality-passing hypothesis is
         # the sole applied hypothesis.  No direct/original-text fallback exists.
         for candidate_index, row in enumerate(selected):
+            attempted_hypothesis_ids.append(row.hypothesis_id)
             plan, sources, reasons = prepare_plan(record, [row])
             last_candidate = ""
             last_violations: list[str] = []
-            for attempt in range(1, max_attempts + 1):
+            is_internal_calculation = (
+                row.rewrite_execution_kind
+                is RewriteExecutionKind.INTERNAL_VERIFIED_REWRITE
+                and row.rewrite_policy
+                is RewritePolicy.INTERNAL_CALCULATION_CORRECTION
+            )
+            is_inconclusive = (
+                row.effective_verdict is EvidenceVerdict.INCONCLUSIVE
+                and plan.primary_mode is RewriteMode.CAUTIOUS_REWRITE
+            )
+
+            if is_internal_calculation and plan.action_units:
+                candidate, correction_error = _apply_internal_calculation_correction(
+                    record.original_content,
+                    plan.action_units[0],
+                )
+                returned_text = returned_text or bool(candidate)
+                if correction_error:
+                    last_violations = [correction_error]
+                else:
+                    quality_review_count += 1
+                    review = _review_candidate(
+                        record.original_content,
+                        candidate,
+                        plan=plan,
+                        sources=sources,
+                        deterministic_change_type=(
+                            "INTERNAL_CALCULATION_CORRECTION"
+                        ),
+                    )
+                    last_violations = list(review.violations)
+                    if review.valid and review.substantive:
+                        return _ParagraphRunResult(
+                            index=index,
+                            paragraph_id=record.paragraph_id,
+                            text=review.text,
+                            calls=calls,
+                            failure=None,
+                            quality_violations=[],
+                            assertions_added=[],
+                            assertion_citation_map={},
+                            returned_text=returned_text,
+                            quality_grade=review.quality_grade,
+                            applied_hypothesis_ids=[row.hypothesis_id],
+                            applied_route=row.verification_route,
+                            applied_mode=RewriteMode.CORRECTION,
+                            quality_review_count=quality_review_count,
+                            attempted_hypothesis_ids=attempted_hypothesis_ids,
+                        )
+                final_violations = list(last_violations)
+                failure_trail.append(
+                    f"{row.hypothesis_id}:"
+                    + (
+                        "|".join(last_violations)
+                        or "INTERNAL_CALCULATION_NOT_APPLIED"
+                    )
+                )
+                if candidate_index + 1 < len(selected):
+                    continue
+                break
+
+            # INCONCLUSIVE is a searched/judged business action, not a failed
+            # search.  Execute its exact target first and let code perform the
+            # replacement; do not spend two broad paragraph generations before
+            # trying the constrained action.
+            action_executor = getattr(llm, "execute_judgment_action", None)
+            if is_inconclusive:
+                attempted_inconclusive_ids.append(row.hypothesis_id)
+            if is_inconclusive:
+                if not callable(action_executor) or not plan.action_units:
+                    last_violations = ["ACTION_EXECUTOR_UNAVAILABLE"]
+                else:
+                    # Give every document form one semantic execution attempt.
+                    # Semantic-lock tasks then use a fact-closed deterministic
+                    # fallback; evidence-dependent cautious tasks retain one
+                    # violation-aware retry.
+                    executor_attempts = (
+                        (1,)
+                        if row.rewrite_execution_kind
+                        is RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
+                        else (1, 2)
+                    )
+                    for executor_attempt in executor_attempts:
+                        action_executor_calls += 1
+                        calls += 1
+                        executor_plan = plan.model_copy(
+                            update={
+                                "prompt_variant": (
+                                    "JUDGMENT_ACTION_EXECUTOR"
+                                    if executor_attempt == 1
+                                    else "JUDGMENT_ACTION_EXECUTOR_RETRY"
+                                ),
+                                "retry_candidate": last_candidate,
+                                "retry_violations": list(last_violations),
+                            }
+                        )
+                        execution: JudgmentActionExecutionEnvelope | str | None = None
+                        try:
+                            execution = action_executor(
+                                record.paragraph_id,
+                                record.summary,
+                                record.original_content,
+                                arguments,
+                                sources,
+                                session_context,
+                                query_time_range,
+                                (
+                                    paragraph_list[index - 1].original_content
+                                    if index > 0
+                                    else None
+                                ),
+                                reasons,
+                                executor_plan,
+                            )
+                            candidate, execution_error = _apply_action_execution(
+                                record.original_content,
+                                plan.action_units[0],
+                                execution,
+                            )
+                            last_candidate = candidate
+                            returned_text = returned_text or bool(candidate)
+                            if execution_error:
+                                last_violations = [execution_error]
+                                final_violations = list(last_violations)
+                                action_executor_rejection_events.extend(last_violations)
+                                continue
+                            quality_review_count += 1
+                            review = _review_candidate(
+                                record.original_content,
+                                candidate,
+                                plan=plan,
+                                sources=sources,
+                                action_execution=(
+                                    execution
+                                    if isinstance(
+                                        execution, JudgmentActionExecutionEnvelope
+                                    )
+                                    else None
+                                ),
+                            )
+                            last_violations = list(review.violations)
+                            if any(
+                                value.startswith("PARAGRAPH_")
+                                or value == "GRAMMAR_PUNCTUATION_ERROR"
+                                for value in last_violations
+                            ):
+                                paragraph_consistency_failure_count += 1
+                            final_violations = list(last_violations)
+                            action_executor_rejection_events.extend(last_violations)
+                            if review.valid and review.substantive:
+                                action_executor_successes += 1
+                                return _ParagraphRunResult(
+                                    index=index,
+                                    paragraph_id=record.paragraph_id,
+                                    text=review.text,
+                                    calls=calls,
+                                    failure=None,
+                                    quality_violations=[],
+                                    assertions_added=review.assertions_added,
+                                    assertion_citation_map=review.assertion_citation_map,
+                                    returned_text=returned_text,
+                                    quality_grade=review.quality_grade,
+                                    applied_hypothesis_ids=[row.hypothesis_id],
+                                    applied_route=row.verification_route,
+                                    applied_mode=plan.primary_mode,
+                                    action_executor_calls=action_executor_calls,
+                                    action_executor_successes=action_executor_successes,
+                                    attempted_inconclusive_ids=attempted_inconclusive_ids,
+                                    epistemic_shift_detected=(
+                                        review.epistemic_shift_detected
+                                    ),
+                                    action_executor_rejection_events=(
+                                        action_executor_rejection_events
+                                    ),
+                                    quality_review_count=quality_review_count,
+                                    paragraph_consistency_failure_count=(
+                                        paragraph_consistency_failure_count
+                                    ),
+                                    attempted_hypothesis_ids=attempted_hypothesis_ids,
+                                )
+                        except Exception as exc:  # noqa: BLE001
+                            last_violations = [f"{type(exc).__name__}: {exc}"]
+                            final_violations = list(last_violations)
+                            action_executor_rejection_events.extend(last_violations)
+                if (
+                    row.rewrite_execution_kind
+                    is RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
+                ):
+                    deterministic = deterministic_editorial_rewrite(
+                        record.original_content
+                    )
+                    if deterministic.applicable:
+                        quality_review_count += 1
+                        review = _review_candidate(
+                            record.original_content,
+                            deterministic.text,
+                            plan=plan,
+                            sources=[],
+                            deterministic_change_type=deterministic.change_type,
+                        )
+                        if review.valid and review.substantive:
+                            return _ParagraphRunResult(
+                                index=index,
+                                paragraph_id=record.paragraph_id,
+                                text=review.text,
+                                calls=calls,
+                                failure=None,
+                                quality_violations=[],
+                                assertions_added=[],
+                                assertion_citation_map={},
+                                fallback_used=True,
+                                returned_text=True,
+                                quality_grade=review.quality_grade,
+                                applied_hypothesis_ids=[row.hypothesis_id],
+                                applied_route=row.verification_route,
+                                applied_mode=plan.primary_mode,
+                                action_executor_calls=action_executor_calls,
+                                action_executor_successes=action_executor_successes,
+                                attempted_inconclusive_ids=attempted_inconclusive_ids,
+                                action_executor_rejection_events=(
+                                    action_executor_rejection_events
+                                ),
+                                quality_review_count=quality_review_count,
+                                attempted_hypothesis_ids=attempted_hypothesis_ids,
+                            )
+                inconclusive_quality_rejections.extend(last_violations)
+                failure_trail.append(
+                    f"{row.hypothesis_id}:"
+                    + ("|".join(last_violations) or "HYPOTHESIS_ACTION_NOT_APPLIED")
+                )
+                if candidate_index + 1 < len(selected):
+                    continue
+                break
+
+            attempt_limit = max_attempts
+            for attempt in range(1, attempt_limit + 1):
                 calls += 1
-                if attempt == 1:
+                if attempt == 1 and not (is_inconclusive and last_violations):
                     attempt_plan = plan
                 else:
                     # The last attempt is action-only: it must visibly execute
@@ -766,6 +1251,7 @@ def propose_rewrites(
                     candidate = (proposed or "").strip()
                     last_candidate = candidate
                     returned_text = returned_text or bool(candidate)
+                    quality_review_count += 1
                     review = _review_candidate(
                         record.original_content,
                         candidate,
@@ -773,6 +1259,12 @@ def propose_rewrites(
                         sources=sources,
                     )
                     last_violations = list(review.violations)
+                    if any(
+                        value.startswith("PARAGRAPH_")
+                        or value == "GRAMMAR_PUNCTUATION_ERROR"
+                        for value in last_violations
+                    ):
+                        paragraph_consistency_failure_count += 1
                     final_violations = list(last_violations)
                     if review.valid and review.substantive:
                         return _ParagraphRunResult(
@@ -787,72 +1279,17 @@ def propose_rewrites(
                             returned_text=returned_text,
                             quality_grade=review.quality_grade,
                             applied_hypothesis_ids=[row.hypothesis_id],
-                            applied_route=VerificationRoute.EXTERNAL_SEARCH,
+                            applied_route=row.verification_route,
                             applied_mode=plan.primary_mode,
                             action_executor_calls=action_executor_calls,
                             action_executor_successes=action_executor_successes,
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    last_violations = [f"{type(exc).__name__}: {exc}"]
-                    final_violations = list(last_violations)
-
-            action_executor = getattr(llm, "execute_judgment_action", None)
-            if callable(action_executor):
-                action_executor_calls += 1
-                calls += 1
-                executor_plan = plan.model_copy(
-                    update={
-                        "prompt_variant": "JUDGMENT_ACTION_EXECUTOR",
-                        "retry_candidate": last_candidate,
-                        "retry_violations": list(last_violations),
-                    }
-                )
-                try:
-                    proposed = action_executor(
-                        record.paragraph_id,
-                        record.summary,
-                        record.original_content,
-                        arguments,
-                        sources,
-                        session_context,
-                        query_time_range,
-                        (
-                            paragraph_list[index - 1].original_content
-                            if index > 0
-                            else None
-                        ),
-                        reasons,
-                        executor_plan,
-                    )
-                    candidate = (proposed or "").strip()
-                    last_candidate = candidate
-                    returned_text = returned_text or bool(candidate)
-                    review = _review_candidate(
-                        record.original_content,
-                        candidate,
-                        plan=plan,
-                        sources=sources,
-                    )
-                    last_violations = list(review.violations)
-                    final_violations = list(last_violations)
-                    if review.valid and review.substantive:
-                        action_executor_successes += 1
-                        return _ParagraphRunResult(
-                            index=index,
-                            paragraph_id=record.paragraph_id,
-                            text=review.text,
-                            calls=calls,
-                            failure=None,
-                            quality_violations=[],
-                            assertions_added=review.assertions_added,
-                            assertion_citation_map=review.assertion_citation_map,
-                            returned_text=returned_text,
-                            quality_grade=review.quality_grade,
-                            applied_hypothesis_ids=[row.hypothesis_id],
-                            applied_route=VerificationRoute.EXTERNAL_SEARCH,
-                            applied_mode=plan.primary_mode,
-                            action_executor_calls=action_executor_calls,
-                            action_executor_successes=action_executor_successes,
+                            attempted_inconclusive_ids=attempted_inconclusive_ids,
+                            inconclusive_quality_rejections=inconclusive_quality_rejections,
+                            quality_review_count=quality_review_count,
+                            paragraph_consistency_failure_count=(
+                                paragraph_consistency_failure_count
+                            ),
+                            attempted_hypothesis_ids=attempted_hypothesis_ids,
                         )
                 except Exception as exc:  # noqa: BLE001
                     last_violations = [f"{type(exc).__name__}: {exc}"]
@@ -868,8 +1305,6 @@ def propose_rewrites(
             if candidate_index + 1 < len(selected):
                 continue
 
-        # DOCUMENT_INTERNAL candidates are intentionally not executable in
-        # production. Every substantive rewrite must have passed SearchAgent.
         return _ParagraphRunResult(
             index=index,
             paragraph_id=record.paragraph_id,
@@ -881,6 +1316,14 @@ def propose_rewrites(
             quality_grade="NO_OP",
             action_executor_calls=action_executor_calls,
             action_executor_successes=action_executor_successes,
+            attempted_inconclusive_ids=attempted_inconclusive_ids,
+            inconclusive_quality_rejections=inconclusive_quality_rejections,
+            action_executor_rejection_events=action_executor_rejection_events,
+            quality_review_count=quality_review_count,
+            paragraph_consistency_failure_count=(
+                paragraph_consistency_failure_count
+            ),
+            attempted_hypothesis_ids=attempted_hypothesis_ids,
         )
 
     completed: dict[int, _ParagraphRunResult] = {}
@@ -920,16 +1363,23 @@ def propose_rewrites(
         plan, sources, reasons = prepare_plan(
             paragraph_by_id[result.paragraph_id], applied_rows
         )
-        if result.applied_route is not VerificationRoute.EXTERNAL_SEARCH:
-            raise RuntimeError(
-                "SUBSTANTIVE_REWRITE_REQUIRES_EXTERNAL_SEARCH: "
-                f"paragraph={result.paragraph_id}, route={result.applied_route}"
-            )
         value = _metadata(result.paragraph_id, applied_rows, plan, reasons)
         value = value.model_copy(
             update={
                 "rewrite_type": (
-                    "EVIDENCE_BACKED" if sources else "JUDGMENT_DRIVEN"
+                    "DOCUMENT_INTERNAL"
+                    if result.applied_route
+                    is VerificationRoute.DOCUMENT_INTERNAL
+                    else
+                    "EVIDENCE_BACKED"
+                    if any(
+                        [
+                            *plan.positive_citation_ids,
+                            *plan.negative_citation_ids,
+                            *plan.conflicting_citation_ids,
+                        ]
+                    )
+                    else "JUDGMENT_DRIVEN"
                 ),
                 "rewrite_mode": result.applied_mode or plan.primary_mode,
                 "hypothesis_ids": list(result.applied_hypothesis_ids),
@@ -943,9 +1393,15 @@ def propose_rewrites(
                 ),
                 "negative_source_ids": plan.negative_citation_ids,
                 "conflicting_source_ids": plan.conflicting_citation_ids,
+                "related_source_ids": plan.related_citation_ids,
                 "decision_reason": (
                     "；".join(_unique(list(reasons.values())))
-                    or "外部检索裁决已授权执行该假说的预声明正文动作。"
+                    or (
+                        "文内计算或语义锁已授权执行该假说的约束动作。"
+                        if result.applied_route
+                        is VerificationRoute.DOCUMENT_INTERNAL
+                        else "外部检索裁决已授权执行该假说的预声明正文动作。"
+                    )
                 ),
                 "quality_status": "PASSED",
                 "quality_grade": result.quality_grade,
@@ -956,19 +1412,6 @@ def propose_rewrites(
             }
         )
         metadata[result.paragraph_id] = value
-
-    # Production invariant: the document-level pipeline must never report a
-    # substantive result from the retired DOCUMENT_INTERNAL route.
-    invalid_routes = [
-        paragraph_id
-        for paragraph_id, value in metadata.items()
-        if value.rewrite_type == "DOCUMENT_INTERNAL"
-    ]
-    if invalid_routes:
-        raise RuntimeError(
-            "DOCUMENT_INTERNAL_SUBSTANTIVE_REWRITE_DISABLED: "
-            + ",".join(sorted(invalid_routes))
-        )
 
     quality_rejections = {
         result.paragraph_id: result.failure
@@ -1003,6 +1446,15 @@ def propose_rewrites(
         if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
     }
     internal_ids = hypothesis_ids - external_ids
+    primary_ids: set[str] = set()
+    primary_seen_paragraphs: set[str] = set()
+    for row in hypothesis_rows:
+        if not row.paragraph_id or row.paragraph_id in primary_seen_paragraphs:
+            continue
+        primary_seen_paragraphs.add(row.paragraph_id)
+        primary_ids.add(row.hypothesis_id)
+    primary_external_ids = primary_ids & external_ids
+    alternative_external_ids = external_ids - primary_external_ids
     applied_ids = {
         hypothesis_id
         for result in completed.values()
@@ -1010,6 +1462,7 @@ def propose_rewrites(
         if result.text
     }
     applied_external = applied_ids & external_ids
+    applied_primary_external = applied_ids & primary_external_ids
     applied_internal = applied_ids & internal_ids
     searched_ids = {
         hypothesis_id
@@ -1019,6 +1472,34 @@ def propose_rewrites(
     }
     internally_verified_ids = internal_ids & set(evidence_decisions)
     judged_ids = hypothesis_ids & set(evidence_decisions)
+    searched_primary_ids = searched_ids & primary_external_ids
+    judged_primary_ids = judged_ids & primary_ids
+    inconclusive_primary_ids = {
+        row.hypothesis_id
+        for row in hypothesis_rows
+        if row.hypothesis_id in primary_ids
+        and row.effective_verdict is EvidenceVerdict.INCONCLUSIVE
+    }
+    attempted_inconclusive_ids = {
+        hypothesis_id
+        for result in completed.values()
+        for hypothesis_id in result.attempted_inconclusive_ids
+    }
+    attempted_primary_inconclusive = (
+        attempted_inconclusive_ids & inconclusive_primary_ids
+    )
+    applied_inconclusive_ids = applied_ids & inconclusive_primary_ids
+    inconclusive_rejection_counts = Counter(
+        reason.split(":", 1)[0]
+        for result in completed.values()
+        if not result.text
+        for reason in result.inconclusive_quality_rejections
+    )
+    action_executor_rejection_event_counts = Counter(
+        reason.split(":", 1)[0]
+        for result in completed.values()
+        for reason in result.action_executor_rejection_events
+    )
     actionable_ids = {row.hypothesis_id for row in hypothesis_rows if row.eligible}
     decision_actionable_ids = {
         row.hypothesis_id for row in hypothesis_rows if row.decision_actionable
@@ -1030,6 +1511,19 @@ def propose_rewrites(
     }
     content_count = sum(
         _content_paragraph(row.original_content) for row in paragraph_list
+    )
+    content_paragraph_ids = {
+        row.paragraph_id
+        for row in paragraph_list
+        if _content_paragraph(row.original_content)
+    }
+    primary_covered_paragraph_ids = {
+        row.paragraph_id
+        for row in hypothesis_rows
+        if row.hypothesis_id in primary_ids and row.paragraph_id
+    }
+    primary_uncovered_ids = sorted(
+        content_paragraph_ids - primary_covered_paragraph_ids
     )
     proposed_ids = set(proposed)
     substantive_without_hypothesis = sum(
@@ -1080,8 +1574,77 @@ def propose_rewrites(
         len(proposed_ids) / len(paragraph_list) if paragraph_list else 0.0
     )
     content_coverage = len(proposed_ids) / content_count if content_count else 0.0
-    external_application_rate = (
-        len(applied_external) / len(external_ids) if external_ids else 0.0
+    hypothesis_row_by_id = {
+        row.hypothesis_id: row for row in hypothesis_rows if row.hypothesis_id
+    }
+    primary_rows = [
+        hypothesis_row_by_id[hypothesis_id]
+        for hypothesis_id in primary_ids
+        if hypothesis_id in hypothesis_row_by_id
+    ]
+    claim_type_counts = Counter(row.claim_type.value for row in primary_rows)
+    policy_counts = Counter(row.rewrite_policy.value for row in primary_rows)
+    attempted_hypothesis_ids = [
+        hypothesis_id
+        for result in completed.values()
+        for hypothesis_id in result.attempted_hypothesis_ids
+    ]
+    policy_attempt_counts = Counter(
+        hypothesis_row_by_id[hypothesis_id].rewrite_policy.value
+        for hypothesis_id in attempted_hypothesis_ids
+        if hypothesis_id in hypothesis_row_by_id
+    )
+    policy_success_counts = Counter(
+        value.rewrite_policy.value for value in metadata.values()
+    )
+    policy_rejection_counts = Counter(policy_attempt_counts)
+    policy_rejection_counts.subtract(policy_success_counts)
+    policy_rejection_counts = Counter(
+        {
+            policy: max(0, count)
+            for policy, count in policy_rejection_counts.items()
+        }
+    )
+    policy_rejection_reasons: dict[str, Counter[str]] = {}
+    for paragraph_id, reason in quality_rejections.items():
+        candidates = actionable_by_paragraph.get(paragraph_id, [])
+        if not candidates:
+            continue
+        policy = candidates[0].rewrite_policy.value
+        bucket = policy_rejection_reasons.setdefault(policy, Counter())
+        for value in reason.split("|"):
+            bucket[value.split(":", 1)[0]] += 1
+    internal_check_counts = Counter(
+        row.internal_check_status for row in primary_rows if row.internal_check_status
+    )
+    rejection_events = [
+        value
+        for result in completed.values()
+        for value in result.action_executor_rejection_events
+    ]
+    policy_preserve_count = sum(
+        row.rewrite_execution_kind is RewriteExecutionKind.PRESERVE_EXACT
+        for row in primary_rows
+    )
+    preserve_exact_count = policy_preserve_count
+    semantic_locked_rewrite_count = sum(
+        value.rewrite_execution_kind
+        is RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
+        for value in metadata.values()
+    )
+    external_evidence_rewrite_count = sum(
+        value.rewrite_execution_kind is RewriteExecutionKind.EVIDENCE_REWRITE
+        for value in metadata.values()
+    )
+    document_constrained_rewrite_count = sum(
+        value.rewrite_execution_kind
+        is RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
+        for value in metadata.values()
+    )
+    internal_calculation_rewrite_count = sum(
+        value.rewrite_execution_kind
+        is RewriteExecutionKind.INTERNAL_VERIFIED_REWRITE
+        for value in metadata.values()
     )
     acceptance_failures: list[str] = []
     if len(paragraph_list) >= 10:
@@ -1093,20 +1656,18 @@ def propose_rewrites(
             acceptance_failures.append(
                 f"CONTENT_REWRITE_COVERAGE={content_coverage:.4f}"
             )
-        if not 0.60 <= external_application_rate <= 0.80:
-            acceptance_failures.append(
-                f"EXTERNAL_HYPOTHESIS_APPLICATION_RATE={external_application_rate:.4f}"
-            )
-        if internal_ids or applied_internal:
-            acceptance_failures.append("DOCUMENT_INTERNAL_PATH_USED")
         if substantive_without_hypothesis:
             acceptance_failures.append(
                 f"SUBSTANTIVE_WITHOUT_HYPOTHESIS={substantive_without_hypothesis}"
             )
-        if len(searched_ids) != len(external_ids):
+        if len(searched_primary_ids) != len(primary_external_ids):
             acceptance_failures.append(
-                f"SEARCH_COMPLETION={len(searched_ids)}/{len(external_ids)}"
+                "PRIMARY_SEARCH_COMPLETION="
+                f"{len(searched_primary_ids)}/{len(primary_external_ids)}"
             )
+    # No rewrite cap is applied here.  Falling short of a launch KPI is an
+    # acceptance failure, not evidence that a safety limit was reached.
+    safe_rewrite_limit_reached = False
 
     # Coverage/application percentages are launch KPIs, not integrity
     # invariants.  Always return the real result and diagnostics by default so
@@ -1120,8 +1681,8 @@ def propose_rewrites(
             "rewrite acceptance target unmet: "
             + "; ".join(acceptance_failures)
             + f"; proposed_paragraphs={len(proposed_ids)}"
-            + f"; external_hypotheses={len(external_ids)}"
-            + f"; applied_external={len(applied_external)}"
+            + f"; primary_external_hypotheses={len(primary_external_ids)}"
+            + f"; applied_primary_external={len(applied_primary_external)}"
         )
 
     elapsed_ms = int((perf_counter() - started) * 1000)
@@ -1186,6 +1747,13 @@ def propose_rewrites(
             bool(result.calls and not result.text) for result in completed.values()
         ),
         deterministic_structural_count=len(applied_internal),
+        fallback_attempted_count=sum(
+            result.fallback_used for result in completed.values()
+        ),
+        fallback_substantive_count=sum(
+            result.fallback_used and bool(result.text)
+            for result in completed.values()
+        ),
         rewritten_paragraph_count=len(proposed),
         paragraph_rewrite_rate=(
             round(len(proposed) / content_count, 4) if content_count else 0.0
@@ -1226,6 +1794,7 @@ def propose_rewrites(
         correction_rewrite_count=generated_mode_counts[RewriteMode.CORRECTION.value],
         balanced_rewrite_count=generated_mode_counts[RewriteMode.BALANCED_REWRITE.value],
         cautious_rewrite_count=generated_mode_counts[RewriteMode.CAUTIOUS_REWRITE.value],
+        inconclusive_cautious_count=len(applied_inconclusive_ids),
         editorial_rewrite_count=generated_mode_counts[RewriteMode.EDITORIAL_REWRITE.value],
         no_evidence_editorial_count=len(applied_internal),
         no_rewrite_reasons=no_rewrite_reasons,
@@ -1255,8 +1824,11 @@ def propose_rewrites(
             else 0.0
         ),
         external_hypothesis_action_rate=(
-            round(len(applied_external) / len(external_ids), 4)
-            if external_ids
+            round(
+                len(applied_primary_external) / len(primary_external_ids),
+                4,
+            )
+            if primary_external_ids
             else 0.0
         ),
         internal_hypothesis_action_rate=(
@@ -1290,8 +1862,185 @@ def propose_rewrites(
         action_executor_success_count=sum(
             result.action_executor_successes for result in completed.values()
         ),
+        primary_external_hypothesis_count=len(primary_external_ids),
+        primary_hypothesis_count=len(primary_ids),
+        alternative_external_hypothesis_count=len(alternative_external_ids),
+        searched_primary_hypothesis_count=len(searched_primary_ids),
+        judged_primary_hypothesis_count=len(judged_primary_ids),
+        inconclusive_hypothesis_count=len(inconclusive_primary_ids),
+        inconclusive_rewrite_attempt_count=len(attempted_primary_inconclusive),
+        inconclusive_action_executor_call_count=sum(
+            result.action_executor_calls for result in completed.values()
+        ),
+        inconclusive_action_executor_success_count=sum(
+            result.action_executor_successes for result in completed.values()
+        ),
+        inconclusive_quality_pass_count=len(applied_inconclusive_ids),
+        inconclusive_quality_reject_count=max(
+            0, len(attempted_primary_inconclusive) - len(applied_inconclusive_ids)
+        ),
+        inconclusive_quality_rejection_reasons=dict(inconclusive_rejection_counts),
+        claim_type_counts=dict(claim_type_counts),
+        claim_type_classification_failure_count=sum(
+            row.claim_type_confidence < 0.5 for row in primary_rows
+        ),
+        policy_counts=dict(policy_counts),
+        policy_attempt_counts=dict(policy_attempt_counts),
+        policy_success_counts=dict(policy_success_counts),
+        policy_rejection_counts=dict(policy_rejection_counts),
+        policy_rejection_reasons={
+            policy: dict(reasons)
+            for policy, reasons in policy_rejection_reasons.items()
+        },
+        normative_strength_weakened_reject_count=sum(
+            "NORMATIVE_STRENGTH_WEAKENED" in value for value in rejection_events
+        ),
+        configuration_value_changed_reject_count=sum(
+            "CONFIGURATION_VALUE_CHANGED" in value for value in rejection_events
+        ),
+        form_field_changed_reject_count=sum(
+            "FORM_FIELD_CHANGED" in value for value in rejection_events
+        ),
+        metadata_changed_reject_count=sum(
+            "METADATA_CHANGED" in value for value in rejection_events
+        ),
+        internal_calculation_count=sum(internal_check_counts.values()),
+        internal_calculation_consistent_count=internal_check_counts["CONSISTENT"],
+        internal_calculation_inconsistent_count=internal_check_counts["INCONSISTENT"],
+        internal_calculation_uncomputable_count=internal_check_counts["UNCOMPUTABLE"],
+        paragraph_consistency_check_count=sum(
+            result.quality_review_count for result in completed.values()
+        ),
+        paragraph_consistency_failure_count=sum(
+            result.paragraph_consistency_failure_count
+            for result in completed.values()
+        ),
+        grammar_punctuation_reject_count=sum(
+            "GRAMMAR_PUNCTUATION_ERROR" in value for value in rejection_events
+        ),
+        modality_conflict_reject_count=sum(
+            "PARAGRAPH_MODALITY_CONFLICT" in value for value in rejection_events
+        ),
+        actionable_primary_hypothesis_count=sum(row.eligible for row in primary_rows),
+        safe_rewrite_attempt_count=len(attempted_hypothesis_ids),
+        policy_preserve_count=policy_preserve_count,
+        policy_no_op_count=sum(
+            row.rewrite_policy is RewritePolicy.NO_OP for row in primary_rows
+        ),
+        preserve_exact_count=preserve_exact_count,
+        semantic_locked_rewrite_count=semantic_locked_rewrite_count,
+        external_evidence_rewrite_count=external_evidence_rewrite_count,
+        document_constrained_rewrite_count=document_constrained_rewrite_count,
+        internal_calculation_rewrite_count=internal_calculation_rewrite_count,
+        safe_rewrite_limit_reached=safe_rewrite_limit_reached,
+        target_not_reached_reason=(
+            "TARGET_NOT_REACHED_DUE_TO_SAFE_REWRITE_LIMIT"
+            if safe_rewrite_limit_reached
+            else ""
+        ),
+        related_citation_count=len(
+            {
+                citation_id
+                for row in hypothesis_rows
+                for citation_id in row.related_citation_ids
+            }
+        ),
+        executed_hypothesis_count=len(applied_ids),
+        skipped_hypothesis_count=max(0, len(judged_primary_ids - applied_ids)),
         acceptance_target_met=not acceptance_failures,
         acceptance_failures=acceptance_failures,
+        primary_eligible_paragraph_count=len(content_paragraph_ids),
+        primary_covered_paragraph_count=len(primary_covered_paragraph_ids),
+        primary_uncovered_paragraph_count=len(primary_uncovered_ids),
+        primary_uncovered_paragraph_ids=primary_uncovered_ids,
+        primary_uncovered_reasons={
+            paragraph_id: "NO_PRIMARY_HYPOTHESIS"
+            for paragraph_id in primary_uncovered_ids
+        },
+        primary_hypothesis_coverage_rate=(
+            round(
+                len(primary_covered_paragraph_ids) / len(content_paragraph_ids),
+                4,
+            )
+            if content_paragraph_ids
+            else 0.0
+        ),
+        inconclusive_rewrite_attempt_rate=(
+            round(
+                len(attempted_primary_inconclusive)
+                / len(inconclusive_primary_ids),
+                4,
+            )
+            if inconclusive_primary_ids
+            else 0.0
+        ),
+        inconclusive_action_executor_success_rate=(
+            round(
+                sum(
+                    result.action_executor_successes
+                    for result in completed.values()
+                )
+                / sum(
+                    result.action_executor_calls
+                    for result in completed.values()
+                ),
+                4,
+            )
+            if sum(
+                result.action_executor_calls
+                for result in completed.values()
+            )
+            else 0.0
+        ),
+        inconclusive_quality_pass_rate=(
+            round(
+                len(applied_inconclusive_ids)
+                / len(attempted_primary_inconclusive),
+                4,
+            )
+            if attempted_primary_inconclusive
+            else 0.0
+        ),
+        epistemic_shift_detected_count=sum(
+            result.epistemic_shift_detected for result in completed.values()
+        ),
+        only_degree_word_change_reject_count=action_executor_rejection_event_counts[
+            "ONLY_DEGREE_WORD_CHANGE"
+        ],
+        target_not_found_count=action_executor_rejection_event_counts[
+            RewriteBlockReason.TARGET_NOT_FOUND.value
+        ]
+        + blocked[RewriteBlockReason.TARGET_NOT_FOUND.value],
+        target_not_unique_count=action_executor_rejection_event_counts[
+            RewriteBlockReason.TARGET_NOT_UNIQUE.value
+        ]
+        + blocked[RewriteBlockReason.TARGET_NOT_UNIQUE.value],
+        protected_assertion_violation_count=sum(
+            count
+            for reason, count in action_executor_rejection_event_counts.items()
+            if reason.startswith(("PROTECTED_ASSERTION_DROPPED", "ORIGINAL_NUMERIC_FACT_DROPPED"))
+        ),
+        unsupported_assertion_count=sum(
+            count
+            for reason, count in action_executor_rejection_event_counts.items()
+            if "WITHOUT_CITATION" in reason
+        ),
+        executed_primary_hypothesis_count=len(applied_primary_external),
+        executed_primary_hypothesis_rate=(
+            round(len(applied_primary_external) / len(primary_external_ids), 4)
+            if primary_external_ids
+            else 0.0
+        ),
+        hypothesis_driven_full_coverage_rate=(
+            round(len(proposed_ids) / len(paragraph_list), 4)
+            if paragraph_list
+            else 0.0
+        ),
+        hypothesis_driven_content_coverage_rate=(
+            round(len(proposed_ids) / content_count, 4)
+            if content_count
+            else 0.0
+        ),
         chain_failed=bool(actionable_by_paragraph and not proposed),
         chain_failure_reason=(
             "NO_HYPOTHESIS_ACTION_APPLIED"

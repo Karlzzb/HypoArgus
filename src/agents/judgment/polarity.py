@@ -30,7 +30,9 @@ from infra.retrieval import RetrievalKind, Source
 
 __all__ = ["reconcile_evidence_decision"]
 
-_NUMBER_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(%|％|学时|学分|周|门|项|人)?")
+_NUMBER_RE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*(%|％|学时|学分|周|年|个月|门|项|人)?"
+)
 _ORG_RE = re.compile(
     r"(?:教育部|国务院|工业和信息化部|国家发展和改革委员会|"
     r"[\u4e00-\u9fffA-Za-z0-9·（）()]{2,36}(?:大学|学院|学校|公司|集团|协会|委员会)|"
@@ -142,6 +144,34 @@ def _source_text(source: Source) -> str:
     )
 
 
+def _validity_duration(text: str) -> tuple[str, float | None] | None:
+    """Extract certificate/qualification validity semantics."""
+
+    normalized = _norm(text)
+    if not any(marker in normalized for marker in ("证书", "资格", "有效期", "续证")):
+        return None
+    if any(
+        marker in normalized
+        for marker in ("终身有效", "永久有效", "长期有效", "无需续证", "不需续证")
+    ):
+        return ("LIFETIME", None)
+    if re.search(
+        r"(?:有效期(?:可能)?(?:有限制|有限|受限|有期限)|"
+        r"证书(?:可能)?(?:到期|失效)|需要?续证|需定期登记)",
+        normalized,
+    ):
+        return ("LIMITED_UNKNOWN", None)
+    match = re.search(r"有效期(?:为|是)?(\d+(?:\.\d+)?)年", normalized)
+    if match is None:
+        match = re.search(r"(\d+(?:\.\d+)?)年(?:有效期|有效)", normalized)
+    if match is not None:
+        return ("FIXED_MONTHS", float(match.group(1)) * 12.0)
+    match = re.search(r"有效期(?:为|是)?(\d+(?:\.\d+)?)个月", normalized)
+    if match is not None:
+        return ("FIXED_MONTHS", float(match.group(1)))
+    return None
+
+
 def _same_metric(target: str, source_text: str) -> bool:
     target_words = _keywords(target)
     source_words = _keywords(source_text)
@@ -158,6 +188,18 @@ def _strong_support(target: str, source: Source) -> bool:
     source_norm = _norm(source_text)
     if target_norm and target_norm in source_norm:
         return True
+    target_duration = _validity_duration(target)
+    source_duration = _validity_duration(source_text)
+    if target_duration is not None:
+        if source_duration is None or target_duration[0] != source_duration[0]:
+            return False
+        if target_duration[0] == "FIXED_MONTHS":
+            return math.isclose(
+                float(target_duration[1] or 0.0),
+                float(source_duration[1] or 0.0),
+                abs_tol=0.5,
+            )
+        return True
     if not _same_metric(target, source_text):
         return False
     if _NEGATION_RE.search(source_text) and not _NEGATION_RE.search(target):
@@ -167,6 +209,17 @@ def _strong_support(target: str, source: Source) -> bool:
 
 def _strong_refute(target: str, source: Source) -> bool:
     source_text = _source_text(source)
+    target_duration = _validity_duration(target)
+    source_duration = _validity_duration(source_text)
+    if target_duration is not None and source_duration is not None:
+        if target_duration[0] != source_duration[0]:
+            return True
+        if target_duration[0] == "FIXED_MONTHS":
+            return not math.isclose(
+                float(target_duration[1] or 0.0),
+                float(source_duration[1] or 0.0),
+                abs_tol=0.5,
+            )
     if not _same_metric(target, source_text):
         return False
     if _constraints_contradict(_constraint(target), _constraint(source_text)):
@@ -174,6 +227,31 @@ def _strong_refute(target: str, source: Source) -> bool:
     target_negated = bool(_NEGATION_RE.search(target))
     source_negated = bool(_NEGATION_RE.search(source_text))
     return target_negated != source_negated and _constraint(target) == _constraint(source_text)
+
+
+def _all_atomic_claims_supported(
+    decision: EvidenceDecision,
+    sources: list[Source],
+) -> bool:
+    """Require every atomic part before repairing REFUTED to SUPPORTED.
+
+    A retrieval answer may support one clause of a compound hypothesis while
+    contradicting or leaving another clause unresolved.  Whole-decision
+    polarity must never be inverted from that partial match.
+    """
+
+    rows = decision.atomic_claim_results
+    if not rows:
+        return all(_strong_support(decision.target_text, source) for source in sources)
+    for row in rows:
+        claim = (row.claim_text or "").strip()
+        if not claim:
+            return False
+        if any(_strong_refute(claim, source) for source in sources):
+            return False
+        if not any(_strong_support(claim, source) for source in sources):
+            return False
+    return True
 
 
 def _entities(text: str) -> set[str]:
@@ -324,6 +402,151 @@ def reconcile_evidence_decision(
         )
         supporting = compatible_support
 
+    # Apply the same subject/scope contract to refuting evidence.  A different
+    # university's curriculum value cannot refute the current programme's
+    # locally stated value any more than it can support it.
+    incompatible_refute = [
+        source_id
+        for source_id in refuting
+        if not _source_can_prove_local_actual(decision, accepted[source_id])
+    ]
+    if incompatible_refute:
+        compatible_refute = [
+            source_id for source_id in refuting if source_id not in incompatible_refute
+        ]
+        supplementary = list(
+            dict.fromkeys([*supplementary, *incompatible_refute])
+        )
+        warnings.append("SCOPE_REPAIRED_REFUTE_SUBJECT_MISMATCH")
+        reason = (
+            "已排除其他学校、机构或不明主体材料；该材料不能反驳当前文档主体的实际数值或结果。"
+        )
+        repaired_atomic = _remove_atomic_citations(
+            decision.atomic_claim_results, set(incompatible_refute)
+        )
+        if (
+            decision.effective_verdict
+            in {EvidenceVerdict.REFUTED, EvidenceVerdict.CONFLICT}
+            and not compatible_refute
+        ):
+            return decision.model_copy(
+                update={
+                    "verdict": EvidenceVerdict.INCONCLUSIVE,
+                    "raw_verdict": decision.raw_verdict,
+                    "effective_verdict": EvidenceVerdict.INCONCLUSIVE,
+                    "supporting_citation_ids": supporting,
+                    "refuting_citation_ids": [],
+                    "supplementary_citation_ids": supplementary,
+                    "atomic_claim_results": repaired_atomic,
+                    "scope_verified": False,
+                    "scope_mismatch_fields": list(
+                        dict.fromkeys(
+                            [*decision.scope_mismatch_fields, "主体范围", "反驳对象"]
+                        )
+                    ),
+                    "scope_reason": reason,
+                    "evidence_role": EvidenceRole.CONTEXT_ONLY,
+                    "rationale_sufficient": False,
+                    "evidence_gap": True,
+                    "evidence_gap_reasons": list(
+                        dict.fromkeys(
+                            [*decision.evidence_gap_reasons, "SUBJECT_SCOPE_MISMATCH"]
+                        )
+                    ),
+                    "reason": reason,
+                    "warnings": list(dict.fromkeys(warnings)),
+                }
+            )
+        decision = decision.model_copy(
+            update={
+                "refuting_citation_ids": compatible_refute,
+                "supplementary_citation_ids": supplementary,
+                "atomic_claim_results": repaired_atomic,
+                "scope_reason": reason,
+                "warnings": list(dict.fromkeys(warnings)),
+            }
+        )
+        refuting = compatible_refute
+
+    # Reverse polarity repair: a Judge result must support/refute the
+    # declarative target, not merely answer the retrieval question.  If all
+    # admitted "support" sources contradict the target, move them to refuting.
+    if decision.effective_verdict is EvidenceVerdict.SUPPORTED and supporting:
+        support_sources = [accepted[value] for value in supporting]
+        supports = [
+            _strong_support(decision.target_text, source)
+            for source in support_sources
+        ]
+        contradicts = [
+            _strong_refute(decision.target_text, source)
+            for source in support_sources
+        ]
+        contradictory_ids = [
+            source_id
+            for source_id, contradictory in zip(
+                supporting, contradicts, strict=True
+            )
+            if contradictory
+        ]
+        truly_supporting_ids = [
+            source_id
+            for source_id, supported in zip(
+                supporting, supports, strict=True
+            )
+            if supported
+        ]
+        if contradictory_ids and not truly_supporting_ids:
+            warnings.append("POLARITY_REPAIRED_SUPPORT_TO_REFUTE")
+            reason = (
+                "准入引用与待裁决Hypothesis命题相反；检索问题仅用于找资料，"
+                "不能作为SUPPORTED的裁决对象。"
+            )
+            unrelated_ids = [
+                source_id
+                for source_id in supporting
+                if source_id not in set(contradictory_ids)
+            ]
+            return decision.model_copy(
+                update={
+                    "verdict": EvidenceVerdict.REFUTED,
+                    "effective_verdict": EvidenceVerdict.REFUTED,
+                    "supporting_citation_ids": [],
+                    "refuting_citation_ids": list(
+                        dict.fromkeys([*refuting, *contradictory_ids])
+                    ),
+                    "supplementary_citation_ids": list(
+                        dict.fromkeys([*supplementary, *unrelated_ids])
+                    ),
+                    "atomic_claim_results": _repair_atomic_results(
+                        decision.atomic_claim_results,
+                        set(contradictory_ids),
+                        EvidenceVerdict.REFUTED,
+                        reason,
+                    ),
+                    "scope_verified": True,
+                    "scope_reason": reason,
+                    "evidence_role": EvidenceRole.DIRECT_SUPPORT,
+                    "evidence_gap": False,
+                    "reason": reason,
+                    "warnings": list(dict.fromkeys(warnings)),
+                }
+            )
+        if contradictory_ids and truly_supporting_ids:
+            warnings.append("POLARITY_REPAIRED_SUPPORT_TO_CONFLICT")
+            reason = "准入引用对待裁决Hypothesis命题形成相互冲突的直接证据。"
+            return decision.model_copy(
+                update={
+                    "verdict": EvidenceVerdict.CONFLICT,
+                    "effective_verdict": EvidenceVerdict.CONFLICT,
+                    "supporting_citation_ids": truly_supporting_ids,
+                    "refuting_citation_ids": list(
+                        dict.fromkeys([*refuting, *contradictory_ids])
+                    ),
+                    "reason": reason,
+                    "warnings": list(dict.fromkeys(warnings)),
+                }
+            )
+
     # Polarity inversion repair: only when every admitted refuting citation
     # positively entails the target and none contains a detectable contradiction.
     if decision.effective_verdict is EvidenceVerdict.REFUTED and refuting:
@@ -334,7 +557,12 @@ def reconcile_evidence_decision(
             _source_can_prove_local_actual(decision, source)
             for source in refute_sources
         )
-        if all(supports) and not any(contradicts) and scope_compatible:
+        if (
+            all(supports)
+            and not any(contradicts)
+            and scope_compatible
+            and _all_atomic_claims_supported(decision, refute_sources)
+        ):
             repaired_supporting = list(dict.fromkeys([*supporting, *refuting]))
             warnings.append("POLARITY_REPAIRED_REFUTE_TO_SUPPORT")
             reason = "引用文本与目标主张同向，已将误标的反驳关系修复为支持关系。"

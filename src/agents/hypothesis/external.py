@@ -5,29 +5,29 @@ covered by the Search -> Judgment -> Rewrite chain and can create conservative
 search candidates from exact source claims when the hypothesis LLM returns no
 usable proposal.
 
-The planning model deliberately separates two targets:
-
-* rewritten paragraph coverage: 60-80% of the full document and of content;
-* hypothesis application rate: 60-80% of generated external candidates.
-
-To make those targets mathematically compatible, a selected paragraph may own
-up to two independent external hypotheses, while Rewrite Loop applies at most
-one primary hypothesis to each paragraph. For the 48/40 reference document the
-default plan is 29 paragraphs and 42 external candidates; 29 applied candidates
-would yield 60.42% full-document coverage, 72.50% content coverage and 69.05%
-hypothesis application.
+Every eligible content paragraph receives one primary external hypothesis.
+The 60-80% target applies to quality-passing rewrites, not to candidate
+generation; shrinking the candidate denominator hides Search/Judgment failures.
 """
 
 from __future__ import annotations
 
 import hashlib
-import math
-import os
 import re
 from dataclasses import dataclass
 
+from agents.judgment.claim_type import (
+    classify_claim_type,
+    select_verification_route,
+)
+from agents.judgment.rewrite_policy import (
+    inconclusive_action_for_policy,
+    select_rewrite_policy,
+)
 from agents.rewrite_loop.quality import content_paragraph
 from domain import (
+    ClaimType,
+    EvidenceVerdict,
     Hypothesis,
     HypothesisOrigin,
     HypothesisRelation,
@@ -38,9 +38,6 @@ from domain import (
 )
 
 PARAGRAPH_OWNER_PREFIX = "paragraph-external:"
-_DEFAULT_PARAGRAPH_TARGET_RATIO = 0.70
-_DEFAULT_APPLICATION_TARGET_RATIO = 0.70
-_MAX_HYPOTHESES_PER_PARAGRAPH = 2
 
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?(?:%|％|学分|学时|周|年|人|门|项|个|万元?|亿元?)?")
 _DOC_RE = re.compile(r"《[^》]{2,80}》")
@@ -67,76 +64,11 @@ def content_records(paragraph_list: list[ParagraphRecord]) -> list[ParagraphReco
     return [row for row in paragraph_list if content_paragraph(row.original_content)]
 
 
-def _bounded_ratio(env_name: str, default: float) -> float:
-    try:
-        value = float(os.environ.get(env_name, str(default)))
-    except (TypeError, ValueError):
-        value = default
-    return min(0.80, max(0.60, value))
-
-
 def target_bounds(paragraph_list: list[ParagraphRecord]) -> tuple[int, int, int]:
-    """Return compatible min/max/default distinct paragraph targets.
+    """Return the mandatory primary-hypothesis target for eligible content."""
 
-    The lower bound must satisfy both full-document and content coverage. The
-    upper bound must remain within 80% of content and full-document paragraphs.
-    If the document contains too little substantive content for both contracts
-    to hold, generation fails honestly instead of padding headings/metadata.
-    """
-
-    total_count = len(paragraph_list)
     content_count = len(content_records(paragraph_list))
-    if total_count < 5:
-        target_min = 1 if content_count else 0
-        target_max = content_count
-        return target_min, target_max, target_min
-    target_min = max(
-        math.ceil(total_count * 0.60),
-        math.ceil(content_count * 0.60),
-    )
-    target_max = min(
-        content_count,
-        math.floor(total_count * 0.80),
-        math.floor(content_count * 0.80),
-    )
-    if target_min > target_max:
-        raise ValueError(
-            "incompatible rewrite coverage targets: "
-            f"total={total_count}, content={content_count}, "
-            f"minimum={target_min}, maximum={target_max}"
-        )
-    ratio = _bounded_ratio(
-        "HYPOARGUS_EXTERNAL_HYPOTHESIS_PARAGRAPH_TARGET_RATIO",
-        _DEFAULT_PARAGRAPH_TARGET_RATIO,
-    )
-    target = min(
-        target_max,
-        max(
-            target_min,
-            math.ceil(content_count * ratio),
-        ),
-    )
-    return target_min, target_max, target
-
-
-def application_target_ratio() -> float:
-    return _bounded_ratio(
-        "HYPOARGUS_EXTERNAL_HYPOTHESIS_APPLICATION_TARGET_RATIO",
-        _DEFAULT_APPLICATION_TARGET_RATIO,
-    )
-
-
-def candidate_target_count(paragraph_target: int) -> int:
-    """Candidate count that makes one applied hypothesis per paragraph 60-80%."""
-
-    ratio = application_target_ratio()
-    if paragraph_target < 3:
-        return paragraph_target
-    target = math.ceil(paragraph_target / ratio) if paragraph_target else 0
-    return min(
-        paragraph_target * _MAX_HYPOTHESES_PER_PARAGRAPH,
-        max(paragraph_target, target),
-    )
+    return content_count, content_count, content_count
 
 
 def paragraph_verifiability_score(text: str) -> int:
@@ -186,9 +118,27 @@ def claim_anchors(text: str, *, limit: int = 2) -> list[str]:
 
     candidates: list[str] = []
     seen: set[str] = set()
+    def anchor_score(part: str) -> tuple[int, int, int]:
+        compact = _SPACE_RE.sub("", part)
+        total_signal = int(
+            any(
+                marker in compact
+                for marker in (
+                    "合计", "总计", "总学分", "总学时", "总周数",
+                    "总教学周", "占比", "比例",
+                )
+            )
+        )
+        table_row_penalty = int(part.lstrip().startswith("|") and not total_signal)
+        return (
+            paragraph_verifiability_score(part) + total_signal * 20,
+            -table_row_penalty,
+            min(len(part), 300),
+        )
+
     for part in sorted(
         raw_parts,
-        key=lambda row: (paragraph_verifiability_score(row), min(len(row), 300)),
+        key=anchor_score,
         reverse=True,
     ):
         anchor = part[:300].strip()
@@ -204,7 +154,7 @@ def claim_anchors(text: str, *, limit: int = 2) -> list[str]:
 
 def _hypothesis_id(paragraph_id: str, query: str) -> str:
     digest = hashlib.blake2b(
-        f"paragraph-external|{paragraph_id}|{query}".encode("utf-8"),
+        f"paragraph-external|{paragraph_id}|{query}".encode(),
         digest_size=6,
     ).hexdigest()
     return f"peh-{digest}"
@@ -212,9 +162,45 @@ def _hypothesis_id(paragraph_id: str, query: str) -> str:
 
 def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
     query = anchor or record.summary or record.original_content[:300]
+    preliminary_text = f"核验原文主张“{anchor}”的准确性、适用范围与时效性。"
+    claim_type_decision = classify_claim_type(
+        anchor,
+        paragraph_text=record.original_content,
+        hypothesis_text=preliminary_text,
+        paragraph_id=record.paragraph_id,
+    )
+    route = select_verification_route(
+        claim_type_decision.claim_type,
+        relation=HypothesisRelation.OPPOSE,
+    )
+    internal_hypotheses = {
+        ClaimType.INTERNAL_ARITHMETIC: (
+            f"原文“{anchor}”中的分项、合计或占比应与当前文档可复算结果一致。"
+        ),
+        ClaimType.NORMATIVE_REQUIREMENT: (
+            f"原文“{anchor}”可在保持义务主体、动作和规范强度不变的前提下优化表达结构。"
+        ),
+        ClaimType.PROGRAM_CONFIGURATION: (
+            f"原文“{anchor}”可在锁定学制、学位、学分、学时、周数和课程属性后规范表述。"
+        ),
+        ClaimType.METADATA_FACT: (
+            f"原文“{anchor}”可在锁定字段和值后进行等义格式规范。"
+        ),
+        ClaimType.FORM_FIELD: (
+            f"原文“{anchor}”可在锁定表单字段和办理要求后进行等义格式规范。"
+        ),
+        ClaimType.DESCRIPTIVE_CONTENT: (
+            f"原文“{anchor}”可在不增加事实的前提下拆分长句、压缩重复并改善逻辑衔接。"
+        ),
+    }
     text = (
-        f"核验原文主张“{anchor}”的准确性、适用范围与时效性，并据外部证据决定正文应"
-        "保留增强、纠正、条件化还是降低确定性。"
+        internal_hypotheses.get(claim_type_decision.claim_type, preliminary_text)
+        if route is VerificationRoute.DOCUMENT_INTERNAL
+        else preliminary_text
+    )
+    expected_policy = select_rewrite_policy(
+        EvidenceVerdict.INCONCLUSIVE,
+        claim_type_decision.claim_type,
     )
     return Hypothesis(
         hypothesis_id=_hypothesis_id(record.paragraph_id, query),
@@ -226,7 +212,7 @@ def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
         confidence=0.65,
         hypothesis_type=HypothesisType.PARAGRAPH_EVIDENCE_REVISION,
         origin=HypothesisOrigin.PARAGRAPH,
-        verification_route=VerificationRoute.EXTERNAL_SEARCH,
+        verification_route=route,
         source_claim=anchor,
         verification_query=query,
         evidence_requirement=(
@@ -246,12 +232,11 @@ def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
             f"定位原文主张“{anchor}”，改写为分口径、分条件或存在证据差异的平衡表述，"
             "分别绑定支持与反驳Citation，不作唯一确定结论。"
         ),
-        inconclusive_action=(
-            f"不引入新事实；定位原文主张“{anchor}”，将其中的实际成效、强归因、绝对化"
-            "或缺少适用口径的确定性表述改为计划性、规范性、限定性或待核验表达。"
-            "若原句已是规范性要求，则只校准其中无证据的实际结果或外部归因；不得原样返回。"
-        ),
+        inconclusive_action=inconclusive_action_for_policy(expected_policy, anchor),
         generation_method="RULE_BASED_EXTERNAL_CANDIDATE",
+        claim_type_hint=claim_type_decision.claim_type,
+        rewrite_risk=claim_type_decision.rationale,
+        expected_policy_if_inconclusive=expected_policy,
     )
 
 
@@ -315,8 +300,6 @@ def select_for_target(
 __all__ = [
     "PARAGRAPH_OWNER_PREFIX",
     "ParagraphCandidateSelection",
-    "application_target_ratio",
-    "candidate_target_count",
     "claim_anchors",
     "content_records",
     "is_paragraph_owner_key",

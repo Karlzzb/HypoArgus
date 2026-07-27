@@ -91,6 +91,14 @@ class ParagraphInput(ParagraphSearchInput):
                         ReverseItem(
                             item_id=item_id,
                             target_text=target_text,
+                            retrieval_query=(
+                                str(
+                                    row.get("retrieval_query")
+                                    or row.get("verification_query")
+                                    or ""
+                                ).strip()
+                                or None
+                            ),
                             relation_to_original=relation or "oppose",
                             required_slots=list(row.get("required_slots") or []),
                             required_tools=required_tools,

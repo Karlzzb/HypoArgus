@@ -1,14 +1,14 @@
-"""Generate externally verifiable revision hypotheses.
+"""Generate revision hypotheses with an explicit verification route.
 
 Production invariant:
 
-    substantive rewrite -> real hypothesis -> SearchAgent -> EvidenceDecision
-    -> Judgment action -> Rewrite Loop
+    substantive rewrite -> real hypothesis -> external/internal verification
+    -> EvidenceDecision -> Judgment action -> Rewrite Loop
 
 No paragraph is rewritten merely to fill a coverage quota.  Coverage is planned
-at hypothesis-generation time and every selected paragraph receives an external
-candidate.  Paragraph-owned candidates may omit ``argument_id`` but they still
-use ``VerificationRoute.EXTERNAL_SEARCH``.
+at hypothesis-generation time. Paragraph-owned candidates may omit
+``argument_id``; their Claim Type determines whether external retrieval or
+document-internal constraints are authoritative.
 """
 
 from __future__ import annotations
@@ -24,8 +24,6 @@ from agents.hypothesis.contract import (
     HypothesisProposal,
 )
 from agents.hypothesis.external import (
-    application_target_ratio,
-    candidate_target_count,
     claim_anchors,
     content_records,
     paragraph_owner_key,
@@ -34,10 +32,19 @@ from agents.hypothesis.external import (
     select_for_target,
     target_bounds,
 )
+from agents.judgment.claim_type import (
+    classify_claim_type,
+    select_verification_route,
+)
+from agents.judgment.rewrite_policy import (
+    inconclusive_action_for_policy,
+    select_rewrite_policy,
+)
 from domain import (
     Argument,
     ArgumentType,
     ClaimProvenance,
+    EvidenceVerdict,
     Hypothesis,
     HypothesisOrigin,
     HypothesisRelation,
@@ -52,6 +59,10 @@ __all__ = ["HypothesisCoverageError", "propose_hypotheses"]
 _DEFAULT_MAX_CONCURRENCY = 8
 _HYPOTHESIS_TYPES = frozenset({ArgumentType.EVIDENCE, ArgumentType.SUB_CLAIM})
 _SPACE_RE = re.compile(r"\s+")
+_GENERIC_QUERY_TERMS = (
+    "核验", "原文", "主张", "准确性", "适用范围", "时效性", "外部证据",
+    "是否", "建议", "增加", "改写", "培养方案",
+)
 
 
 class HypothesisCoverageError(RuntimeError):
@@ -72,9 +83,27 @@ def _norm(value: str) -> str:
     return _SPACE_RE.sub("", value or "").casefold()
 
 
+def _claim_query_overlap(claim: str, query: str) -> float:
+    """Character-bigram overlap after removing generic retrieval language."""
+
+    def grams(value: str) -> set[str]:
+        normalized = _norm(value)
+        for term in _GENERIC_QUERY_TERMS:
+            normalized = normalized.replace(_norm(term), "")
+        return {
+            normalized[index : index + 2]
+            for index in range(max(0, len(normalized) - 1))
+        }
+
+    left, right = grams(claim), grams(query)
+    if not left or not right:
+        return 0.0
+    return len(left & right) / min(len(left), len(right))
+
+
 def _hypothesis_id(owner_id: str, relation: HypothesisRelation, text: str) -> str:
     digest = hashlib.blake2b(
-        f"{owner_id}|{relation.value}|{text}".encode("utf-8"), digest_size=6
+        f"{owner_id}|{relation.value}|{text}".encode(), digest_size=6
     ).hexdigest()
     return f"h-{digest}"
 
@@ -103,10 +132,24 @@ def _exact_source_claim(
     original = (original_content or "").strip()
     for value in (proposed, fallback):
         candidate = (value or "").strip().strip("“”\"' ")
-        if candidate and candidate in original:
+        if candidate and original.count(candidate) == 1:
             return candidate
-    anchors = claim_anchors(original, limit=1)
-    return anchors[0] if anchors else original[:300].strip()
+    anchors = [
+        anchor
+        for anchor in claim_anchors(original, limit=8)
+        if original.count(anchor) == 1
+    ]
+    if not anchors:
+        return original[:300].strip()
+    hint = proposed or fallback
+    anchors.sort(
+        key=lambda anchor: (
+            _claim_query_overlap(anchor, hint),
+            len(_norm(anchor)),
+        ),
+        reverse=True,
+    )
+    return anchors[0]
 
 
 def _coerce_proposal(
@@ -128,6 +171,15 @@ def _coerce_proposal(
     )
     if len(_norm(text)) < 8 or len(_norm(query)) < 4 or len(_norm(source_claim)) < 4:
         return None
+    if original_content.count(source_claim) != 1:
+        return None
+    # A retrieval question about Docker/semester 8 must not be attached to an
+    # unrelated source sentence merely because both occur in one paragraph.
+    if (
+        len(_norm(original_content)) >= 30
+        and _claim_query_overlap(source_claim, f"{text} {query}") < 0.08
+    ):
+        return None
 
     supported = (proposal.supported_action or "").strip() or (
         "仅在准入证据直接支持的范围内采用该假说，并保留原文中未被证据触及的内容。"
@@ -138,10 +190,18 @@ def _coerce_proposal(
     conflict = (proposal.conflict_action or "").strip() or (
         "按不同口径、适用条件或证据分歧进行并列和平衡表述，不作唯一结论。"
     )
-    inconclusive = (proposal.inconclusive_action or "").strip() or (
-        "不采用未经证实的新内容；仅将原文中与该问题对应的绝对化、实际成效或外部归因"
-        "调整为限定性、方案性或待核验表述。"
+    claim_type_decision = classify_claim_type(
+        source_claim,
+        paragraph_text=original_content,
+        hypothesis_text=text,
+        hypothesis_id="",
+        paragraph_id=paragraph_id,
     )
+    expected_policy = select_rewrite_policy(
+        EvidenceVerdict.INCONCLUSIVE,
+        claim_type_decision.claim_type,
+    )
+    inconclusive = inconclusive_action_for_policy(expected_policy, source_claim)
 
     return Hypothesis(
         hypothesis_id=_hypothesis_id(owner_id, proposal.relation, text),
@@ -157,7 +217,10 @@ def _coerce_proposal(
             else HypothesisType.PARAGRAPH_EVIDENCE_REVISION
         ),
         origin=origin,
-        verification_route=VerificationRoute.EXTERNAL_SEARCH,
+        verification_route=select_verification_route(
+            claim_type_decision.claim_type,
+            relation=proposal.relation,
+        ),
         source_claim=source_claim,
         verification_query=query,
         evidence_requirement=(proposal.evidence_requirement or "").strip()
@@ -167,6 +230,12 @@ def _coerce_proposal(
         conflict_action=conflict,
         inconclusive_action=inconclusive,
         generation_method="LLM",
+        claim_type_hint=claim_type_decision.claim_type,
+        rewrite_risk=(
+            (proposal.rewrite_risk or "").strip()
+            or claim_type_decision.rationale
+        ),
+        expected_policy_if_inconclusive=expected_policy,
     )
 
 
@@ -237,8 +306,18 @@ def propose_hypotheses(
     paragraph_by_argument_id = {
         aid: row for row in paragraph_list for aid in row.argument_tree_ids
     }
+    missing_owner_ids = [
+        row.argument_id
+        for row in argument_tree
+        if _should_hypothesize(row) and row.argument_id not in paragraph_by_argument_id
+    ]
+    if missing_owner_ids:
+        raise ValueError(
+            "argument not owned by any paragraph: " + ",".join(missing_owner_ids)
+        )
     target_min, target_max, paragraph_target = target_bounds(paragraph_list)
-    external_candidate_target = candidate_target_count(paragraph_target)
+    # One selected content paragraph owns exactly one primary hypothesis.
+    # Claim Type chooses external or document-internal verification later.
 
     eligible = [
         row
@@ -256,15 +335,23 @@ def propose_hypotheses(
         "paragraph_proposal_llm_accepted_count": 0,
         "paragraph_rule_fallback_count": 0,
         "paragraph_rule_primary_fallback_count": 0,
-        "paragraph_rule_secondary_candidate_count": 0,
-        "paragraph_secondary_candidate_count": 0,
         "content_paragraph_count": len(content_rows),
         "total_paragraph_count": len(paragraph_list),
         "target_min_count": target_min,
         "target_max_count": target_max,
         "target_count": paragraph_target,
-        "target_external_hypothesis_count": external_candidate_target,
-        "target_hypothesis_application_ratio": application_target_ratio(),
+        "target_external_hypothesis_count": 0,
+        "target_primary_hypothesis_count": paragraph_target,
+        "primary_hypothesis_count": 0,
+        "primary_external_hypothesis_count": 0,
+        "primary_eligible_paragraph_count": len(content_rows),
+        "primary_covered_paragraph_count": 0,
+        "primary_uncovered_paragraph_count": 0,
+        "primary_uncovered_paragraph_ids": [],
+        "primary_uncovered_reasons": {},
+        "alternative_external_hypothesis_count": 0,
+        "generated_internal_hypothesis_count": 0,
+        "generated_internal_hypothesis_paragraph_count": 0,
         "proposal_rejection_reason_counts": {},
         "errors": [],
     }
@@ -313,9 +400,10 @@ def propose_hypotheses(
                 if hypothesis is not None:
                     argument_candidates.append((argument, hypothesis))
 
-    # Rank all Argument candidates. We first retain one candidate per paragraph;
-    # additional candidates are kept in a pool and may be used to reach the
-    # candidate/application target without fabricating internal hypotheses.
+    # Rank all Argument candidates and retain only the strongest candidate per
+    # paragraph.  Additional proposals are audit diagnostics, not executable
+    # alternatives and therefore never enter Search/Judgment or the KPI
+    # denominator.
     grouped_argument_candidates: dict[str, list[tuple[Argument, Hypothesis]]] = {}
     for argument, hypothesis in argument_candidates:
         grouped_argument_candidates.setdefault(hypothesis.paragraph_id, []).append(
@@ -374,14 +462,12 @@ def propose_hypotheses(
     # Candidate registry: paragraph -> [(owner_key, hypothesis)]. Start with the
     # strongest Argument candidate for each covered paragraph.
     candidates_by_paragraph: dict[str, list[tuple[str, Hypothesis]]] = {}
-    extra_argument_pool: list[tuple[str, Hypothesis]] = []
     for paragraph_id, values in grouped_argument_candidates.items():
         argument, hypothesis = values[0]
         candidates_by_paragraph[paragraph_id] = [(argument.argument_id, hypothesis)]
-        for extra_argument, extra_hypothesis in values[1:2]:
-            extra_argument_pool.append(
-                (extra_argument.argument_id, extra_hypothesis)
-            )
+        diagnostics["argument_candidate_trimmed_count"] = int(
+            diagnostics["argument_candidate_trimmed_count"]
+        ) + max(0, len(values) - 1)
     diagnostics["argument_proposal_accepted_count"] = sum(
         len(values) for values in candidates_by_paragraph.values()
     )
@@ -390,10 +476,21 @@ def propose_hypotheses(
 
     def propose_paragraph_record(
         record: ParagraphRecord,
-    ) -> tuple[ParagraphRecord, Hypothesis, bool, str | None, Counter[str]]:
+    ) -> tuple[
+        ParagraphRecord,
+        Hypothesis | None,
+        bool,
+        str | None,
+        Counter[str],
+    ]:
         hypothesis: Hypothesis | None = None
         reasons: Counter[str] = Counter()
         error: str | None = None
+        deterministic = rule_based_external_hypotheses(record, limit=1)
+        # Do not decide the verification route from one rule-selected anchor
+        # before the paragraph proposal model sees the full paragraph.  That
+        # shortcut collapsed externally verifiable facts into local editorial
+        # tasks and made coverage look healthy while Search was bypassed.
         if callable(paragraph_method):
             try:
                 raw = paragraph_method(
@@ -418,10 +515,14 @@ def propose_hypotheses(
                 error = f"{type(exc).__name__}: {exc}"
         used_llm = hypothesis is not None
         if hypothesis is None:
-            fallback = rule_based_external_hypotheses(record, limit=1)
+            fallback = deterministic or rule_based_external_hypotheses(record, limit=1)
             if not fallback:
-                raise HypothesisCoverageError(
-                    f"paragraph {record.paragraph_id} has no external verification claim"
+                return (
+                    record,
+                    None,
+                    False,
+                    error or "NO_EXACT_UNIQUE_EXTERNAL_VERIFICATION_CLAIM",
+                    reasons,
                 )
             hypothesis = fallback[0]
         return record, hypothesis, used_llm, error, reasons
@@ -448,6 +549,8 @@ def propose_hypotheses(
                         "error": error,
                     },
                 ]
+            if hypothesis is None:
+                continue
             if used_llm:
                 diagnostics["paragraph_proposal_llm_accepted_count"] = int(
                     diagnostics["paragraph_proposal_llm_accepted_count"]
@@ -463,77 +566,9 @@ def propose_hypotheses(
                 (paragraph_owner_key(record.paragraph_id), hypothesis)
             ]
 
-    # Add independent second candidates until one applied primary hypothesis per
-    # selected paragraph would yield the configured 60-80% application rate.
-    candidate_count = sum(len(values) for values in candidates_by_paragraph.values())
-    extra_argument_pool.sort(
-        key=lambda pair: (
-            pair[1].confidence,
-            len(pair[1].verification_query),
-            pair[1].hypothesis_id,
-        ),
-        reverse=True,
-    )
-    for owner_key, hypothesis in extra_argument_pool:
-        if candidate_count >= external_candidate_target:
-            break
-        rows = candidates_by_paragraph[hypothesis.paragraph_id]
-        if len(rows) >= 2:
-            continue
-        if any(_norm(existing.verification_query) == _norm(hypothesis.verification_query) for _, existing in rows):
-            continue
-        rows.append((owner_key, hypothesis))
-        candidate_count += 1
-        diagnostics["paragraph_secondary_candidate_count"] = int(
-            diagnostics["paragraph_secondary_candidate_count"]
-        ) + 1
-
-    ranked_selected = sorted(
-        selected_paragraph_ids,
-        key=lambda paragraph_id: (
-            paragraph_verifiability_score(
-                paragraph_by_id[paragraph_id].original_content
-            ),
-            paragraph_id,
-        ),
-        reverse=True,
-    )
-    while candidate_count < external_candidate_target:
-        progressed = False
-        for paragraph_id in ranked_selected:
-            if candidate_count >= external_candidate_target:
-                break
-            existing = candidates_by_paragraph[paragraph_id]
-            if len(existing) >= 2:
-                continue
-            record = paragraph_by_id[paragraph_id]
-            excluded = {row.verification_query for _, row in existing}
-            fallback_rows = rule_based_external_hypotheses(
-                record,
-                limit=2 - len(existing),
-                exclude_queries=excluded,
-            )
-            if not fallback_rows:
-                continue
-            for hypothesis in fallback_rows:
-                if candidate_count >= external_candidate_target or len(existing) >= 2:
-                    break
-                existing.append((paragraph_owner_key(paragraph_id), hypothesis))
-                candidate_count += 1
-                progressed = True
-                diagnostics["paragraph_rule_fallback_count"] = int(
-                    diagnostics["paragraph_rule_fallback_count"]
-                ) + 1
-                diagnostics["paragraph_rule_secondary_candidate_count"] = int(
-                    diagnostics["paragraph_rule_secondary_candidate_count"]
-                ) + 1
-                diagnostics["paragraph_secondary_candidate_count"] = int(
-                    diagnostics["paragraph_secondary_candidate_count"]
-                ) + 1
-        if not progressed:
-            break
-
-    updates: dict[str, list[Hypothesis]] = {}
+    updates: dict[str, list[Hypothesis]] = {
+        row.argument_id: [] for row in eligible
+    }
     seen_hypothesis_ids: set[str] = set()
     for paragraph_id in sorted(candidates_by_paragraph):
         for owner_key, hypothesis in candidates_by_paragraph[paragraph_id]:
@@ -548,29 +583,38 @@ def propose_hypotheses(
         for hypothesis in rows
         if hypothesis.verification_route is VerificationRoute.EXTERNAL_SEARCH
     ]
-    covered = {row.paragraph_id for row in external_rows}
+    all_rows = [
+        hypothesis for rows in updates.values() for hypothesis in rows
+    ]
+    internal_rows = [
+        hypothesis
+        for hypothesis in all_rows
+        if hypothesis.verification_route is VerificationRoute.DOCUMENT_INTERNAL
+    ]
+    covered = {row.paragraph_id for row in all_rows}
     diagnostics["generated_external_hypothesis_count"] = len(external_rows)
-    diagnostics["generated_external_hypothesis_paragraph_count"] = len(covered)
-    diagnostics["expected_application_rate_if_one_per_paragraph"] = (
-        round(len(covered) / len(external_rows), 4) if external_rows else 0.0
+    diagnostics["target_external_hypothesis_count"] = len(external_rows)
+    diagnostics["generated_external_hypothesis_paragraph_count"] = len(
+        {row.paragraph_id for row in external_rows}
     )
+    diagnostics["generated_internal_hypothesis_count"] = len(internal_rows)
+    diagnostics["generated_internal_hypothesis_paragraph_count"] = len(
+        {row.paragraph_id for row in internal_rows}
+    )
+    diagnostics["primary_hypothesis_count"] = len(all_rows)
+    diagnostics["primary_external_hypothesis_count"] = len(external_rows)
+    diagnostics["primary_covered_paragraph_count"] = len(covered)
+    uncovered_ids = sorted(content_ids - covered)
+    diagnostics["primary_uncovered_paragraph_count"] = len(uncovered_ids)
+    diagnostics["primary_uncovered_paragraph_ids"] = uncovered_ids
+    diagnostics["primary_uncovered_reasons"] = {
+        paragraph_id: "NO_EXACT_UNIQUE_VERIFICATION_CLAIM"
+        for paragraph_id in uncovered_ids
+    }
+    diagnostics["alternative_external_hypothesis_count"] = 0
     diagnostics["proposal_rejection_reason_counts"] = dict(rejection_reasons)
-
-    if not target_min <= len(covered) <= target_max:
-        raise HypothesisCoverageError(
-            "external hypothesis paragraph coverage outside target: "
-            f"generated={len(covered)}, range={target_min}-{target_max}, "
-            f"content_paragraphs={len(content_rows)}, total_paragraphs={len(paragraph_list)}"
-        )
-    if len(external_rows) < external_candidate_target:
-        raise HypothesisCoverageError(
-            "external hypothesis candidate count below application-rate plan: "
-            f"generated={len(external_rows)}, target={external_candidate_target}, "
-            f"paragraphs={len(covered)}"
-        )
 
     return HypothesisGenerationOutcome(
         hypotheses=updates,
         diagnostics=diagnostics,
     )
-

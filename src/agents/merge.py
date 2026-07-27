@@ -32,11 +32,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from agents.hypothesis import Hypothesis, HypothesisRelation, HypothesisStatus
 from domain import (
     HYPOTHESIS_RELATION_TO_MERGE_ACTION,
     Argument,
     ArgumentStatus,
+    Hypothesis,
+    HypothesisRelation,
+    HypothesisStatus,
     MergeAction,
     MergeDecision,
 )

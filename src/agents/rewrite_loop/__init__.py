@@ -11,8 +11,11 @@ ADR-0017：judgment 之后、hitl2 之前新增 ``rewrite_loop`` 节点——对
 """
 
 from agents.rewrite_loop.contract import (
+    EpistemicOperation,
     FakeRewriteLlmClient,
+    JudgmentActionExecutionEnvelope,
     ParagraphRewritePlan,
+    RewriteActionUnit,
     RewriteLlmCall,
     RewriteLlmClient,
     RewriteLoopOutcome,
@@ -38,6 +41,9 @@ __all__ = [
     "RewriteMetadata",
     "SafeEditorialLlmCall",
     "ParagraphRewritePlan",
+    "RewriteActionUnit",
+    "JudgmentActionExecutionEnvelope",
+    "EpistemicOperation",
     "RewriteAcceptanceError",
     "propose_rewrites",
     "propose_single_paragraph_rewrite",

@@ -1,0 +1,243 @@
+"""Conservative document-internal arithmetic verification."""
+
+from __future__ import annotations
+
+import math
+import re
+from enum import StrEnum
+
+from pydantic import BaseModel
+
+__all__ = [
+    "InternalCalculationResult",
+    "InternalCalculationStatus",
+    "calculate_internal_claim",
+]
+
+
+class InternalCalculationStatus(StrEnum):
+    CONSISTENT = "CONSISTENT"
+    INCONSISTENT = "INCONSISTENT"
+    UNCOMPUTABLE = "UNCOMPUTABLE"
+
+
+class InternalCalculationResult(BaseModel):
+    paragraph_id: str = ""
+    claim_text: str = ""
+    status: InternalCalculationStatus = InternalCalculationStatus.UNCOMPUTABLE
+    expression: str = ""
+    expected_value: float | None = None
+    observed_value: float | None = None
+    unit: str = ""
+    reason: str = ""
+
+
+_NUMBER = r"(\d+(?:\.\d+)?)"
+_COUNT_UNITS = {"个", "家", "项", "门"}
+
+
+def _table_last_column_values(text: str) -> list[float]:
+    values: list[float] = []
+    for line in (text or "").splitlines():
+        if "|" not in line or re.search(r"\|\s*:?-{3,}", line):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        first = cells[0].replace(" ", "")
+        if len(cells) < 2 or first in {"学期", "合计", "总计"}:
+            continue
+        match = re.fullmatch(r"\d+(?:\.\d+)?(?:周|学分|学时)?", cells[-1])
+        if match:
+            number = re.search(_NUMBER, cells[-1])
+            if number:
+                values.append(float(number.group(1)))
+    return values
+
+
+def _observed_total(claim: str) -> float | None:
+    patterns = (
+        rf"(?:总教学计划周数|总教学周数|总教学周|总周数)(?:为|是|：|:)?\s*{_NUMBER}",
+        rf"(?:合计|总计)(?:为|是|：|:)?\s*{_NUMBER}\s*(?:周|学分|学时)?(?:[。；;]|$)",
+        rf"{_NUMBER}\s*(?:周|学分|学时)\s*(?:合计|总计)",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, claim)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def _compatible_unit(left: str, right: str) -> bool:
+    return left == right or {left, right}.issubset(_COUNT_UNITS)
+
+
+def _natural_language_total(
+    claim: str,
+    paragraph: str,
+) -> tuple[list[float], float, str] | None:
+    """Extract ``A 3个、B 3个、C 6家，合计19个`` style arithmetic."""
+
+    candidates = [claim, *re.split(r"[\r\n；;。]", paragraph)]
+    for value in candidates:
+        total_match = re.search(
+            r"(?:合计|总计)(?:为)?\s*(\d+(?:\.\d+)?)\s*"
+            r"(个|家|项|门|学分|学时|周|个月)",
+            value,
+        )
+        if total_match is None:
+            continue
+        observed = float(total_match.group(1))
+        total_unit = total_match.group(2)
+        before = value[: total_match.start()]
+        parts = [
+            float(number)
+            for number, unit in re.findall(
+                r"(\d+(?:\.\d+)?)\s*(个|家|项|门|学分|学时|周|个月)",
+                before,
+            )
+            if _compatible_unit(unit, total_unit)
+        ]
+        if len(parts) >= 2:
+            return parts, observed, total_unit
+
+    # Totals are often stated before their components in programme prose:
+    # ``总学分162；必修134.5，选修27.5``.
+    for value in candidates:
+        total_match = re.search(
+            r"总(学分|学时|周数)(?:为)?\s*(\d+(?:\.\d+)?)",
+            value,
+        )
+        if total_match is None:
+            continue
+        total_unit = {
+            "学分": "学分",
+            "学时": "学时",
+            "周数": "周",
+        }[total_match.group(1)]
+        observed = float(total_match.group(2))
+        after = value[total_match.end() :]
+        parts = [
+            float(number)
+            for number, unit in re.findall(
+                r"(\d+(?:\.\d+)?)\s*(学分|学时|周)",
+                after,
+            )
+            if _compatible_unit(unit, total_unit)
+        ]
+        if len(parts) >= 2:
+            return parts, observed, total_unit
+    return None
+
+
+def calculate_internal_claim(
+    paragraph_id: str,
+    claim_text: str,
+    paragraph_text: str,
+) -> InternalCalculationResult:
+    """Verify only arithmetic that is fully observable in the current text."""
+
+    claim = claim_text or ""
+    paragraph = paragraph_text or ""
+    table_values = _table_last_column_values(paragraph)
+    observed = _observed_total(claim) or _observed_total(paragraph)
+    if len(table_values) >= 2 and observed is not None:
+        expected = sum(table_values)
+        consistent = math.isclose(expected, observed, abs_tol=0.05)
+        return InternalCalculationResult(
+            paragraph_id=paragraph_id,
+            claim_text=claim,
+            status=(
+                InternalCalculationStatus.CONSISTENT
+                if consistent
+                else InternalCalculationStatus.INCONSISTENT
+            ),
+            expression=" + ".join(f"{value:g}" for value in table_values),
+            expected_value=expected,
+            observed_value=observed,
+            unit="",
+            reason=(
+                "表格逐行总周数之和与列示总计一致"
+                if consistent
+                else "表格逐行总周数之和与列示总计不一致"
+            ),
+        )
+
+    natural_total = _natural_language_total(claim, paragraph)
+    if natural_total is not None:
+        parts, observed, unit = natural_total
+        expected = sum(parts)
+        consistent = math.isclose(expected, observed, abs_tol=0.05)
+        return InternalCalculationResult(
+            paragraph_id=paragraph_id,
+            claim_text=claim,
+            status=(
+                InternalCalculationStatus.CONSISTENT
+                if consistent
+                else InternalCalculationStatus.INCONSISTENT
+            ),
+            expression=" + ".join(f"{value:g}" for value in parts),
+            expected_value=expected,
+            observed_value=observed,
+            unit=unit,
+            reason=(
+                f"文内分项加总与列示合计{observed:g}{unit}一致"
+                if consistent
+                else f"文内分项加总为{expected:g}{unit}，与列示合计"
+                f"{observed:g}{unit}不一致"
+            ),
+        )
+
+    sum_match = re.search(
+        rf"{_NUMBER}\s*(?:学时|学分)?\s*[+＋]\s*{_NUMBER}\s*(?:学时|学分)?"
+        rf"\s*[=＝]\s*{_NUMBER}",
+        paragraph,
+    )
+    if sum_match:
+        left, right, stated = map(float, sum_match.groups())
+        expected = left + right
+        consistent = math.isclose(expected, stated, abs_tol=0.01)
+        return InternalCalculationResult(
+            paragraph_id=paragraph_id,
+            claim_text=claim,
+            status=(
+                InternalCalculationStatus.CONSISTENT
+                if consistent
+                else InternalCalculationStatus.INCONSISTENT
+            ),
+            expression=f"{left:g} + {right:g}",
+            expected_value=expected,
+            observed_value=stated,
+            unit="",
+            reason="文内加总一致" if consistent else "文内加总不一致",
+        )
+
+    percentage = re.search(
+        rf"(?:实践|其中实践)\D{{0,8}}{_NUMBER}\s*学时"
+        rf".{{0,40}}(?:总学时|合计)\D{{0,8}}{_NUMBER}\s*学时"
+        rf".{{0,30}}(?:占|占比)\D{{0,4}}{_NUMBER}\s*%",
+        paragraph,
+    )
+    if percentage:
+        part, total, stated = map(float, percentage.groups())
+        expected = part / total * 100 if total else float("nan")
+        consistent = bool(total) and math.isclose(expected, stated, abs_tol=0.15)
+        return InternalCalculationResult(
+            paragraph_id=paragraph_id,
+            claim_text=claim,
+            status=(
+                InternalCalculationStatus.CONSISTENT
+                if consistent
+                else InternalCalculationStatus.INCONSISTENT
+            ),
+            expression=f"{part:g} / {total:g} * 100",
+            expected_value=expected if total else None,
+            observed_value=stated,
+            unit="%",
+            reason="文内占比一致" if consistent else "文内占比不一致",
+        )
+
+    return InternalCalculationResult(
+        paragraph_id=paragraph_id,
+        claim_text=claim,
+        status=InternalCalculationStatus.UNCOMPUTABLE,
+        reason="当前段落缺少可唯一确定的分项、合计或计算口径",
+    )

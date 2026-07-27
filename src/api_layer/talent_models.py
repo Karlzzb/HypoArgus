@@ -127,6 +127,7 @@ class DiagnosisItem(BaseModel):
     effective_verdict: str
     confidence: float = Field(ge=0, le=1)
     source_ids: list[str] = Field(default_factory=list)
+    related_source_ids: list[str] = Field(default_factory=list)
     revision_id: str | None = None
 
 
@@ -143,6 +144,7 @@ class RevisionSuggestion(BaseModel):
     reason: str
     basis: str
     source_ids: list[str] = Field(default_factory=list)
+    related_source_ids: list[str] = Field(default_factory=list)
 
 
 class EvidenceSource(BaseModel):
@@ -206,6 +208,33 @@ class ResultSummary(BaseModel):
     substantive_without_hypothesis_count: int = 0
     substantive_rewrite_count: int = 0
     rewrite_coverage_rate: float = 0.0
+    claim_type_counts: dict[str, int] = Field(default_factory=dict)
+    claim_type_classification_failure_count: int = 0
+    policy_counts: dict[str, int] = Field(default_factory=dict)
+    policy_attempt_counts: dict[str, int] = Field(default_factory=dict)
+    policy_success_counts: dict[str, int] = Field(default_factory=dict)
+    policy_rejection_counts: dict[str, int] = Field(default_factory=dict)
+    normative_strength_weakened_reject_count: int = 0
+    configuration_value_changed_reject_count: int = 0
+    form_field_changed_reject_count: int = 0
+    metadata_changed_reject_count: int = 0
+    internal_calculation_count: int = 0
+    internal_calculation_consistent_count: int = 0
+    internal_calculation_inconsistent_count: int = 0
+    internal_calculation_uncomputable_count: int = 0
+    paragraph_consistency_check_count: int = 0
+    paragraph_consistency_failure_count: int = 0
+    actionable_primary_hypothesis_count: int = 0
+    primary_hypothesis_count: int = 0
+    safe_rewrite_attempt_count: int = 0
+    policy_preserve_count: int = 0
+    preserve_exact_count: int = 0
+    semantic_locked_rewrite_count: int = 0
+    external_evidence_rewrite_count: int = 0
+    document_constrained_rewrite_count: int = 0
+    internal_calculation_rewrite_count: int = 0
+    safe_rewrite_limit_reached: bool = False
+    target_not_reached_reason: str = ""
 
 
 class RevisionJobResult(BaseModel):

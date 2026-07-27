@@ -11,19 +11,28 @@ import hashlib
 import math
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
-from domain import ParagraphRole, RewriteCertainty, RewriteMode
+from agents.verification.paragraph_consistency import check_paragraph_consistency
+from domain import (
+    ClaimType,
+    ParagraphRole,
+    RewriteCertainty,
+    RewriteMode,
+    RewritePolicy,
+)
 from infra.retrieval import Source
 
 __all__ = [
     "ProtectedAssertion",
     "DeterministicRewrite",
     "RewriteQualityResult",
+    "EpistemicShiftResult",
     "classify_paragraph_role",
     "content_paragraph",
     "deterministic_editorial_fallback",
@@ -34,6 +43,7 @@ __all__ = [
     "extract_protected_assertions",
     "normalize_for_comparison",
     "quality_review",
+    "detect_epistemic_shift",
     "sanitize_editorial_candidate",
 ]
 
@@ -224,6 +234,7 @@ _RECOMMENDATION_SUPPORT_MARKERS = (
     "岗位能力", "能力缺口",
 )
 _DETERMINISTIC_CHANGE_TYPES = frozenset({
+    "INTERNAL_CALCULATION_CORRECTION",
     "SHORT_ADMIN_NORMALIZATION",
     "LONG_SENTENCE_RESTRUCTURE",
     "DENSE_CLAUSE_RESTRUCTURE",
@@ -256,6 +267,18 @@ _SOURCE_ACTUAL_MARKERS = (
     "达到", "为", "占", "开出率", "完成率", "通过率", "覆盖率", "年度",
     "所有学部", "本校", "我校", "本院",
 )
+_NORMATIVE_STRENGTH_MARKERS = (
+    "应", "须", "必须", "要求", "执行", "达到", "引导", "遵守", "掌握", "具备",
+)
+_NORMATIVE_WEAKENING_MARKERS = (
+    "可能", "通常", "一般情况下", "努力", "预期", "个人差异", "待核验", "探索",
+)
+_CONFIGURATION_FORBIDDEN_ADDITIONS = (
+    "通常", "一般情况下", "以招生简章为准", "招生简章", "计划为", "待核验",
+)
+_FORM_FIELD_MARKERS = (
+    "审批栏", "签字栏", "上传要求", "会议纪要", "纪要上传", "附录表", "审批表",
+)
 
 
 class ProtectedAssertion(BaseModel):
@@ -279,6 +302,135 @@ class RewriteQualityResult:
     assertions_added: list[str] = field(default_factory=list)
     assertion_citation_map: dict[str, list[str]] = field(default_factory=dict)
     quality_grade: str = "NO_OP"
+    epistemic_shift_detected: bool = False
+    only_degree_word_change: bool = False
+
+
+@dataclass(frozen=True)
+class EpistemicShiftResult:
+    """Deterministic audit of a local uncertainty/scope transformation."""
+
+    detected: bool
+    only_degree_word_change: bool = False
+    reasons: list[str] = field(default_factory=list)
+
+
+_DEGREE_WORDS = (
+    "显著", "明显", "大幅", "充分", "全面", "高度", "较为", "更加", "进一步",
+    "有效", "切实", "积极", "持续",
+)
+_ABSOLUTE_OR_ACHIEVEMENT_MARKERS = (
+    "全部", "全面", "完全", "唯一", "必然", "确保", "均已", "已经", "已形成", "已实现",
+    "已达到", "已完成", "取得", "显著提升", "100%",
+)
+_GOAL_OR_PLAN_MARKERS = (
+    "目标", "计划", "拟", "力求", "旨在", "作为", "用于", "预期", "逐步",
+)
+_CONDITION_OR_SCOPE_MARKERS = (
+    "在", "条件下", "视", "根据", "结合", "范围内", "口径", "截至", "其中",
+    "可能", "可", "原则上", "具体以", "以最终", "待核验", "需核实",
+)
+
+
+def _strip_degree_words(text: str) -> str:
+    value = normalize_for_comparison(text)
+    for marker in _DEGREE_WORDS:
+        value = value.replace(normalize_for_comparison(marker), "")
+    return value
+
+
+def detect_epistemic_shift(
+    original_target: str,
+    replacement_text: str,
+    operation: str | None = None,
+) -> EpistemicShiftResult:
+    """Recognise a real epistemic change, not a degree-word-only paraphrase."""
+
+    original = (original_target or "").strip()
+    replacement = (replacement_text or "").strip()
+    if not original or not replacement:
+        return EpistemicShiftResult(False, reasons=["EMPTY_TARGET_OR_REPLACEMENT"])
+    original_norm = normalize_for_comparison(original)
+    replacement_norm = normalize_for_comparison(replacement)
+    if original_norm == replacement_norm:
+        return EpistemicShiftResult(False, reasons=["NO_OP"])
+    only_degree = (
+        _strip_degree_words(original) == _strip_degree_words(replacement)
+        and original_norm != replacement_norm
+    )
+    if only_degree:
+        return EpistemicShiftResult(
+            False,
+            only_degree_word_change=True,
+            reasons=["ONLY_DEGREE_WORD_CHANGE"],
+        )
+
+    removed_certainty = any(
+        marker in original and marker not in replacement
+        for marker in _ABSOLUTE_OR_ACHIEVEMENT_MARKERS
+    )
+    added_plan = any(
+        marker in replacement and marker not in original
+        for marker in _GOAL_OR_PLAN_MARKERS
+    )
+    added_boundary = any(
+        marker in replacement and marker not in original
+        for marker in _CONDITION_OR_SCOPE_MARKERS
+    )
+    mechanical_boundary_append = bool(
+        added_boundary
+        and replacement_norm.startswith(original_norm)
+        and not removed_certainty
+        and not added_plan
+    )
+    if mechanical_boundary_append:
+        added_boundary = False
+    weakened_causality = bool(
+        re.search(r"(?:导致|决定|必然带来|直接促进)", original)
+        and not re.search(r"(?:导致|决定|必然带来|直接促进)", replacement)
+        and re.search(r"(?:有助于|可能|可为|相关)", replacement)
+    )
+    clarified_statistics = bool(
+        set(_numbers(original))
+        and set(_numbers(original)).issubset(set(_numbers(replacement)))
+        and re.search(r"(?:口径|占比|统计|截至|合计|其中)", replacement)
+        and normalize_for_comparison(original) not in normalize_for_comparison(replacement)
+    )
+    operation_name = str(operation or "").upper()
+    operation_signal = {
+        "WEAKEN_ABSOLUTE_CLAIM": removed_certainty,
+        "FACT_TO_GOAL": removed_certainty and added_plan,
+        "FACT_TO_PLAN": removed_certainty and added_plan,
+        "FACT_TO_CONDITION": added_boundary,
+        "ADD_SCOPE_LIMITATION": added_boundary,
+        "ADD_VERIFICATION_BOUNDARY": added_boundary,
+        "WEAKEN_CAUSALITY": weakened_causality,
+        "CLARIFY_STATISTICAL_SCOPE": clarified_statistics,
+        "SEMANTIC_LOCKED_REWRITE": (
+            original_norm != replacement_norm and not only_degree
+        ),
+    }.get(operation_name)
+    semantic_signal = any(
+        (removed_certainty, added_plan, added_boundary, weakened_causality, clarified_statistics)
+    )
+    # If a structured operation was supplied it must match the visible edit.
+    detected = bool(operation_signal if operation_name else semantic_signal)
+    reasons = [
+        name
+        for name, enabled in (
+            ("REMOVED_CERTAINTY", removed_certainty),
+            ("ADDED_PLAN_OR_GOAL", added_plan),
+            ("ADDED_SCOPE_OR_VERIFICATION_BOUNDARY", added_boundary),
+            ("WEAKENED_CAUSALITY", weakened_causality),
+            ("CLARIFIED_STATISTICAL_SCOPE", clarified_statistics),
+        )
+        if enabled
+    ]
+    if operation_name and operation_signal is False:
+        reasons.append("OPERATION_NOT_VISIBLE")
+    if mechanical_boundary_append:
+        reasons.append("MECHANICAL_BOUNDARY_APPEND")
+    return EpistemicShiftResult(detected, reasons=reasons)
 
 
 @dataclass(frozen=True)
@@ -1204,28 +1356,74 @@ def _metadata_role_violation(original: str, candidate: str) -> bool:
     # or attach claims/citations to names, reviewers, codes or dates.
     if _CITATION_RE.search(candidate):
         return True
-    original_labels: dict[str, str] = {}
+    original_labels: dict[str, tuple[str, str]] = {}
     for line in original_lines:
         if re.match(r"^#{1,6}\s+", line):
             continue
         if "：" in line or ":" in line:
             label, value = re.split(r"[：:]", line, maxsplit=1)
-            original_labels[normalize_for_comparison(label)] = normalize_for_comparison(value)
-    for line in candidate_lines:
-        if re.match(r"^#{1,6}\s+", line):
-            continue
-        if "：" not in line and ":" not in line:
+            label_norm = normalize_for_comparison(label)
+            original_labels[label_norm] = (
+                label.strip().lstrip("#").strip(),
+                normalize_for_comparison(value),
+            )
+    candidate_norm = normalize_for_comparison(candidate)
+    for label_norm, (label, original_value) in original_labels.items():
+        if original_value and original_value not in candidate_norm:
             return True
-        label, value = re.split(r"[：:]", line, maxsplit=1)
-        label_norm = normalize_for_comparison(label)
-        value_norm = normalize_for_comparison(value)
-        if label_norm not in original_labels:
+        semantic_label = label.replace("审 核", "审核")
+        if (
+            label_norm not in candidate_norm
+            and normalize_for_comparison(semantic_label) not in candidate_norm
+        ):
             return True
-        original_value = original_labels[label_norm]
-        if original_value and original_value not in value_norm:
-            return True
-        # An original short value (a person/code/year) cannot acquire a clause.
-        if len(original_value) <= 20 and len(value_norm) > len(original_value) + 4:
+    # Metadata normalization may turn ``字段：值`` into a short sentence, but
+    # it may not add another claim-bearing line.
+    candidate_non_headings = [
+        line for line in candidate_lines if not re.match(r"^#{1,6}\s+", line)
+    ]
+    original_non_headings = [
+        line for line in original_lines if not re.match(r"^#{1,6}\s+", line)
+    ]
+    if len(candidate_non_headings) > len(original_non_headings) + 1:
+        return True
+    return False
+
+
+def _configuration_lock_violation(original: str, candidate: str) -> bool:
+    """Lock value/meaning pairs, not merely the set of numeric tokens."""
+
+    duration = re.search(r"标准学制\D{0,6}(\d+(?:\.\d+)?)\s*年", original)
+    if duration and not re.search(
+        rf"标准学制\D{{0,8}}{re.escape(duration.group(1))}\s*年",
+        candidate,
+    ):
+        return True
+    degree = re.search(
+        r"授予\D{0,8}((?:工学|理学|文学|管理学|经济学|教育学|法学|医学|农学)?"
+        r"(?:学士|硕士|博士)学位)",
+        original,
+    )
+    if degree and degree.group(1) not in candidate:
+        return True
+    original_values = Counter(
+        re.findall(r"(\d+(?:\.\d+)?)\s*(学分|学时|周|个月)", original)
+    )
+    candidate_values = Counter(
+        re.findall(r"(\d+(?:\.\d+)?)\s*(学分|学时|周|个月)", candidate)
+    )
+    if original_values - candidate_values:
+        return True
+    for match in re.finditer(
+        r"([\u4e00-\u9fffA-Za-z0-9（）()·]{2,30})\s*(必修|选修)",
+        original,
+    ):
+        name = normalize_for_comparison(match.group(1))
+        attribute = match.group(2)
+        if name and not re.search(
+            rf"{re.escape(match.group(1))}\s*{attribute}",
+            candidate,
+        ):
             return True
     return False
 
@@ -1295,6 +1493,13 @@ def _deterministic_change_substantive(
         return False
     if change_type not in _DETERMINISTIC_CHANGE_TYPES:
         return False
+    if change_type == "INTERNAL_CALCULATION_CORRECTION":
+        original_numbers = _numbers(original)
+        candidate_numbers = _numbers(candidate)
+        return (
+            original_numbers != candidate_numbers
+            and len(original_numbers) == len(candidate_numbers)
+        )
     if normalize_for_comparison(original) == normalize_for_comparison(candidate):
         # Lexically identical text may still be a meaningful structural edit,
         # but only when multiple factual units become separately addressable.
@@ -1649,7 +1854,13 @@ def quality_review(
     paragraph_role: ParagraphRole = ParagraphRole.UNKNOWN,
     certainty_level: RewriteCertainty = RewriteCertainty.LOW,
     claim_evidence_map: dict[str, dict[str, object]] | None = None,
+    source_closed_cautious: bool | None = None,
     deterministic_change_type: str | None = None,
+    epistemic_operation: str | None = None,
+    epistemic_target: str = "",
+    epistemic_replacement: str = "",
+    claim_type: ClaimType = ClaimType.DESCRIPTIVE_CONTENT,
+    rewrite_policy: RewritePolicy = RewritePolicy.NO_OP,
 ) -> RewriteQualityResult:
     """Validate substantive change, protected facts and Citation entailment."""
 
@@ -1717,6 +1928,52 @@ def quality_review(
         violations.append(f"ORIGINAL_TECHNICAL_TERM_DROPPED:{term}")
     violations.extend(_semantic_term_violations(original, candidate))
     violations.extend(_formal_style_violations(original, candidate))
+    consistency = check_paragraph_consistency(original, candidate)
+    if consistency.modality_conflicts:
+        violations.append("PARAGRAPH_MODALITY_CONFLICT")
+    if consistency.numeric_conflicts:
+        violations.append("PARAGRAPH_NUMERIC_CONFLICT")
+    if consistency.semantic_conflicts:
+        violations.append("PARAGRAPH_SEMANTIC_CONFLICT")
+    if consistency.grammar_punctuation_errors:
+        violations.append("GRAMMAR_PUNCTUATION_ERROR")
+
+    if rewrite_policy is RewritePolicy.PRESERVE_NORMATIVE_STRENGTH:
+        missing_normative = [
+            marker
+            for marker in _NORMATIVE_STRENGTH_MARKERS
+            if marker in original and marker not in candidate
+        ]
+        introduced_weakening = [
+            marker
+            for marker in _NORMATIVE_WEAKENING_MARKERS
+            if marker in candidate and marker not in original
+        ]
+        if missing_normative or introduced_weakening:
+            violations.append("NORMATIVE_STRENGTH_WEAKENED")
+    if rewrite_policy is RewritePolicy.PRESERVE_CONFIGURATION:
+        forbidden_configuration = [
+            marker
+            for marker in _CONFIGURATION_FORBIDDEN_ADDITIONS
+            if marker in candidate and marker not in original
+        ]
+        if forbidden_configuration or _configuration_lock_violation(
+            original, candidate
+        ):
+            violations.append("CONFIGURATION_VALUE_CHANGED")
+    if rewrite_policy is RewritePolicy.PRESERVE_FORM_FIELD:
+        missing_fields = [
+            marker
+            for marker in _FORM_FIELD_MARKERS
+            if marker in original and marker not in candidate
+        ]
+        if missing_fields or (
+            "待核验" in candidate and "待核验" not in original
+        ):
+            violations.append("FORM_FIELD_CHANGED")
+    if rewrite_policy is RewritePolicy.PRESERVE_METADATA:
+        if _metadata_role_violation(original, candidate):
+            violations.append("METADATA_CHANGED")
 
     source_by_id = {source.source_id: source for source in sources}
     used = set(_CITATION_RE.findall(candidate))
@@ -1735,8 +1992,12 @@ def quality_review(
     novel = [] if deterministic_fact_closed else _novel_assertions(original, candidate)
     assertion_map: dict[str, list[str]] = {}
     editorial = mode is RewriteMode.EDITORIAL_REWRITE
+    # Related/background citations do not authorise external assertions and
+    # must not disable the source-closed INCONCLUSIVE quality path.
     source_closed_cautious = (
-        mode is RewriteMode.CAUTIOUS_REWRITE and not sources
+        bool(source_closed_cautious)
+        if source_closed_cautious is not None
+        else mode is RewriteMode.CAUTIOUS_REWRITE and not sources
     )
 
     # Validate every cited assertion, including unchanged original text with a
@@ -1833,6 +2094,41 @@ def quality_review(
         if cited:
             assertion_map.setdefault(assertion, cited)
 
+    epistemic_shift = detect_epistemic_shift(
+        epistemic_target,
+        epistemic_replacement,
+        epistemic_operation,
+    )
+    operation_name = str(epistemic_operation or "").upper()
+    force_epistemic_substantive = (
+        source_closed_cautious
+        and epistemic_shift.detected
+        and operation_name != "SEMANTIC_LOCKED_REWRITE"
+    )
+    if epistemic_shift.only_degree_word_change:
+        violations.append("ONLY_DEGREE_WORD_CHANGE")
+
+    # A source-closed INCONCLUSIVE edit is substantive when it visibly changes
+    # the claim's epistemic status. Similarity remains useful for ordinary
+    # paraphrases, but must not erase a valid local scope/goal/condition shift.
+    if force_epistemic_substantive:
+        intentional_markers = {
+            marker
+            for marker in _ABSOLUTE_OR_ACHIEVEMENT_MARKERS
+            if marker in epistemic_target and marker not in epistemic_replacement
+        }
+        violations = [
+            violation
+            for violation in violations
+            if not (
+                violation.startswith("ORIGINAL_DOMAIN_TERM_DROPPED:")
+                and any(
+                    marker in violation.split(":", 1)[1]
+                    for marker in intentional_markers
+                )
+            )
+        ]
+
     preliminary_substantive = _substantive_change(
         original,
         candidate,
@@ -1846,6 +2142,13 @@ def quality_review(
         validated_external_assertion=bool(assertion_map) and not violations,
         deterministic_change_type=deterministic_change_type,
     )
+    if force_epistemic_substantive:
+        grade = "SUBSTANTIVE"
+        violations = [
+            violation
+            for violation in violations
+            if violation not in {"INSUBSTANTIVE_REWRITE", "EDITORIAL_MINOR_ONLY"}
+        ]
     substantive = grade == "SUBSTANTIVE"
     if grade == "NO_OP":
         violations.append("INSUBSTANTIVE_REWRITE")
@@ -1860,6 +2163,8 @@ def quality_review(
         assertions_added=[] if editorial else list(assertion_map),
         assertion_citation_map=assertion_map,
         quality_grade=grade,
+        epistemic_shift_detected=epistemic_shift.detected,
+        only_degree_word_change=epistemic_shift.only_degree_word_change,
     )
 
 

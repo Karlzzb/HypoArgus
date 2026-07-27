@@ -32,6 +32,9 @@ per-argument / per-hypothesis 终态，再按序调用**不动**的 ``merge`` / 
 
 from __future__ import annotations
 
+import re
+from urllib.parse import urlparse
+
 from agents.consistency import consistency
 from agents.impact import impact
 from agents.judgment.contract import (
@@ -45,10 +48,15 @@ from agents.judgment.contract import (
 from agents.judgment.polarity import reconcile_evidence_decision
 from agents.merge import merge, merge_with_partials
 from agents.rewrite_loop.eligibility import compute_rewrite_eligibilities
+from agents.verification.internal_calculator import (
+    InternalCalculationStatus,
+    calculate_internal_claim,
+)
 from domain import (
     Argument,
     ArgumentStatus,
     ClaimDirection,
+    ClaimType,
     EvidenceDecision,
     EvidenceJudgmentMode,
     EvidenceRole,
@@ -61,7 +69,7 @@ from domain import (
     TimeRange,
     VerificationRoute,
 )
-from infra.retrieval import Source
+from infra.retrieval import RetrievalKind, Source
 
 __all__ = [
     "apply_evidence_decisions",
@@ -92,6 +100,143 @@ _RELIABLE_EDUCATION_MARKERS = (
     "岗位能力", "岗位需求", "人才需求", "能力要求", "能力缺口",
     "培养标准", "教学要求", "调研报告",
 )
+_FIRST_PARTY_REQUIREMENT_RE = re.compile(
+    r"(?:(?:必须|需要|需由|应由|仅限|只能|须以|应以).{0,12}"
+    r"(?:官方|主管部门|发证机构|学校官网|合作主体官网|一手来源)|"
+    r"(?:官方网站|官方发布|主管部门文件|发证机构规定).{0,8}(?:为准|核验|证明|确认))"
+)
+_KNOWN_OFFICIAL_HOSTS = (
+    "ruankao.org.cn",
+)
+_KNOWN_AUTHORITY_MARKERS = (
+    "中国政府网",
+    "教育部",
+    "人力资源和社会保障部",
+    "工业和信息化部",
+    "全国计算机技术与软件专业技术资格考试办公室",
+)
+
+
+def _source_is_first_party_or_authoritative(
+    source: Source,
+    target_text: str,
+) -> bool:
+    if source.admission_status != "ACCEPTED":
+        return False
+    if source.kind in {RetrievalKind.KNOWLEDGE_BASE, RetrievalKind.STRUCTURED}:
+        return True
+    host = (urlparse(source.locator or "").hostname or "").casefold()
+    if host.endswith((".gov.cn", ".edu.cn", ".gov", ".edu")):
+        return True
+    if any(host == value or host.endswith(f".{value}") for value in _KNOWN_OFFICIAL_HOSTS):
+        return True
+    source_text = " ".join(
+        value
+        for value in (
+            source.title or "",
+            source.snippet,
+            source.origin,
+            source.locator or "",
+        )
+        if value
+    )
+    if any(marker in source_text for marker in _KNOWN_AUTHORITY_MARKERS):
+        return True
+    # A named organisation's own domain is admissible as a first-party source.
+    # This deliberately requires an explicit lexical anchor in the target and
+    # does not treat an arbitrary commercial publisher as authoritative.
+    host_label = host.removeprefix("www.").split(".", 1)[0]
+    return bool(len(host_label) >= 4 and host_label.casefold() in target_text.casefold())
+
+
+def _enforce_hypothesis_evidence_requirement(
+    decision: EvidenceDecision,
+    sources: list[Source],
+    evidence_requirement: str,
+) -> EvidenceDecision:
+    """Fail closed when a hypothesis explicitly requires first-party evidence."""
+
+    requirement = evidence_requirement or ""
+    if not _FIRST_PARTY_REQUIREMENT_RE.search(requirement):
+        return decision
+    accepted = {
+        source.source_id: source
+        for source in sources
+        if _source_is_first_party_or_authoritative(source, decision.target_text)
+    }
+    supporting = [
+        source_id for source_id in decision.supporting_citation_ids if source_id in accepted
+    ]
+    refuting = [
+        source_id for source_id in decision.refuting_citation_ids if source_id in accepted
+    ]
+    removed = (
+        set(decision.supporting_citation_ids)
+        | set(decision.refuting_citation_ids)
+    ) - set(supporting) - set(refuting)
+    verdict_has_required_evidence = {
+        EvidenceVerdict.SUPPORTED: bool(supporting),
+        EvidenceVerdict.REFUTED: bool(refuting),
+        EvidenceVerdict.CONFLICT: bool(supporting and refuting),
+        EvidenceVerdict.INCONCLUSIVE: True,
+    }[decision.effective_verdict]
+    if verdict_has_required_evidence and not removed:
+        return decision
+    atomic_results = [
+        row.model_copy(
+            update={
+                "citation_ids": [
+                    source_id
+                    for source_id in row.citation_ids
+                    if source_id not in removed
+                ]
+            }
+        )
+        for row in decision.atomic_claim_results
+    ]
+    supplementary = list(
+        dict.fromkeys([*decision.supplementary_citation_ids, *sorted(removed)])
+    )
+    warnings = list(
+        dict.fromkeys([*decision.warnings, "EVIDENCE_REQUIREMENT_AUTHORITY_NOT_MET"])
+    )
+    if not verdict_has_required_evidence:
+        reason = (
+            "当前引用未满足该假说预先声明的官方、主管部门或一手来源要求，"
+            "仅作为背景材料保留，不能形成确定性裁决。"
+        )
+        return decision.model_copy(
+            update={
+                "verdict": EvidenceVerdict.INCONCLUSIVE,
+                "effective_verdict": EvidenceVerdict.INCONCLUSIVE,
+                "supporting_citation_ids": supporting,
+                "refuting_citation_ids": refuting,
+                "supplementary_citation_ids": supplementary,
+                "atomic_claim_results": atomic_results,
+                "evidence_gap": True,
+                "evidence_gap_reasons": list(
+                    dict.fromkeys(
+                        [
+                            *decision.evidence_gap_reasons,
+                            "AUTHORITATIVE_SOURCE_REQUIRED",
+                        ]
+                    )
+                ),
+                "evidence_role": EvidenceRole.CONTEXT_ONLY,
+                "rationale_sufficient": False,
+                "reason": reason,
+                "warnings": warnings,
+            }
+        )
+    return decision.model_copy(
+        update={
+            "supporting_citation_ids": supporting,
+            "refuting_citation_ids": refuting,
+            "supplementary_citation_ids": supplementary,
+            "atomic_claim_results": atomic_results,
+            "warnings": warnings,
+        }
+    )
 
 
 def _recommendation_rationale_sources_sufficient(
@@ -213,6 +358,8 @@ def _fail_closed_verdict(
     one atomic claim regardless of incomplete evidence on other claims.
     CONFLICT with both supporting and refuting citations also stands.
     """
+    if decision.verification_route is VerificationRoute.DOCUMENT_INTERNAL:
+        return decision.effective_verdict
     if decision.confidence < _MIN_DEFINITIVE_CONFIDENCE:
         return EvidenceVerdict.INCONCLUSIVE
     source_verdict = decision.effective_verdict
@@ -297,6 +444,11 @@ def apply_evidence_decisions(
     hypothesis_ids = {
         hypothesis.hypothesis_id for rows in hypotheses.values() for hypothesis in rows
     }
+    hypothesis_by_id = {
+        hypothesis.hypothesis_id: hypothesis
+        for rows in hypotheses.values()
+        for hypothesis in rows
+    }
     paragraph_by_argument = {
         argument_id: paragraph.paragraph_id
         for paragraph in paragraph_list
@@ -310,6 +462,74 @@ def apply_evidence_decisions(
         for hypothesis in rows
     }
     combined_decisions = dict(decisions)
+    paragraph_by_id = {
+        paragraph.paragraph_id: paragraph for paragraph in paragraph_list
+    }
+    for rows in hypotheses.values():
+        for hypothesis in rows:
+            if (
+                hypothesis.verification_route
+                is not VerificationRoute.DOCUMENT_INTERNAL
+                or hypothesis.hypothesis_id in combined_decisions
+            ):
+                continue
+            paragraph = paragraph_by_id.get(hypothesis.paragraph_id)
+            claim_type = hypothesis.claim_type_hint
+            verdict = EvidenceVerdict.INCONCLUSIVE
+            confidence = 1.0
+            reason = (
+                "该假说由当前段落的语义锁、格式约束和规范强度保护进行文内判断，"
+                "不使用外部检索结果。"
+            )
+            evidence_gap = False
+            warnings = ["DOCUMENT_INTERNAL_SEMANTIC_LOCK"]
+            if (
+                claim_type is ClaimType.INTERNAL_ARITHMETIC
+                and paragraph is not None
+            ):
+                calculation = calculate_internal_claim(
+                    hypothesis.paragraph_id,
+                    hypothesis.source_claim,
+                    paragraph.original_content,
+                )
+                reason = calculation.reason
+                warnings = [
+                    "DOCUMENT_INTERNAL_CALCULATION",
+                    calculation.status.value,
+                ]
+                if calculation.status is InternalCalculationStatus.CONSISTENT:
+                    verdict = EvidenceVerdict.SUPPORTED
+                elif calculation.status is InternalCalculationStatus.INCONSISTENT:
+                    verdict = EvidenceVerdict.REFUTED
+                else:
+                    confidence = 0.0
+                    evidence_gap = True
+            combined_decisions[hypothesis.hypothesis_id] = EvidenceDecision(
+                item_id=hypothesis.hypothesis_id,
+                claim_direction=ClaimDirection.REVERSE_REVISION_HYPOTHESIS,
+                paragraph_id=hypothesis.paragraph_id,
+                target_text=hypothesis.text,
+                verdict=verdict,
+                raw_verdict=verdict,
+                effective_verdict=verdict,
+                confidence=confidence,
+                citation_ids=[],
+                supporting_citation_ids=[],
+                refuting_citation_ids=[],
+                supplementary_citation_ids=[],
+                reason=reason,
+                evidence_gap=evidence_gap,
+                evidence_gap_reasons=(
+                    ["INTERNAL_CALCULATION_UNCOMPUTABLE"]
+                    if evidence_gap
+                    else []
+                ),
+                missing_slots=[],
+                warnings=warnings,
+                judgment_mode=EvidenceJudgmentMode.DOCUMENT_INTERNAL,
+                evidence_role=EvidenceRole.DIRECT_SUPPORT,
+                verification_route=VerificationRoute.DOCUMENT_INTERNAL,
+            )
     # Every generated external hypothesis must end with an explicit judgment.
     # A missing SearchAgent result is not silently dropped: it becomes an
     # auditable INCONCLUSIVE decision, so Judgment can apply only the predeclared
@@ -324,7 +544,7 @@ def apply_evidence_decisions(
                 item_id=hypothesis.hypothesis_id,
                 claim_direction=ClaimDirection.REVERSE_REVISION_HYPOTHESIS,
                 paragraph_id=hypothesis.paragraph_id,
-                target_text=hypothesis.verification_query or hypothesis.text,
+                target_text=hypothesis.text,
                 verdict=EvidenceVerdict.INCONCLUSIVE,
                 raw_verdict=EvidenceVerdict.INCONCLUSIVE,
                 effective_verdict=EvidenceVerdict.INCONCLUSIVE,
@@ -347,6 +567,13 @@ def apply_evidence_decisions(
     # here with brittle string matching.
     updated_decisions: dict[str, EvidenceDecision] = {}
     for item_id, decision in combined_decisions.items():
+        hypothesis = hypothesis_by_id.get(item_id)
+        if hypothesis is not None:
+            decision = _enforce_hypothesis_evidence_requirement(
+                decision,
+                citations.get(item_id, []),
+                hypothesis.evidence_requirement,
+            )
         decision = reconcile_evidence_decision(
             decision, citations.get(item_id, [])
         )

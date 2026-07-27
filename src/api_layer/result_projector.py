@@ -419,7 +419,17 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
         raise ResultProjectionError("Result.sources 存在重复 source_id")
     referenced_source_ids = {
         source_id for diagnosis in result.diagnoses for source_id in diagnosis.source_ids
-    } | {source_id for revision in result.revisions for source_id in revision.source_ids}
+    } | {
+        source_id
+        for diagnosis in result.diagnoses
+        for source_id in diagnosis.related_source_ids
+    } | {
+        source_id for revision in result.revisions for source_id in revision.source_ids
+    } | {
+        source_id
+        for revision in result.revisions
+        for source_id in revision.related_source_ids
+    }
     if set(source_by_id) != referenced_source_ids:
         raise ResultProjectionError("Result.sources 必须且只能包含被诊断或修订引用的来源")
     for source in result.sources:
@@ -467,6 +477,10 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
             raise ResultProjectionError(f"诊断 {diagnosis.diagnosis_id} section_id 错误")
         if not set(diagnosis.source_ids).issubset(source_by_id):
             raise ResultProjectionError(f"诊断 {diagnosis.diagnosis_id} 引用了不存在的 Source")
+        if not set(diagnosis.related_source_ids).issubset(source_by_id):
+            raise ResultProjectionError(
+                f"诊断 {diagnosis.diagnosis_id} 引用了不存在的 Related Source"
+            )
 
     for paragraph in result.paragraphs:
         if not set(paragraph.diagnosis_ids).issubset(diagnosis_by_id):
@@ -501,6 +515,10 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
             )
         if not set(revision.source_ids).issubset(source_by_id):
             raise ResultProjectionError(f"修订 {revision.revision_id} 引用了不存在的 Source")
+        if not set(revision.related_source_ids).issubset(source_by_id):
+            raise ResultProjectionError(
+                f"修订 {revision.revision_id} 引用了不存在的 Related Source"
+            )
 
     affected = [
         row for row in result.paragraphs if row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
@@ -613,11 +631,32 @@ class DiagnosisResultProjector:
             argument = argument_by_id[argument_id]
             verdict = _verdict(decision)
             status, finding, tag_name, title = _diagnosis_shape(verdict)
-            source_ids = list(
+            direct_candidates = (
+                decision.supporting_citation_ids
+                if verdict is EvidenceVerdict.SUPPORTED
+                else decision.refuting_citation_ids
+                if verdict is EvidenceVerdict.REFUTED
+                else [
+                    *decision.supporting_citation_ids,
+                    *decision.refuting_citation_ids,
+                ]
+                if verdict is EvidenceVerdict.CONFLICT
+                else []
+            )
+            source_ids = [
+                source_id
+                for source_id in dict.fromkeys(direct_candidates)
+                if source_id in admitted_source_by_id
+            ]
+            related_source_ids = list(
                 dict.fromkeys(
                     source_id
-                    for source_id in [*decision.supporting_citation_ids, *decision.citation_ids]
-                    if source_id in renderable_source_by_id
+                    for source_id in [
+                        *decision.supplementary_citation_ids,
+                        *decision.citation_ids,
+                    ]
+                    if source_id in admitted_source_by_id
+                    and source_id not in set(source_ids)
                 )
             )
             content = (decision.reason or title).strip()
@@ -644,6 +683,7 @@ class DiagnosisResultProjector:
                     effective_verdict=verdict.value.upper(),
                     confidence=decision.confidence,
                     source_ids=source_ids,
+                    related_source_ids=related_source_ids,
                 )
             )
             diagnosis_ids_by_paragraph.setdefault(paragraph_id, []).append(diagnosis_id)
@@ -691,6 +731,22 @@ class DiagnosisResultProjector:
                 )
             )
             source_ids = [source_id for source_id in source_ids if source_id in admitted_source_by_id]
+            related_source_ids = list(
+                dict.fromkeys(
+                    metadata.related_source_ids
+                    if metadata is not None
+                    else [
+                        source_id
+                        for row in eligible_rows
+                        for source_id in row.related_citation_ids
+                    ]
+                )
+            )
+            related_source_ids = [
+                source_id
+                for source_id in related_source_ids
+                if source_id in admitted_source_by_id and source_id not in set(source_ids)
+            ]
             if rewrite_type is RewriteType.EVIDENCE_BACKED and not source_ids:
                 raise ResultProjectionError(
                     f"证据型修订段落 {paragraph_id} 缺少准入 Source"
@@ -761,6 +817,7 @@ class DiagnosisResultProjector:
                     ),
                     basis=basis,
                     source_ids=source_ids,
+                    related_source_ids=related_source_ids,
                 )
             )
 
@@ -805,6 +862,7 @@ class DiagnosisResultProjector:
             )
             diagnosis_id = f"diag_{len(diagnoses) + 1:03d}"
             source_ids = list(revision.source_ids)
+            related_source_ids = list(revision.related_source_ids)
             origin = (
                 "ARGUMENT_HYPOTHESIS"
                 if owner_argument_id is not None
@@ -853,6 +911,7 @@ class DiagnosisResultProjector:
                     effective_verdict=verdict.value.upper(),
                     confidence=(decision.confidence if decision is not None else 1.0),
                     source_ids=source_ids,
+                    related_source_ids=related_source_ids,
                     revision_id=revision_id,
                 )
             )
@@ -910,7 +969,17 @@ class DiagnosisResultProjector:
 
         referenced_source_ids = {
             source_id for diagnosis in diagnoses for source_id in diagnosis.source_ids
-        } | {source_id for revision in revisions for source_id in revision.source_ids}
+        } | {
+            source_id
+            for diagnosis in diagnoses
+            for source_id in diagnosis.related_source_ids
+        } | {
+            source_id for revision in revisions for source_id in revision.source_ids
+        } | {
+            source_id
+            for revision in revisions
+            for source_id in revision.related_source_ids
+        }
         sources = [
             _source_dto(source)
             for source_id, source in renderable_source_by_id.items()
@@ -961,6 +1030,33 @@ class DiagnosisResultProjector:
                 substantive_without_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("substantive_without_hypothesis_count", 0)),
                 substantive_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("substantive_rewrite_count", len(revisions))),
                 rewrite_coverage_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_coverage_rate", 0.0)),
+                claim_type_counts=dict(dict(state.get("rewrite_diagnostics") or {}).get("claim_type_counts") or {}),
+                claim_type_classification_failure_count=int(dict(state.get("rewrite_diagnostics") or {}).get("claim_type_classification_failure_count", 0)),
+                policy_counts=dict(dict(state.get("rewrite_diagnostics") or {}).get("policy_counts") or {}),
+                policy_attempt_counts=dict(dict(state.get("rewrite_diagnostics") or {}).get("policy_attempt_counts") or {}),
+                policy_success_counts=dict(dict(state.get("rewrite_diagnostics") or {}).get("policy_success_counts") or {}),
+                policy_rejection_counts=dict(dict(state.get("rewrite_diagnostics") or {}).get("policy_rejection_counts") or {}),
+                normative_strength_weakened_reject_count=int(dict(state.get("rewrite_diagnostics") or {}).get("normative_strength_weakened_reject_count", 0)),
+                configuration_value_changed_reject_count=int(dict(state.get("rewrite_diagnostics") or {}).get("configuration_value_changed_reject_count", 0)),
+                form_field_changed_reject_count=int(dict(state.get("rewrite_diagnostics") or {}).get("form_field_changed_reject_count", 0)),
+                metadata_changed_reject_count=int(dict(state.get("rewrite_diagnostics") or {}).get("metadata_changed_reject_count", 0)),
+                internal_calculation_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internal_calculation_count", 0)),
+                internal_calculation_consistent_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internal_calculation_consistent_count", 0)),
+                internal_calculation_inconsistent_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internal_calculation_inconsistent_count", 0)),
+                internal_calculation_uncomputable_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internal_calculation_uncomputable_count", 0)),
+                paragraph_consistency_check_count=int(dict(state.get("rewrite_diagnostics") or {}).get("paragraph_consistency_check_count", 0)),
+                paragraph_consistency_failure_count=int(dict(state.get("rewrite_diagnostics") or {}).get("paragraph_consistency_failure_count", 0)),
+                actionable_primary_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("actionable_primary_hypothesis_count", 0)),
+                primary_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("primary_hypothesis_count", 0)),
+                safe_rewrite_attempt_count=int(dict(state.get("rewrite_diagnostics") or {}).get("safe_rewrite_attempt_count", 0)),
+                policy_preserve_count=int(dict(state.get("rewrite_diagnostics") or {}).get("policy_preserve_count", 0)),
+                preserve_exact_count=int(dict(state.get("rewrite_diagnostics") or {}).get("preserve_exact_count", 0)),
+                semantic_locked_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("semantic_locked_rewrite_count", 0)),
+                external_evidence_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("external_evidence_rewrite_count", 0)),
+                document_constrained_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("document_constrained_rewrite_count", 0)),
+                internal_calculation_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internal_calculation_rewrite_count", 0)),
+                safe_rewrite_limit_reached=bool(dict(state.get("rewrite_diagnostics") or {}).get("safe_rewrite_limit_reached", False)),
+                target_not_reached_reason=str(dict(state.get("rewrite_diagnostics") or {}).get("target_not_reached_reason", "")),
             ),
             outline=outline,
             paragraphs=result_paragraphs,

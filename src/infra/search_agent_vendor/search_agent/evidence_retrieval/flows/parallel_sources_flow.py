@@ -327,6 +327,7 @@ def build_web_query_variants(
     generates 3~4 short variants. Never concatenates the full target_text.
     """
     group = atomize_claim(task.target_text, line_type=task.line_type.value)
+    retrieval_query = str(task.retrieval_query or "").strip()
     claims = group.atomic_claims or []
     # Use only the first claim's subject for query, not all claims' subjects
     first_claim = claims[0] if claims else None
@@ -364,7 +365,10 @@ def build_web_query_variants(
     # attempts when the neutral and numeric variants collapse to the same
     # text (common for short English numeric claims).
     v5 = join_unique(times, subject, metrics, "官方", "数据")
-    raw = [v1, v2, v3, v4, v5]
+    # ``retrieval_query`` is explicitly generated for retrieval and may be a
+    # question.  It is a query seed only; task.target_text remains the
+    # declarative proposition used by atomization and Evidence Judge.
+    raw = [retrieval_query, v1, v2, v3, v4, v5]
     # Do not insert primary.query (full target_text) as first variant;
     # structured variants are shorter and more effective.
     output: list[QueryItem] = []
@@ -373,7 +377,10 @@ def build_web_query_variants(
         value = normalize_query_preserving_numbers(value)
         value = re.sub(r"(?<=\d)(?=[A-Za-z\u3400-\u9fff])", " ", value)
         value = re.sub(r"(?<=[A-Za-z\u3400-\u9fff])(?=\d)", " ", value)
-        if not validate_web_query(value, source_text=task.target_text):
+        validation_source = (
+            retrieval_query if retrieval_query and value == retrieval_query else task.target_text
+        )
+        if not validate_web_query(value, source_text=validation_source):
             continue
         key = " ".join(value.casefold().split())
         if key in seen:
@@ -399,7 +406,11 @@ def build_web_query_variants(
             break
     if not output:
         # Fallback: use a short structured query, never the full target_text
-        fallback_query = join_unique(times, subject, metrics) or task.target_text[:80]
+        fallback_query = (
+            retrieval_query
+            or join_unique(times, subject, metrics)
+            or task.target_text[:80]
+        )
         output = [
             QueryItem(query_id=f"{task.task_id}:web:1", query=fallback_query, purpose="fallback")
         ]

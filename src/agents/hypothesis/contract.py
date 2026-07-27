@@ -23,9 +23,11 @@ from pydantic import BaseModel, Field, field_validator
 
 from domain import (
     Argument,
+    ClaimType,
     Hypothesis,
     HypothesisRelation,
     HypothesisStatus,
+    RewritePolicy,
 )
 
 __all__ = [
@@ -60,6 +62,9 @@ class HypothesisProposal(BaseModel):
     refuted_action: str = ""
     conflict_action: str = ""
     inconclusive_action: str = ""
+    claim_type_hint: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
+    rewrite_risk: str = ""
+    expected_policy_if_inconclusive: RewritePolicy = RewritePolicy.PRESERVE_AND_CLARIFY
 
     @field_validator("relation", mode="before")
     @classmethod
@@ -183,4 +188,3 @@ class FakeHypothesisLlmClient:
                 paragraph_id, paragraph_summary, original_content
             )
         return []
-

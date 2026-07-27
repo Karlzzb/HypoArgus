@@ -14,13 +14,20 @@ def _compact(value: str) -> str:
 
 def build_kb_query_variants(task, *, max_variants: int = 4) -> list[dict[str, str]]:
     target = task.normalized_hypothesis or task.target_text
+    retrieval_query = str(getattr(task, "retrieval_query", "") or "").strip()
     line_type = getattr(getattr(task, "line_type", None), "value", getattr(task, "line_type", None))
-    neutral = normalize_reverse_hypothesis(task.target_text)["neutral_retrieval_query"] if line_type == "reverse" else target
+    neutral = (
+        retrieval_query
+        or normalize_reverse_hypothesis(task.target_text)["neutral_retrieval_query"]
+        if line_type == "reverse"
+        else target
+    )
     numbers = " ".join(extract_numeric_expressions(target))
     subject = " ".join(str(getattr(x, "subject", "")) for x in getattr(task, "atomic_claims", [])[:3] if getattr(x, "subject", ""))
     if not subject:
         subject = target
     variants = [
+        ("retrieval_query", retrieval_query),
         ("full", target),
         ("neutral", neutral),
         ("subject_metric_year", " ".join([subject, *getattr(task, "required_slots", [])[:3]])),

@@ -29,12 +29,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
-from agents.hypothesis import HypothesisStatus
 from domain import (
     HYPOTHESIS_RELATION_TO_MERGE_ACTION,
     Argument,
     ArgumentStatus,
     ArgumentType,
+    HypothesisStatus,
     MergeAction,
     MergeDecision,
 )

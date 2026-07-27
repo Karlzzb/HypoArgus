@@ -148,7 +148,12 @@ class ForwardItem(StrictModel):
 
 class ReverseItem(StrictModel):
     item_id: str = Field(min_length=1)
+    # The proposition adjudicated by Evidence Judge.  It must be a declarative
+    # hypothesis/atomic claim, never a search question.
     target_text: str = Field(min_length=1)
+    # Optional retrieval-only wording. Planner and tools may use it to search,
+    # but Judge and atomic-claim aggregation must not treat it as the claim.
+    retrieval_query: str | None = None
     relation_to_original: Literal["oppose", "advance", "expand"] = "oppose"
     required_slots: list[str] = Field(default_factory=list)
     required_tools: list[Literal["WEB", "KB", "SQ"]] = Field(default_factory=list)
@@ -217,6 +222,7 @@ class RetrievalTask(StrictModel):
     item_id: str
     hypothesis_id: str | None = None
     target_text: str
+    retrieval_query: str | None = None
     paragraph_text: str
     argument_path: list[ArgumentPathItem] = Field(default_factory=list)
     boundary: str | None = None
@@ -673,6 +679,7 @@ def build_retrieval_tasks(request: SearchAgentBatchInput) -> list[RetrievalTask]
                 task_id=f"{request.request_id}:task:{ordinal}", line_type=LineType.REVERSE,
                 node_id=item.item_id, item_id=item.item_id, hypothesis_id=getattr(item, 'hypothesis_id', None) or f"h_{item.item_id}",
                 target_text=item.target_text,
+                retrieval_query=item.retrieval_query,
                 required_slots=(
                     _recommendation_required_slots(
                         item.target_text, item.required_slots
@@ -688,7 +695,10 @@ def build_retrieval_tasks(request: SearchAgentBatchInput) -> list[RetrievalTask]
                 atomic_claims=claim_group.atomic_claims,
                 claim_logic_operator=claim_group.logic_operator,
                 normalized_hypothesis=normalized["normalized_hypothesis"],
-                neutral_retrieval_query=normalized["neutral_retrieval_query"],
+                neutral_retrieval_query=(
+                    item.retrieval_query
+                    or normalized["neutral_retrieval_query"]
+                ),
                 polarity=normalized["polarity"],
                 argument_type="NEGATIVE_HYPOTHESIS",
             ))

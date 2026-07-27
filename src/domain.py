@@ -173,6 +173,52 @@ class RewriteMode(StrEnum):
     REJECTED_HYPOTHESIS_CONSTRAINT = "REJECTED_HYPOTHESIS_CONSTRAINT"
 
 
+class ClaimType(StrEnum):
+    """Semantic type of the exact source claim being verified."""
+
+    EMPIRICAL_OUTCOME = "EMPIRICAL_OUTCOME"
+    EXTERNAL_COMPLIANCE = "EXTERNAL_COMPLIANCE"
+    CAUSAL_CLAIM = "CAUSAL_CLAIM"
+    EXTERNAL_QUANTIFIED_CLAIM = "EXTERNAL_QUANTIFIED_CLAIM"
+    INTERNAL_ARITHMETIC = "INTERNAL_ARITHMETIC"
+    INTERNAL_CONSISTENCY = "INTERNAL_CONSISTENCY"
+    NORMATIVE_REQUIREMENT = "NORMATIVE_REQUIREMENT"
+    PROGRAM_CONFIGURATION = "PROGRAM_CONFIGURATION"
+    METADATA_FACT = "METADATA_FACT"
+    FORM_FIELD = "FORM_FIELD"
+    DESCRIPTIVE_CONTENT = "DESCRIPTIVE_CONTENT"
+
+
+class RewritePolicy(StrEnum):
+    """Central verdict × claim-type rewrite policy."""
+
+    EVIDENCE_ENHANCEMENT = "EVIDENCE_ENHANCEMENT"
+    EVIDENCE_CORRECTION = "EVIDENCE_CORRECTION"
+    BALANCED_REWRITE = "BALANCED_REWRITE"
+    CAUTIOUS_OUTCOME_REWRITE = "CAUTIOUS_OUTCOME_REWRITE"
+    CAUTIOUS_COMPLIANCE_REWRITE = "CAUTIOUS_COMPLIANCE_REWRITE"
+    WEAKEN_CAUSALITY = "WEAKEN_CAUSALITY"
+    CLARIFY_QUANTIFIED_SCOPE = "CLARIFY_QUANTIFIED_SCOPE"
+    INTERNAL_CALCULATION_CORRECTION = "INTERNAL_CALCULATION_CORRECTION"
+    INTERNAL_CONSISTENCY_CORRECTION = "INTERNAL_CONSISTENCY_CORRECTION"
+    PRESERVE_NORMATIVE_STRENGTH = "PRESERVE_NORMATIVE_STRENGTH"
+    PRESERVE_CONFIGURATION = "PRESERVE_CONFIGURATION"
+    PRESERVE_METADATA = "PRESERVE_METADATA"
+    PRESERVE_FORM_FIELD = "PRESERVE_FORM_FIELD"
+    PRESERVE_AND_CLARIFY = "PRESERVE_AND_CLARIFY"
+    KEEP_OR_ENHANCE = "KEEP_OR_ENHANCE"
+    NO_OP = "NO_OP"
+
+
+class RewriteExecutionKind(StrEnum):
+    """Whether a policy blocks editing or authorises a constrained rewrite."""
+
+    PRESERVE_EXACT = "PRESERVE_EXACT"
+    SEMANTIC_LOCKED_REWRITE = "SEMANTIC_LOCKED_REWRITE"
+    EVIDENCE_REWRITE = "EVIDENCE_REWRITE"
+    INTERNAL_VERIFIED_REWRITE = "INTERNAL_VERIFIED_REWRITE"
+
+
 class RewriteCertainty(StrEnum):
     HIGH = "HIGH"
     MEDIUM = "MEDIUM"
@@ -286,6 +332,10 @@ class RewriteBlockReason(StrEnum):
     PARAGRAPH_ROLE_MISMATCH = "PARAGRAPH_ROLE_MISMATCH"
     LOW_ALIGNMENT_CONFIDENCE = "LOW_ALIGNMENT_CONFIDENCE"
     INSUBSTANTIVE_REWRITE = "INSUBSTANTIVE_REWRITE"
+    TARGET_NOT_FOUND = "TARGET_NOT_FOUND"
+    TARGET_NOT_UNIQUE = "TARGET_NOT_UNIQUE"
+    POLICY_PRESERVE = "POLICY_PRESERVE"
+    INTERNAL_CHECK_UNCOMPUTABLE = "INTERNAL_CHECK_UNCOMPUTABLE"
 
 
 class RewriteEligibility(BaseModel):
@@ -308,6 +358,7 @@ class RewriteEligibility(BaseModel):
     positive_citation_ids: list[str] = Field(default_factory=list)
     negative_citation_ids: list[str] = Field(default_factory=list)
     conflicting_citation_ids: list[str] = Field(default_factory=list)
+    related_citation_ids: list[str] = Field(default_factory=list)
     allowed_assertions: list[str] = Field(default_factory=list)
     forbidden_assertions: list[str] = Field(default_factory=list)
     certainty_level: RewriteCertainty = RewriteCertainty.LOW
@@ -322,6 +373,18 @@ class RewriteEligibility(BaseModel):
     evidence_requirement: str = ""
     selected_action: str = ""
     decision_actionable: bool = False
+    claim_type: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
+    rewrite_policy: RewritePolicy = RewritePolicy.NO_OP
+    rewrite_execution_kind: RewriteExecutionKind = RewriteExecutionKind.PRESERVE_EXACT
+    claim_type_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    claim_type_rationale: str = ""
+    claim_type_matched_signals: list[str] = Field(default_factory=list)
+    internal_check_status: str = ""
+    internal_check_reason: str = ""
+    internal_check_expression: str = ""
+    internal_expected_value: float | None = None
+    internal_observed_value: float | None = None
+    internal_value_unit: str = ""
 
 
 class RewriteEligibilitySummary(BaseModel):
@@ -393,6 +456,10 @@ class Hypothesis(BaseModel):
     inconclusive_action: str = ""
     internal_diagnostics: list[str] = Field(default_factory=list)
     generation_method: str = "LLM"
+    is_primary: bool = True
+    claim_type_hint: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
+    rewrite_risk: str = ""
+    expected_policy_if_inconclusive: RewritePolicy = RewritePolicy.PRESERVE_AND_CLARIFY
 
 
 class Argument(BaseModel):

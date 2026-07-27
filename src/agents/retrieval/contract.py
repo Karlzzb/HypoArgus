@@ -657,9 +657,9 @@ def build_search_agent_payload(
     - ``forward_items``：该段 ``argument_tree_ids`` 对应的 ``Argument`` 节点，每节点一条
       :class:`ForwardItem`。``target_text`` 只取解析器已证明位于 canonical 原文中的
       ``content`` 或 ``source_anchor``；LLM 合成概括和未映射节点不会进入检索。
-    - ``reverse_items``：该段节点的 ``hypotheses``，每条假说一个 :class:`ReverseItem`
-      （``item_id=hypothesis_id``、``target_text=redact_query(hypothesis.text)``、
-      ``relation_to_original`` ← ``HypothesisRelation``、``required_slots=[]``）。
+    - ``reverse_items``：该段节点的 ``hypotheses``，每条假说一个 :class:`ReverseItem`。
+      ``target_text`` 始终承载待裁决的 ``hypothesis.text``；``retrieval_query`` 仅承载
+      检索用 ``verification_query``。Evidence Judge 不得裁决检索问题本身。
     - ``paragraph_text`` = ``redact_query(段原文)``；``argument_context`` = 空
       :class:`ArgumentContext`（§Q8：``Argument`` 无祖先文本字段）。
     - id 映射（§Q9）：``request_id ← session_context.session_id``（空则 mint uuid 兜底）、
@@ -678,7 +678,7 @@ def build_search_agent_payload(
         argument.argument_id: argument for argument in argument_tree
     }
     hypotheses_by_paragraph: dict[str, list[Hypothesis]] = {}
-    for owner_id, rows in hypotheses.items():
+    for _owner_id, rows in hypotheses.items():
         for hypothesis in rows:
             if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH:
                 continue
@@ -734,17 +734,19 @@ def build_search_agent_payload(
                         f"{hypothesis.paragraph_id!r} does not match payload paragraph "
                         f"{record.paragraph_id!r}"
                     )
-                verification_target = (
+                adjudication_claim = hypothesis.text
+                retrieval_query = (
                     hypothesis.verification_query or hypothesis.text
                 )
                 reverse_items.append(
                     ReverseItem(
                         item_id=hypothesis.hypothesis_id,
-                        target_text=redact_query(verification_target),
+                        target_text=redact_query(adjudication_claim),
+                        retrieval_query=redact_query(retrieval_query),
                         relation_to_original=_HYPOTHESIS_RELATION_TO_REVERSE[
                             hypothesis.relation
                         ],
-                        required_slots=_required_slots(verification_target),
+                        required_slots=_required_slots(adjudication_claim),
                     )
                 )
 
@@ -762,15 +764,17 @@ def build_search_agent_payload(
                         f"hypothesis {hypothesis.hypothesis_id} references invalid "
                         f"argument_id={hypothesis.argument_id!r}"
                     )
-            verification_target = hypothesis.verification_query or hypothesis.text
+            adjudication_claim = hypothesis.text
+            retrieval_query = hypothesis.verification_query or hypothesis.text
             reverse_items.append(
                 ReverseItem(
                     item_id=hypothesis.hypothesis_id,
-                    target_text=redact_query(verification_target),
+                    target_text=redact_query(adjudication_claim),
+                    retrieval_query=redact_query(retrieval_query),
                     relation_to_original=_HYPOTHESIS_RELATION_TO_REVERSE[
                         hypothesis.relation
                     ],
-                    required_slots=_required_slots(verification_target),
+                    required_slots=_required_slots(adjudication_claim),
                 )
             )
             existing_reverse_ids.add(hypothesis.hypothesis_id)

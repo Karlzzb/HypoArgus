@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Protocol
 
 from pydantic import BaseModel, Field
@@ -26,9 +27,13 @@ from pydantic import BaseModel, Field
 from domain import (
     Argument,
     ClaimDirection,
+    ClaimType,
+    EvidenceVerdict,
     ParagraphRole,
     RewriteCertainty,
+    RewriteExecutionKind,
     RewriteMode,
+    RewritePolicy,
     SessionContext,
     TimeRange,
 )
@@ -42,12 +47,69 @@ __all__ = [
     "RewriteLoopOutcome",
     "RewriteMetadata",
     "ParagraphRewritePlan",
+    "RewriteActionUnit",
+    "JudgmentActionExecutionEnvelope",
+    "EpistemicOperation",
 ]
 
 
 # --------------------------------------------------------------------------- #
 # outcome 模型（rewrite_loop 节点的产出）
 # --------------------------------------------------------------------------- #
+
+
+class EpistemicOperation(StrEnum):
+    """Auditable operation allowed for an INCONCLUSIVE local edit."""
+
+    WEAKEN_ABSOLUTE_CLAIM = "WEAKEN_ABSOLUTE_CLAIM"
+    FACT_TO_GOAL = "FACT_TO_GOAL"
+    FACT_TO_PLAN = "FACT_TO_PLAN"
+    FACT_TO_CONDITION = "FACT_TO_CONDITION"
+    ADD_SCOPE_LIMITATION = "ADD_SCOPE_LIMITATION"
+    ADD_VERIFICATION_BOUNDARY = "ADD_VERIFICATION_BOUNDARY"
+    WEAKEN_CAUSALITY = "WEAKEN_CAUSALITY"
+    CLARIFY_STATISTICAL_SCOPE = "CLARIFY_STATISTICAL_SCOPE"
+    SEMANTIC_LOCKED_REWRITE = "SEMANTIC_LOCKED_REWRITE"
+    NO_SAFE_OPERATION = "NO_SAFE_OPERATION"
+
+
+class RewriteActionUnit(BaseModel):
+    """One searched and judged, exact-target rewrite action."""
+
+    item_id: str
+    hypothesis_id: str
+    target_text: str
+    effective_verdict: EvidenceVerdict
+    rewrite_mode: RewriteMode
+    selected_action: str
+    allowed_assertions: list[str] = Field(default_factory=list)
+    forbidden_assertions: list[str] = Field(default_factory=list)
+    supporting_citation_ids: list[str] = Field(default_factory=list)
+    refuting_citation_ids: list[str] = Field(default_factory=list)
+    conflicting_citation_ids: list[str] = Field(default_factory=list)
+    related_citation_ids: list[str] = Field(default_factory=list)
+    claim_type: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
+    rewrite_policy: RewritePolicy = RewritePolicy.NO_OP
+    rewrite_execution_kind: RewriteExecutionKind = RewriteExecutionKind.PRESERVE_EXACT
+    internal_check_status: str = ""
+    internal_check_reason: str = ""
+    internal_check_expression: str = ""
+    internal_expected_value: float | None = None
+    internal_observed_value: float | None = None
+    internal_value_unit: str = ""
+
+
+class JudgmentActionExecutionEnvelope(BaseModel):
+    """Structured result of the exact-target Judgment action executor."""
+
+    hypothesis_id: str
+    target_before: str
+    epistemic_operation: EpistemicOperation = EpistemicOperation.NO_SAFE_OPERATION
+    replacement_text: str = ""
+    executed: bool = False
+    skip_reason: str = ""
+    assertions_added: list[str] = Field(default_factory=list)
+    used_citation_ids: list[str] = Field(default_factory=list)
 
 
 class ParagraphRewritePlan(BaseModel):
@@ -63,6 +125,8 @@ class ParagraphRewritePlan(BaseModel):
     positive_citation_ids: list[str] = Field(default_factory=list)
     negative_citation_ids: list[str] = Field(default_factory=list)
     conflicting_citation_ids: list[str] = Field(default_factory=list)
+    related_citation_ids: list[str] = Field(default_factory=list)
+    action_units: list[RewriteActionUnit] = Field(default_factory=list)
     rejected_hypothesis_ids: list[str] = Field(default_factory=list)
     allowed_assertions: list[str] = Field(default_factory=list)
     forbidden_assertions: list[str] = Field(default_factory=list)
@@ -83,6 +147,9 @@ class ParagraphRewritePlan(BaseModel):
     retry_candidate: str = ""
     retry_violations: list[str] = Field(default_factory=list)
     prompt_variant: str = "FULL"
+    primary_claim_type: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
+    primary_policy: RewritePolicy = RewritePolicy.NO_OP
+    primary_execution_kind: RewriteExecutionKind = RewriteExecutionKind.PRESERVE_EXACT
 
 
 class RewriteMetadata(BaseModel):
@@ -99,6 +166,9 @@ class RewriteMetadata(BaseModel):
     claim_directions: list[ClaimDirection] = Field(default_factory=list)
     negative_source_ids: list[str] = Field(default_factory=list)
     conflicting_source_ids: list[str] = Field(default_factory=list)
+    related_source_ids: list[str] = Field(default_factory=list)
+    skipped_hypothesis_ids: list[str] = Field(default_factory=list)
+    hypothesis_skip_reasons: dict[str, str] = Field(default_factory=dict)
     rejected_hypothesis_ids: list[str] = Field(default_factory=list)
     quality_status: str = "PASSED"
     quality_grade: str = "SUBSTANTIVE"
@@ -107,6 +177,9 @@ class RewriteMetadata(BaseModel):
     assertion_citation_map: dict[str, list[str]] = Field(default_factory=dict)
     protected_assertion_ids: list[str] = Field(default_factory=list)
     fallback_used: bool = False
+    claim_type: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
+    rewrite_policy: RewritePolicy = RewritePolicy.NO_OP
+    rewrite_execution_kind: RewriteExecutionKind = RewriteExecutionKind.PRESERVE_EXACT
 
 
 class RewriteLoopOutcome(BaseModel):
@@ -233,8 +306,72 @@ class RewriteLoopOutcome(BaseModel):
     substantive_without_hypothesis_count: int = 0
     action_executor_call_count: int = 0
     action_executor_success_count: int = 0
+    primary_external_hypothesis_count: int = 0
+    primary_hypothesis_count: int = 0
+    alternative_external_hypothesis_count: int = 0
+    searched_primary_hypothesis_count: int = 0
+    judged_primary_hypothesis_count: int = 0
+    inconclusive_hypothesis_count: int = 0
+    inconclusive_rewrite_attempt_count: int = 0
+    inconclusive_action_executor_call_count: int = 0
+    inconclusive_action_executor_success_count: int = 0
+    inconclusive_quality_pass_count: int = 0
+    inconclusive_quality_reject_count: int = 0
+    inconclusive_quality_rejection_reasons: dict[str, int] = Field(default_factory=dict)
+    related_citation_count: int = 0
+    executed_hypothesis_count: int = 0
+    skipped_hypothesis_count: int = 0
     acceptance_target_met: bool = True
     acceptance_failures: list[str] = Field(default_factory=list)
+    primary_eligible_paragraph_count: int = 0
+    primary_covered_paragraph_count: int = 0
+    primary_uncovered_paragraph_count: int = 0
+    primary_uncovered_paragraph_ids: list[str] = Field(default_factory=list)
+    primary_uncovered_reasons: dict[str, str] = Field(default_factory=dict)
+    primary_hypothesis_coverage_rate: float = 0.0
+    inconclusive_rewrite_attempt_rate: float = 0.0
+    inconclusive_action_executor_success_rate: float = 0.0
+    inconclusive_quality_pass_rate: float = 0.0
+    epistemic_shift_detected_count: int = 0
+    only_degree_word_change_reject_count: int = 0
+    target_not_found_count: int = 0
+    target_not_unique_count: int = 0
+    protected_assertion_violation_count: int = 0
+    unsupported_assertion_count: int = 0
+    executed_primary_hypothesis_count: int = 0
+    executed_primary_hypothesis_rate: float = 0.0
+    hypothesis_driven_full_coverage_rate: float = 0.0
+    hypothesis_driven_content_coverage_rate: float = 0.0
+    claim_type_counts: dict[str, int] = Field(default_factory=dict)
+    claim_type_classification_failure_count: int = 0
+    policy_counts: dict[str, int] = Field(default_factory=dict)
+    policy_attempt_counts: dict[str, int] = Field(default_factory=dict)
+    policy_success_counts: dict[str, int] = Field(default_factory=dict)
+    policy_rejection_counts: dict[str, int] = Field(default_factory=dict)
+    policy_rejection_reasons: dict[str, dict[str, int]] = Field(default_factory=dict)
+    normative_strength_weakened_reject_count: int = 0
+    configuration_value_changed_reject_count: int = 0
+    form_field_changed_reject_count: int = 0
+    metadata_changed_reject_count: int = 0
+    internal_calculation_count: int = 0
+    internal_calculation_consistent_count: int = 0
+    internal_calculation_inconsistent_count: int = 0
+    internal_calculation_uncomputable_count: int = 0
+    paragraph_consistency_check_count: int = 0
+    paragraph_consistency_failure_count: int = 0
+    grammar_punctuation_reject_count: int = 0
+    modality_conflict_reject_count: int = 0
+    actionable_primary_hypothesis_count: int = 0
+    safe_rewrite_attempt_count: int = 0
+    policy_preserve_count: int = 0
+    policy_no_op_count: int = 0
+    preserve_exact_count: int = 0
+    semantic_locked_rewrite_count: int = 0
+    external_evidence_rewrite_count: int = 0
+    document_constrained_rewrite_count: int = 0
+    internal_calculation_rewrite_count: int = 0
+    safe_rewrite_limit_reached: bool = False
+    target_not_reached_reason: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -291,6 +428,20 @@ class RewriteLlmClient(Protocol):
         prev_paragraph_text: str | None,
         rewrite_plan: ParagraphRewritePlan | None = None,
     ) -> str | None: ...
+
+    def execute_judgment_action(
+        self,
+        paragraph_id: str,
+        paragraph_summary: str,
+        original_content: str,
+        arguments: list[Argument],
+        citations: list[Source],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+        prev_paragraph_text: str | None,
+        decision_reasons: dict[str, str] | None = None,
+        rewrite_plan: ParagraphRewritePlan | None = None,
+    ) -> JudgmentActionExecutionEnvelope | None: ...
 
 
 @dataclass(frozen=True)

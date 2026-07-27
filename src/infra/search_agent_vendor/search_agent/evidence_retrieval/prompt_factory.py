@@ -77,7 +77,9 @@ class PromptFactory:
             f"模式要求：{mode_instruction}\n"
             f"核验项类型：{getattr(task, 'item_type', '')}\n"
             f"核验项关系：{getattr(task, 'relation_to_original', None) or '原文论据'}\n"
-            f"核验文本：{getattr(task, 'target_text', '')}\n"
+            f"裁决命题：{getattr(task, 'target_text', '')}\n"
+            f"检索问题：{getattr(task, 'retrieval_query', None) or getattr(task, 'neutral_retrieval_query', None) or getattr(task, 'target_text', '')}\n"
+            "契约：检索问题仅用于生成工具调用；Evidence Judge 必须判断裁决命题是否被证据支持或反驳。\n"
             f"必需槽位：{list(getattr(task, 'required_slots', []) or [])}\n"
             f"必须工具：{list(getattr(task, 'required_tools', []) or [])}"
         )

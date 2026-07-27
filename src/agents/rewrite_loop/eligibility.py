@@ -8,31 +8,35 @@ an auditable rewrite mode.
 
 from __future__ import annotations
 
-import math
-import os
 import re
 from collections import Counter
 
 from pydantic import BaseModel, Field
 
+from agents.judgment.claim_type import classify_claim_type
+from agents.judgment.rewrite_policy import (
+    inconclusive_action_for_policy,
+    policy_execution_kind,
+    policy_is_rewrite_attempt,
+    select_rewrite_policy,
+)
 from agents.rewrite_loop.quality import (
     classify_paragraph_role,
     content_paragraph,
-    editorial_diagnostics,
-    editorial_opportunity_score,
-    editorial_rewrite_worthy,
 )
+from agents.verification.internal_calculator import calculate_internal_claim
 from domain import (
     Argument,
     ClaimDirection,
     ClaimProvenance,
+    ClaimType,
     EvidenceDecision,
     EvidenceJudgmentMode,
     EvidenceRole,
     EvidenceVerdict,
     Hypothesis,
     HypothesisOrigin,
-    HypothesisStatus,
+    HypothesisRelation,
     MergeAction,
     ParagraphRecord,
     ParagraphRole,
@@ -40,7 +44,9 @@ from domain import (
     RewriteCertainty,
     RewriteEligibility,
     RewriteEligibilitySummary,
+    RewriteExecutionKind,
     RewriteMode,
+    RewritePolicy,
     VerificationRoute,
 )
 from infra.retrieval import Source
@@ -81,11 +87,11 @@ def _accepted_sources(sources: list[Source]) -> dict[str, Source]:
 def _citation_groups(
     decision: EvidenceDecision | None,
     sources: list[Source],
-) -> tuple[list[str], list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
     admitted = _accepted_sources(sources)
     admitted_ids = list(admitted)
     if decision is None:
-        return admitted_ids, [], [], []
+        return admitted_ids, [], [], [], []
     positive = [
         value
         for value in dict.fromkeys(decision.supporting_citation_ids)
@@ -97,7 +103,14 @@ def _citation_groups(
         if value in admitted
     ]
     conflict = list(dict.fromkeys([*positive, *negative]))
-    return admitted_ids, positive, negative, conflict
+    related = [
+        value
+        for value in dict.fromkeys(
+            [*decision.supplementary_citation_ids, *decision.citation_ids]
+        )
+        if value in admitted and value not in set(conflict)
+    ]
+    return admitted_ids, positive, negative, conflict, related
 
 
 def _mode_for(
@@ -171,6 +184,27 @@ def _mode_for(
     )
 
 
+def _mode_for_policy(policy: RewritePolicy) -> RewriteMode:
+    return {
+        RewritePolicy.EVIDENCE_ENHANCEMENT: RewriteMode.EVIDENCE_ENHANCEMENT,
+        RewritePolicy.EVIDENCE_CORRECTION: RewriteMode.CORRECTION,
+        RewritePolicy.BALANCED_REWRITE: RewriteMode.BALANCED_REWRITE,
+        RewritePolicy.CAUTIOUS_OUTCOME_REWRITE: RewriteMode.CAUTIOUS_REWRITE,
+        RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE: RewriteMode.CAUTIOUS_REWRITE,
+        RewritePolicy.WEAKEN_CAUSALITY: RewriteMode.CAUTIOUS_REWRITE,
+        RewritePolicy.CLARIFY_QUANTIFIED_SCOPE: RewriteMode.CAUTIOUS_REWRITE,
+        RewritePolicy.INTERNAL_CALCULATION_CORRECTION: RewriteMode.CORRECTION,
+        RewritePolicy.INTERNAL_CONSISTENCY_CORRECTION: RewriteMode.CORRECTION,
+        RewritePolicy.PRESERVE_NORMATIVE_STRENGTH: RewriteMode.KEEP_OR_ENHANCE,
+        RewritePolicy.PRESERVE_CONFIGURATION: RewriteMode.KEEP_OR_ENHANCE,
+        RewritePolicy.PRESERVE_METADATA: RewriteMode.KEEP_OR_ENHANCE,
+        RewritePolicy.PRESERVE_FORM_FIELD: RewriteMode.KEEP_OR_ENHANCE,
+        RewritePolicy.PRESERVE_AND_CLARIFY: RewriteMode.KEEP_OR_ENHANCE,
+        RewritePolicy.KEEP_OR_ENHANCE: RewriteMode.KEEP_OR_ENHANCE,
+        RewritePolicy.NO_OP: RewriteMode.KEEP_OR_ENHANCE,
+    }[policy]
+
+
 def _assertion_boundaries(
     direction: ClaimDirection,
     verdict: EvidenceVerdict | None,
@@ -231,7 +265,7 @@ def compute_single_rewrite_eligibility(
     returning the original text unchanged.
     """
 
-    admitted, positive, negative, _ = _citation_groups(decision, citations)
+    admitted, positive, negative, _, _ = _citation_groups(decision, citations)
     direction = (
         decision.claim_direction
         if decision is not None
@@ -283,7 +317,9 @@ def _forward_row(
     sources: list[Source],
     paragraph_text: str,
 ) -> RewriteEligibility:
-    admitted, positive, negative, conflict = _citation_groups(decision, sources)
+    admitted, positive, negative, conflict, related = _citation_groups(
+        decision, sources
+    )
     verdict = decision.effective_verdict
     mode, certainty, trigger = _mode_for(
         ClaimDirection.FORWARD_ORIGINAL_CLAIM,
@@ -314,6 +350,7 @@ def _forward_row(
         positive_citation_ids=positive,
         negative_citation_ids=negative,
         conflicting_citation_ids=conflict if verdict is EvidenceVerdict.CONFLICT else [],
+        related_citation_ids=related,
         allowed_assertions=allowed,
         forbidden_assertions=forbidden,
         certainty_level=certainty,
@@ -362,6 +399,34 @@ def _safe_inconclusive_action(action: str, paragraph_text: str) -> bool:
     return True
 
 
+def _normalized_inconclusive_action(
+    action: str,
+    *,
+    target_text: str,
+    paragraph_text: str,
+) -> str:
+    """Return an executable, source-closed action bound to an exact target.
+
+    Planner wording is advisory.  Once SearchAgent and Judgment have completed,
+    a vague or unsafe wording must not silently discard an otherwise valid
+    INCONCLUSIVE primary hypothesis.  The fallback authorises only uncertainty
+    reduction inside the original target and does not authorise the hypothesis's
+    unverified new facts.
+    """
+
+    if _safe_inconclusive_action(action, paragraph_text):
+        return action.strip()
+    target = target_text.strip()
+    if not target:
+        return ""
+    return (
+        f"只修改原文中的“{target}”：保留该句已有主体、对象、数字、单位、"
+        "机构、技术名词、课程名、证书名和适用范围；删除或弱化其中未经证实的"
+        "绝对化、既成成效、强因果、外部归因或无口径结论，将其调整为目标性、"
+        "条件性、限定性或待核验表述；不得引入原文不存在的新事实。"
+    )
+
+
 def _hypothesis_row(
     *,
     hypothesis: Hypothesis,
@@ -369,15 +434,38 @@ def _hypothesis_row(
     decision: EvidenceDecision | None,
     sources: list[Source],
     paragraph_text: str,
+    heading_path: str = "",
 ) -> RewriteEligibility:
     paragraph_id = hypothesis.paragraph_id or (argument.paragraph_id if argument else "")
-    admitted, positive, negative, conflict = _citation_groups(decision, sources)
+    admitted, positive, negative, conflict, related = _citation_groups(
+        decision, sources
+    )
     verdict = decision.effective_verdict if decision is not None else None
     target = (
         hypothesis.source_claim.strip()
         or (decision.target_text if decision is not None and decision.target_text else "")
         or hypothesis.text
     )
+    claim_type_decision = classify_claim_type(
+        target,
+        paragraph_text=paragraph_text,
+        hypothesis_text=hypothesis.text,
+        heading_path=heading_path,
+        item_id=hypothesis.hypothesis_id,
+        hypothesis_id=hypothesis.hypothesis_id,
+        paragraph_id=paragraph_id,
+    )
+    internal_check = (
+        calculate_internal_claim(paragraph_id, target, paragraph_text)
+        if claim_type_decision.claim_type is ClaimType.INTERNAL_ARITHMETIC
+        else None
+    )
+    policy = select_rewrite_policy(
+        verdict or EvidenceVerdict.INCONCLUSIVE,
+        claim_type_decision.claim_type,
+        internal_check,
+    )
+    execution_kind = policy_execution_kind(policy, internal_check)
     selected_action = _selected_hypothesis_action(hypothesis, verdict)
     allowed, forbidden = _assertion_boundaries(
         ClaimDirection.REVERSE_REVISION_HYPOTHESIS, verdict, target
@@ -385,7 +473,10 @@ def _hypothesis_row(
     internal = hypothesis.verification_route is VerificationRoute.DOCUMENT_INTERNAL
     missing_search_decision = (
         decision is None
-        or "MISSING_SEARCH_AGENT_DECISION" in set(decision.warnings)
+        or (
+            not internal
+            and "MISSING_SEARCH_AGENT_DECISION" in set(decision.warnings)
+        )
     )
     role = classify_paragraph_role(paragraph_text)
     blocked: RewriteBlockReason | None = None
@@ -404,32 +495,69 @@ def _hypothesis_row(
         and not _trusted_argument(argument)
     ):
         blocked = RewriteBlockReason.UNMAPPED_ARGUMENT
-    elif internal:
-        # Old checkpoints may still contain DOCUMENT_INTERNAL candidates, but
-        # production no longer allows them to authorise substantive rewriting.
-        blocked = RewriteBlockReason.HYPOTHESIS_NOT_SUPPORTED
     elif missing_search_decision:
         blocked = RewriteBlockReason.HYPOTHESIS_NOT_SUPPORTED
         decision_actionable = False
-    elif role is ParagraphRole.METADATA:
+    elif (
+        role is ParagraphRole.METADATA
+        and execution_kind is not RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
+    ):
         blocked = RewriteBlockReason.PARAGRAPH_ROLE_MISMATCH
 
-    if internal:
-        mode = RewriteMode.REJECTED_HYPOTHESIS_CONSTRAINT
-        certainty = RewriteCertainty.LOW
-        trigger = "DOCUMENT_INTERNAL_DEPRECATED"
-        decision_actionable = False
-        eligible = False
-        allowed = []
-        forbidden = [target] if target else []
-    else:
+    if hypothesis.verification_route in {
+        VerificationRoute.EXTERNAL_SEARCH,
+        VerificationRoute.DOCUMENT_INTERNAL,
+    }:
         mode, certainty, trigger = _mode_for(
             ClaimDirection.REVERSE_REVISION_HYPOTHESIS,
             verdict,
             positive=positive,
             negative=negative,
         )
-        if verdict is EvidenceVerdict.SUPPORTED:
+        mode = _mode_for_policy(policy)
+        trigger = f"{(verdict or EvidenceVerdict.INCONCLUSIVE).value.upper()}_{policy.value}"
+        if verdict is EvidenceVerdict.INCONCLUSIVE and blocked is None:
+            target_occurrences = paragraph_text.count(target) if target else 0
+            if target_occurrences == 0:
+                blocked = RewriteBlockReason.TARGET_NOT_FOUND
+            elif target_occurrences > 1:
+                blocked = RewriteBlockReason.TARGET_NOT_UNIQUE
+        policy_attempt = policy_is_rewrite_attempt(policy)
+        if not policy_attempt:
+            selected_action = (
+                inconclusive_action_for_policy(policy, target)
+                if verdict is EvidenceVerdict.INCONCLUSIVE
+                else selected_action
+            )
+            decision_actionable = False
+            eligible = False
+            blocked = blocked or RewriteBlockReason.POLICY_PRESERVE
+            allowed = []
+            forbidden = []
+        elif (
+            internal
+            and policy is RewritePolicy.INTERNAL_CALCULATION_CORRECTION
+            and internal_check is not None
+            and internal_check.status.value == "INCONSISTENT"
+        ):
+            mode = RewriteMode.CORRECTION
+            certainty = RewriteCertainty.HIGH
+            trigger = "DOCUMENT_INTERNAL_CALCULATION_CORRECTION"
+            selected_action = (
+                f"依据文内计算 {internal_check.expression}，将列示值"
+                f"{internal_check.observed_value:g}纠正为"
+                f"{internal_check.expected_value:g}；不得修改其他内容。"
+            )
+            occurrences = paragraph_text.count(target) if target else 0
+            if occurrences == 0:
+                blocked = blocked or RewriteBlockReason.TARGET_NOT_FOUND
+            elif occurrences > 1:
+                blocked = blocked or RewriteBlockReason.TARGET_NOT_UNIQUE
+            decision_actionable = bool(selected_action)
+            eligible = decision_actionable and blocked is None
+            allowed = [selected_action] if eligible else []
+            forbidden = []
+        elif verdict is EvidenceVerdict.SUPPORTED:
             decision_actionable = bool(selected_action and positive)
             eligible = decision_actionable and blocked is None
             if not positive and blocked is None:
@@ -449,13 +577,27 @@ def _hypothesis_row(
                 allowed = [selected_action]
                 forbidden = [f"不得把以下内容写成单一确定结论：{target}"]
         elif verdict is EvidenceVerdict.INCONCLUSIVE:
-            mode = RewriteMode.CAUTIOUS_REWRITE
-            certainty = RewriteCertainty.LOW
-            safe_action = _safe_inconclusive_action(selected_action, paragraph_text)
-            decision_actionable = safe_action
-            eligible = safe_action and blocked is None
-            if not safe_action and blocked is None:
-                blocked = RewriteBlockReason.NO_REWRITE_SIGNAL
+            mode = (
+                RewriteMode.CORRECTION
+                if policy is RewritePolicy.INTERNAL_CALCULATION_CORRECTION
+                else RewriteMode.CAUTIOUS_REWRITE
+            )
+            certainty = (
+                RewriteCertainty.HIGH
+                if policy is RewritePolicy.INTERNAL_CALCULATION_CORRECTION
+                else RewriteCertainty.LOW
+            )
+            selected_action = inconclusive_action_for_policy(policy, target)
+            if policy is RewritePolicy.INTERNAL_CALCULATION_CORRECTION:
+                selected_action = (
+                    f"只修改原文中的“{target}”：依据文内计算"
+                    f" {internal_check.expression if internal_check else ''}，"
+                    f"将列示值纠正为"
+                    f"{internal_check.expected_value if internal_check else ''}；"
+                    "不得修改其他数字、字段或课程配置。"
+                )
+            decision_actionable = bool(selected_action)
+            eligible = decision_actionable and blocked is None
             allowed = [selected_action] if eligible else []
             forbidden = (
                 [f"不得将以下原文主张原样保留为未经限定的确定性结论：{target}"]
@@ -469,12 +611,14 @@ def _hypothesis_row(
             # An OPPOSE/fact-check hypothesis being refuted means the original
             # claim needs correction.  ADVANCE/EXPAND hypotheses are simply
             # rejected and become negative constraints.
-            # SearchAgent judges ``verification_query`` (the original atomic
-            # claim), not the meta wording of ``hypothesis.text``. Therefore a
-            # REFUTED reverse decision with admitted refuting citations always
-            # authorises correction of that original claim, regardless of the
-            # proposal relation used during generation.
-            correction_authorised = bool(selected_action and negative)
+            # SearchAgent uses ``verification_query`` only for retrieval and
+            # judges ``hypothesis.text``/its atomic proposition. A refuted
+            # ADVANCE/EXPAND proposal therefore must not be inserted.
+            correction_authorised = bool(
+                hypothesis.relation is HypothesisRelation.OPPOSE
+                and selected_action
+                and negative
+            )
             if correction_authorised:
                 mode = RewriteMode.CORRECTION
                 certainty = RewriteCertainty.HIGH
@@ -520,6 +664,7 @@ def _hypothesis_row(
         positive_citation_ids=positive,
         negative_citation_ids=negative,
         conflicting_citation_ids=conflict if verdict is EvidenceVerdict.CONFLICT else [],
+        related_citation_ids=related,
         allowed_assertions=allowed,
         forbidden_assertions=forbidden,
         certainty_level=certainty,
@@ -542,6 +687,30 @@ def _hypothesis_row(
         evidence_requirement=hypothesis.evidence_requirement,
         selected_action=selected_action,
         decision_actionable=decision_actionable,
+        claim_type=claim_type_decision.claim_type,
+        rewrite_policy=policy,
+        rewrite_execution_kind=execution_kind,
+        claim_type_confidence=claim_type_decision.confidence,
+        claim_type_rationale=claim_type_decision.rationale,
+        claim_type_matched_signals=claim_type_decision.matched_signals,
+        internal_check_status=(
+            internal_check.status.value if internal_check is not None else ""
+        ),
+        internal_check_reason=(
+            internal_check.reason if internal_check is not None else ""
+        ),
+        internal_check_expression=(
+            internal_check.expression if internal_check is not None else ""
+        ),
+        internal_expected_value=(
+            internal_check.expected_value if internal_check is not None else None
+        ),
+        internal_observed_value=(
+            internal_check.observed_value if internal_check is not None else None
+        ),
+        internal_value_unit=(
+            internal_check.unit if internal_check is not None else ""
+        ),
     )
 
 
@@ -564,6 +733,25 @@ def compute_rewrite_eligibilities(
     """
 
     paragraph_by_id = {row.paragraph_id: row for row in paragraph_list}
+    heading_paths: dict[str, str] = {}
+    heading_stack: list[tuple[int, str]] = []
+    for paragraph in paragraph_list:
+        headings = re.findall(
+            r"(?m)^\s*(#{1,6})\s+(.+?)\s*$",
+            paragraph.original_content,
+        )
+        if headings:
+            for marks, title in headings:
+                level = len(marks)
+                heading_stack = [
+                    (existing_level, existing_title)
+                    for existing_level, existing_title in heading_stack
+                    if existing_level < level
+                ]
+                heading_stack.append((level, title.strip()))
+        heading_paths[paragraph.paragraph_id] = " / ".join(
+            title for _, title in heading_stack
+        )
     argument_by_id = {row.argument_id: row for row in argument_tree}
     hypotheses = all_hypotheses or {
         row.argument_id: list(row.candidate_hypotheses) for row in argument_tree
@@ -597,6 +785,7 @@ def compute_rewrite_eligibilities(
                     decision=decisions.get(hypothesis.hypothesis_id),
                     sources=citations.get(hypothesis.hypothesis_id, []),
                     paragraph_text=paragraph_text,
+                    heading_path=heading_paths.get(hypothesis.paragraph_id, ""),
                 )
             )
 

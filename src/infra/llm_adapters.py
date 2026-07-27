@@ -37,7 +37,10 @@ from agents.parser import (
     ParsedNodeProposal,
     ParseResult,
 )
-from agents.rewrite_loop.contract import ParagraphRewritePlan
+from agents.rewrite_loop.contract import (
+    JudgmentActionExecutionEnvelope,
+    ParagraphRewritePlan,
+)
 from agents.rewrite_loop.loop import (
     AuditEnvelope,
     RewriteDraftEnvelope,
@@ -221,18 +224,23 @@ def _build_paragraph_propose_prompt(
     """Build one paragraph-owned candidate that still requires external search."""
 
     return (
-        "你是全文修订假说生成器。针对给定正文段落最多生成1条需要外部检索验证、"
+        "你是全文修订的Primary External Hypothesis（主外部核验假说）生成器。"
+        "对给定正文段落必须生成且只生成1条需要外部检索验证、"
         "并能够根据SUPPORTED/REFUTED/CONFLICT/INCONCLUSIVE四种结论采取不同正文动作的候选假说。"
         "这不是直接改写：不得只提出排版、分段、标点或列表化建议。优先核验段落中的数值、比例、"
         "政策口径、资格证书、机构合作、行业岗位、课程能力匹配、培养效果、资源条件或绝对化表述。"
-        "必须填写text、relation、confidence、source_claim、verification_query、evidence_requirement、supported_action、"
+        "必须先在原文中选择一个真正存在核验风险的主张：数值/比例口径、时效性信息、"
+        "既成成效、绝对化表述、强因果、外部归因或适用范围；不得凭空提出原文没有的课程、"
+        "技术或政策建议。必须填写text、relation、confidence、source_claim、verification_query、evidence_requirement、supported_action、"
         "refuted_action、conflict_action、inconclusive_action。source_claim必须逐字摘录段落原文中的一个完整、"
-        "可定位主张；verification_query用于外部检索，可以围绕source_claim改写为原子核验问题，"
+        "且在本段只出现一次的可定位主张；verification_query必须与source_claim核验同一主体、对象和关系，"
+        "不得询问段内另一句话或新建议；可以围绕source_claim改写为原子核验问题，"
         "便于SearchAgent直接查询。SUPPORTED动作只能采用证据直接支持的内容；REFUTED动作必须纠正或删除；"
         "CONFLICT动作必须分口径或加条件；INCONCLUSIVE动作只能降低原文确定性、限定口径或标记待核验，"
         "不得把未证实的新事实写入正文。relation只允许oppose、advance、expand："
         "oppose表示原文可能需纠正，advance表示在原意上深化，expand表示补充经证据证明的缺失维度。"
-        "没有可外部核验的修订机会时返回空列表。\n\n"
+        "普通正文也必须从时效、范围、口径或确定性中选择真实风险；只有标题、目录、纯编号、"
+        "表头、图片标记或纯元数据才返回空列表。\n\n"
         f"paragraph_id={paragraph_id}\n"
         f"段落摘要：{paragraph_summary or '（无）'}\n"
         f"段落原文：\n{original_content}"
@@ -1087,16 +1095,69 @@ def _build_judgment_action_prompt(
     outer semantic quality gate remains authoritative.
     """
 
-    reverse_rows = [
-        row
-        for row in rewrite_plan.reverse_decisions
-        if str(row.get("selected_action") or "").strip()
-    ]
-    primary = reverse_rows[0] if reverse_rows else {}
-    target = str(primary.get("target_text") or "").strip()
-    verdict = str(primary.get("effective_verdict") or "NO_EVIDENCE").upper()
-    action = str(primary.get("selected_action") or "").strip()
-    reason = str(primary.get("reason") or "").strip()
+    unit = rewrite_plan.action_units[0] if rewrite_plan.action_units else None
+    target = unit.target_text.strip() if unit is not None else ""
+    verdict = (
+        unit.effective_verdict.value.upper() if unit is not None else "NO_EVIDENCE"
+    )
+    action = unit.selected_action.strip() if unit is not None else ""
+    hypothesis_id = unit.hypothesis_id if unit is not None else ""
+    claim_type = unit.claim_type.value if unit is not None else "DESCRIPTIVE_CONTENT"
+    rewrite_policy = unit.rewrite_policy.value if unit is not None else "NO_OP"
+    execution_kind = (
+        unit.rewrite_execution_kind.value if unit is not None else "PRESERVE_EXACT"
+    )
+    policy_instructions = {
+        "CAUTIOUS_OUTCOME_REWRITE": (
+            "仅处理未经证实的既成成效：可改为建设目标、实施方向或待评价结果；"
+            "不得把规范要求、方案配置或文内事实改成“可能/计划/待核验”。"
+        ),
+        "CAUTIOUS_COMPLIANCE_REWRITE": (
+            "仅处理与外部政策、标准或岗位要求的匹配结论：限定匹配范围或改成"
+            "需要按对应标准逐项验证；不得新增标准名称，不得弱化方案内部要求。"
+        ),
+        "WEAKEN_CAUSALITY": (
+            "仅处理强因果关系：弱化“确保、必然导致、直接提升”等因果强度，"
+            "完整保留原主体、原因、结果和已有数字。"
+        ),
+        "CLARIFY_QUANTIFIED_SCOPE": (
+            "仅处理外部量化结果：全部保留原数字和单位，明确其统计口径、计划值"
+            "或方案列示值；不得编造实际完成情况，不得机械追加“待核验”。"
+        ),
+        "INTERNAL_CALCULATION_CORRECTION": (
+            "仅按文内可复算结果纠正算术错误；不得修改其他配置和外部事实。"
+        ),
+        "INTERNAL_CONSISTENCY_CORRECTION": (
+            "仅纠正文内可定位的前后矛盾；不得引入外部事实。"
+        ),
+        "PRESERVE_NORMATIVE_STRENGTH": (
+            "允许重组句式、拆分长句和消除重复，但必须保留“应、须、必须、不得、"
+            "方可”等规范强度和原有义务主体；不得增加可能、预期、努力或待核验。"
+        ),
+        "PRESERVE_CONFIGURATION": (
+            "允许规范句式和结构，但必须逐字保留学制、学位类型、学分、学时、"
+            "周数、课程属性和毕业门槛，不得引入通常、一般或待核验。"
+        ),
+        "PRESERVE_METADATA": (
+            "只允许把元数据改成等价、清晰的规范表达；字段和值必须完整保留，"
+            "不得增加解释、事实或不确定性。"
+        ),
+        "PRESERVE_FORM_FIELD": (
+            "允许整理字段表达和并列结构，但字段、上传/审批动作及强制性必须完整保留。"
+        ),
+        "PRESERVE_AND_CLARIFY": (
+            "允许拆分长句、压缩重复、统一术语和改善逻辑衔接；所有原有实体、"
+            "技术名词、数字、关系和结论强度必须保持，不得新增事实。"
+        ),
+    }.get(rewrite_policy, "当前策略不允许语义执行，应返回executed=false。")
+    reason = next(
+        (
+            str(row.get("reason") or "").strip()
+            for row in rewrite_plan.reverse_decisions
+            if str(row.get("item_id") or "") == hypothesis_id
+        ),
+        "",
+    )
     citations_block = (
         "\n".join(
             f"- [{source.source_id}] {source.title or ''}\n  {source.snippet}"
@@ -1104,30 +1165,98 @@ def _build_judgment_action_prompt(
         )
         or "（无准入Citation）"
     )
+    retry_block = ""
+    if rewrite_plan.retry_violations or rewrite_plan.retry_candidate:
+        violation_guidance: list[str] = []
+        for violation in rewrite_plan.retry_violations:
+            code = str(violation).split(":", 1)[0]
+            guidance = {
+                "GRAMMAR_PUNCTUATION_ERROR": (
+                    "恢复成对标点和完整句末标点，删除重复逗号、句号或不配对括号。"
+                ),
+                "REWRITE_CHANGED_COURSE_FIELD_STRUCTURE": (
+                    "保持课程字段名称、顺序和项目集合不变，只在字段值内部重组表达。"
+                ),
+                "REWRITE_CHANGED_TABLE_STRUCTURE": (
+                    "逐行恢复原Markdown表格，不得增删行列，只改目标单元格内措辞。"
+                ),
+                "REWRITE_CHANGED_TABLE_COLUMNS": (
+                    "每一表格行的竖线数量必须与原文完全一致。"
+                ),
+                "NORMATIVE_STRENGTH_WEAKENED": (
+                    "原文的应、须、必须、不得、方可等规范词必须原样保留。"
+                ),
+                "EXTERNAL_ASSERTION_WITHOUT_CITATION": (
+                    "删除上一候选新增的外部事实、效果、政策或行业判断，只保留原文已有信息。"
+                ),
+                "NOVEL_ASSERTION_WITHOUT_CITATION": (
+                    "删除原文不存在的新主张，不要换成另一条新主张。"
+                ),
+                "CONFIGURATION_VALUE_CHANGED": (
+                    "恢复全部学制、学位、学分、学时、周数、课程属性和毕业门槛。"
+                ),
+                "METADATA_CHANGED": "恢复原字段和值，只允许等义格式规范。",
+                "FORM_FIELD_CHANGED": "恢复原表单字段、动作和强制性。",
+                "EDITORIAL_MINOR_ONLY": (
+                    "不要只增删个别虚词；若无法完成结构、重复或逻辑层面的改进，返回executed=false。"
+                ),
+                "INSUBSTANTIVE_REWRITE": (
+                    "若无法完成可见的结构、重复或逻辑改进，返回executed=false。"
+                ),
+            }.get(code)
+            if guidance and guidance not in violation_guidance:
+                violation_guidance.append(guidance)
+        retry_block = (
+            "\n这是唯一一次局部重试。上一轮局部候选："
+            f"{rewrite_plan.retry_candidate or '（空）'}\n"
+            "上一轮违规："
+            f"{json.dumps(rewrite_plan.retry_violations, ensure_ascii=False)}\n"
+            "逐项修复规则："
+            + ("；".join(violation_guidance) if violation_guidance else "按违规代码恢复原文约束")
+            + "\n"
+            "必须逐项修复；仍只返回目标句 replacement_text，不得改写整段。\n"
+        )
     return (
         "你是Judgment动作的最终执行器。检索与裁决已经完成，不得重新提出假说，也不得自行选择其他修改。"
-        "只执行下方一条selected_action，并返回完整段落。\n"
+        "只执行下方一条selected_action，并且只返回目标句的replacement_text，不得重写整段。\n"
         "硬约束：\n"
         "1. 必须对‘原文定位主张’产生可见且最小的实质变化；未涉及文字尽量逐字保留。\n"
         "2. 标题、Markdown表格行列、列表编号、数字、单位、技术名词、机构名和原有字段顺序必须保留；"
         "只有反驳证据明确授权的内容可纠正。\n"
-        "3. INCONCLUSIVE只能降低确定性、限定范围/口径或标注待核验，不得新增事实；"
-        "SUPPORTED/REFUTED/CONFLICT只能使用下方准入Citation支持的边界。\n"
-        "4. 新增外部断言必须紧贴[[source_id]]，不得使用池外ID；无Citation时assertions_added必须为空。\n"
-        "5. 禁止原样返回，禁止只添加连接词、标题或泛化说明。\n"
-        "6. revised_text与rewritten_text填写相同完整段落；rewrite_mode填写计划primary_mode。\n\n"
+        "3. INCONCLUSIVE不是统一降低确定性。必须严格依据claim_type与rewrite_policy执行："
+        "规范要求、方案配置、元数据、表单字段和文内已核验事实不得改成“可能、通常、计划、"
+        "待核验”；SUPPORTED/REFUTED/CONFLICT只能使用下方准入Citation支持的边界。\n"
+        "4. 当前资料即使存在也只是RELATED（相关背景），不构成直接支持；正文不得输出"
+        "[[source_id]]，assertions_added和used_citation_ids必须为空。\n"
+        "5. 禁止原样返回；禁止只增删“显著、明显、进一步、有效”等程度词；"
+        "禁止在原句后机械追加“待核验/以最终为准”而不改变核心主张。\n"
+        "6. target_before必须逐字等于原文定位主张；executed=true时replacement_text必须"
+        "是非空且有实质变化的局部替换文本；无法安全执行则executed=false并填写skip_reason。\n\n"
+        "7. epistemic_operation必须且只能选择下列一个枚举："
+        "WEAKEN_ABSOLUTE_CLAIM、FACT_TO_GOAL、FACT_TO_PLAN、FACT_TO_CONDITION、"
+        "ADD_SCOPE_LIMITATION、ADD_VERIFICATION_BOUNDARY、WEAKEN_CAUSALITY、"
+        "CLARIFY_STATISTICAL_SCOPE、SEMANTIC_LOCKED_REWRITE、"
+        "NO_SAFE_OPERATION，且 replacement_text 中必须能看见该操作。\n"
+        "操作必须与rewrite_policy白名单一致，不能因为出现“应、必须、全部、确保”等单个词"
+        "就跳过ClaimType判断。没有允许的安全操作时返回executed=false。\n"
+        f"当前策略说明：{policy_instructions}\n"
+        f"{retry_block}\n"
         f"paragraph_id={paragraph_id}\n"
+        f"hypothesis_id={hypothesis_id}\n"
         f"段落摘要：{paragraph_summary or '（无）'}\n"
         f"原文定位主张：{target or '（未提供，必须依据selected_action在原文中定位）'}\n"
         f"证据结论：{verdict}\n"
+        f"claim_type：{claim_type}\n"
+        f"rewrite_policy：{rewrite_policy}\n"
+        f"rewrite_execution_kind：{execution_kind}\n"
         f"selected_action：{action}\n"
         f"裁决理由：{reason or '（无）'}\n"
         f"allowed_assertions：{json.dumps(rewrite_plan.allowed_assertions, ensure_ascii=False)}\n"
         f"forbidden_assertions：{json.dumps(rewrite_plan.forbidden_assertions, ensure_ascii=False)}\n"
         f"protected_assertions：{json.dumps(rewrite_plan.protected_assertions, ensure_ascii=False)}\n"
         f"primary_mode：{rewrite_plan.primary_mode.value}\n\n"
-        f"段落原文：\n{original_content}\n\n"
-        f"准入Citation：\n{citations_block}"
+        f"段落原文（只用于定位，禁止整段输出）：\n{original_content}\n\n"
+        f"RELATED资料（仅供理解，不得作为正文支持依据）：\n{citations_block}"
     )
 
 
@@ -1277,6 +1406,7 @@ class QwenRewriteLlmClient:
         self._callbacks = list(callbacks) if callbacks else []
         self._draft_chain: Any = None
         self._audit_chain: Any = None
+        self._action_chain: Any = None
 
     def _get_draft_chain(self) -> Any:
         if self._draft_chain is None:
@@ -1296,6 +1426,17 @@ class QwenRewriteLlmClient:
                 AuditEnvelope, method=self._method
             )
         return self._audit_chain
+
+    def _get_action_chain(self) -> Any:
+        if self._action_chain is None:
+            bound: Any = self._chat
+            thinking = _thinking_extra_body(self._enable_thinking, self._thinking_budget)
+            if thinking is not None:
+                bound = bound.bind(extra_body=thinking)
+            self._action_chain = bound.with_structured_output(
+                JudgmentActionExecutionEnvelope, method=self._method
+            )
+        return self._action_chain
 
     def draft(
         self,
@@ -1456,14 +1597,14 @@ class QwenRewriteLlmClient:
         prev_paragraph_text: str | None,
         decision_reasons: dict[str, str] | None = None,
         rewrite_plan: ParagraphRewritePlan | None = None,
-    ) -> str | None:
+    ) -> JudgmentActionExecutionEnvelope | None:
         """Execute one searched/judged action through a compact final prompt.
 
         The caller still performs the full semantic/structure/Citation quality
         review.  This method never runs for an unsearched or internal candidate.
         """
 
-        if rewrite_plan is None or not rewrite_plan.reverse_decisions:
+        if rewrite_plan is None or len(rewrite_plan.action_units) != 1:
             return None
         prompt = _build_judgment_action_prompt(
             paragraph_id,
@@ -1472,11 +1613,11 @@ class QwenRewriteLlmClient:
             citations,
             rewrite_plan,
         )
-        chain = self._get_draft_chain()
-        result: RewriteDraftEnvelope | None = None
+        chain = self._get_action_chain()
+        result: JudgmentActionExecutionEnvelope | None = None
         try:
             value = chain.invoke(prompt, config={"callbacks": self._callbacks})
-            if isinstance(value, RewriteDraftEnvelope):
+            if isinstance(value, JudgmentActionExecutionEnvelope):
                 result = value
         except BaseException as exc:  # noqa: BLE001
             logger.warning(
@@ -1484,15 +1625,15 @@ class QwenRewriteLlmClient:
                 type(exc).__name__,
                 exc,
             )
-        if result is None or not result.rewritten_text.strip():
+        if result is None:
             try:
                 fallback = _invoke_json_fallback(
                     self._chat,
                     prompt,
-                    RewriteDraftEnvelope,
+                    JudgmentActionExecutionEnvelope,
                     config={"callbacks": self._callbacks},
                 )
-                assert isinstance(fallback, RewriteDraftEnvelope)
+                assert isinstance(fallback, JudgmentActionExecutionEnvelope)
                 result = fallback
             except BaseException as exc:  # noqa: BLE001
                 logger.warning(
@@ -1501,7 +1642,7 @@ class QwenRewriteLlmClient:
                     exc,
                 )
                 return None
-        return result.rewritten_text.strip() or None
+        return result
 
     def propose_safe_editorial(
         self,

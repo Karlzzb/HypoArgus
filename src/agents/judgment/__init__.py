@@ -10,7 +10,11 @@ merge / impact / consistency）并入单一 ``judgment`` 节点——吃 citatio
 per-hypothesis 终态、再按序调 merge/impact/consistency 纯函数、整树写回。
 """
 
-from agents.judgment.agent import apply_evidence_decisions, judge_and_adjudicate
+from agents.judgment.agent import (
+    apply_evidence_decisions,
+    apply_single_evidence_decision,
+    judge_and_adjudicate,
+)
 from agents.judgment.contract import (
     ArgumentVerdictEntry,
     FakeJudgmentLlmClient,
@@ -33,4 +37,5 @@ __all__ = [
     "FakeJudgmentLlmClient",
     "judge_and_adjudicate",
     "apply_evidence_decisions",
+    "apply_single_evidence_decision",
 ]

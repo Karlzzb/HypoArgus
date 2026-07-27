@@ -41,7 +41,11 @@ from agents.hitl1.contract import (
 )
 from agents.hitl2 import ConservativeHitl2Gate, Hitl2Confirmation, Hitl2Gate, Hitl2GateError
 from agents.hitl2 import confirm as hitl2_confirm
-from agents.hypothesis import HypothesisLlmClient
+from agents.hypothesis import (
+    HypothesisCoverageError,
+    HypothesisGenerationOutcome,
+    HypothesisLlmClient,
+)
 from agents.hypothesis import propose_hypotheses as propose_hypotheses_fn
 from agents.judgment import JudgmentOutcome, apply_evidence_decisions
 from agents.parser import ArgumentLocationError, LlmClient
@@ -49,6 +53,7 @@ from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
 from agents.rewrite_loop import (
     FakeRewriteLlmClient,
+    RewriteAcceptanceError,
     RewriteLlmClient,
     RewriteLoopOutcome,
 )
@@ -57,9 +62,11 @@ from agents.rewrite_loop import (
 )
 from domain import (
     DEFAULT_QUERY_TIME_RANGE,
+    AlignmentStatus,
     Argument,
     ArgumentStatus,
     ArgumentType,
+    ClaimProvenance,
     EvidenceDecision,
     EvidenceVerdict,
     Hypothesis,
@@ -67,6 +74,7 @@ from domain import (
     RewriteEligibility,
     SessionContext,
     TimeRange,
+    VerificationRoute,
 )
 from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
@@ -165,7 +173,7 @@ class HypothesisProposeFn(Protocol):
         self,
         argument_tree: list[Argument],
         paragraph_list: list[ParagraphRecord],
-    ) -> dict[str, list[Hypothesis]]: ...
+    ) -> HypothesisGenerationOutcome: ...
 
 
 class RetrievalFn(Protocol):
@@ -298,6 +306,10 @@ def _stub_parse(original_paragraphs: OriginalParagraphs) -> ParseOutput:
             argument_id=f"n-{pid}",
             paragraph_id=pid,
             source_anchor=contents[pid],
+            source_text=contents[pid],
+            alignment_status=AlignmentStatus.EXACT_ANCHOR,
+            alignment_confidence=1.0,
+            claim_provenance=ClaimProvenance.VERBATIM,
             argument_type=ArgumentType.BACKGROUND,
         )
         for pid in pids
@@ -341,10 +353,10 @@ def _stub_hitl1(
 
 def _stub_hypothesis_propose(
     argument_tree: list[Argument], paragraph_list: list[ParagraphRecord]
-) -> dict[str, list[Hypothesis]]:
+) -> HypothesisGenerationOutcome:
     """开药桩：不生成假设。"""
 
-    return {}
+    return HypothesisGenerationOutcome(hypotheses={}, diagnostics={"stub": True})
 
 
 def _stub_retrieval(
@@ -495,6 +507,8 @@ def _guarded(
     except (
         ArgumentLocationError,
         TreeInvariantError,
+        HypothesisCoverageError,
+        RewriteAcceptanceError,
         Hitl2GateError,
         GraphBubbleUp,
     ):
@@ -622,6 +636,8 @@ def _select_rewrite_recovery_hypotheses(
     order = 0
     for rows in hypotheses.values():
         for hypothesis in rows:
+            if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH:
+                continue
             decision = decisions.get(hypothesis.hypothesis_id)
             # A missing decision is itself recoverable: the first retrieval may
             # have returned no task result for one item (timeout/partial batch).
@@ -773,7 +789,7 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
                 agents.rewrite_recovery is not None
                 and not bool(state.get("rewrite_recovery_attempted", False))
                 and sum(len(rows) for rows in outcome.hypotheses.values()) > 0
-                and outcome.rewrite_eligibility_summary.eligible_hypotheses == 0
+                and outcome.rewrite_eligibility_summary.eligible_paragraphs == 0
             ):
                 recovery_ids = _select_rewrite_recovery_hypotheses(
                     outcome.hypotheses,
@@ -882,10 +898,23 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
         argument_tree = state["argument_tree"]
         paragraph_list = state.get("paragraph_list", [])
         started = perf_counter()
+        def body() -> dict[str, object]:
+            outcome = agents.hypothesis_propose(argument_tree, paragraph_list)
+            return {
+                "hypotheses": outcome.hypotheses,
+                "hypothesis_generation_diagnostics": outcome.diagnostics,
+            }
+
         patch = _guarded(
             "hypothesis_propose",
-            lambda: {"hypotheses": agents.hypothesis_propose(argument_tree, paragraph_list)},
-            lambda: {},
+            body,
+            lambda: {
+                "hypotheses": {},
+                "hypothesis_generation_diagnostics": {
+                    "generated_external_hypothesis_count": 0,
+                    "errors": ["HYPOTHESIS_STAGE_FAILED"],
+                },
+            },
         )
         return {
             **patch,
@@ -1016,6 +1045,12 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
             # Carry the ID/citation funnel into the rewrite node output so a
             # zero-rewrite run can be located without correlating two panels.
             retrieval_diagnostics = dict(state.get("retrieval_diagnostics") or {})
+            hypothesis_generation_diagnostics = dict(
+                state.get("hypothesis_generation_diagnostics") or {}
+            )
+            diagnostics["hypothesis_generation_diagnostics"] = (
+                hypothesis_generation_diagnostics
+            )
             for field in (
                 "retrieval_candidate_count",
                 "raw_citation_record_count",
@@ -1042,6 +1077,36 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
                     if field.endswith("_counts")
                     else 0,
                 )
+            for field in (
+                "eligible_argument_count",
+                "argument_proposal_attempted_count",
+                "argument_proposal_raw_count",
+                "argument_proposal_accepted_count",
+                "argument_proposal_error_count",
+                "paragraph_proposal_attempted_count",
+                "paragraph_proposal_llm_accepted_count",
+                "paragraph_rule_fallback_count",
+                "paragraph_rule_primary_fallback_count",
+                "paragraph_rule_secondary_candidate_count",
+                "paragraph_secondary_candidate_count",
+                "content_paragraph_count",
+                "total_paragraph_count",
+                "target_min_count",
+                "target_max_count",
+                "target_count",
+                "target_external_hypothesis_count",
+                "target_hypothesis_application_ratio",
+                "expected_application_rate_if_one_per_paragraph",
+                "generated_external_hypothesis_count",
+                "generated_external_hypothesis_paragraph_count",
+                "proposal_rejection_reason_counts",
+            ):
+                if field in hypothesis_generation_diagnostics:
+                    diagnostics[field] = hypothesis_generation_diagnostics[field]
+            diagnostics["hypothesis_generation_errors"] = list(
+                hypothesis_generation_diagnostics.get("errors") or []
+            )
+
             diagnostics.update(
                 {
                     "rewrite_recovery_attempted": bool(
@@ -1240,8 +1305,11 @@ MANIFEST: tuple[AgentEntry, ...] = (
         real=_real_retrieval_factory,
         deps=("hypothesis_propose",),
         build=_retrieval_node,
-        label="检索",
-        node_type="retrieval",
+        # Keep the stable stage id/field name for checkpoint compatibility,
+        # while exposing the actual production responsibility in graph/API
+        # metadata: retrieval + Evidence Judge are one ReAct agent node.
+        label="ReAct SearchAgent",
+        node_type="react_search_agent",
         color="#16A085",
         desc="一次报告级批量执行 Web/KB/Structured、候选治理与 Evidence Judge，输出 citations + decisions",
     ),
@@ -1252,7 +1320,7 @@ MANIFEST: tuple[AgentEntry, ...] = (
         real=None,
         deps=("retrieval",),
         build=_decision_apply_node,
-        label="证据整合",
+        label="Decision Apply",
         node_type="decision_apply",
         color="#C0392B",
         desc="纯代码映射 SearchAgent EvidenceDecision，并串联 merge/impact/consistency 与 Rewrite Eligibility",

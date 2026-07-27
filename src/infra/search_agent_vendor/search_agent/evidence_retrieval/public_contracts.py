@@ -11,7 +11,13 @@ from typing import Any, Literal, TypedDict
 
 from pydantic import Field, model_validator
 
-from .schemas import KnowledgeContext, ParagraphSearchInput, StrictModel
+from .schemas import (
+    ForwardItem,
+    KnowledgeContext,
+    ParagraphSearchInput,
+    ReverseItem,
+    StrictModel,
+)
 
 INPUT_SCHEMA_VERSION = "search-agent-input/v1"
 OUTPUT_SCHEMA_VERSION = "search-agent-output/v1"
@@ -19,6 +25,91 @@ OUTPUT_SCHEMA_VERSION = "search-agent-output/v1"
 
 class ParagraphInput(ParagraphSearchInput):
     """Single-paragraph boundary used by the production SearchAgent graph."""
+
+    # New upstream names.  The adapter normalizes them to the existing
+    # ForwardItem/ReverseItem internal representation without changing the
+    # legacy fields accepted by current callers.
+    @model_validator(mode="after")
+    def normalize_react_inputs(self):
+        if self.original_items and self.hypothesis_items:
+            raise ValueError("original_items and hypothesis_items cannot both be non-empty")
+        if self.original_items:
+            original_ids = {
+                str(row.get("item_id") or row.get("evidence_id") or "")
+                for row in self.original_items
+            }
+            # A SearchAgentInputState is validated once at the public boundary
+            # and again after its model_dump() crosses the graph boundary.
+            # On the second pass, forward_items is the canonical internal
+            # projection created below; accept that projection, but still
+            # reject unrelated legacy tracks.
+            if self.reverse_items or any(
+                item.item_id not in original_ids
+                or item.item_type != "evidence"
+                for item in self.forward_items
+            ):
+                raise ValueError("original_items cannot be combined with legacy item tracks")
+            self.forward_items = [
+                ForwardItem(
+                    item_id=str(row.get("item_id") or row.get("evidence_id") or ""),
+                    item_type="evidence",
+                    target_text=str(row.get("content") or row.get("evidence") or ""),
+                    required_slots=list(row.get("required_slots") or []),
+                    required_tools=list(row.get("required_tools") or []),
+                )
+                for row in self.original_items
+            ]
+        elif self.hypothesis_items:
+            hypothesis_ids = {
+                str(row.get("item_id") or row.get("hypothesis_id") or "")
+                for row in self.hypothesis_items
+            }
+            if any(
+                item.item_id not in hypothesis_ids
+                for item in [*self.forward_items, *self.reverse_items]
+            ):
+                raise ValueError("hypothesis_items cannot be combined with legacy item tracks")
+            forward: list[ForwardItem] = []
+            reverse: list[ReverseItem] = []
+            for row in self.hypothesis_items:
+                item_id = str(row.get("item_id") or row.get("hypothesis_id") or "")
+                target_text = str(
+                    row.get("target_text")
+                    or row.get("content")
+                    or row.get("hypothesis")
+                    or ""
+                )
+                relation = str(
+                    row.get("relation_to_original") or row.get("relation") or ""
+                )
+                required_tools = list(row.get("required_tools") or [])
+                if relation in {"oppose", "advance", "expand"} or row.get("item_type") in {
+                    "hypothesis",
+                    "reverse",
+                }:
+                    reverse.append(
+                        ReverseItem(
+                            item_id=item_id,
+                            target_text=target_text,
+                            relation_to_original=relation or "oppose",
+                            required_slots=list(row.get("required_slots") or []),
+                            required_tools=required_tools,
+                        )
+                    )
+                else:
+                    forward.append(
+                        ForwardItem(
+                            item_id=item_id,
+                            item_type=str(row.get("item_type") or "claim"),
+                            target_text=target_text,
+                            existing_evidence_text=row.get("existing_evidence_text"),
+                            required_slots=list(row.get("required_slots") or []),
+                            required_tools=required_tools,
+                        )
+                    )
+            self.forward_items = forward
+            self.reverse_items = reverse
+        return self
 
 
 class OrganizationContext(StrictModel):
@@ -48,6 +139,14 @@ class SearchAgentInputState(StrictModel):
     knowledge_context: KnowledgeContext | None = None
     retrieval_policy: dict[str, Any] | None = None
     trace_context: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def require_one_input_track(self):
+        if not self.paragraph.forward_items and not self.paragraph.reverse_items:
+            raise ValueError(
+                "paragraph must provide hypothesis_items or original_items"
+            )
+        return self
 
 
 class PublicWarning(StrictModel):
@@ -80,6 +179,13 @@ class CitationJudgment(StrictModel):
     scope_mismatch_reasons: list[str] = Field(default_factory=list)
     quote_match_mode: Literal["EXACT", "NORMALIZED", "SNIPPET", "STRUCTURED_ROW"]
     rejection_reason: str | None = None
+    judgment_mode: Literal[
+        "FACT_VERIFICATION", "RECOMMENDATION_RATIONALE"
+    ] = "FACT_VERIFICATION"
+    evidence_role: Literal[
+        "DIRECT_SUPPORT", "RATIONALE_SUPPORT", "CONTEXT_ONLY"
+    ] = "DIRECT_SUPPORT"
+    rationale_sufficient: bool = False
 
 
 class CitationRejectionReason(StrEnum):
@@ -188,6 +294,21 @@ class TaskDecision(StrictModel):
     atomic_claim_results: list[AtomicClaimDecision] = Field(default_factory=list)
     evidence_gap: EvidenceGap | None = None
     warnings: list[str] = Field(default_factory=list)
+    item_type: Literal[
+        "FORWARD_CLAIM",
+        "FORWARD_EVIDENCE",
+        "REVERSE_HYPOTHESIS",
+        "ORIGINAL_EVIDENCE",
+    ] = "FORWARD_CLAIM"
+    observation_refs: list[str] = Field(default_factory=list)
+    termination_reason: str | None = None
+    judgment_mode: Literal[
+        "FACT_VERIFICATION", "RECOMMENDATION_RATIONALE"
+    ] = "FACT_VERIFICATION"
+    evidence_role: Literal[
+        "DIRECT_SUPPORT", "RATIONALE_SUPPORT", "CONTEXT_ONLY"
+    ] = "DIRECT_SUPPORT"
+    rationale_sufficient: bool = False
 
     @model_validator(mode="after")
     def conclusion_matches_verdict(self):

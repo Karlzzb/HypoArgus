@@ -42,27 +42,122 @@ from agents.judgment.contract import (
     JudgmentOutcome,
     JudgmentResult,
 )
+from agents.judgment.polarity import reconcile_evidence_decision
 from agents.merge import merge, merge_with_partials
 from agents.rewrite_loop.eligibility import compute_rewrite_eligibilities
 from domain import (
     Argument,
     ArgumentStatus,
+    ClaimDirection,
     EvidenceDecision,
+    EvidenceJudgmentMode,
+    EvidenceRole,
     EvidenceVerdict,
     Hypothesis,
+    HypothesisOrigin,
     HypothesisStatus,
     ParagraphRecord,
     SessionContext,
     TimeRange,
+    VerificationRoute,
 )
 from infra.retrieval import Source
 
-__all__ = ["apply_evidence_decisions", "judge_and_adjudicate"]
+__all__ = [
+    "apply_evidence_decisions",
+    "apply_single_evidence_decision",
+    "judge_and_adjudicate",
+]
 
 
 # --------------------------------------------------------------------------- #
 # verdict → 域状态映射（ADR-0008 对称：原文侧 ↔ 假说侧三态）
 # --------------------------------------------------------------------------- #
+
+
+_EDUCATION_SCOPE_MARKERS = (
+    "课程", "教学", "培养方案", "人才培养", "专业标准", "课程标准",
+    "能力要求", "岗位能力", "教学内容", "课程体系", "学时", "学分",
+)
+_RECOMMENDATION_BASIS_MARKERS = (
+    "建议", "应当", "应纳入", "应设置", "应增加", "应强化", "应明确",
+    "需要", "要求", "宜", "必须", "有必要", "人才需求", "岗位需求",
+    "岗位能力", "能力缺口",
+)
+_COMMERCIAL_PROMOTION_MARKERS = (
+    "培训", "招生", "就业薪资", "课程体系全解读", "报名",
+)
+_RELIABLE_EDUCATION_MARKERS = (
+    "教育部", "专业标准", "课程标准", "行业标准", "职业标准",
+    "岗位能力", "岗位需求", "人才需求", "能力要求", "能力缺口",
+    "培养标准", "教学要求", "调研报告",
+)
+
+
+def _recommendation_rationale_sources_sufficient(
+    decision: EvidenceDecision,
+    sources: list[Source],
+) -> bool:
+    """Fail closed when a recommendation is supported only by topical material."""
+
+    if decision.judgment_mode is not EvidenceJudgmentMode.RECOMMENDATION_RATIONALE:
+        return True
+    supporting = set(decision.supporting_citation_ids)
+    if not supporting:
+        return False
+    target = decision.target_text or ""
+    educational_target = any(marker in target for marker in _EDUCATION_SCOPE_MARKERS)
+    for source in sources:
+        if source.source_id not in supporting or source.admission_status != "ACCEPTED":
+            continue
+        text = " ".join(
+            value
+            for value in (source.title or "", source.snippet, source.origin, source.locator or "")
+            if value
+        )
+        if educational_target:
+            if not any(marker in text for marker in _EDUCATION_SCOPE_MARKERS):
+                continue
+            if not any(marker in text for marker in _RECOMMENDATION_BASIS_MARKERS):
+                continue
+        if not any(marker in text for marker in _RELIABLE_EDUCATION_MARKERS):
+            continue
+        if (
+            source.kind.value == "network"
+            and any(marker in text for marker in _COMMERCIAL_PROMOTION_MARKERS)
+        ):
+            continue
+        return True
+    return False
+
+
+def _enforce_recommendation_source_scope(
+    decision: EvidenceDecision,
+    sources: list[Source],
+) -> EvidenceDecision:
+    """Downgrade topical-only recommendation evidence for every API path."""
+
+    if (
+        decision.judgment_mode is EvidenceJudgmentMode.RECOMMENDATION_RATIONALE
+        and decision.rationale_sufficient
+        and not _recommendation_rationale_sources_sufficient(decision, sources)
+    ):
+        return decision.model_copy(
+            update={
+                "rationale_sufficient": False,
+                "evidence_role": EvidenceRole.CONTEXT_ONLY,
+                "warnings": list(
+                    dict.fromkeys(
+                        [*decision.warnings, "RECOMMENDATION_SOURCE_ONLY_TOPICAL"]
+                    )
+                ),
+                "reason": (
+                    "候选来源仅提供主题背景，未直接说明课程、教学、人才培养、"
+                    "专业标准、岗位能力或能力缺口，不能支撑自动课程修订。"
+                ),
+            }
+        )
+    return decision
 
 
 _ARG_VERDICT_TO_STATUS: dict[JudgmentArgumentVerdict, ArgumentStatus] = {
@@ -96,7 +191,8 @@ _EVIDENCE_TO_HYPOTHESIS_STATUS: dict[EvidenceVerdict, HypothesisStatus] = {
     EvidenceVerdict.SUPPORTED: HypothesisStatus.SUPPORTED,
     EvidenceVerdict.REFUTED: HypothesisStatus.REFUTED,
     EvidenceVerdict.CONFLICT: HypothesisStatus.DOUBTFUL,
-    EvidenceVerdict.INCONCLUSIVE: HypothesisStatus.PENDING,
+    # INCONCLUSIVE is a completed judgment, not an unprocessed proposal.
+    EvidenceVerdict.INCONCLUSIVE: HypothesisStatus.DOUBTFUL,
 }
 
 # Contract-level threshold only. Semantic scope has already been decided by
@@ -129,12 +225,44 @@ def _fail_closed_verdict(
         # that only populated ``verdict``. SearchAgent mapping populates all
         # three fields and therefore always consumes ``effective_verdict``.
         source_verdict = decision.verdict
+    supporting = set(decision.supporting_citation_ids) & available_citation_ids
+    refuting = set(decision.refuting_citation_ids) & available_citation_ids
+    recommendation_ready = (
+        decision.judgment_mode
+        is EvidenceJudgmentMode.RECOMMENDATION_RATIONALE
+        and decision.evidence_role is EvidenceRole.RATIONALE_SUPPORT
+        and decision.rationale_sufficient
+        and bool(supporting)
+        and not refuting
+        and source_verdict
+        not in {EvidenceVerdict.REFUTED, EvidenceVerdict.CONFLICT}
+        and decision.scope_verified is not False
+    )
+    if recommendation_ready:
+        # Recommendation tasks establish the rationale for an action.  A real,
+        # admitted rationale citation is sufficient even when the upstream
+        # atomic AND adapter left the legacy verdict INCONCLUSIVE.
+        return EvidenceVerdict.SUPPORTED
     if source_verdict is EvidenceVerdict.SUPPORTED and decision.evidence_gap:
         return EvidenceVerdict.INCONCLUSIVE
     if source_verdict is EvidenceVerdict.SUPPORTED and decision.scope_verified is False:
         return EvidenceVerdict.INCONCLUSIVE
-    supporting = set(decision.supporting_citation_ids) & available_citation_ids
-    refuting = set(decision.refuting_citation_ids) & available_citation_ids
+    if (
+        source_verdict is EvidenceVerdict.SUPPORTED
+        and decision.judgment_mode is EvidenceJudgmentMode.FACT_VERIFICATION
+        and decision.evidence_role is not EvidenceRole.DIRECT_SUPPORT
+    ):
+        return EvidenceVerdict.INCONCLUSIVE
+    if (
+        source_verdict is EvidenceVerdict.SUPPORTED
+        and decision.judgment_mode
+        is EvidenceJudgmentMode.RECOMMENDATION_RATIONALE
+        and (
+            decision.evidence_role is not EvidenceRole.RATIONALE_SUPPORT
+            or not decision.rationale_sufficient
+        )
+    ):
+        return EvidenceVerdict.INCONCLUSIVE
     if source_verdict is EvidenceVerdict.REFUTED and refuting:
         return EvidenceVerdict.REFUTED
     if source_verdict is EvidenceVerdict.CONFLICT and supporting and refuting:
@@ -169,15 +297,90 @@ def apply_evidence_decisions(
     hypothesis_ids = {
         hypothesis.hypothesis_id for rows in hypotheses.values() for hypothesis in rows
     }
+    paragraph_by_argument = {
+        argument_id: paragraph.paragraph_id
+        for paragraph in paragraph_list
+        for argument_id in paragraph.argument_tree_ids
+    }
+    paragraph_by_hypothesis = {
+        hypothesis.hypothesis_id: (
+            hypothesis.paragraph_id or paragraph_by_argument.get(argument_id, "")
+        )
+        for argument_id, rows in hypotheses.items()
+        for hypothesis in rows
+    }
+    combined_decisions = dict(decisions)
+    # Every generated external hypothesis must end with an explicit judgment.
+    # A missing SearchAgent result is not silently dropped: it becomes an
+    # auditable INCONCLUSIVE decision, so Judgment can apply only the predeclared
+    # cautious action and Rewrite cannot treat absence as support.
+    for rows in hypotheses.values():
+        for hypothesis in rows:
+            if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH:
+                continue
+            if hypothesis.hypothesis_id in combined_decisions:
+                continue
+            combined_decisions[hypothesis.hypothesis_id] = EvidenceDecision(
+                item_id=hypothesis.hypothesis_id,
+                claim_direction=ClaimDirection.REVERSE_REVISION_HYPOTHESIS,
+                paragraph_id=hypothesis.paragraph_id,
+                target_text=hypothesis.verification_query or hypothesis.text,
+                verdict=EvidenceVerdict.INCONCLUSIVE,
+                raw_verdict=EvidenceVerdict.INCONCLUSIVE,
+                effective_verdict=EvidenceVerdict.INCONCLUSIVE,
+                confidence=0.0,
+                citation_ids=[],
+                supporting_citation_ids=[],
+                refuting_citation_ids=[],
+                supplementary_citation_ids=[],
+                reason="SearchAgent未返回该候选的完整裁决，按证据不足处理。",
+                evidence_gap=True,
+                evidence_gap_reasons=["MISSING_SEARCH_AGENT_DECISION"],
+                missing_slots=["SEARCH_AGENT_DECISION"],
+                warnings=["MISSING_SEARCH_AGENT_DECISION"],
+                verification_route=VerificationRoute.EXTERNAL_SEARCH,
+            )
     argument_credibility: dict[str, ArgumentStatus] = {}
     hypothesis_status_by_id: dict[str, tuple[HypothesisStatus, float]] = {}
     # Process each SearchAgent decision: contract fail-closed → state mapping.
     # Scope/Numeric/Slot semantics are owned by SearchAgent and are not repeated
     # here with brittle string matching.
     updated_decisions: dict[str, EvidenceDecision] = {}
-    for item_id, decision in decisions.items():
-        verdict = _fail_closed_verdict(decision, accepted_ids_by_item.get(item_id, set()))
+    for item_id, decision in combined_decisions.items():
+        decision = reconcile_evidence_decision(
+            decision, citations.get(item_id, [])
+        )
+        expected_direction = (
+            ClaimDirection.REVERSE_REVISION_HYPOTHESIS
+            if item_id in hypothesis_ids
+            else ClaimDirection.FORWARD_ORIGINAL_CLAIM
+        )
+        if decision.claim_direction is not expected_direction:
+            decision = decision.model_copy(
+                update={"claim_direction": expected_direction}
+            )
+        if not decision.paragraph_id:
+            owner = paragraph_by_argument.get(item_id) or paragraph_by_hypothesis.get(item_id)
+            if owner:
+                decision = decision.model_copy(update={"paragraph_id": owner})
+        decision = _enforce_recommendation_source_scope(
+            decision, citations.get(item_id, [])
+        )
+        verdict = _fail_closed_verdict(
+            decision, accepted_ids_by_item.get(item_id, set())
+        )
         downgrade_reasons = list(decision.evidence_gap_reasons)
+        decision_reason = decision.reason
+        if (
+            verdict is EvidenceVerdict.SUPPORTED
+            and decision.effective_verdict is EvidenceVerdict.INCONCLUSIVE
+            and decision.judgment_mode
+            is EvidenceJudgmentMode.RECOMMENDATION_RATIONALE
+            and decision.rationale_sufficient
+        ):
+            decision_reason = (
+                "已准入引用能够支撑该建议的前提、必要性或改进价值。"
+            )
         if verdict is EvidenceVerdict.INCONCLUSIVE and decision.verdict is not verdict:
             if decision.confidence < _MIN_DEFINITIVE_CONFIDENCE:
                 downgrade_reasons.append("LOW_CONFIDENCE")
@@ -185,6 +388,20 @@ def apply_evidence_decisions(
                 downgrade_reasons.append("EVIDENCE_GAP")
             elif decision.scope_verified is False:
                 downgrade_reasons.append("SCOPE_NOT_VERIFIED")
+            elif (
+                decision.judgment_mode
+                is EvidenceJudgmentMode.RECOMMENDATION_RATIONALE
+                and (
+                    decision.evidence_role is not EvidenceRole.RATIONALE_SUPPORT
+                    or not decision.rationale_sufficient
+                )
+            ):
+                downgrade_reasons.append("RATIONALE_INSUFFICIENT")
+            elif (
+                decision.judgment_mode is EvidenceJudgmentMode.FACT_VERIFICATION
+                and decision.evidence_role is not EvidenceRole.DIRECT_SUPPORT
+            ):
+                downgrade_reasons.append("DIRECT_SUPPORT_REQUIRED")
             else:
                 downgrade_reasons.append("MISSING_ACCEPTED_CITATION")
         decision = decision.model_copy(
@@ -194,6 +411,7 @@ def apply_evidence_decisions(
                 else decision.verdict,
                 "effective_verdict": verdict,
                 "verdict": verdict,
+                "reason": decision_reason,
                 "evidence_gap_reasons": list(dict.fromkeys(downgrade_reasons)),
             }
         )
@@ -211,12 +429,28 @@ def apply_evidence_decisions(
         updated_rows: list[Hypothesis] = []
         for hypothesis in rows:
             mapped = hypothesis_status_by_id.get(hypothesis.hypothesis_id)
+            owner_paragraph = (
+                hypothesis.paragraph_id
+                or paragraph_by_argument.get(argument_id, "")
+            )
+            base_hypothesis = hypothesis.model_copy(
+                update={
+                    "argument_id": (
+                        ""
+                        if hypothesis.origin is HypothesisOrigin.PARAGRAPH
+                        else hypothesis.argument_id or argument_id
+                    ),
+                    "paragraph_id": owner_paragraph,
+                }
+            )
             if mapped is None:
-                updated_rows.append(hypothesis.model_copy())
+                updated_rows.append(base_hypothesis)
                 continue
             status, confidence = mapped
             updated_rows.append(
-                hypothesis.model_copy(update={"status": status, "confidence": confidence})
+                base_hypothesis.model_copy(
+                    update={"status": status, "confidence": confidence}
+                )
             )
         updated_hypotheses[argument_id] = updated_rows
 
@@ -236,6 +470,63 @@ def apply_evidence_decisions(
         evidence_decisions=updated_decisions,
         rewrite_eligibilities=rewrite_eligibilities,
         rewrite_eligibility_summary=rewrite_summary,
+    )
+
+
+def apply_single_evidence_decision(
+    decision: EvidenceDecision,
+    citations: list[Source],
+) -> EvidenceDecision:
+    """Apply the same fail-closed EvidenceDecision policy to one paragraph item.
+
+    Single-paragraph requests do not create hypotheses or an argument tree, but
+    their SearchAgent result must still pass exactly the same confidence,
+    scope, evidence-gap and accepted-citation checks before rewrite.
+    """
+
+    decision = reconcile_evidence_decision(decision, citations)
+    decision = _enforce_recommendation_source_scope(decision, citations)
+    accepted_ids = {
+        source.source_id
+        for source in citations
+        if source.admission_status == "ACCEPTED"
+    }
+    verdict = _fail_closed_verdict(decision, accepted_ids)
+    reasons = list(decision.evidence_gap_reasons)
+    if verdict is EvidenceVerdict.INCONCLUSIVE and decision.verdict is not verdict:
+        if decision.confidence < _MIN_DEFINITIVE_CONFIDENCE:
+            reasons.append("LOW_CONFIDENCE")
+        elif decision.evidence_gap:
+            reasons.append("EVIDENCE_GAP")
+        elif decision.scope_verified is False:
+            reasons.append("SCOPE_NOT_VERIFIED")
+        elif (
+            decision.judgment_mode
+            is EvidenceJudgmentMode.RECOMMENDATION_RATIONALE
+            and (
+                decision.evidence_role is not EvidenceRole.RATIONALE_SUPPORT
+                or not decision.rationale_sufficient
+            )
+        ):
+            reasons.append("RATIONALE_INSUFFICIENT")
+        elif (
+            decision.judgment_mode is EvidenceJudgmentMode.FACT_VERIFICATION
+            and decision.evidence_role is not EvidenceRole.DIRECT_SUPPORT
+        ):
+            reasons.append("DIRECT_SUPPORT_REQUIRED")
+        else:
+            reasons.append("MISSING_ACCEPTED_CITATION")
+    return decision.model_copy(
+        update={
+            "raw_verdict": (
+                decision.raw_verdict
+                if decision.raw_verdict is not EvidenceVerdict.INCONCLUSIVE
+                else decision.verdict
+            ),
+            "effective_verdict": verdict,
+            "verdict": verdict,
+            "evidence_gap_reasons": list(dict.fromkeys(reasons)),
+        }
     )
 
 

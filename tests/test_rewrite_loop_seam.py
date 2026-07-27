@@ -27,6 +27,7 @@ from domain import (
     MergeDecision,
     ParagraphRecord,
     RewriteBlockReason,
+    RewriteMode,
 )
 from infra.retrieval import Source
 
@@ -126,19 +127,44 @@ def test_rewrite_requires_supported_decision_modifiable_action_and_accepted_cita
 
 
 @pytest.mark.parametrize(
-    ("mode", "action", "gap", "include_source"),
+    ("mode", "action", "gap", "include_source", "expected_mode"),
     [
-        ("missing_decision", MergeAction.REWRITE, False, True),
-        ("evidence_gap", MergeAction.REWRITE, True, True),
-        ("missing_citation", MergeAction.REWRITE, False, False),
-        ("non_modifiable", MergeAction.KEEP, False, True),
+        (
+            "missing_decision",
+            MergeAction.REWRITE,
+            False,
+            True,
+            RewriteMode.EDITORIAL_REWRITE,
+        ),
+        (
+            "evidence_gap",
+            MergeAction.REWRITE,
+            True,
+            True,
+            RewriteMode.CAUTIOUS_REWRITE,
+        ),
+        (
+            "missing_citation",
+            MergeAction.REWRITE,
+            False,
+            False,
+            RewriteMode.CAUTIOUS_REWRITE,
+        ),
+        (
+            "non_modifiable",
+            MergeAction.KEEP,
+            False,
+            True,
+            RewriteMode.EVIDENCE_ENHANCEMENT,
+        ),
     ],
 )
-def test_rewrite_gate_is_fail_closed(
+def test_verdict_selects_bounded_rewrite_instead_of_blocking(
     mode: str,
     action: MergeAction,
     gap: bool,
     include_source: bool,
+    expected_mode: RewriteMode,
 ) -> None:
     argument, paragraph, citations, decision = _case(
         mode,
@@ -147,7 +173,7 @@ def test_rewrite_gate_is_fail_closed(
         include_source=include_source,
     )
     decisions = {} if mode == "missing_decision" else {decision.item_id: decision}
-    llm = FakeRewriteLlmClient(propose_factory=lambda *args: "不应执行")
+    llm = FakeRewriteLlmClient(propose_factory=lambda *args: "按裁决边界完成改写")
 
     outcome = propose_rewrites(
         [argument],
@@ -160,8 +186,12 @@ def test_rewrite_gate_is_fail_closed(
         rewrite_eligibilities=_eligibilities([argument], citations, decisions, [paragraph]),
     )
 
-    assert outcome.proposed_rewrites == {}
-    assert llm.calls == []
+    assert outcome.proposed_rewrites == {
+        paragraph.paragraph_id: "按裁决边界完成改写"
+    }
+    assert len(llm.calls) == 1
+    assert llm.calls[0].rewrite_plan is not None
+    assert llm.calls[0].rewrite_plan.primary_mode is expected_mode
 
 
 def test_eligible_paragraphs_rewrite_with_bounded_parallelism() -> None:
@@ -223,14 +253,13 @@ def test_one_rewrite_failure_does_not_abort_other_paragraphs() -> None:
         ),
     )
 
-    assert outcome.proposed_rewrites == {"p-2": "成功[[s-2]]"}
-    assert len(outcome.errors) == 2
-    assert any(
-        "[rewrite_loop] p-1: RuntimeError: boom" in error
-        for error in outcome.errors
-    )
+    assert outcome.proposed_rewrites["p-2"] == "成功[[s-2]]"
+    assert outcome.proposed_rewrites["p-1"] != first[1].original_content
+    assert outcome.errors == []
+    assert outcome.fallback_generated_paragraph_ids == ["p-1"]
     assert outcome.llm_call_count == 3
-    assert outcome.generated_rewrite_count == 1
+    assert outcome.generated_rewrite_count == 2
+    assert outcome.substantive_rewrite_count == 2
 
 
 @pytest.mark.parametrize("empty", [None, "   "])
@@ -251,13 +280,14 @@ def test_eligible_empty_llm_output_is_observable(empty: str | None) -> None:
     )
     assert outcome.eligible_paragraph_count == 1
     assert outcome.llm_call_count == 2
-    assert outcome.generated_rewrite_count == 0
-    assert outcome.empty_generation_paragraph_ids == ["p-empty"]
-    assert outcome.empty_generation_count == 1
-    assert outcome.blocked_reason_counts == {
-        RewriteBlockReason.REWRITE_LLM_EMPTY_OUTPUT.value: 1
-    }
-    assert "REWRITE_LLM_EMPTY_OUTPUT" in outcome.errors[0]
+    assert outcome.generated_rewrite_count == 1
+    assert outcome.substantive_rewrite_count == 1
+    assert outcome.empty_generation_paragraph_ids == []
+    assert outcome.empty_generation_count == 0
+    assert outcome.fallback_generated_paragraph_ids == ["p-empty"]
+    assert outcome.errors == []
+    assert outcome.no_op_rewrite_count == 0
+    assert outcome.chain_failed is False
 
 
 def test_all_skipped_paragraphs_have_auditable_block_reasons() -> None:
@@ -287,12 +317,15 @@ def test_all_skipped_paragraphs_have_auditable_block_reasons() -> None:
     )
 
     assert outcome.paragraph_count == 48
-    assert outcome.skipped_paragraph_count == 48
+    assert outcome.planned_paragraph_count == 48
+    assert outcome.rewrite_candidate_paragraph_count == 38
+    assert outcome.substantive_rewrite_count == 38
+    assert outcome.skipped_paragraph_count == 0
     assert outcome.blocked_reason_counts == {
-        RewriteBlockReason.NO_CANDIDATE_HYPOTHESIS.value: 48
+        RewriteBlockReason.REWRITE_COVERAGE_CAP.value: 10
     }
-    assert outcome.llm_call_count == 0
-    assert outcome.proposed_rewrites == {}
+    assert outcome.llm_call_count == 76
+    assert len(outcome.proposed_rewrites) == 38
 
 
 def test_rewrite_contract_exposes_evidence_decisions_without_prev_state_channel() -> None:

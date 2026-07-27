@@ -42,7 +42,7 @@ ADR-0017），其余 stage 绝不打回。
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any, TypedDict, TypeVar
 
 from langgraph.graph import END, START, StateGraph
@@ -163,6 +163,7 @@ class PipelineState(TypedDict, total=False):
     hypotheses: Annotated[dict[str, list[Hypothesis]], _merge_dict]
     citations: Annotated[dict[str, list[Source]], _merge_dict]
     evidence_decisions: Annotated[dict[str, EvidenceDecision], _merge_dict]
+    hypothesis_generation_diagnostics: Annotated[dict[str, Any], _merge_dict]
     retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]
     timings_ms: Annotated[dict[str, Any], _merge_dict]
     rewrite_eligibilities: list[RewriteEligibility]
@@ -193,12 +194,14 @@ class RunResult:
     """一次流水线运行的结果：终稿 bytes + 异常兜底日志（issue #11）。
 
     :attr:`final_document` 为终稿文本；:attr:`errors` 记录沿途各 stage 的异常兜底日志
-    （空列表即全程无单点波动）。:meth:`Orchestrator.run` 只返回 ``final_document``；
+    （空列表即全程无单点波动）；:attr:`rewrite_diagnostics` 保存最终覆盖率、质量门禁、
+    LLM 调用和状态一致性指标。:meth:`Orchestrator.run` 只返回 ``final_document``；
     :meth:`Orchestrator.run_with_report` 返回完整 :class:`RunResult` 供审计 / 测试。
     """
 
     final_document: bytes
     errors: list[str]
+    rewrite_diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -405,7 +408,12 @@ class Orchestrator:
         )
         final: bytes = result["final_document"]
         errors: list[str] = list(result.get("errors", []))
-        return RunResult(final_document=final, errors=errors)
+        rewrite_diagnostics = dict(result.get("rewrite_diagnostics", {}) or {})
+        return RunResult(
+            final_document=final,
+            errors=errors,
+            rewrite_diagnostics=rewrite_diagnostics,
+        )
 
     def resume_rewrite(
         self,

@@ -162,6 +162,28 @@ class _LazySearchAgentRuntime:
                     self._runtime = runtime
         return runtime
 
+    async def _get_runtime_async(self) -> Any:
+        """Create the loop-affine vendored runtime on its worker loop.
+
+        The full-document adapter already enters through the worker loop, but
+        the synchronous single-paragraph API calls ``ainvoke`` directly from
+        the request loop.  Constructing the runtime before crossing that
+        boundary would bind Redis/httpx clients to the wrong event loop.
+        """
+
+        worker_loop = _get_worker_loop()
+        if asyncio.get_running_loop() is worker_loop:
+            return self._get_runtime()
+        future = asyncio.run_coroutine_threadsafe(
+            self._ensure_runtime_on_worker(),
+            worker_loop,
+        )
+        await asyncio.wrap_future(future)
+        return self._runtime
+
+    async def _ensure_runtime_on_worker(self) -> Any:
+        return self._get_runtime()
+
     async def _isolated_invoke(self, awaitable: Any) -> dict[str, Any]:
         # PRD §Q4 收尾：vendored 检索子图是 stateless/one-shot，绝不可继承主图 orchestrator
         # 的 checkpointer。但 ``run_coroutine_threadsafe`` 会把调用方（主图 threadpool worker、
@@ -188,11 +210,11 @@ class _LazySearchAgentRuntime:
             var_child_runnable_config.reset(token)
 
     async def ainvoke(self, payload: Any) -> dict[str, Any]:
-        runtime = self._get_runtime()
+        runtime = await self._get_runtime_async()
         return await self._isolated_invoke(runtime.ainvoke(payload))
 
     async def ainvoke_batch(self, payloads: list[Any]) -> dict[str, Any]:
-        runtime = self._get_runtime()
+        runtime = await self._get_runtime_async()
         return await self._isolated_invoke(runtime.ainvoke_batch(payloads))
 
     async def aclose(self) -> None:
@@ -231,17 +253,17 @@ def lazy_search_agent_runtime() -> RetrievalRuntime:
 # --------------------------------------------------------------------------- #
 
 
-def _invoke_sync(runtime: RetrievalRuntime, payload: Any, *, timeout: float = 120.0) -> Any:
+def _invoke_sync(runtime: RetrievalRuntime, payload: Any) -> Any:
     """在调用方无运行 loop 的前提下，经 worker loop 同步拿到 ``runtime.ainvoke`` 结果。
 
     正典 ``run_coroutine_threadsafe``：把 async ``ainvoke`` 投递到长驻 worker loop、本线程
-    阻塞 ``.result(timeout)``。调用方（LangGraph threadpool worker / 测试主线程）无运行 loop
+    阻塞 ``.result()``。调用方（LangGraph threadpool worker / 测试主线程）无运行 loop
     亦不炸——不取 ``asyncio.run``（会开新 loop、与 loop-affine client 冲突）。
     """
 
     loop = _get_worker_loop()
     future = asyncio.run_coroutine_threadsafe(runtime.ainvoke(payload), loop)
-    return future.result(timeout=timeout)
+    return future.result()
 
 
 async def _ainvoke_batch_compatible(
@@ -272,12 +294,10 @@ async def _ainvoke_batch_compatible(
 def _invoke_batch_sync(
     runtime: RetrievalRuntime,
     payloads: list[Any],
-    *,
-    timeout: float = 120.0,
 ) -> dict[str, Any]:
     loop = _get_worker_loop()
     future = asyncio.run_coroutine_threadsafe(_ainvoke_batch_compatible(runtime, payloads), loop)
-    return cast(dict[str, Any], future.result(timeout=timeout))
+    return cast(dict[str, Any], future.result())
 
 
 # --------------------------------------------------------------------------- #

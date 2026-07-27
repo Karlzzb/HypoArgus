@@ -58,34 +58,50 @@ class EvidenceRetrievalConfig(BaseModel):
     doris_dataset_id: str = "hypoargus-doris-structured"
     public_knowledge_ids: list[str] = Field(default_factory=list)
 
-    # === Batch/单任务并发、总轮次与硬超时预算 ===
-    batch_concurrency: int = Field(default=4, ge=1)
+    # === ReAct Worker 并发、迭代与调用预算 ===
+    # 这些是质量/资源边界，不是用户可见的超时停止条件。
+    worker_concurrency: int = Field(default=8, ge=1, le=64)
+    max_iterations_per_task: int = Field(default=4, ge=1, le=32)
+    max_tool_calls_per_iteration: int = Field(default=4, ge=1, le=32)
+    max_total_tool_calls_per_task: int = Field(default=16, ge=1, le=128)
+    batch_concurrency: int = Field(default=8, ge=1)
     web_search_concurrency: int = Field(default=4, ge=1, le=32)
     web_fetch_concurrency: int = Field(default=4, ge=1, le=32)
     kb_retrieve_concurrency: int = Field(default=4, ge=1, le=32)
     structured_concurrency: int = Field(default=6, ge=1, le=16)
     max_tasks_per_request: int | None = Field(default=None, ge=1)
     batch_hard_timeout_ms: int | None = Field(default=None, ge=1)
-    task_hard_timeout_ms: int = Field(default=90000, ge=100)
+    # No outer task cutoff; provider-level failures remain observable.
+    task_hard_timeout_ms: int | None = Field(default=None, ge=1)
     max_total_rounds_per_item: int = Field(default=3, ge=1)
+    # Initial retrieval is not counted.  Once a verdict already maps to a
+    # bounded rewrite mode, recovery must not consume the full ReAct budget.
+    max_gap_retrieval_rounds_per_task: int = Field(default=2, ge=0, le=8)
     max_web_rounds_per_item: int = Field(default=2, ge=1)
     max_public_kb_calls_per_item: int = Field(default=1, ge=0)
     max_selected_kb_calls_per_item: int = Field(default=1, ge=0)
     max_structured_calls_per_item: int = Field(default=2, ge=0)
-    no_new_evidence_round_limit: int = Field(default=2, ge=1)
+    # Stop immediately after one gap round yields no new admissible evidence.
+    # A second empty round cannot improve the rewrite decision and previously
+    # accounted for many duplicate Web/KB calls in inconclusive tasks.
+    no_new_evidence_round_limit: int = Field(default=1, ge=1)
 
     # === Web Query、搜索候选、正文抓取、代理与 SSRF 策略 ===
-    initial_query_count: int = Field(default=2, ge=1, le=10)
+    # One focused initial query per task.  The task-local ReAct continuation
+    # may add a genuinely different query only when the aggregate Judge still
+    # reports a concrete evidence gap.
+    initial_query_count: int = Field(default=1, ge=1, le=10)
     web_doc_count: int = Field(default=10, ge=1, le=50)
     web_max_snippet_length: int = Field(default=300, ge=50, le=2000)
     web_query_max_length: int = Field(default=500, ge=50, le=1000)
     web_max_image_count_per_doc: int = Field(default=1, ge=0, le=10)
-    web_keep_top_k_urls: int = Field(default=5, ge=1)
-    web_keep_top_k_chunks: int = Field(default=5, ge=1)
-    web_fetch_top_n: int = Field(default=3, ge=1, le=10)
-    web_candidates_per_task: int = Field(default=3, ge=1, le=10)
-    kb_candidates_per_task: int = Field(default=3, ge=1, le=12)
-    total_candidates_per_task: int = Field(default=8, ge=3, le=24)
+    web_keep_top_k_urls: int = Field(default=4, ge=1)
+    web_keep_top_k_chunks: int = Field(default=4, ge=1)
+    web_fetch_top_n: int = Field(default=2, ge=1, le=10)
+    web_candidates_per_task: int = Field(default=2, ge=1, le=10)
+    kb_candidates_per_task: int = Field(default=2, ge=1, le=12)
+    total_candidates_per_task: int = Field(default=5, ge=3, le=24)
+    gap_candidates_per_task: int = Field(default=2, ge=1, le=8)
     web_search_timeout_ms: int = Field(default=1500, ge=100)
     web_fetch_timeout_ms: int = Field(default=3000, ge=100)
     web_retry_count: int = Field(default=1, ge=0, le=5)
@@ -111,7 +127,8 @@ class EvidenceRetrievalConfig(BaseModel):
     structured_retry_count: int = Field(default=1, ge=0, le=5)
 
     # === parallel_sources 独立预算 ===
-    parallel_flow_timeout_ms: int = Field(default=95000, ge=100)
+    # No global wall-clock cutoff for the ReAct flow.
+    parallel_flow_timeout_ms: int | None = Field(default=None, ge=1)
     parallel_finalize_reserve_ms: int = Field(default=100, ge=0, le=1000)
     parallel_web_search_timeout_ms: int = Field(default=5000, ge=100)
     parallel_web_fetch_timeout_ms: int = Field(default=8000, ge=100)
@@ -130,12 +147,17 @@ class EvidenceRetrievalConfig(BaseModel):
     # provider round trips. The token planner remains the final hard bound.
     judge_batch_max_tasks: int = Field(default=4, ge=1, le=24)
     judge_batch_max_candidates: int = Field(default=24, ge=1, le=60)
+    # Paragraph-level cap applied after task ranking. Every SearchTask retains
+    # at least one candidate, so the effective cap expands when a paragraph
+    # legitimately contains more tasks than this configured budget.
+    judge_max_candidates_per_paragraph: int = Field(default=16, ge=1, le=120)
     judge_batch_max_input_tokens: int = Field(default=30000, ge=1000, le=200000)
     # Qwen/OpenAI-compatible deployments commonly cap one completion at 8K
     # tokens even when the model context window is much larger.  Atomic-claim
     # judging emits one result per candidate/claim pair, so the planner must
     # bound expected completion size as well as prompt size.
     judge_batch_max_output_tokens: int = Field(default=7000, ge=1000, le=65536)
+    judge_batch_output_safety_ratio: float = Field(default=0.75, ge=0.4, le=1.0)
     judge_batch_concurrency: int = Field(default=8, ge=1, le=16)
     judge_expected_output_tokens_per_candidate: int = Field(default=180, ge=20, le=500)
     # If a provider still truncates or omits some candidates, re-judge only
@@ -144,8 +166,32 @@ class EvidenceRetrievalConfig(BaseModel):
     batch_judge_partial_retry_timeout_ms: int = Field(default=30000, ge=100)
     judge_model_context_limit: int = Field(default=65536, ge=4096)
     parallel_judge_candidate_max_chars: int = Field(default=800, ge=100, le=10000)
-    denylist_domains: list[str] = Field(default_factory=list)
-    preferred_domains: list[str] = Field(default_factory=list)
+    denylist_domains: list[str] = Field(
+        default_factory=lambda: [
+            "book118.com",
+            "renrendoc.com",
+            "docin.com",
+            "doc88.com",
+            "wenku.baidu.com",
+            "qikan.com",
+            "fx361.com",
+        ]
+    )
+    preferred_domains: list[str] = Field(
+        default_factory=lambda: ["gov.cn", "moe.gov.cn", "edu.cn"]
+    )
+    low_quality_domains: list[str] = Field(
+        default_factory=lambda: [
+            "csdn.net",
+            "51cto.com",
+            "toutiao.com",
+            "sohu.com",
+            "baike.com",
+        ]
+    )
+    low_quality_domain_rank_penalty: float = Field(default=0.18, ge=0, le=1)
+    web_fetch_url_failure_threshold: int = Field(default=2, ge=1, le=10)
+    web_fetch_pdf_failure_threshold: int = Field(default=1, ge=1, le=10)
     max_results_per_domain: int = Field(default=1, ge=0)
     structured_max_rows: int = Field(default=20, ge=1, le=200)
     structured_max_candidates: int = Field(default=3, ge=1, le=10)
@@ -155,14 +201,9 @@ class EvidenceRetrievalConfig(BaseModel):
     structured_max_candidates_per_task: int = Field(default=2, ge=1, le=10)
 
     # === Structured Tool Calling 配置 ===
-    # LLM 必须调用的最少真实场景工具数（不含 no_structured_query）
-    # Three audited scenarios have fully defaultable parameters, so 0..3 can
-    # be guaranteed even when both LLM routing attempts fail.
-    structured_min_tool_calls: int = Field(default=1, ge=0, le=3)
-    # LLM 最多可调用的工具数（含 no_structured_query）
+    # SQ 任务的真实场景调用边界；不计 no_structured_query。
+    structured_min_tool_calls: int = Field(default=1, ge=1, le=12)
     structured_max_tool_calls: int = Field(default=5, ge=1, le=12)
-    # 参数校验失败后的修复重试次数
-    structured_repair_count: int = Field(default=1, ge=0, le=3)
 
     # === 证据充分性、安全闸门与最终判定阈值（请求不可放宽） ===
     min_effective_evidence_count: int = Field(default=2, ge=1)
@@ -194,6 +235,11 @@ class EvidenceRetrievalConfig(BaseModel):
     evidence_output_mode: Literal["judged", "candidate_passthrough"] = "judged"
     public_citation_min_confidence: float = Field(default=0.60, ge=0, le=1)
     public_citation_min_directness: float = Field(default=0.60, ge=0, le=1)
+    # Recommendation evidence proves necessity/trend/gap/value rather than
+    # verbatim entailment of the proposed action.  It has its own admission
+    # floor, while still requiring a real body quote and traceable source.
+    public_rationale_min_confidence: float = Field(default=0.50, ge=0, le=1)
+    public_rationale_min_directness: float = Field(default=0.40, ge=0, le=1)
     public_supplement_min_confidence: float = Field(default=0.40, ge=0, le=1)
 
     # === 去重、时效性和 Trace 脱敏 ===
@@ -220,6 +266,7 @@ class EvidenceRetrievalConfig(BaseModel):
         "web_blocked_domains",
         "denylist_domains",
         "preferred_domains",
+        "low_quality_domains",
         mode="before",
     )
     @classmethod

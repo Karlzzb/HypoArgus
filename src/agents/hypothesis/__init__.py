@@ -10,10 +10,11 @@ ADR-0014 子包拆分：``contract.py`` 放 Protocol + Fake 桩 + proposal 模�
 （verdict / search / conclude / verify-step）移除（推迟到 judgment seam）。
 """
 
-from agents.hypothesis.agent import propose_hypotheses
+from agents.hypothesis.agent import HypothesisCoverageError, propose_hypotheses
 from agents.hypothesis.contract import (
     FakeHypothesisLlmClient,
     Hypothesis,
+    HypothesisGenerationOutcome,
     HypothesisLlmClient,
     HypothesisProposal,
     HypothesisRelation,
@@ -25,6 +26,8 @@ __all__ = [
     "HypothesisStatus",
     "Hypothesis",
     "HypothesisProposal",
+    "HypothesisGenerationOutcome",
+    "HypothesisCoverageError",
     "HypothesisLlmClient",
     "FakeHypothesisLlmClient",
     "propose_hypotheses",

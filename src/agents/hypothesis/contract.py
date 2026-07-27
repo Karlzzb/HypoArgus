@@ -17,9 +17,9 @@ judgment 节点重接），故取证步模型（verdict / search / conclude / ve
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol
+from typing import Any, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from domain import (
     Argument,
@@ -33,6 +33,7 @@ __all__ = [
     "HypothesisStatus",
     "Hypothesis",
     "HypothesisProposal",
+    "HypothesisGenerationOutcome",
     "HypothesisLlmClient",
     "FakeHypothesisLlmClient",
 ]
@@ -52,6 +53,67 @@ class HypothesisProposal(BaseModel):
     text: str
     relation: HypothesisRelation
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    source_claim: str = ""
+    verification_query: str = ""
+    evidence_requirement: str = ""
+    supported_action: str = ""
+    refuted_action: str = ""
+    conflict_action: str = ""
+    inconclusive_action: str = ""
+
+    @field_validator("relation", mode="before")
+    @classmethod
+    def normalize_relation(cls, value: object) -> object:
+        """Accept common model aliases without weakening the domain enum.
+
+        Providers sometimes emit ``support``/``supplement`` even when the tool
+        schema lists only ``oppose``/``advance``/``expand``.  Normalise those
+        surface forms before Pydantic applies :class:`HypothesisRelation`.
+        Unknown values still fail validation.
+        """
+
+        if isinstance(value, HypothesisRelation):
+            return value
+        raw = str(value or "").strip().casefold().replace("-", "_").replace(" ", "_")
+        aliases = {
+            "oppose": HypothesisRelation.OPPOSE.value,
+            "opposition": HypothesisRelation.OPPOSE.value,
+            "refute": HypothesisRelation.OPPOSE.value,
+            "refuted": HypothesisRelation.OPPOSE.value,
+            "contradict": HypothesisRelation.OPPOSE.value,
+            "correction": HypothesisRelation.OPPOSE.value,
+            "correct": HypothesisRelation.OPPOSE.value,
+            "challenge": HypothesisRelation.OPPOSE.value,
+            "对立": HypothesisRelation.OPPOSE.value,
+            "反驳": HypothesisRelation.OPPOSE.value,
+            "纠正": HypothesisRelation.OPPOSE.value,
+            "advance": HypothesisRelation.ADVANCE.value,
+            "support": HypothesisRelation.ADVANCE.value,
+            "supported": HypothesisRelation.ADVANCE.value,
+            "reinforce": HypothesisRelation.ADVANCE.value,
+            "strengthen": HypothesisRelation.ADVANCE.value,
+            "deepen": HypothesisRelation.ADVANCE.value,
+            "confirm": HypothesisRelation.ADVANCE.value,
+            "递进": HypothesisRelation.ADVANCE.value,
+            "支持": HypothesisRelation.ADVANCE.value,
+            "深化": HypothesisRelation.ADVANCE.value,
+            "expand": HypothesisRelation.EXPAND.value,
+            "extension": HypothesisRelation.EXPAND.value,
+            "extend": HypothesisRelation.EXPAND.value,
+            "supplement": HypothesisRelation.EXPAND.value,
+            "supplementary": HypothesisRelation.EXPAND.value,
+            "add": HypothesisRelation.EXPAND.value,
+            "扩展": HypothesisRelation.EXPAND.value,
+            "补充": HypothesisRelation.EXPAND.value,
+        }
+        return aliases.get(raw, value)
+
+
+class HypothesisGenerationOutcome(BaseModel):
+    """Hypothesis node result plus auditable generation diagnostics."""
+
+    hypotheses: dict[str, list[Hypothesis]] = Field(default_factory=dict)
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -78,6 +140,13 @@ class HypothesisLlmClient(Protocol):
         original_content: str,
     ) -> list[HypothesisProposal]: ...
 
+    def propose_paragraph(
+        self,
+        paragraph_id: str,
+        paragraph_summary: str,
+        original_content: str,
+    ) -> list[HypothesisProposal]: ...
+
 
 class FakeHypothesisLlmClient:
     """离线开药 LLM 桩。provider-free、确定（供单测）。
@@ -93,8 +162,11 @@ class FakeHypothesisLlmClient:
         *,
         propose_factory: Callable[[Argument, str, str], list[HypothesisProposal]]
         | None = None,
+        paragraph_propose_factory: Callable[[str, str, str], list[HypothesisProposal]]
+        | None = None,
     ) -> None:
         self._propose_factory = propose_factory
+        self._paragraph_propose_factory = paragraph_propose_factory
 
     def propose(
         self, argument: Argument, paragraph_summary: str, original_content: str
@@ -102,3 +174,13 @@ class FakeHypothesisLlmClient:
         if self._propose_factory is not None:
             return self._propose_factory(argument, paragraph_summary, original_content)
         return []
+
+    def propose_paragraph(
+        self, paragraph_id: str, paragraph_summary: str, original_content: str
+    ) -> list[HypothesisProposal]:
+        if self._paragraph_propose_factory is not None:
+            return self._paragraph_propose_factory(
+                paragraph_id, paragraph_summary, original_content
+            )
+        return []
+

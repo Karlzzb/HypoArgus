@@ -20,7 +20,9 @@ provider-free；本模块把注入的 :class:`langchain_core.language_models.Bas
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
@@ -35,6 +37,7 @@ from agents.parser import (
     ParsedNodeProposal,
     ParseResult,
 )
+from agents.rewrite_loop.contract import ParagraphRewritePlan
 from agents.rewrite_loop.loop import (
     AuditEnvelope,
     RewriteDraftEnvelope,
@@ -62,6 +65,88 @@ __all__ = [
 
 def _format_paragraphs(paragraphs: list[ParagraphView]) -> str:
     return "\n\n".join(f"[{p.paragraph_id}] {p.text}" for p in paragraphs)
+
+
+def _message_text(value: Any) -> str:
+    """Extract text from provider-specific chat responses without assuming AIMessage."""
+
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        # Some OpenAI-compatible gateways return the JSON object directly.
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except TypeError:
+            return str(value)
+    content = getattr(value, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if text:
+                    parts.append(str(text))
+            else:
+                text = getattr(item, "text", None)
+                if text:
+                    parts.append(str(text))
+        return "\n".join(parts)
+    return str(content or value)
+
+
+def _json_object_from_text(text: str) -> Any:
+    """Parse the first complete JSON value from plain text or a fenced block."""
+
+    value = (text or "").strip()
+    if not value:
+        raise ValueError("empty JSON fallback output")
+    value = re.sub(r"^```(?:json)?\s*", "", value, flags=re.IGNORECASE)
+    value = re.sub(r"\s*```$", "", value)
+    decoder = json.JSONDecoder()
+    starts = [index for index, char in enumerate(value) if char in "{["]
+    last_error: Exception | None = None
+    for start in starts:
+        try:
+            parsed, _ = decoder.raw_decode(value[start:])
+            return parsed
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+    raise ValueError(f"no valid JSON object in fallback output: {last_error}")
+
+
+def _invoke_json_fallback(
+    chat_model: BaseChatModel,
+    prompt: str,
+    model_type: type[BaseModel],
+    *,
+    config: dict[str, Any] | None = None,
+) -> BaseModel:
+    """Fallback for gateways that return ``None`` from function_calling.
+
+    The same Pydantic schema remains authoritative.  This path only changes the
+    transport from tool/function calling to strict JSON text; it does not relax
+    validation or manufacture a default model.
+    """
+
+    schema = json.dumps(model_type.model_json_schema(), ensure_ascii=False)
+    fallback_prompt = (
+        f"{prompt}\n\n"
+        "结构化函数调用未返回有效对象。现在只输出一个严格 JSON 对象："
+        "不要 Markdown 代码块，不要解释，不要输出 JSON 之外的文字。"
+        f"必须满足以下 JSON Schema：\n{schema}"
+    )
+    try:
+        raw = chat_model.invoke(fallback_prompt, config=config or {})
+    except TypeError:
+        raw = chat_model.invoke(fallback_prompt)
+    payload = raw if isinstance(raw, dict) else _json_object_from_text(_message_text(raw))
+    return model_type.model_validate(payload)
 
 
 def _build_tree_prompt(paragraphs: list[ParagraphView]) -> str:
@@ -100,28 +185,57 @@ def _build_summaries_prompt(batch: list[ParagraphView]) -> str:
 def _build_propose_prompt(
     argument: Argument, paragraph_summary: str, original_content: str
 ) -> str:
-    """构造假设生成 prompt（PRD §7 输入压缩铁律）。
+    """Build one executable, externally verifiable revision hypothesis."""
 
-    T-02：节点所在段原文取自 ``paragraph_list.original_content``（每段一份），不再读
-    ``Argument.content``。confidence 0-1 仅排序、不裁决。
-    """
     summary_block = (
         f"段落摘要：\n{paragraph_summary}" if paragraph_summary else "段落摘要：（无）"
     )
     original_block = (
         f"节点所在段原文：\n{original_content}" if original_content else "节点所在段原文：（无）"
     )
+    anchor = argument.source_anchor or argument.source_text or "（无）"
     return (
-        "你是论证修订依据生成器。对给定节点投机生成 0..N 条**可证伪、可检索、可由原文引文直接支持或反驳**的修订假设。"
-        "这里的假设必须是改写所依据的客观事实、政策要求、行业标准或可核验数据，不是直接改稿命令。"
-        "禁止输出‘建议增加/应当取消/可以调整/替换为/以便提升’一类仅表达偏好的方案；"
-        "应改写为可独立核验的陈述，例如某政策明确要求什么、某标准包含什么能力、某数据口径是多少。"
-        "保留原段已有的主体、专业、时间、地区和数值口径；不得杜撰文件名、机构、数字或比例。"
-        "没有可靠的可核验假设时返回空列表。"
-        "每条恰好一种 relation（oppose=对立替换 / advance=递进改写 / expand=扩展追加）。"
-        "confidence 0-1 仅用于排序、不参与裁决。无假设则返回空列表。\n\n"
-        f"节点 [type={argument.argument_type.value}]：\n{original_block}\n\n"
-        f"{summary_block}"
+        "你是修订假说生成器。针对当前已定位原文节点，最多生成1条可检索、可裁决、可执行的修订假说；"
+        "没有明确问题时返回空列表。假说必须描述原文存在的一个可验证问题，而不是直接罗列想新增的技术或课程。"
+        "必须填写：text、relation、confidence、source_claim、verification_query、evidence_requirement、supported_action、refuted_action、"
+        "conflict_action、inconclusive_action。verification_query必须是可直接送入检索的原子主张或核验问题，不要包含“请搜索/请核验”等指令；evidence_requirement要明确什么类型的权威材料才能支持动作；"
+        "source_claim必须逐字摘录节点所在段原文中的一个完整可定位主张，禁止改写或概括；"
+        "四种动作必须分别说明证据支持、反驳、冲突和证据不足时如何处理正文。"
+        "supported_action必须是可直接执行的正文动作；refuted_action必须明确不采用/保持原文；"
+        "conflict_action必须写成条件化、分口径或并列处理；inconclusive_action必须只对原文已有主张"
+        "执行降低确定性、限定口径、删除无证据强归因或标注待核验，禁止新增课程、技术、数据或事实。"
+        "任何一个动作字段无法安全填写时返回空列表。INCONCLUSIVE不得把假说内容写入正文；"
+        "REFUTED不得采用假说。"
+        "禁止在原文未出现时自行命名政策、标准、指导意见、机构文件，禁止新增精确学分、学时、比例、"
+        "年份、人数和机构名称，禁止使用‘最新标准明确要求’‘官方推荐’等无来源归因。"
+        "relation仅一种：oppose=原文可能需纠正，advance=在原意上深化，expand=补充经证据证明的缺失维度。\n\n"
+        f"节点类型：{argument.argument_type.value}\n"
+        f"原文定位片段：{anchor}\n"
+        f"{original_block}\n\n{summary_block}"
+    )
+
+
+def _build_paragraph_propose_prompt(
+    paragraph_id: str, paragraph_summary: str, original_content: str
+) -> str:
+    """Build one paragraph-owned candidate that still requires external search."""
+
+    return (
+        "你是全文修订假说生成器。针对给定正文段落最多生成1条需要外部检索验证、"
+        "并能够根据SUPPORTED/REFUTED/CONFLICT/INCONCLUSIVE四种结论采取不同正文动作的候选假说。"
+        "这不是直接改写：不得只提出排版、分段、标点或列表化建议。优先核验段落中的数值、比例、"
+        "政策口径、资格证书、机构合作、行业岗位、课程能力匹配、培养效果、资源条件或绝对化表述。"
+        "必须填写text、relation、confidence、source_claim、verification_query、evidence_requirement、supported_action、"
+        "refuted_action、conflict_action、inconclusive_action。source_claim必须逐字摘录段落原文中的一个完整、"
+        "可定位主张；verification_query用于外部检索，可以围绕source_claim改写为原子核验问题，"
+        "便于SearchAgent直接查询。SUPPORTED动作只能采用证据直接支持的内容；REFUTED动作必须纠正或删除；"
+        "CONFLICT动作必须分口径或加条件；INCONCLUSIVE动作只能降低原文确定性、限定口径或标记待核验，"
+        "不得把未证实的新事实写入正文。relation只允许oppose、advance、expand："
+        "oppose表示原文可能需纠正，advance表示在原意上深化，expand表示补充经证据证明的缺失维度。"
+        "没有可外部核验的修订机会时返回空列表。\n\n"
+        f"paragraph_id={paragraph_id}\n"
+        f"段落摘要：{paragraph_summary or '（无）'}\n"
+        f"段落原文：\n{original_content}"
     )
 
 
@@ -480,10 +594,15 @@ class QwenHypothesisLlmClient:
     """
 
     def __init__(
-        self, chat_model: BaseChatModel, *, method: str = "function_calling"
+        self,
+        chat_model: BaseChatModel,
+        *,
+        method: str = "function_calling",
+        max_attempts: int = 2,
     ) -> None:
         self._chat = chat_model
         self._method = method
+        self._max_attempts = max(1, int(max_attempts))
         self._propose_chain: Any = None
 
     def _get_propose_chain(self) -> Any:
@@ -493,14 +612,70 @@ class QwenHypothesisLlmClient:
             )
         return self._propose_chain
 
+    @staticmethod
+    def _coerce_envelope(value: Any) -> _ProposalsEnvelope:
+        if isinstance(value, _ProposalsEnvelope):
+            return value
+        if isinstance(value, dict):
+            return _ProposalsEnvelope.model_validate(value)
+        raise TypeError(
+            f"unexpected hypothesis structured output: {type(value).__name__}"
+        )
+
+    def _invoke_proposals(self, prompt: str) -> list[HypothesisProposal]:
+        last_error: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                value = self._get_propose_chain().invoke(prompt)
+                return self._coerce_envelope(value).proposals
+            except Exception as structured_exc:  # noqa: BLE001
+                last_error = structured_exc
+                logger.warning(
+                    "hypothesis propose structured attempt %d/%d failed: %s",
+                    attempt,
+                    self._max_attempts,
+                    structured_exc,
+                )
+                # DashScope/OpenAI-compatible gateways occasionally return None
+                # instead of a tool call. Retry the same schema through strict
+                # JSON text before giving up or falling back to rule candidates.
+                try:
+                    envelope = _invoke_json_fallback(
+                        self._chat, prompt, _ProposalsEnvelope
+                    )
+                    assert isinstance(envelope, _ProposalsEnvelope)
+                    logger.info(
+                        "hypothesis propose JSON fallback succeeded on attempt %d/%d",
+                        attempt,
+                        self._max_attempts,
+                    )
+                    return envelope.proposals
+                except Exception as fallback_exc:  # noqa: BLE001
+                    last_error = fallback_exc
+                    logger.warning(
+                        "hypothesis propose JSON fallback %d/%d failed: %s",
+                        attempt,
+                        self._max_attempts,
+                        fallback_exc,
+                    )
+        assert last_error is not None
+        raise last_error
+
     def propose(
         self, argument: Argument, paragraph_summary: str, original_content: str
     ) -> list[HypothesisProposal]:
-        envelope = self._get_propose_chain().invoke(
+        return self._invoke_proposals(
             _build_propose_prompt(argument, paragraph_summary, original_content)
         )
-        assert isinstance(envelope, _ProposalsEnvelope)
-        return envelope.proposals
+
+    def propose_paragraph(
+        self, paragraph_id: str, paragraph_summary: str, original_content: str
+    ) -> list[HypothesisProposal]:
+        return self._invoke_proposals(
+            _build_paragraph_propose_prompt(
+                paragraph_id, paragraph_summary, original_content
+            )
+        )
 
 
 class QwenJudgmentLlmClient:
@@ -573,6 +748,7 @@ def _build_rewrite_prompt(
     query_time_range: TimeRange,
     prev_paragraph_text: str | None = None,
     decision_reasons: dict[str, str] | None = None,
+    rewrite_plan: ParagraphRewritePlan | None = None,
 ) -> str:
     """构造重写提议 prompt（PRD §7 输入压缩铁律 + S4 输入 state 适配）。
 
@@ -601,19 +777,51 @@ def _build_rewrite_prompt(
         f"- [节点 {a.argument_id} | type={a.argument_type.value}]"
         for a in arguments
     ) or "（无）"
-    hyps = [h for a in arguments for h in a.candidate_hypotheses]
-    hyp_block = (
-        "\n".join(
-            f"- [假设 {h.hypothesis_id} | relation={h.relation.value}] {h.text}"
-            + (
-                f"\n  Evidence Judge 理由：{decision_reasons[h.hypothesis_id]}"
-                if decision_reasons and decision_reasons.get(h.hypothesis_id)
-                else ""
-            )
-            for h in hyps
-        )
-        or "（无）"
-    )
+    # Do not expose every generated hypothesis to the writer.  The structured
+    # rewrite plan is the sole authority: supported/conflict rows may be shown
+    # with their exact evidence boundary; inconclusive rows are reduced to a
+    # cautious direction; refuted rows remain only in forbidden assertions.
+    hypothesis_lines: list[str] = []
+    if rewrite_plan is not None:
+        for row in rewrite_plan.reverse_decisions:
+            item_id = str(row.get("item_id") or "")
+            target = str(row.get("target_text") or "").strip()
+            action = str(row.get("selected_action") or "").strip()
+            requirement = str(row.get("evidence_requirement") or "").strip()
+            verdict = str(row.get("effective_verdict") or "NO_EVIDENCE").upper()
+            reason = str(row.get("reason") or "").strip()
+            if verdict == "SUPPORTED" and action:
+                evidence_role = str(row.get("evidence_role") or "").upper()
+                judgment_mode = str(row.get("judgment_mode") or "").upper()
+                if evidence_role == "RATIONALE_SUPPORT" or judgment_mode == "RECOMMENDATION_RATIONALE":
+                    line = (
+                        f"- [执行动作 {item_id} | SUPPORTED_RATIONALE] {action}"
+                        "\n  约束：只能写成建议评估/可考虑，不得写成已经增加、已经实施或已经完成。"
+                    )
+                else:
+                    line = f"- [执行动作 {item_id} | SUPPORTED] {action}"
+                if target:
+                    line += f"\n  已核验假说：{target}"
+            elif verdict == "CONFLICT" and action:
+                line = f"- [执行动作 {item_id} | CONFLICT] {action}"
+                if target:
+                    line += f"\n  存在分歧的假说：{target}"
+            elif verdict == "INCONCLUSIVE" and action:
+                # The raw, unverified hypothesis is deliberately not presented
+                # as writable content.  Only its pre-declared source-closed
+                # cautious action may reach the writer.
+                line = f"- [执行动作 {item_id} | INCONCLUSIVE] {action}"
+                if target:
+                    line += f"\n  待限定原文主张：{target}"
+                line += "\n  约束：不得采用未证实假说，只能处理上述原文主张的确定性或口径。"
+            else:
+                continue
+            if requirement:
+                line += f"\n  证据要求：{requirement}"
+            if reason:
+                line += f"\n  裁决理由：{reason}"
+            hypothesis_lines.append(line)
+    hyp_block = "\n".join(hypothesis_lines) or "（无可写入假设；被反驳或未准入内容仅见禁止边界）"
     cit_block = (
         "\n".join(
             f"- [标记 id={o.source_id} | {o.kind.value} | {o.origin}] "
@@ -634,13 +842,66 @@ def _build_rewrite_prompt(
             f"\n上一段终稿文本（承上启下衔接，本章开头不得加独立前言段，"
             f"以公文短语织入正文首句）：{prev_paragraph_text}\n"
         )
+    plan_block = (
+        json.dumps(
+            rewrite_plan.model_dump(mode="json"),
+            ensure_ascii=False,
+            indent=2,
+        )
+        if rewrite_plan is not None
+        else "（兼容调用：未提供结构化改写计划）"
+    )
+    retry_block = ""
+    if rewrite_plan is not None and rewrite_plan.retry_candidate:
+        retry_block = (
+            "\n上一轮候选文本（仅用于定点修复，不得照搬其中的错误）：\n"
+            f"{rewrite_plan.retry_candidate}\n"
+            "上一轮质量违规："
+            + "、".join(rewrite_plan.retry_violations or ["UNKNOWN_QUALITY_FAILURE"])
+            + "\n修复原则：缺失事实从段落原文逐字恢复；Citation错配时删除错误新增断言及标记；"
+            "不得换成另一条未经证实的政策或事实。\n"
+        )
     return (
-        "你是论证公文修订器。对给定段落（已识别其论证节点、相关假设与检索素材）产出一版"
-        "重写后的完整段落文本，使其论证更稳健 / 更准确。本调用只会发生在证据、合并动作和"
-        "引用准入均已通过的段落；必须返回非空的完整修订段落，不得再次判断为无需修订。\n"
+        "你是论证公文修订器。证据裁决已经完成；裁决决定改写力度和边界，不决定是否允许修改。"
+        "请严格执行下方结构化改写计划，产出非空的完整修订段落。\n"
         "写作约束：\n"
         "- 替换单位是完整 paragraph_id：只修改诊断涉及的句子，未涉及部分尽量逐字保留；"
         "必须原样保留标题、图片 Markdown、表格行数与结构、列表编号、脚注和原始换行，禁止删除章节标题；\n"
+        "- FORWARD_ORIGINAL_CLAIM 是原文主张：SUPPORTED 可保留并增强；REFUTED 必须纠错、"
+        "删除或弱化；CONFLICT 改为条件化/分情况/并列观点；INCONCLUSIVE 只能降低确定性、"
+        "删除无证据强归因或做编辑优化。\n"
+        "- REVERSE_REVISION_HYPOTHESIS 是修订建议：SUPPORTED 可采用；REFUTED 不得采用，"
+        "只作为负向约束；CONFLICT 仅部分或条件化采用；INCONCLUSIVE 只能审慎表达，禁止"
+        "新增确定事实。\n"
+        "- 同一段落的兼容动作必须合并为一版文本。allowed_assertions 是可写边界，"
+        "forbidden_assertions 与 rejected_hypothesis_ids 是硬禁止项。claim_evidence_map 按item_id"
+        "绑定主张与允许Citation，任何新增断言只能使用其对应item允许的source_id，禁止在段落来源池中交叉取用。\n"
+        "- RATIONALE_SUPPORT / RECOMMENDATION_RATIONALE 只能支持修订建议的理由，不能证明当前课程已经设置、增加或实施该内容；此类内容只能写成‘建议评估/可考虑’，且不得改写为既成事实。"
+        "- paragraph_role 是段落业务角色：METADATA只能格式校正，禁止追加课程、政策或论证内容；"
+        "TABLE必须保持行列、数值和项目集合，并保持每个Markdown表格物理行仍为单行，"
+        "单元格内原有 `<br>` 数量不得改变，禁止把 `<br>` 替换为普通换行；"
+        "COURSE_DESCRIPTION不得跨课程引入内容，必须保留共建企业、典型任务、教学内容等"
+        "字段及其先后顺序，并逐字保留原文中的技术名词、产品名、缩写和证书名；"
+        "GRADUATION_REQUIREMENT必须逐项保留条件、数字与证书名称。\n"
+        "- protected_assertions 是由原文表格、上下文或文内计算验证的事实；必须完整保留其"
+        "主体、关系、数字、单位和范围，不得删除、弱化或改写成模糊说法。\n"
+        "- EDITORIAL_REWRITE 只做长句拆分、重复压缩、结构调整、术语统一、逻辑衔接、"
+        "表达清晰化和绝对化措辞弱化；不得新增任何原文没有的事实、课程内容、技术实体、"
+        "教师或基地条件、实施建议、因果关系、培养效果、行业价值判断。即使使用“可考虑、"
+        "可能、有助于、尚待论证”等审慎措辞，也仍属于新增断言，禁止写入；assertions_added"
+        " 必须为空。\n"
+        "- EDITORIAL_REWRITE 的合格输出必须形成可审计的结构改进：NARRATIVE 将三个以上并列要求拆成完整句或项目；COURSE_DESCRIPTION 保留原字段和顺序，将典型任务、教学内容、能力要求分成至少两个清晰层次；TABLE 表体逐字节不动，仅将表后多个指标拆成独立说明。仅增加‘包括/课程要求/本表用于’，仅替换分号与句号，或只增加一处换行，均视为无效输出。\n"
+        "- 保持正式教务公文文体，禁止新增‘我们/我们的/他们/学生们/毕业后，他们/致力于/旨在培养出’等口语化或宣传化表达；不得拆开中文专名，不得删除‘坚定理想信念、社会使命感、自觉遵守、较复杂、直接参与、完整、唯一’等要求、程度或范围限定词，也不得把‘产教孪生、厂中校模式’等具体机制替换为更宽泛概念。"
+        "- 不得仅在原文前添加“具体而言/同时/此外/总体而言”，不得仅追加“沿用原有口径/"
+        "进一步梳理”等泛化说明来冒充重写。除证据纠错外，至少完成一项可核验的实质编辑："
+        "拆分过长句、合并重复表达、重组并列层次、修正指代或统一术语。若没有可执行机会，"
+        "返回空文本，由质量门禁决定是否跳过。\n"
+        "- 证据型改写的每条新增外部主张必须分别映射真实 Citation；Citation 必须与主张的"
+        "主体、对象、关系、范围一致，不得从单一企业外推其他企业或学校要求，也不得用普通"
+        "技术文章证明“官方推荐”或“最新行业标准”。技术介绍、厂商产品说明、培训机构课程宣传和就业岗位列表只能作为背景，不能单独支持‘本专业应增加某课程/技术’；修订建议的Citation必须明确涉及课程、教学、人才培养、专业标准、岗位能力或已识别的能力缺口。政策中的“应达到”只能证明规范要求，"
+        "不能证明本专业“已经达到”；其他学校“达到100%”也不能证明当前学校达到100%。"
+        "原文内部统计事实应原样保留且通常不附外部Citation。无Citation时，重写后的每个"
+        "内容句都必须能够在段落原文中找到直接对应的信息，不得添加总结性效果句。\n"
         "- 忠实于段落原文 ``段落原文`` 既有的层次与章型结构（本科/高职的章型术语、编号范式、"
         "表格与密集长段口径），重写保真而非从零强制 tier 结构；\n"
         "- 支撑论点 / 数据 / 结论的句子须内嵌 `[[source_id]]` 中性双括号标记（内为下方"
@@ -648,6 +909,7 @@ def _build_rewrite_prompt(
         "（如 `[[id1]][[id2]]`），同一素材复用同 id；仅可使用下方已给定的池内 ``标记 id``，"
         "禁止新增 / 篡改 / 杜撰引用；不自行生成可见 ``[n]`` 序号。\n\n"
         f"[段落 {paragraph_id}]\n{summary_block}\n\n{original_block}\n\n"
+        f"结构化改写计划：\n{plan_block}\n{retry_block}\n"
         f"节点：\n{args_block}\n\n假设：\n{hyp_block}\n\n"
         f"检索素材：\n{cit_block}{prev_block}\n\n"
         f"运行背景：current_time={session_context.current_time.isoformat()}"
@@ -662,6 +924,7 @@ REWRITE_SYSTEM_INSTRUCTIONS = """\
 机械规则（中文数字编号、禁讲客体、意识形态逐字与归位、引用查臆造等）由 linter 兜底；下方只列风格指南散文未覆盖、模型须主动遵守的写作约束。
 
 1. 重写保真：替换单位是完整 paragraph_id，只修改诊断涉及的句子，未涉及部分尽量逐字保留；原样保留标题、图片 Markdown、表格行数与结构、列表编号、脚注和原始换行，禁止删除章节标题。忠实于「段落原文」既有的层次与章型结构（本科/高职的章型术语、编号范式、表格与密集长段口径），重写而非从零强制 tier 结构——原文是表则保表、是密集长段则保密集长段、是子节序号则保子节序号，不得把长段拆成无序 bullet、亦不得把表压成散文。
+   Markdown表格中的每个物理行必须保持为单行，原有 `<br>` 分隔符数量不得改变；课程条目必须保留共建企业、典型任务、教学内容等字段及其顺序，并逐字保留技术名词、产品名、缩写和证书名。
 2. 衔接与开篇：经 ``prev_paragraph_text`` 与上一段衔接；段开头不加独立前言段、不加「如下表所示」式导引句——以公文短语织入正文首句，禁讲客体（无「我们」「接下来」等）。
 3. 章型细结构（风格指南散文未细化、且 linter 不强制、模型易漂移者，重写时须忠实保留原文已有的细结构）：
    - 本科「培养目标与培养规格」合章的 `### （二）培养规格` = `#### 1.思政要求` `#### 2.素质要求` `#### 3.知识要求` `#### 4.能力要求` 四子节（思政独立成项）；`#### 1.思政要求` = **密集长段**（boilerplate 政治理论串整段论述，逐字串织入正文长句，不以 `1)2)3)` 编号条目拆散、亦不以无序 bullet 替）；`#### 4.能力要求` = `|职业能力|职业能力解构|` 式表（思政素质/通用基础/专业核心能力合并入表综合解构，多值单元格 `<br>` 编号密集列表）；素质/知识子节以密集长段或 `1)xxx<br>2)xxx` 编号条目展开。**本科培养规格不用无序 bullet 列表**（bullet 是高职合章口径）。
@@ -669,12 +932,58 @@ REWRITE_SYSTEM_INSTRUCTIONS = """\
    - 独立「培养规格」章（无培养目标子节，不分本/高职）按黄金章型用单一指标表呈现，不适用上述列表/分节约束、须含表。
    - 课程设置章：课程设置列表用 `1.`/`（1）` 中文数字分点结构（公共课程/专业课程 → 通识必修/通识选修等），不以简略表替；学时学分总表用 markdown 表；专业核心课程教学内容与要求用 `#### N 课程名` 条目式（每条含共建企业/典型工作任务/教学内容等结构化散文，不以表替）；通识必修思政课须列课程全名逐字串（「习近平新时代中国特色社会主义思想概论」「思想道德与法治」「马克思主义基本原理」等），不以「思政类」「思政课程」等概括。
 4. 各段禁 AI 空泛总结词（「旨在构建」「确保符合」「致力于」「助力」等），公文用密集列举与事实陈述。
+   同时禁止只添加「具体而言」「同时」「此外」「总体而言」或泛化注释来形成表面差异；
+   无Citation的编辑改写不得新增原文没有的教师/基地条件、技术实体、课程建议、因果效果、行业价值判断；使用“可考虑、可能、有助于、尚待论证”等审慎措辞也不能豁免。
+   改写必须完成句法拆分、冗余压缩、并列结构重组、术语统一、事实纠错或证据增强中的至少一项。
 5. 引用标注（仅当传入了检索素材池时）：支撑论点/数据/观点/结论的句子须附 `[[source_id]]` 内联标记（中性双括号、内为池中稳定 ``source_id``），把标记放在支撑对应论点的句子处；多论据可并列叠加 `[[id1]][[id2]]`，同一素材复用同 id；仅可使用池内 ``source_id``，禁止新增/篡改/编造引用；不自行生成可见 `[n]` 序号（由下游装配）。
 
 输出字段（按提供的结构化 schema 给定，按字段填，不要再输出 JSON 文本）：
-- rewritten_text：重写后的非空完整段落文本（含 `[[source_id]]` 标记、忠实原文章型结构）。调用前业务门控已确认该段需要修订，不得返回空串或再次否决修订。
+- revised_text / rewritten_text：两者填写相同的非空完整替换段落。
+- change_summary：简述纠错、增强、平衡、审慎或编辑动作。
+- rewrite_mode：使用结构化计划中的 primary_mode。
+- used_citation_ids：仅列实际写入正文的 source_id；无证据的编辑改写必须为空。
+- rejected_suggestions：列出未采纳的反向假说。
+- confidence：对本次改写边界执行正确性的置信度。
+- assertions_added：列出相对原文新增的断言；没有则为空。
+- assertion_citation_map：每条新增事实断言必须映射到真实 source_id；编辑性改写不得新增事实。
 """
 
+REWRITE_COMPACT_RETRY_INSTRUCTIONS = """\
+你是人才培养方案段落修订器。上一轮为空、无实质变化或未通过质量校验，请只返回一版完整、
+非空且有实质文字变化的 revised_text/rewritten_text。
+硬约束：
+1. 原样保留标题、表格、列表、图片及 protected_assertions 中的主体、关系、数字和单位；
+2. EDITORIAL_REWRITE 不得新增事实、数字、机构、政策、标准或 Citation，assertions_added 为空；
+3. 证据型新增外部主张必须逐条使用真实 [[source_id]]，且主体、对象、关系、范围与引文一致；
+4. 不确定内容降级为审慎表述；不得伪造证据；
+5. assertions_added 与 assertion_citation_map 必须如实填写。
+6. 禁止以添加“具体而言/同时/此外”或通用说明作为唯一变化；至少完成一项实质句法或语义编辑。
+7. 对 PROTECTED_ASSERTION_DROPPED / ORIGINAL_NUMERIC_FACT_DROPPED，必须从原文恢复全部数字、单位与对应指标；
+8. 对 CITATION_CLAIM_MISMATCH，删除不受支持的新增断言和错误Citation。政策要求、其他学校案例不得证明当前专业已实现的结果；
+9. 对表格或列表，只改表外说明或单元格内措辞，禁止减少行、列、编号与事实项。
+10. 对 EDITORIAL_NOVEL_ASSERTION / NOVEL_ASSERTION_WITHOUT_CITATION，必须删除所有原文中
+    不存在的新教师、新基地、新技术、新课程内容、新建议、新因果关系、新培养效果和行业价值判断；
+    “可考虑/可能/有助于/尚待论证”不能作为保留新增内容的理由。
+11. 对 REWRITE_CHANGED_TABLE_CELL_BREAKS / REWRITE_BROKEN_TABLE_ROW，恢复原表每个物理行与
+    `<br>` 分隔，不得在表格单元格内插入普通换行。
+12. 对 ORIGINAL_TECHNICAL_TERM_DROPPED / REWRITE_CHANGED_COURSE_FIELD_STRUCTURE，逐字恢复
+    原文技术名词、缩写、共建企业、典型任务和教学内容字段，不得合并或调换字段。
+13. 对 FORMAL_STYLE_VIOLATION / BROKEN_CJK_TOKEN_SPACING / ORIGINAL_DOMAIN_TERM_DROPPED /
+    SEMANTIC_INTENSITY_CHANGED，恢复正式公文语气、中文专名、具体机制及程度范围限定词。
+14. RATIONALE_SUPPORT 只能写成建议，禁止写成课程‘已增加/已设置/已实施’。
+"""
+
+
+REWRITE_ACTION_ONLY_RETRY_INSTRUCTIONS = """\
+你是裁决动作执行器。前一候选未形成合格重写，本轮只执行结构化改写计划中的一条主 Hypothesis 动作。
+必须定位 reverse_decisions 中 target_text 对应的原文句子并产生可见、实质且最小化的文本变化：
+- SUPPORTED：保留事实边界，并把真实准入 Citation 紧贴到受支持的对应句；证据给出时间、范围或口径时按证据限定。
+- REFUTED：仅按反驳证据纠正 target_text 对应主张，不改动无关句。
+- CONFLICT：把 target_text 改为分条件、分口径或存在差异的平衡表述，并保留正反 Citation。
+- INCONCLUSIVE：不得采用未证实新事实；必须把 target_text 中的实际成效、强归因、绝对化或无口径结论改为计划性、规范性、限定性或待核验表述。
+禁止原样返回段落，禁止只加连接词或通用说明。未触及内容逐字保留；标题、表格、列表、数字、技术名词及 Markdown 结构必须完整保留。
+输出仍须满足结构化 schema。
+"""
 
 _AUDIT_TAG = "【引用自审】"
 
@@ -746,6 +1055,7 @@ def _build_rewrite_draft_prompt(
         inp.query_time_range,
         inp.prev_paragraph_text,
         inp.decision_reasons,
+        inp.rewrite_plan,
     )
     suffix = ""
     if revise_violations:
@@ -754,8 +1064,70 @@ def _build_rewrite_draft_prompt(
             "\n\n上一轮产出检出以下违规，请在重写该段时全部规避：\n"
             f"{vlist}\n"
         )
+    if inp.rewrite_plan is not None and inp.rewrite_plan.prompt_variant == "COMPACT_RETRY":
+        return f"{REWRITE_COMPACT_RETRY_INSTRUCTIONS}\n\n{base}{suffix}"
+    if inp.rewrite_plan is not None and inp.rewrite_plan.prompt_variant == "ACTION_ONLY_RETRY":
+        return f"{REWRITE_ACTION_ONLY_RETRY_INSTRUCTIONS}\n\n{base}{suffix}"
     return (
         f"{REWRITE_SYSTEM_INSTRUCTIONS}\n\n### 风格指南\n{style_guide_prose}\n\n{base}{suffix}"
+    )
+
+
+def _build_judgment_action_prompt(
+    paragraph_id: str,
+    paragraph_summary: str,
+    original_content: str,
+    citations: list[Source],
+    rewrite_plan: ParagraphRewritePlan,
+) -> str:
+    """Compact final executor for one already searched and judged Hypothesis.
+
+    This is not a coverage fallback.  It is invoked only after the normal
+    writer failed and receives the same external Search/Judgment plan.  The
+    outer semantic quality gate remains authoritative.
+    """
+
+    reverse_rows = [
+        row
+        for row in rewrite_plan.reverse_decisions
+        if str(row.get("selected_action") or "").strip()
+    ]
+    primary = reverse_rows[0] if reverse_rows else {}
+    target = str(primary.get("target_text") or "").strip()
+    verdict = str(primary.get("effective_verdict") or "NO_EVIDENCE").upper()
+    action = str(primary.get("selected_action") or "").strip()
+    reason = str(primary.get("reason") or "").strip()
+    citations_block = (
+        "\n".join(
+            f"- [{source.source_id}] {source.title or ''}\n  {source.snippet}"
+            for source in citations
+        )
+        or "（无准入Citation）"
+    )
+    return (
+        "你是Judgment动作的最终执行器。检索与裁决已经完成，不得重新提出假说，也不得自行选择其他修改。"
+        "只执行下方一条selected_action，并返回完整段落。\n"
+        "硬约束：\n"
+        "1. 必须对‘原文定位主张’产生可见且最小的实质变化；未涉及文字尽量逐字保留。\n"
+        "2. 标题、Markdown表格行列、列表编号、数字、单位、技术名词、机构名和原有字段顺序必须保留；"
+        "只有反驳证据明确授权的内容可纠正。\n"
+        "3. INCONCLUSIVE只能降低确定性、限定范围/口径或标注待核验，不得新增事实；"
+        "SUPPORTED/REFUTED/CONFLICT只能使用下方准入Citation支持的边界。\n"
+        "4. 新增外部断言必须紧贴[[source_id]]，不得使用池外ID；无Citation时assertions_added必须为空。\n"
+        "5. 禁止原样返回，禁止只添加连接词、标题或泛化说明。\n"
+        "6. revised_text与rewritten_text填写相同完整段落；rewrite_mode填写计划primary_mode。\n\n"
+        f"paragraph_id={paragraph_id}\n"
+        f"段落摘要：{paragraph_summary or '（无）'}\n"
+        f"原文定位主张：{target or '（未提供，必须依据selected_action在原文中定位）'}\n"
+        f"证据结论：{verdict}\n"
+        f"selected_action：{action}\n"
+        f"裁决理由：{reason or '（无）'}\n"
+        f"allowed_assertions：{json.dumps(rewrite_plan.allowed_assertions, ensure_ascii=False)}\n"
+        f"forbidden_assertions：{json.dumps(rewrite_plan.forbidden_assertions, ensure_ascii=False)}\n"
+        f"protected_assertions：{json.dumps(rewrite_plan.protected_assertions, ensure_ascii=False)}\n"
+        f"primary_mode：{rewrite_plan.primary_mode.value}\n\n"
+        f"段落原文：\n{original_content}\n\n"
+        f"准入Citation：\n{citations_block}"
     )
 
 
@@ -789,6 +1161,7 @@ def _build_safe_editorial_prompt(
     session_context: SessionContext,
     query_time_range: TimeRange,
     prev_paragraph_text: str | None,
+    rewrite_plan: ParagraphRewritePlan | None = None,
 ) -> str:
     program = (
         session_context.program_context.model_dump(mode="json")
@@ -798,17 +1171,60 @@ def _build_safe_editorial_prompt(
     argument_block = "\n".join(
         f"- {row.argument_id}（{row.argument_type.value}）" for row in arguments
     ) or "（无）"
+
+    protected_block = "（无）"
+    retry_block = ""
+    authorized_block = "（无）"
+    if rewrite_plan is not None:
+        protected_rows: list[str] = []
+        for row in rewrite_plan.protected_assertions:
+            text = str(row.get("text") or row.get("assertion") or "").strip()
+            required = row.get("required_tokens") or []
+            required_text = "、".join(str(token) for token in required if str(token).strip())
+            if text:
+                suffix = f"；必须保留：{required_text}" if required_text else ""
+                protected_rows.append(f"- {text}{suffix}")
+        if protected_rows:
+            protected_block = "\n".join(protected_rows)
+
+        authorized = [str(item).strip() for item in rewrite_plan.authorized_corrections if str(item).strip()]
+        if authorized:
+            authorized_block = "\n".join(f"- {item}" for item in authorized)
+
+        retry_candidate = str(rewrite_plan.retry_candidate or "").strip()
+        retry_violations = [
+            str(item).strip() for item in rewrite_plan.retry_violations if str(item).strip()
+        ]
+        if retry_candidate or retry_violations:
+            violations = "\n".join(f"- {item}" for item in retry_violations) or "（无）"
+            retry_block = f"""
+上一轮候选（只能修复，不得在其基础上继续扩写）：
+{retry_candidate or '（无）'}
+上一轮质量违规：
+{violations}
+重试要求：逐项修复上述违规；凡提示事实、数字、列表项或受保护断言被删除，必须从原文原样恢复；凡提示 Citation/Claim 不匹配，必须删除相应新增主张和引用，不得改写成另一条未经支持的政策或事实。
+"""
+
     return f"""你是人才培养方案的保守修订编辑。当前没有形成可准入的外部证据，但产品需要一段真实、完整、可直接替换的审慎修订建议。
 
 硬性边界：
 1. 不得新增原文不存在的事实、数字、年份、比例、机构、企业案例、政策结论或来源；
 2. 不得伪造 Citation，不得输出 [[source_id]] 或任何引用标记；
 3. 不得把不确定结论改成确定结论，不得声称已获证据支持；
-4. 只允许降低确定性、删除绝对化表达、改善结构与可读性、增加“建议补充权威来源后核验”之类的待核验提示；
+4. 只允许降低确定性、删除绝对化表达、改善结构与可读性；不得新增“建议补充来源后核验”等原文不存在的提示性事实或说明；
 5. 保留原文核心方向、文体、段落结构与原文已有数字/年份/机构；
 6. rewritten_text 必须是非空的完整替换段落，不要解释过程。
 7. 只修改 Diagnosis 涉及的句子；未涉及部分尽量逐字保留，原样保留标题、图片 Markdown、表格行数与结构、列表编号、脚注和原始换行，禁止删除章节标题。
+8. 不得仅添加“具体而言”“同时”“此外”“总体而言”，不得仅追加通用注释。必须依据 Diagnosis 完成长句拆分、重复压缩、并列层次重组、术语统一或绝对化措辞校准中的至少一项；确无可改之处可返回空文本。
+9. 下列“受保护断言”中的数字、单位、指标、机构、文件名和列表项必须在 revised_text 中完整保留；除“允许纠正的原文主张”外，不得删除或弱化。
+10. 表格、列表和编号段落必须保持原有行数、列数、编号和项目集合；可以改写单元格或项目措辞，但不得合并、漏项、重排或新增项目。
+11. 本次为无 Citation 的安全编辑，任何外部政策、标准、机构观点、行业趋势、他校案例或新增效果结论都不得出现。
 
+受保护断言：
+{protected_block}
+允许纠正的原文主张：
+{authorized_block}
+{retry_block}
 [段落 {paragraph_id}]
 段落摘要：{paragraph_summary or '（无）'}
 段落原文：
@@ -838,9 +1254,9 @@ class QwenRewriteLlmClient:
     thinking 默认关（恒关）、callbacks 经 ``config={"callbacks":...}`` 透传到每次 ``invoke``
     （不经 ``chat.bind(callbacks=...)``，避免 langfuse GENERATION 被跳过）。
 
-    退化重试（Writer ``QwenWriterLlmClient`` 之形）：draft 非 ``RewriteDraftEnvelope`` / 空串 →
-    重试、拿到过诚实则返末次诚实、全抛则重抛末异常（交外层 per-段降级兜底）；audit
-    ``violations: []`` 合法非退化（不重试、不阻断），耗尽返空 ``AuditEnvelope()``——自审永不阻断。
+    draft 每个 Prompt 变体只调用一次，空输出由段落级编排切精简 Prompt；audit 使用
+    ``max_attempts`` 做退化重试，``violations: []`` 合法且不阻断，耗尽返空
+    ``AuditEnvelope()``。
     """
 
     def __init__(
@@ -890,9 +1306,8 @@ class QwenRewriteLlmClient:
     ) -> RewriteDraftEnvelope:
         """初稿或 revise：``revise_violations`` 置位切修正 prompt。
 
-        退化（非 ``RewriteDraftEnvelope`` 或空 ``rewritten_text``）→ 重试；拿到过诚实 envelope 则
-        返回最后一次诚实结果；从未拿到 envelope（每次都抛）则重新抛出最后一个异常（交外层
-        per-段降级兜底）。draft 链 thinking 恒关。
+        每个 prompt 变体只调用一次；退化或异常交给段落级编排切换精简 Prompt，
+        避免在 adapter 内重复相同完整 Prompt。draft 链 thinking 恒关。
         """
 
         chain = self._get_draft_chain()
@@ -901,30 +1316,60 @@ class QwenRewriteLlmClient:
         )
         last_result: RewriteDraftEnvelope | None = None
         last_exc: BaseException | None = None
-        for attempt in range(1, self._max_attempts + 1):
+        # Paragraph-level orchestration owns the one compact retry. Repeating
+        # the same full prompt here would multiply latency and defeat that
+        # contract, so one draft invocation is made per prompt variant.
+        attempt_limit = 1
+        for attempt in range(1, attempt_limit + 1):
+            result: RewriteDraftEnvelope | None = None
             try:
-                result = chain.invoke(prompt, config={"callbacks": self._callbacks})
-            except BaseException as exc:  # noqa: BLE001 — 重新抛出由外层裁决
+                structured = chain.invoke(
+                    prompt, config={"callbacks": self._callbacks}
+                )
+                if isinstance(structured, RewriteDraftEnvelope):
+                    result = structured
+                else:
+                    logger.warning(
+                        "rewrite[draft] 尝试 %d/%d 退化: 非 RewriteDraftEnvelope: %s",
+                        attempt, attempt_limit, type(structured).__name__,
+                    )
+            except BaseException as exc:  # noqa: BLE001 — fallback 后由外层裁决
                 last_exc = exc
                 logger.warning(
-                    "rewrite[draft] 尝试 %d/%d 失败（异常）: %s: %s",
-                    attempt, self._max_attempts, type(exc).__name__, exc,
+                    "rewrite[draft] structured 尝试 %d/%d 失败: %s: %s",
+                    attempt, attempt_limit, type(exc).__name__, exc,
                 )
-                continue
-            if not isinstance(result, RewriteDraftEnvelope):
-                logger.warning(
-                    "rewrite[draft] 尝试 %d/%d 退化: 非 RewriteDraftEnvelope: %s",
-                    attempt, self._max_attempts, type(result).__name__,
-                )
+
+            if result is None or not result.rewritten_text.strip():
+                try:
+                    fallback = _invoke_json_fallback(
+                        self._chat,
+                        prompt,
+                        RewriteDraftEnvelope,
+                        config={"callbacks": self._callbacks},
+                    )
+                    assert isinstance(fallback, RewriteDraftEnvelope)
+                    result = fallback
+                    logger.info(
+                        "rewrite[draft] JSON fallback succeeded on attempt %d/%d",
+                        attempt,
+                        attempt_limit,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    last_exc = exc
+                    logger.warning(
+                        "rewrite[draft] JSON fallback %d/%d failed: %s: %s",
+                        attempt, attempt_limit, type(exc).__name__, exc,
+                    )
+
+            if result is None:
                 continue
             last_result = result
             if result.rewritten_text.strip():
-                if attempt > 1:
-                    logger.info("rewrite[draft] 在第 %d/%d 次尝试后成功", attempt, self._max_attempts)
                 return result
             logger.warning(
                 "rewrite[draft] 尝试 %d/%d 退化: 空 rewritten_text",
-                attempt, self._max_attempts,
+                attempt, attempt_limit,
             )
         if last_result is not None:
             return last_result
@@ -978,6 +1423,7 @@ class QwenRewriteLlmClient:
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
         decision_reasons: dict[str, str] | None = None,
+        rewrite_plan: ParagraphRewritePlan | None = None,
     ) -> str | None:
         # 链式承接入参 prev_paragraph_text（子智能体契约、主图不可见）+ tier 经 original_content
         # 继承。propose_rewrite 装配 RewriteLoopInput 后委托 full loop（draft→lint→audit→revise一次），
@@ -994,8 +1440,68 @@ class QwenRewriteLlmClient:
             session_context=session_context,
             query_time_range=query_time_range,
             decision_reasons=dict(decision_reasons or {}),
+            rewrite_plan=rewrite_plan,
         )
         return run_rewrite_full_loop(inp, self, STYLE_GUIDE_PATH)
+
+    def execute_judgment_action(
+        self,
+        paragraph_id: str,
+        paragraph_summary: str,
+        original_content: str,
+        arguments: list[Argument],
+        citations: list[Source],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+        prev_paragraph_text: str | None,
+        decision_reasons: dict[str, str] | None = None,
+        rewrite_plan: ParagraphRewritePlan | None = None,
+    ) -> str | None:
+        """Execute one searched/judged action through a compact final prompt.
+
+        The caller still performs the full semantic/structure/Citation quality
+        review.  This method never runs for an unsearched or internal candidate.
+        """
+
+        if rewrite_plan is None or not rewrite_plan.reverse_decisions:
+            return None
+        prompt = _build_judgment_action_prompt(
+            paragraph_id,
+            paragraph_summary,
+            original_content,
+            citations,
+            rewrite_plan,
+        )
+        chain = self._get_draft_chain()
+        result: RewriteDraftEnvelope | None = None
+        try:
+            value = chain.invoke(prompt, config={"callbacks": self._callbacks})
+            if isinstance(value, RewriteDraftEnvelope):
+                result = value
+        except BaseException as exc:  # noqa: BLE001
+            logger.warning(
+                "rewrite[judgment_action] structured failed: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        if result is None or not result.rewritten_text.strip():
+            try:
+                fallback = _invoke_json_fallback(
+                    self._chat,
+                    prompt,
+                    RewriteDraftEnvelope,
+                    config={"callbacks": self._callbacks},
+                )
+                assert isinstance(fallback, RewriteDraftEnvelope)
+                result = fallback
+            except BaseException as exc:  # noqa: BLE001
+                logger.warning(
+                    "rewrite[judgment_action] JSON fallback failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
+        return result.rewritten_text.strip() or None
 
     def propose_safe_editorial(
         self,
@@ -1008,6 +1514,7 @@ class QwenRewriteLlmClient:
         session_context: SessionContext,
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
+        rewrite_plan: ParagraphRewritePlan | None = None,
     ) -> str | None:
         """Call the Rewrite LLM with the citation-free SAFE_EDITORIAL contract."""
 
@@ -1021,10 +1528,14 @@ class QwenRewriteLlmClient:
             session_context,
             query_time_range,
             prev_paragraph_text,
+            rewrite_plan,
         )
         chain = self._get_draft_chain()
         last_exc: BaseException | None = None
-        for attempt in range(1, self._max_attempts + 1):
+        # Paragraph-level orchestration owns the compact, violation-aware retry.
+        # A single provider call per prompt variant avoids multiplying latency.
+        attempt_limit = 1
+        for attempt in range(1, attempt_limit + 1):
             try:
                 result = chain.invoke(prompt, config={"callbacks": self._callbacks})
             except BaseException as exc:  # noqa: BLE001 - outer loop records failure
@@ -1032,7 +1543,7 @@ class QwenRewriteLlmClient:
                 logger.warning(
                     "rewrite[safe_editorial] 尝试 %d/%d 失败: %s: %s",
                     attempt,
-                    self._max_attempts,
+                    attempt_limit,
                     type(exc).__name__,
                     exc,
                 )

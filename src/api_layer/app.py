@@ -33,21 +33,26 @@ from agents.hitl2.contract import Hitl2GateError
 from api_layer.business_events import BusinessWSSenderService
 from api_layer.documents import DocumentContent, DocumentSummary, list_documents, read_document
 from api_layer.errors import ERROR_HTTP_STATUS, ApiError, ErrorCode
+from api_layer.evidence_api import register_evidence_routes
 from api_layer.graph_view import (
     GraphView,
     VisibilityConfig,
     build_graph_view,
     load_visibility,
 )
+from api_layer.paragraph_revision_api import register_paragraph_revision_routes
 from api_layer.run import RunRequest, RunResponse, RunService
-from api_layer.talent_jobs import MAX_PDF_BYTES, TalentProgramJobService
+from api_layer.talent_jobs import (
+    MAX_PDF_BYTES,
+    TalentProgramJobService,
+    looks_like_binary_document_text,
+)
 from api_layer.talent_models import (
     CreateRevisionJobResponse,
     RevisionJobResult,
     RevisionJobStatusResponse,
 )
 from api_layer.ws import WSSenderService
-from api_layer.evidence_api import register_evidence_routes
 from domain import ProgramContext
 
 if TYPE_CHECKING:
@@ -149,6 +154,8 @@ def create_app(
     ops_service: OpsService | None = None,
     talent_service: TalentProgramJobService | None = None,
     talent_ws_service: BusinessWSSenderService | None = None,
+    retrieval_runtime: object | None = None,
+    rewrite_llm: object | None = None,
 ) -> FastAPI:
     """装配 FastAPI 应用。
 
@@ -332,6 +339,8 @@ def create_app(
             text: Annotated[str | None, Form()] = None,
             x_user_id: str | None = Header(default=None, alias="X-User-Id"),
         ) -> CreateRevisionJobResponse:
+            if not x_user_id or not x_user_id.strip():
+                raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
             values = {
                 "scheme_name": scheme_name.strip(),
                 "major_name": major_name.strip(),
@@ -342,15 +351,25 @@ def create_app(
             if enrollment_year < 1900 or enrollment_year > 2200:
                 raise ApiError(ErrorCode.PARAM_ERROR, "enrollment_year 必须为合理四位年份")
 
-            # file（pdf/docx）与 text（markdown）至少一个非空。
-            # - file 走转换服务（pdf/docx→md）；text 直传 markdown 不转换。
-            # - 同时传 file 优先（text 忽略）。
+            # file（pdf/docx）与 text（markdown/plain text）必须且只能传一个。
+            # file 走 MinerU 转换服务；text 直接进入切分，不调用 MinerU。
+            has_file = file is not None
+            has_text = bool(text and text.strip())
+            if has_file == has_text:
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "file 与 text 必须且只能传一个",
+                )
+
             file_bytes = b""
             file_kind = ""
             filename = ""
             markdown = ""
-            if file is not None:
+            if has_file:
+                assert file is not None
                 raw = await file.read(MAX_PDF_BYTES + 1)
+                if not raw:
+                    raise ApiError(ErrorCode.FILE_EMPTY, "上传文件为空")
                 if len(raw) > MAX_PDF_BYTES:
                     raise ApiError(ErrorCode.FILE_TOO_LARGE, "文件超过 50MB")
                 filename = file.filename or "upload"
@@ -364,14 +383,17 @@ def create_app(
                 else:
                     raise ApiError(ErrorCode.UNSUPPORTED_FILE_TYPE, "file 仅支持 .pdf / .docx")
                 file_bytes = raw
-            elif text is not None and text.strip():
+            else:
+                assert text is not None
                 markdown = text
-
-            if not file_bytes and not markdown:
-                raise ApiError(ErrorCode.PARAM_ERROR, "file 与 text(markdown) 至少传一个")
+                if looks_like_binary_document_text(markdown):
+                    raise ApiError(
+                        ErrorCode.UNSUPPORTED_FILE_TYPE,
+                        "text 只能传 Markdown/纯文本，检测到 ZIP/DOCX 二进制内容",
+                    )
 
             return await talent.create_job(
-                user_id=x_user_id or "",
+                user_id=x_user_id,
                 filename=filename,
                 program_context=ProgramContext(
                     scheme_name=values["scheme_name"],
@@ -434,5 +456,11 @@ def create_app(
     # 段落论据提取（evidence_extraction）HTTP 接口——独立于 talent/ops service，
     # 自带 chat_model（build_node_chat_model("EVIDENCE_EXTRACTION")），始终挂载
     register_evidence_routes(app)
+    register_paragraph_revision_routes(
+        app,
+        talent_service=deps.talent_service,
+        retrieval_runtime=retrieval_runtime,
+        rewrite_llm=rewrite_llm,
+    )
 
     return app

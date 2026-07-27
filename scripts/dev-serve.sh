@@ -41,7 +41,7 @@ WEB_DIR="$REPO_ROOT/web"
 VITE_PORT=5173
 VITE_HOST="0.0.0.0"      # 默认暴露到 tailnet；--local 改为 127.0.0.1
 USE_REAL=1               # 默认真实 DashScope 后端（与 pytest e2e 一致）；--fake 切零 token 冒烟
-CONDA_ENV="HypoArgus"
+PYTHON_BIN="$REPO_ROOT/.venv/Scripts/python.exe"
 
 usage() {
   sed -n '/^# 用法/,/^# 两条后端/p' "$0" | sed 's/^# \?//'
@@ -60,10 +60,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ── 前置检查 ──────────────────────────────────────────────────────────────────
-command -v conda >/dev/null 2>&1 || { echo "✗ 未找到 conda（需要 conda 环境 $CONDA_ENV）" >&2; exit 1; }
-#command -v tailscale >/dev/null 2>&1 || { echo "✗ 未找到 tailscale（tailnet 地址探测需要它，只读使用）" >&2; exit 1; }
-#[[ -f "$REPO_ROOT/.env" ]] || { echo "✗ 缺少 $REPO_ROOT/.env（需 HYPOARGUS_PG_DSN 等）" >&2; exit 1; }
-#[[ -f "$REPO_ROOT/e2e/dev_server.py" ]] || { echo "✗ 缺少 e2e/dev_server.py" >&2; exit 1; }
+[[ -x "$PYTHON_BIN" ]] || { echo "✗ 未找到 .venv python: $PYTHON_BIN（请先 python -m venv .venv && pip install -e .[dev]）" >&2; exit 1; }
+# tailscale 是可选的（仅用于打印 tailnet 地址），缺失不阻塞
+command -v tailscale >/dev/null 2>&1 || { echo "• 提示: 未找到 tailscale（仅影响 tailnet 地址打印，不影响本机访问）" >&2; }
+[[ -f "$REPO_ROOT/.env" ]] || { echo "✗ 缺少 $REPO_ROOT/.env（需 HYPOARGUS_PG_DSN 等）" >&2; exit 1; }
+[[ -f "$REPO_ROOT/e2e/dev_server.py" ]] || { echo "✗ 缺少 e2e/dev_server.py" >&2; exit 1; }
 
 # 端口占用预检
 port_busy() { ss -tln 2>/dev/null | awk '{print $4}' | grep -qE ":$1$"; }
@@ -82,7 +83,7 @@ set +a
 # ── PG 可达性预检（快速失败，避免健康轮询悬空）────────────────────────────────
 PG_PREFLIGHT="$(
   cd "$REPO_ROOT"
-  conda run --no-capture-output -n "$CONDA_ENV" python - <<'PY' 2>/dev/null || true
+  "$PYTHON_BIN" - <<'PY' 2>/dev/null || true
 import os, socket
 dsn = os.environ.get("HYPOARGUS_PG_DSN", "")
 host = port = ""
@@ -122,7 +123,13 @@ else
   export HYPOARGUS_E2E_PORT="$BACKEND_PORT"
 fi
 
-echo "• 后端：$BACKEND_LABEL  →  127.0.0.1:$BACKEND_PORT（仅本机）"
+# 后端可见性跟 vite 同步：默认 0.0.0.0（暴露到 LAN/tailnet，同事可直连 API），
+# --local 改为 127.0.0.1 仅本机。
+BACKEND_HOST="$VITE_HOST"
+export HYPOARGUS_BACKEND_HOST="$BACKEND_HOST"
+export HYPOARGUS_BACKEND_PORT="$BACKEND_PORT"
+
+echo "• 后端：$BACKEND_LABEL  →  $BACKEND_HOST:$BACKEND_PORT"
 echo "• 前端：vite  →  $VITE_HOST:$VITE_PORT"
 
 # ── 前端依赖兜底 ──────────────────────────────────────────────────────────────
@@ -133,10 +140,11 @@ fi
 
 # ── 清理陷阱：退出时杀掉两个进程组 ───────────────────────────────────────────
 # 关键经验：之前用 `( cd … && conda run … ) &` 时，$! 捕获的是 subshell；
-# conda run 被杀后其 python 子进程被 init 收养成孤儿，且 uvicorn 对 SIGTERM
-# 不一定即时退出。故开 `set -m`（job control）令每个后台作业进自己的进程组
-# （pgid = $!），subshell 内 `exec` 后该 pid 即 conda/vite 本体，其子进程
-# （python / esbuild）同组；cleanup 用 kill -TERM -PGID 杀整棵树，再 SIGKILL 兜底。
+# 子进程被 init 收养成孤儿，且 uvicorn 对 SIGTERM 不一定即时退出。故开 `set -m`
+# （job control）令每个后台作业进自己的进程组（pgid = $！），subshell 内 `exec`
+# 后该 pid 即 python/vite 本体，其子进程同组；cleanup 用 kill -TERM -PGID 杀整棵
+# 树，再 SIGKILL 兜底。现已切到 .venv python.exe（无 conda run 中间层），但 set -m
+# 机制保留以防 vite 的 esbuild 子进程也成孤儿。
 set -m
 BACKEND_PGID=""
 VITE_PGID=""
@@ -167,11 +175,9 @@ trap cleanup EXIT INT TERM
 # backend 启动需要 cwd=REPO_ROOT（dev_server 的 load_dotenv 从 cwd 向上找 .env）。
 export PYTHONPATH=src
 if [[ "$USE_REAL" -eq 1 ]]; then
-  ( cd "$REPO_ROOT" && exec conda run --no-capture-output -n "$CONDA_ENV" \
-      python -m api_layer.server ) &
+  ( cd "$REPO_ROOT" && exec "$PYTHON_BIN" -m api_layer.server ) &
 else
-  ( cd "$REPO_ROOT" && exec conda run --no-capture-output -n "$CONDA_ENV" \
-      python e2e/dev_server.py ) &
+  ( cd "$REPO_ROOT" && exec "$PYTHON_BIN" e2e/dev_server.py ) &
 fi
 BACKEND_PGID=$!
 
@@ -207,25 +213,25 @@ done
 echo "  ✓ 前端就绪"
 
 # ── 打印访问地址 ──────────────────────────────────────────────────────────────
-# 只读探测 tailnet 地址（不改任何网络配置）；tailscale 未装/未 up 时降级为空。
-TS_IP=""
-TS_HOST=""
-if command -v tailscale >/dev/null 2>&1; then
-  TS_IP="$(tailscale ip -4 2>/dev/null || true)"
-  TS_HOST="$(tailscale status --self --json 2>/dev/null \
-    | python3 -c "import sys,json;print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))" 2>/dev/null || true)"
-fi
+TS_IP="$(tailscale ip -4 2>/dev/null || true)"
+TS_HOST="$(tailscale status --self --json 2>/dev/null \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))" 2>/dev/null || true)"
 
 echo
 echo "════════════════════════════════════════════════════════════════"
 echo "  HypoArgus 可视化服务已启动（$BACKEND_LABEL）"
 echo "──────────────────────────────────────────────────────────────"
 echo "  本机访问：    http://127.0.0.1:$VITE_PORT/"
-if [[ "$VITE_HOST" == "0.0.0.0" && -n "$TS_IP" ]]; then
-  echo "  tailnet 访问：http://$TS_IP:$VITE_PORT/"
-  [[ -n "$TS_HOST" ]] && echo "  MagicDNS：    http://$TS_HOST:$VITE_PORT/"
+echo "  本机后端 API：http://127.0.0.1:$BACKEND_PORT/"
+if [[ "$VITE_HOST" == "0.0.0.0" ]]; then
+  LAN_IP="$(python3 -c "import socket; print(socket.gethostbyname(socket.gethostname()))" 2>/dev/null || true)"
+  [[ -n "$LAN_IP" ]] && echo "  LAN 后端 API：http://$LAN_IP:$BACKEND_PORT/  （同事可直连 Java 调用）"
+  if [[ -n "$TS_IP" ]]; then
+    echo "  tailnet 前端：http://$TS_IP:$VITE_PORT/"
+    [[ -n "$TS_HOST" ]] && echo "  MagicDNS：    http://$TS_HOST:$VITE_PORT/"
+  fi
 else
-  echo "  （--local 模式：仅本机访问，未暴露到 tailnet）"
+  echo "  （--local 模式：仅本机访问，未暴露到 LAN/tailnet）"
 fi
 echo "──────────────────────────────────────────────────────────────"
 echo "  Ctrl-C 停止两个进程；网络配置零改动，无残留监听。"

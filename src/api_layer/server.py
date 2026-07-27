@@ -64,7 +64,10 @@ __all__ = ["serve", "main"]
 _logger = logging.getLogger(__name__)
 
 
-def _real_agents(retrieval_runtime: Any | None = None) -> Any:
+def _real_agents(
+    retrieval_runtime: Any | None = None,
+    rewrite_llm: Any | None = None,
+) -> Any:
     """真实四 LLM seam + ``InterruptHitl*Gate`` + 真实检索后端（与
     :func:`runtime.run_real.arun_real_pipeline` 同源；retrieval runtime 进程级单例）。
 
@@ -77,7 +80,7 @@ def _real_agents(retrieval_runtime: Any | None = None) -> Any:
         llm=QwenParseLlmClient(build_node_chat_model("PARSE")),
         hitl1_gate=InterruptHitl1Gate(),
         hypothesis_llm=QwenHypothesisLlmClient(build_node_chat_model("HYPOTHESIS")),
-        rewrite_llm=QwenRewriteLlmClient(build_node_chat_model("REWRITE")),
+        rewrite_llm=rewrite_llm or QwenRewriteLlmClient(build_node_chat_model("REWRITE")),
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=(
             retrieval_runtime or lazy_search_agent_runtime()
@@ -121,8 +124,9 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     ):
         await saver.setup()
         retrieval_runtime = lazy_search_agent_runtime()
+        rewrite_llm = QwenRewriteLlmClient(build_node_chat_model("REWRITE"))
         orch = Orchestrator(
-            agents=_real_agents(retrieval_runtime),
+            agents=_real_agents(retrieval_runtime, rewrite_llm),
             checkpointer=saver,
         )
         vis_path = default_visibility_path()
@@ -169,6 +173,8 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
                 ops_service=ops,
                 talent_service=talent_service,
                 talent_ws_service=talent_ws_service,
+                retrieval_runtime=retrieval_runtime,
+                rewrite_llm=rewrite_llm,
             )
             server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, loop="asyncio"))
             await server.serve()
@@ -199,6 +205,15 @@ def main() -> None:
     import asyncio
     import os
     import sys
+
+    # Parser/agent diagnostics contain Chinese text and status symbols.  A
+    # Windows service launched with the legacy GBK console encoding must not
+    # fail the parse stage merely because a diagnostic print cannot encode.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
     # Windows 上 Python 默认用 ProactorEventLoop,但 psycopg async 模式跟它不兼容
     # (psycopg 用 socket select,ProactorEventLoop 用 IOCP,psycopg 的

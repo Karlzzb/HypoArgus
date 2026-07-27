@@ -38,10 +38,13 @@ import tempfile
 from agents.parser.contract import LlmClient, ParseOutput
 from domain import (
     DEFAULT_QUERY_TIME_RANGE,
+    AlignmentStatus,
     Argument,
     ArgumentStatus,
     ArgumentType,
+    ClaimProvenance,
     ParagraphRecord,
+    ParagraphRole,
     TimeRange,
 )
 from original_paragraphs import OriginalParagraphs
@@ -63,15 +66,16 @@ def _fuzzy_locate_pid(
     content: str,
     ctext: str,
     para_norm: dict[str, str],
-) -> str | None:
-    """exact locate 失败时的模糊兜底：按 chunk 文本 + 数字 + 字符 4-gram 重叠挑最高分段。
+) -> tuple[str | None, float]:
+    """Conservative fuzzy alignment with an explicit confidence score.
 
-    表格数据合成的 anchor 天然非逐字（LLM 把单元格合成成句子），但其数字（如
-    ``"38.00%"``）与关键 token 仍在原段里；agentkit chunk 全文若落在此段更是强信号。
-    返回得分 >0 且明显领先 2nd 的段，否则 None（交调用方兜底）。
+    The result is accepted only when the best paragraph has strong lexical
+    evidence and clearly dominates the runner-up.  Unaligned synthesized claims
+    remain unmapped and never fall back to the first paragraph.
     """
+
     if not (anchor or content or ctext):
-        return None
+        return None, 0.0
     nums = {
         m.strip()
         for m in _NUMBER_RE.findall(f"{anchor} {content} {ctext}")
@@ -82,41 +86,37 @@ def _fuzzy_locate_pid(
         if not src:
             continue
         for i in range(max(0, len(src) - 3)):
-            g = src[i : i + 4]
-            if not g.isspace():
-                grams.add(g)
+            gram = src[i : i + 4]
+            if not gram.isspace():
+                grams.add(gram)
     if not nums and not grams and not ctext:
-        return None
-    best_pid: str | None = None
-    best = 0.0
-    second = 0.0
-    for pid, pt in para_norm.items():
+        return None, 0.0
+
+    scored: list[tuple[float, str]] = []
+    for pid, paragraph_text in para_norm.items():
         score = 0.0
-        if ctext and (ctext in pt or pt in ctext):
-            score += 20.0
-        for num in nums:
-            if num and num in pt:
-                score += 10.0
-        for g in grams:
-            if g in pt:
-                score += 1.0
-        if score > best:
-            second = best
-            best = score
-            best_pid = pid
-        elif score > second:
-            second = score
-    if best_pid is not None and best > 0.0 and best > second:
-        return best_pid
-    return None
+        if ctext and (ctext in paragraph_text or paragraph_text in ctext):
+            score += 30.0
+        score += sum(12.0 for number in nums if number in paragraph_text)
+        if grams:
+            score += 20.0 * sum(1 for gram in grams if gram in paragraph_text) / len(grams)
+        scored.append((score, pid))
+    scored.sort(reverse=True)
+    best, best_pid = scored[0] if scored else (0.0, "")
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    margin_ratio = (best - second) / best if best > 0 else 0.0
+    confidence = min(1.0, max(0.0, (best / 50.0) * margin_ratio))
+    if best >= 24.0 and best - second >= 8.0 and confidence >= 0.72:
+        return best_pid, confidence
+    return None, confidence
 
 
 def _extract_verbatim_anchor(anchor: str, content: str, para_norm_text: str) -> str:
     """从段原文（已去空白）抽一段逐字片段作 source_anchor，满足 validate_paragraph_consistency。
 
-    fuzzy/兜底定位时 LLM 的 anchor/content 非逐字，但其中部分子串（含匹配的数字、关键
-    token）仍在段里。取 anchor/content 里最长、且（去空白后）在段里的子串；都没有则
-    返回段首 40 字。保证返回串（去空白后）``in para_norm_text``，过不变量。
+    fuzzy 定位时 LLM 的 anchor/content 可能是转述；只允许抽取其中确实存在于原段的
+    最长连续子串。没有至少 6 个连续字符的逐字证据就返回空串，调用方必须将节点
+    标记为 UNMAPPED；禁止用段首文本伪造 provenance。
     """
     if not para_norm_text:
         return ""
@@ -136,9 +136,33 @@ def _extract_verbatim_anchor(anchor: str, content: str, para_norm_text: str) -> 
                 best = hit
             if best and len(best) >= length:
                 break
-    if best:
+    if len(_normalize(best)) >= 6:
         return best
-    return para_norm_text[:40]
+    return ""
+
+
+def _classify_paragraph_role(text: str) -> ParagraphRole:
+    stripped = (text or "").strip()
+    if not stripped:
+        return ParagraphRole.UNKNOWN
+    if re.fullmatch(r"#{1,6}\s+[^\n]+", stripped):
+        return ParagraphRole.HEADING
+    if stripped.startswith("|") or "\n|" in stripped:
+        if any(token in stripped for token in ("毕业", "证书", "学分要求")):
+            return ParagraphRole.GRADUATION_REQUIREMENT
+        return ParagraphRole.TABLE
+    if re.match(r"^#?\s*软件工程技术专业", stripped) or any(
+        label in stripped[:160]
+        for label in ("专业负责人：", "审 核：", "审核：", "专业代码：", "适用年级")
+    ):
+        return ParagraphRole.METADATA
+    if any(token in stripped for token in ("毕业要求", "毕业条件", "证书要求", "学位授予")):
+        return ParagraphRole.GRADUATION_REQUIREMENT
+    if re.search(r"(?:课程名称|典型工作任务|教学内容|课程目标|共建企业)", stripped):
+        return ParagraphRole.COURSE_DESCRIPTION
+    if any(token in stripped for token in ("附录", "附件")):
+        return ParagraphRole.APPENDIX
+    return ParagraphRole.NARRATIVE
 
 
 class ArgumentLocationError(ValueError):
@@ -243,8 +267,8 @@ def _build_paragraph_list(
     pids: list[str],
     result: dict,
     arguments: list[Argument],
-) -> list[ParagraphRecord]:
-    """把 agentkit 节点/摘要重对齐到**字节级段落**，产 ``list[ParagraphRecord]``。
+) -> tuple[list[ParagraphRecord], set[str]]:
+    """Align nodes to canonical paragraphs and return unmapped node ids.
 
     - ``original_content``：逐字节取自只读表解码（LLM 永不撰写原文）。
     - ``argument_tree_ids``：agentkit 节点按 ``text_anchor`` 在字节级段落里精确子串定位
@@ -272,6 +296,7 @@ def _build_paragraph_list(
     # 节点 → 字节级段落。AgentKit paragraph_id 是它自己的 chunk id，不能
     # 当作 OriginalParagraphs 的 canonical paragraph_id 使用。
     nodes_by_pid: dict[str, list[str]] = {pid: [] for pid in pids}
+    unmapped_ids: set[str] = set()
     argument_by_id = {argument.argument_id: argument for argument in arguments}
     for n in nodes:
         anchor = _normalize(n.text_anchor)
@@ -305,36 +330,50 @@ def _build_paragraph_list(
             if narrowed:
                 candidates = narrowed
 
-        # 目标段：exact 逐字优先；失败（anchor 非逐字，常见于表格数据被 LLM 合成
-        # 成句）→ 模糊兜底（chunk 文本 + 数字 + 4-gram 重叠）；再失败落首段，
-        # 保「不漏」不变量、不崩整次解析。
-        target: str | None
-        if len(candidates) == 1:
+        target: str | None = None
+        alignment_status = AlignmentStatus.UNMAPPED
+        alignment_confidence = 0.0
+        provenance = ClaimProvenance.UNMAPPED
+        if len(anchor_matches) == 1:
+            target = next(iter(anchor_matches))
+            alignment_status = AlignmentStatus.EXACT_ANCHOR
+            alignment_confidence = 1.0
+            provenance = ClaimProvenance.VERBATIM
+        elif len(content_matches) == 1:
+            target = next(iter(content_matches))
+            alignment_status = AlignmentStatus.EXACT_CONTENT
+            alignment_confidence = 0.96
+            provenance = ClaimProvenance.VERBATIM
+        elif len(candidates) == 1 and chunk_matches:
             target = next(iter(candidates))
+            alignment_status = AlignmentStatus.FUZZY_HIGH_CONFIDENCE
+            alignment_confidence = 0.82
+            provenance = ClaimProvenance.ANCHORED_PARAPHRASE
         else:
-            target = _fuzzy_locate_pid(anchor, content, ctext, para_norm)
+            target, alignment_confidence = _fuzzy_locate_pid(anchor, content, ctext, para_norm)
             if target is not None:
+                alignment_status = AlignmentStatus.FUZZY_HIGH_CONFIDENCE
+                provenance = ClaimProvenance.ANCHORED_PARAPHRASE
                 logger.warning(
-                    "argument %s exact-locate failed (agentkit_chunk_id=%r, "
-                    "candidates=%s); fuzzy-located to paragraph %s",
-                    n.node_id, cid, sorted(candidates), target,
+                    "argument %s high-confidence fuzzy alignment to paragraph %s (confidence=%.3f)",
+                    n.node_id, target, alignment_confidence,
                 )
-            elif pids:
-                target = pids[0]
-                logger.warning(
-                    "argument %s exact+fuzzy both failed; fallback to first "
-                    "paragraph %s (anchor likely non-verbatim, e.g. table-synthesized)",
-                    n.node_id, target,
-                )
-            else:
-                logger.warning(
-                    "argument %s skipped: no paragraphs to assign", n.node_id
-                )
-                continue
 
-        # source_anchor：
-        # - exact 定位（candidates==1）：用逐字 anchor/content（必在段里，过不变量）
-        # - fuzzy/兜底定位：LLM anchor/content 非逐字 → 从段原文抽一段逐字片段
+        argument = argument_by_id.get(n.node_id)
+        if argument is None:
+            logger.warning("argument tree node %s skipped: not translated", n.node_id)
+            continue
+        if target is None:
+            argument.alignment_status = AlignmentStatus.UNMAPPED
+            argument.alignment_confidence = alignment_confidence
+            argument.claim_provenance = ClaimProvenance.UNMAPPED
+            unmapped_ids.add(n.node_id)
+            logger.warning(
+                "argument %s remains UNMAPPED; excluded from retrieval/hypothesis/rewrite",
+                n.node_id,
+            )
+            continue
+
         if anchor and anchor in para_norm[target]:
             source_anchor = (n.text_anchor or "").strip()
         elif content and content in para_norm[target]:
@@ -342,12 +381,23 @@ def _build_paragraph_list(
         else:
             source_anchor = _extract_verbatim_anchor(anchor, content, para_norm[target])
 
-        argument = argument_by_id.get(n.node_id)
-        if argument is None:
-            logger.warning("argument tree node %s skipped: not translated", n.node_id)
+        if not source_anchor:
+            argument.alignment_status = AlignmentStatus.UNMAPPED
+            argument.alignment_confidence = 0.0
+            argument.claim_provenance = ClaimProvenance.UNMAPPED
+            unmapped_ids.add(n.node_id)
+            logger.warning(
+                "argument %s fuzzy paragraph candidate %s rejected: no verbatim source span",
+                n.node_id, target,
+            )
             continue
+
         argument.paragraph_id = target
         argument.source_anchor = source_anchor
+        argument.source_text = source_anchor
+        argument.alignment_status = alignment_status
+        argument.alignment_confidence = alignment_confidence
+        argument.claim_provenance = provenance
         nodes_by_pid[target].append(n.node_id)
 
     # chunk 摘要 → 字节级段落（按 chunk 文本↔段落文本重叠）
@@ -363,15 +413,20 @@ def _build_paragraph_list(
                     summary_by_pid[pid] = summ
                 break
 
-    return [
-        ParagraphRecord(
-            paragraph_id=pid,
-            summary=summary_by_pid.get(pid, ""),
-            original_content=para_texts[pid],
-            argument_tree_ids=nodes_by_pid[pid],
-        )
-        for pid in pids
-    ]
+    return (
+        [
+            ParagraphRecord(
+                paragraph_id=pid,
+                summary=summary_by_pid.get(pid, ""),
+                original_content=para_texts[pid],
+                role=_classify_paragraph_role(para_texts[pid]),
+                argument_tree_ids=nodes_by_pid[pid],
+            )
+            for pid in pids
+        ],
+        unmapped_ids,
+    )
+
 
 
 def parse(original_paragraphs: OriginalParagraphs, llm: LlmClient) -> ParseOutput:
@@ -432,11 +487,47 @@ def parse(original_paragraphs: OriginalParagraphs, llm: LlmClient) -> ParseOutpu
             except OSError:
                 pass
 
-    argument_tree = _translate_argument_tree(result.get("argument_tree"))
+    # Defensive second boundary check. The inner graph repairs ids before
+    # alignment; this idempotent pass also protects alternate graph/checkpoint
+    # outputs before they are translated into domain.Argument objects.
+    inner_tree = result.get("argument_tree")
+    if inner_tree is not None:
+        from agents.parser.deconstruct.tree_repair import canonicalize_argument_tree
+
+        repair = canonicalize_argument_tree(inner_tree)
+        if repair.changed:
+            logger.warning(
+                "outer parser repaired argument-tree ids: duplicates=%s renamed=%d "
+                "parent_remapped=%d parent_inferred=%d parent_cleared=%d",
+                repair.duplicate_ids,
+                repair.renamed_count,
+                repair.remapped_parent_count,
+                repair.inferred_parent_count,
+                repair.cleared_parent_count,
+            )
+
+    argument_tree = _translate_argument_tree(inner_tree)
     query_time_range = _translate_query_time_range(result.get("query_time_range"))
-    paragraph_list = _build_paragraph_list(
+    paragraph_list, unmapped_ids = _build_paragraph_list(
         original_paragraphs, pids, result, argument_tree
     )
+
+    if unmapped_ids:
+        by_id = {argument.argument_id: argument for argument in argument_tree}
+        retained_ids = set(by_id) - unmapped_ids
+        for argument in argument_tree:
+            if argument.argument_id not in retained_ids:
+                continue
+            parent_id = argument.parent_id
+            visited: set[str] = set()
+            while parent_id in unmapped_ids and parent_id not in visited:
+                visited.add(parent_id)
+                parent = by_id.get(parent_id)
+                parent_id = parent.parent_id if parent is not None else None
+            argument.parent_id = parent_id if parent_id in retained_ids else None
+        argument_tree[:] = [
+            argument for argument in argument_tree if argument.argument_id in retained_ids
+        ]
 
     # 结构不变式自检（agentkit 不可信 → 代码兜底）。
     rebuild_children(argument_tree)

@@ -23,7 +23,15 @@ from typing import Protocol
 
 from pydantic import BaseModel, Field
 
-from domain import Argument, SessionContext, TimeRange
+from domain import (
+    Argument,
+    ClaimDirection,
+    ParagraphRole,
+    RewriteCertainty,
+    RewriteMode,
+    SessionContext,
+    TimeRange,
+)
 from infra.retrieval import Source
 
 __all__ = [
@@ -33,12 +41,48 @@ __all__ = [
     "SafeEditorialLlmCall",
     "RewriteLoopOutcome",
     "RewriteMetadata",
+    "ParagraphRewritePlan",
 ]
 
 
 # --------------------------------------------------------------------------- #
 # outcome 模型（rewrite_loop 节点的产出）
 # --------------------------------------------------------------------------- #
+
+
+class ParagraphRewritePlan(BaseModel):
+    """One paragraph's complete verdict-aware rewrite contract."""
+
+    paragraph_id: str
+    paragraph_role: ParagraphRole = ParagraphRole.UNKNOWN
+    primary_mode: RewriteMode
+    rewrite_modes: list[RewriteMode] = Field(default_factory=list)
+    claim_directions: list[ClaimDirection] = Field(default_factory=list)
+    forward_item_ids: list[str] = Field(default_factory=list)
+    reverse_hypothesis_ids: list[str] = Field(default_factory=list)
+    positive_citation_ids: list[str] = Field(default_factory=list)
+    negative_citation_ids: list[str] = Field(default_factory=list)
+    conflicting_citation_ids: list[str] = Field(default_factory=list)
+    rejected_hypothesis_ids: list[str] = Field(default_factory=list)
+    allowed_assertions: list[str] = Field(default_factory=list)
+    forbidden_assertions: list[str] = Field(default_factory=list)
+    trigger_reasons: list[str] = Field(default_factory=list)
+    certainty_level: RewriteCertainty = RewriteCertainty.LOW
+    diagnosis: list[str] = Field(default_factory=list)
+    forward_decisions: list[dict[str, object]] = Field(default_factory=list)
+    reverse_decisions: list[dict[str, object]] = Field(default_factory=list)
+    supported_evidence: list[str] = Field(default_factory=list)
+    refuting_evidence: list[str] = Field(default_factory=list)
+    conflicting_evidence: list[str] = Field(default_factory=list)
+    citation_map: dict[str, dict[str, str]] = Field(default_factory=dict)
+    claim_evidence_map: dict[str, dict[str, object]] = Field(default_factory=dict)
+    selected_actions: dict[str, str] = Field(default_factory=dict)
+    evidence_requirements: dict[str, str] = Field(default_factory=dict)
+    protected_assertions: list[dict[str, object]] = Field(default_factory=list)
+    authorized_corrections: list[str] = Field(default_factory=list)
+    retry_candidate: str = ""
+    retry_violations: list[str] = Field(default_factory=list)
+    prompt_variant: str = "FULL"
 
 
 class RewriteMetadata(BaseModel):
@@ -51,6 +95,18 @@ class RewriteMetadata(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     argument_ids: list[str] = Field(default_factory=list)
     decision_reason: str = ""
+    rewrite_mode: RewriteMode | None = None
+    claim_directions: list[ClaimDirection] = Field(default_factory=list)
+    negative_source_ids: list[str] = Field(default_factory=list)
+    conflicting_source_ids: list[str] = Field(default_factory=list)
+    rejected_hypothesis_ids: list[str] = Field(default_factory=list)
+    quality_status: str = "PASSED"
+    quality_grade: str = "SUBSTANTIVE"
+    quality_violations: list[str] = Field(default_factory=list)
+    assertions_added: list[str] = Field(default_factory=list)
+    assertion_citation_map: dict[str, list[str]] = Field(default_factory=dict)
+    protected_assertion_ids: list[str] = Field(default_factory=list)
+    fallback_used: bool = False
 
 
 class RewriteLoopOutcome(BaseModel):
@@ -115,6 +171,70 @@ class RewriteLoopOutcome(BaseModel):
     failure_reasons: dict[str, str] = Field(default_factory=dict)
     evidence_backed_rewrite_ms: int = 0
     safe_editorial_rewrite_ms: int = 0
+    chain_failed: bool = False
+    chain_failure_reason: str | None = None
+    content_paragraph_count: int = 0
+    planned_paragraph_count: int = 0
+    rewrite_candidate_paragraph_count: int = 0
+    substantive_rewrite_count: int = 0
+    editorial_minor_count: int = 0
+    no_op_rewrite_count: int = 0
+    failed_rewrite_count: int = 0
+    returned_text_count: int = 0
+    quality_retry_count: int = 0
+    initial_generation_rejected_count: int = 0
+    deterministic_structural_count: int = 0
+    deterministic_minor_count: int = 0
+    fallback_attempted_count: int = 0
+    fallback_substantive_count: int = 0
+    fallback_minor_count: int = 0
+    audited_skip_count: int = 0
+    final_failed_count: int = 0
+    quality_failure_counts: dict[str, int] = Field(default_factory=dict)
+    rewritten_paragraph_count: int = 0
+    paragraph_rewrite_rate: float = 0.0
+    rewrite_mode_counts: dict[str, int] = Field(default_factory=dict)
+    claim_direction_counts: dict[str, int] = Field(default_factory=dict)
+    correction_rewrite_count: int = 0
+    balanced_rewrite_count: int = 0
+    cautious_rewrite_count: int = 0
+    editorial_rewrite_count: int = 0
+    rejected_hypothesis_constraint_count: int = 0
+    total_paragraph_count: int = 0
+    diagnosed_paragraph_count: int = 0
+    rewrite_coverage_rate: float = 0.0
+    forward_verdict_counts: dict[str, int] = Field(default_factory=dict)
+    reverse_verdict_counts: dict[str, int] = Field(default_factory=dict)
+    forward_refuted_correction_count: int = 0
+    inconclusive_cautious_count: int = 0
+    no_evidence_editorial_count: int = 0
+    no_rewrite_reasons: dict[str, str] = Field(default_factory=dict)
+    generated_external_hypothesis_count: int = 0
+    generated_internal_hypothesis_count: int = 0
+    generated_hypothesis_count: int = 0
+    generated_hypothesis_paragraph_count: int = 0
+    searched_hypothesis_count: int = 0
+    internally_verified_hypothesis_count: int = 0
+    judged_hypothesis_count: int = 0
+    actionable_hypothesis_count: int = 0
+    decision_actionable_hypothesis_count: int = 0
+    decision_action_rate: float = 0.0
+    applied_hypothesis_count: int = 0
+    applied_external_hypothesis_count: int = 0
+    applied_internal_hypothesis_count: int = 0
+    hypothesis_action_rate: float = 0.0
+    external_hypothesis_action_rate: float = 0.0
+    internal_hypothesis_action_rate: float = 0.0
+    external_decision_action_rate: float = 0.0
+    internal_decision_action_rate: float = 0.0
+    hypothesis_driven_rewrite_paragraph_count: int = 0
+    hypothesis_paragraph_coverage: float = 0.0
+    hypothesis_content_coverage: float = 0.0
+    substantive_without_hypothesis_count: int = 0
+    action_executor_call_count: int = 0
+    action_executor_success_count: int = 0
+    acceptance_target_met: bool = True
+    acceptance_failures: list[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -155,6 +275,7 @@ class RewriteLlmClient(Protocol):
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
         decision_reasons: dict[str, str] | None = None,
+        rewrite_plan: ParagraphRewritePlan | None = None,
     ) -> str | None: ...
 
     def propose_safe_editorial(
@@ -168,6 +289,7 @@ class RewriteLlmClient(Protocol):
         session_context: SessionContext,
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
+        rewrite_plan: ParagraphRewritePlan | None = None,
     ) -> str | None: ...
 
 
@@ -189,6 +311,7 @@ class RewriteLlmCall:
     query_time_range: TimeRange
     prev_paragraph_text: str | None
     decision_reasons: dict[str, str]
+    rewrite_plan: ParagraphRewritePlan | None
 
 
 @dataclass(frozen=True)
@@ -202,6 +325,7 @@ class SafeEditorialLlmCall:
     session_context: SessionContext
     query_time_range: TimeRange
     prev_paragraph_text: str | None
+    rewrite_plan: ParagraphRewritePlan | None = None
 
 
 class FakeRewriteLlmClient:
@@ -247,6 +371,7 @@ class FakeRewriteLlmClient:
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
         decision_reasons: dict[str, str] | None = None,
+        rewrite_plan: ParagraphRewritePlan | None = None,
     ) -> str | None:
         decision_reasons = dict(decision_reasons or {})
         self.calls.append(
@@ -260,6 +385,7 @@ class FakeRewriteLlmClient:
                 query_time_range=query_time_range,
                 prev_paragraph_text=prev_paragraph_text,
                 decision_reasons=decision_reasons,
+                rewrite_plan=rewrite_plan,
             )
         )
         if self._propose_factory is not None:
@@ -285,6 +411,7 @@ class FakeRewriteLlmClient:
         session_context: SessionContext,
         query_time_range: TimeRange,
         prev_paragraph_text: str | None,
+        rewrite_plan: ParagraphRewritePlan | None = None,
     ) -> str | None:
         self.safe_calls.append(
             SafeEditorialLlmCall(
@@ -297,6 +424,7 @@ class FakeRewriteLlmClient:
                 session_context=session_context,
                 query_time_range=query_time_range,
                 prev_paragraph_text=prev_paragraph_text,
+                rewrite_plan=rewrite_plan,
             )
         )
         if self._safe_propose_factory is not None:

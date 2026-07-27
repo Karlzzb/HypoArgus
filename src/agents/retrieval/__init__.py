@@ -26,6 +26,7 @@ from agents.retrieval.contract import (
     RetrievalOutcome,
     RetrievalRuntime,
     build_search_agent_payload,
+    build_single_search_agent_payload,
     map_citations,
     map_decisions,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "map_citations",
     "map_decisions",
     "build_search_agent_payload",
+    "build_single_search_agent_payload",
     "real_retrieval",
     "build_real_retrieval",
     "real_rewrite_recovery",

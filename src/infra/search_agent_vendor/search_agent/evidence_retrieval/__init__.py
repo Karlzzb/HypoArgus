@@ -15,6 +15,9 @@ from .slot_aggregation import (
 from .scope_guard import ScopeCompatibility, apply_scope_guard, check_scope_compatibility
 from .pair_consistency import check_pair_consistency
 from .gap_retrieval import GapRetrievalPlan, plan_gap_retrieval
+from .observation_pool import ObservationPool, ObservationRecord, ObservationStatus
+from .prompt_factory import PromptFactory, PromptKind
+from .react_planner import PlannerDecision, PlannerToolCall, ReActPlanner
 from .schemas import (
     EvidenceCandidate, EvidenceItem, EvidenceQuality, EvidenceRelation,
     ExecutionStatus, ForwardItem, LineType, ParagraphSearchInput,
@@ -50,6 +53,9 @@ __all__ = [
     "ScopeCompatibility", "apply_scope_guard", "check_scope_compatibility",
     "check_pair_consistency",
     "GapRetrievalPlan", "plan_gap_retrieval",
+    "ObservationPool", "ObservationRecord", "ObservationStatus",
+    "PlannerDecision", "PlannerToolCall", "ReActPlanner",
+    "PromptFactory", "PromptKind",
     "AgentRunStatus", "AtomicClaimDecision", "CitationJudgment", "CitationProvenance",
     "CitationRecord", "EvidenceGap", "ParagraphInput", "PublicWarning",
     "SearchAgentInputState", "SearchAgentOutputState", "TaskDecision", "TraceReference",

@@ -46,11 +46,15 @@ class EvidenceRetrievalDependencies:
     structured_client: Any | None = None
     judge: EvidenceJudge | None = None
     batch_judge: Any | None = None
+    # Shared ReAct Planner model.  ``structured_intent_model`` remains as a
+    # compatibility alias for callers that still inject the old dependency,
+    # but the execution path must use the shared planner only once.
+    planner_model: Any | None = None
     structured_intent_model: Any | None = None
     structured_snapshot_repository: Any | None = None
 
     @classmethod
-    def defaults(cls, config: EvidenceRetrievalConfig) -> "EvidenceRetrievalDependencies":
+    def defaults(cls, config: EvidenceRetrievalConfig) -> EvidenceRetrievalDependencies:
         return cls.with_capabilities(
             config,
             None,
@@ -64,14 +68,23 @@ class EvidenceRetrievalDependencies:
         config: EvidenceRetrievalConfig,
         llm: Any | None,
         *,
-        structured_intent_llm_enabled: bool,
+        structured_intent_llm_enabled: bool = False,
         evidence_judge_llm_enabled: bool,
+        planner_llm_enabled: bool | None = None,
         **overrides: Any,
-    ) -> "EvidenceRetrievalDependencies":
+    ) -> EvidenceRetrievalDependencies:
         """Build one dependency graph while independently wiring both LLM capabilities."""
-        from .evidence_judge import StructuredLLMEvidenceJudge, StructuredLLMBatchEvidenceJudge
+        from .evidence_judge import (
+            StructuredLLMBatchEvidenceJudge,
+            StructuredLLMEvidenceJudge,
+        )
 
-        if (structured_intent_llm_enabled or evidence_judge_llm_enabled) and llm is None:
+        planner_enabled = (
+            structured_intent_llm_enabled
+            if planner_llm_enabled is None
+            else planner_llm_enabled
+        )
+        if (planner_enabled or evidence_judge_llm_enabled) and llm is None:
             raise ValueError("enabled SearchAgent LLM capabilities require one shared LLM client")
 
         deterministic_judge = DeterministicEvidenceJudge()
@@ -86,12 +99,15 @@ class EvidenceRetrievalDependencies:
                 if evidence_judge_llm_enabled
                 else SingleJudgeBatchAdapter(deterministic_judge)
             ),
-            structured_intent_model=llm if structured_intent_llm_enabled else None,
+            planner_model=llm if planner_enabled else None,
+            # Keep the alias populated only for legacy callers.  New code must
+            # read planner_model and must not create a nested SQ LLM call.
+            structured_intent_model=llm if planner_enabled else None,
         )
         values.update(overrides)
         return cls(**values).complete(config)
 
-    def complete(self, config: EvidenceRetrievalConfig) -> "EvidenceRetrievalDependencies":
+    def complete(self, config: EvidenceRetrievalConfig) -> EvidenceRetrievalDependencies:
         if self.web_search is None:
             self.web_search = VolcanoWebSearchClient(config)
         if self.web_fetcher is None:
@@ -119,8 +135,9 @@ class EvidenceRetrievalDependencies:
             self.structured_snapshot_repository,
         ]
         batch_model = getattr(self.batch_judge, "model", None)
-        if self.structured_intent_model is not None and self.structured_intent_model is not batch_model:
-            dependencies.append(self.structured_intent_model)
+        planner_model = self.planner_model or self.structured_intent_model
+        if planner_model is not None and planner_model is not batch_model:
+            dependencies.append(planner_model)
         dependencies.append(self.batch_judge)
         for dependency in dependencies:
             if dependency is None or id(dependency) in seen:

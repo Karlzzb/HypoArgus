@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
@@ -37,6 +38,11 @@ class ExecutionStatus(str, Enum):
 class TerminationReason(str, Enum):
     SUFFICIENT = "SUFFICIENT"
     EXHAUSTED = "EXHAUSTED"
+    EVIDENCE_SUFFICIENT = "EVIDENCE_SUFFICIENT"
+    MAX_ITERATIONS = "MAX_ITERATIONS"
+    MAX_TOOL_CALLS = "MAX_TOOL_CALLS"
+    NO_NEW_EVIDENCE = "NO_NEW_EVIDENCE"
+    REQUIRED_TOOL_FAILED = "REQUIRED_TOOL_FAILED"
     TIMEOUT = "TIMEOUT"
     NO_AVAILABLE_ROUTE = "NO_AVAILABLE_ROUTE"
     INVALID_INPUT = "INVALID_INPUT"
@@ -56,6 +62,17 @@ class EvidenceRelation(str, Enum):
     REFUTE = "REFUTE"
     SUPPLEMENT = "SUPPLEMENT"
     NEUTRAL = "NEUTRAL"
+
+
+class JudgmentMode(str, Enum):
+    FACT_VERIFICATION = "FACT_VERIFICATION"
+    RECOMMENDATION_RATIONALE = "RECOMMENDATION_RATIONALE"
+
+
+class EvidenceRole(str, Enum):
+    DIRECT_SUPPORT = "DIRECT_SUPPORT"
+    RATIONALE_SUPPORT = "RATIONALE_SUPPORT"
+    CONTEXT_ONLY = "CONTEXT_ONLY"
 
 
 class NeutralReason(str, Enum):
@@ -126,6 +143,7 @@ class ForwardItem(StrictModel):
     existing_evidence_text: str | None = None
     source_refs: list[dict[str, Any]] = Field(default_factory=list)
     required_slots: list[str] = Field(default_factory=list)
+    required_tools: list[Literal["WEB", "KB", "SQ"]] = Field(default_factory=list)
 
 
 class ReverseItem(StrictModel):
@@ -133,6 +151,7 @@ class ReverseItem(StrictModel):
     target_text: str = Field(min_length=1)
     relation_to_original: Literal["oppose", "advance", "expand"] = "oppose"
     required_slots: list[str] = Field(default_factory=list)
+    required_tools: list[Literal["WEB", "KB", "SQ"]] = Field(default_factory=list)
 
 
 class ParagraphSearchInput(StrictModel):
@@ -142,6 +161,10 @@ class ParagraphSearchInput(StrictModel):
     argument_context: ArgumentContext = Field(default_factory=ArgumentContext)
     forward_items: list[ForwardItem] = Field(default_factory=list)
     reverse_items: list[ReverseItem] = Field(default_factory=list)
+    # Kept on the internal request so the ORIGINAL_EVIDENCE track survives
+    # the public-to-batch adapter and can be reflected in TaskDecision.
+    original_items: list[dict[str, Any]] = Field(default_factory=list)
+    hypothesis_items: list[dict[str, Any]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def unique_item_ids(self):
@@ -211,6 +234,9 @@ class RetrievalTask(StrictModel):
     argument_type: str = "QUALITATIVE_CLAIM"
     organization_context: dict[str, Any] = Field(default_factory=dict)
     rewrite_evidence_recovery: bool = False
+    required_tools: list[Literal["WEB", "KB", "SQ"]] = Field(default_factory=list)
+    item_type: Literal["claim", "evidence", "hypothesis", "original_evidence"] = "claim"
+    judgment_mode: JudgmentMode = JudgmentMode.FACT_VERIFICATION
 
     @model_validator(mode="after")
     def reverse_has_hypothesis(self):
@@ -275,6 +301,9 @@ class EvidenceItem(StrictModel):
     scope_compatible: bool = True
     scope_mismatch_reasons: list[str] = Field(default_factory=list)
     context_window: dict[str, Any] = Field(default_factory=dict)
+    judgment_mode: JudgmentMode = JudgmentMode.FACT_VERIFICATION
+    evidence_role: EvidenceRole = EvidenceRole.DIRECT_SUPPORT
+    rationale_sufficient: bool = False
 
 
 class PreparedContext(StrictModel):
@@ -315,6 +344,9 @@ class JudgeResult(StrictModel):
     scope_compatible: bool = True
     scope_mismatch_reasons: list[str] = Field(default_factory=list)
     claim_results: list["ClaimJudgeResult"] = Field(default_factory=list)
+    judgment_mode: JudgmentMode = JudgmentMode.FACT_VERIFICATION
+    evidence_role: EvidenceRole = EvidenceRole.DIRECT_SUPPORT
+    rationale_sufficient: bool = False
 
 
 class ClaimJudgeResult(StrictModel):
@@ -342,6 +374,9 @@ class ClaimJudgeResult(StrictModel):
     matched_claim_id: str | None = None
     override_reason: str | None = None
     numeric_override_allowed: bool = False
+    judgment_mode: JudgmentMode = JudgmentMode.FACT_VERIFICATION
+    evidence_role: EvidenceRole = EvidenceRole.DIRECT_SUPPORT
+    rationale_sufficient: bool = False
 
 
 class CandidateJudgeRecord(StrictModel):
@@ -383,6 +418,9 @@ class VerificationResult(StrictModel):
     coverage_conflicts: list[str] = Field(default_factory=list)
     claim_logic_operator: str = "SINGLE"
     atomic_claim_verdicts: dict[str, str] = Field(default_factory=dict)
+    judgment_mode: JudgmentMode = JudgmentMode.FACT_VERIFICATION
+    evidence_role: EvidenceRole = EvidenceRole.DIRECT_SUPPORT
+    rationale_sufficient: bool = False
 
 
 class ErrorDetail(StrictModel):
@@ -487,6 +525,97 @@ class SearchAgentBatchOutput(StrictModel):
     integration_guard: dict[str, Any] = Field(default_factory=dict)
 
 
+_RECOMMENDATION_MODAL = re.compile(
+    r"(?:建议|应当|应该|应予|可考虑|有必要|必须|无需|仅需|还需|需要|需|宜|值得)"
+)
+_RECOMMENDATION_ACTION = re.compile(
+    r"(?:增设|新增|增加|引入|补充|优化|完善|改进|强化|加强|建立|构建|建设|"
+    r"调整|替换|加入|纳入|融入|开设|采用|配置|设置|参与|完成|掌握|"
+    r"培养|强调|涵盖|侧重|提升|推进|实施)"
+)
+_EXPLICIT_RECOMMENDATION = re.compile(
+    r"(?:建议|可考虑|有必要|是必要的|值得).{0,80}"
+    r"(?:增设|新增|增加|引入|补充|优化|完善|改进|强化|加强|建立|构建|"
+    r"建设|调整|替换|加入|纳入|融入|开设|采用|配置|设置|参与|完成|"
+    r"掌握|培养|强调|涵盖|侧重|提升|推进|实施)"
+    r"|(?:增设|新增|增加|引入|补充|优化|完善|改进|强化|加强|建立|构建|"
+    r"建设|调整|替换|加入|纳入|融入|开设|采用|配置|设置|参与|完成|"
+    r"掌握|培养|强调|涵盖|侧重|提升|推进|实施).{0,40}"
+    r"(?:有必要|是必要的|值得)"
+)
+_NORMATIVE_IMPROVEMENT = re.compile(
+    r"(?:应当|应该|还应|应|需要|还需|需).{0,20}"
+    r"(?:增设|新增|增加|引入|补充|优化|完善|改进|强化|加强|建立|构建|"
+    r"建设|调整|替换|加入|纳入|融入|开设|配置|设置|培养|强调|涵盖|"
+    r"侧重|提升|推进)"
+)
+_FACTUAL_POLICY_ASSERTION = re.compile(
+    r"(?:政策|文件|法律|法规|条例|办法|通知|标准|规范|指南|细则|纲要|意见|方案).{0,24}"
+    r"(?:规定|明确|要求|指出|提出)"
+)
+_FACTUAL_SOURCE_ATTRIBUTION = re.compile(
+    r"^(?:根据|依据|按照).{0,100}"
+    r"(?:《[^》]+》|政策|文件|法律|法规|条例|办法|通知|标准|规范|"
+    r"指南|细则|纲要|意见|方案)"
+)
+_FACTUAL_NUMERIC_ASSERTION = re.compile(
+    r"(?:达到|为|占|同比|增长|下降|超过|低于|不低于|至少|不少于|"
+    r"不超过|最短|最长).{0,16}"
+    r"\d+(?:\.\d+)?\s*(?:%|％|万|亿|元|人|项|门|个|年|学分|小时|个月|月)"
+)
+_RECOMMENDATION_IMPERATIVE = re.compile(
+    r"^(?:建议)?(?:在|对|将|通过)?[^，；。]{0,24}"
+    r"(?:增设|新增|增加|引入|补充|优化|完善|改进|强化|加强|建立|构建|"
+    r"建设|调整|替换|纳入|融入|开设|采用|配置|设置|参与|完成|培养|"
+    r"提升|推进|实施)"
+)
+
+
+def infer_judgment_mode(text: str) -> JudgmentMode:
+    """Classify by proposition structure, not by a modal keyword alone."""
+
+    normalized = " ".join(str(text or "").split())
+    # Explicit proposals remain recommendations even when their background
+    # cites a policy, standard or plan.
+    if _EXPLICIT_RECOMMENDATION.search(normalized):
+        return JudgmentMode.RECOMMENDATION_RATIONALE
+    # Numeric thresholds and directly attributed policy clauses remain strict.
+    if _FACTUAL_NUMERIC_ASSERTION.search(normalized):
+        return JudgmentMode.FACT_VERIFICATION
+    if _FACTUAL_POLICY_ASSERTION.search(normalized):
+        return JudgmentMode.FACT_VERIFICATION
+    if _NORMATIVE_IMPROVEMENT.search(normalized):
+        return JudgmentMode.RECOMMENDATION_RATIONALE
+    if (
+        _FACTUAL_SOURCE_ATTRIBUTION.search(normalized)
+    ):
+        return JudgmentMode.FACT_VERIFICATION
+    if (
+        _RECOMMENDATION_MODAL.search(normalized)
+        and _RECOMMENDATION_ACTION.search(normalized)
+    ) or _RECOMMENDATION_IMPERATIVE.search(normalized):
+        return JudgmentMode.RECOMMENDATION_RATIONALE
+    return JudgmentMode.FACT_VERIFICATION
+
+
+def _recommendation_required_slots(text: str, requested: list[str]) -> list[str]:
+    """Retain slots only when the recommendation explicitly depends on scope."""
+
+    normalized = " ".join(str(text or "").split())
+    explicitly_scoped = bool(
+        re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", normalized)
+        or re.search(
+            r"\d+(?:\.\d+)?\s*(?:门|项|个|人|家|所|学分|课时|小时|%|％|倍)",
+            normalized,
+        )
+        or re.search(
+            r"(?:仅限|限定|必须在|截至|面向特定|仅适用于|按照.+(?:政策|标准|条文))",
+            normalized,
+        )
+    )
+    return list(requested) if explicitly_scoped else []
+
+
 def build_retrieval_tasks(request: SearchAgentBatchInput) -> list[RetrievalTask]:
     """Flatten a validated request while preserving paragraph/item order."""
     tasks: list[RetrievalTask] = []
@@ -509,11 +638,21 @@ def build_retrieval_tasks(request: SearchAgentBatchInput) -> list[RetrievalTask]
         for item in paragraph.forward_items:
             ordinal += 1
             claim_group = atomize_claim(item.target_text, line_type="forward")
+            original_item_ids = {
+                str(row.get("item_id") or row.get("evidence_id") or "")
+                for row in paragraph.original_items
+            }
             tasks.append(RetrievalTask(
                 task_id=f"{request.request_id}:task:{ordinal}", line_type=LineType.FORWARD,
                 node_id=item.item_id, item_id=item.item_id, target_text=item.target_text,
                 required_slots=item.required_slots, existing_evidence_text=item.existing_evidence_text,
                 source_refs=item.source_refs,
+                required_tools=list(item.required_tools),
+                item_type=(
+                    "original_evidence"
+                    if item.item_id in original_item_ids
+                    else item.item_type
+                ),
                 retrieval_goal=RetrievalGoal.VERIFY_ORIGINAL, **common,
                 atomic_claims=claim_group.atomic_claims,
                 claim_logic_operator=claim_group.logic_operator,
@@ -522,12 +661,29 @@ def build_retrieval_tasks(request: SearchAgentBatchInput) -> list[RetrievalTask]
         for item in paragraph.reverse_items:
             ordinal += 1
             normalized = normalize_reverse_hypothesis(item.target_text)
-            claim_group = atomize_claim(normalized["normalized_hypothesis"], line_type="reverse")
+            judgment_mode = infer_judgment_mode(item.target_text)
+            claim_group = atomize_claim(
+                normalized["normalized_hypothesis"],
+                line_type="reverse",
+                recommendation=(
+                    judgment_mode is JudgmentMode.RECOMMENDATION_RATIONALE
+                ),
+            )
             tasks.append(RetrievalTask(
                 task_id=f"{request.request_id}:task:{ordinal}", line_type=LineType.REVERSE,
                 node_id=item.item_id, item_id=item.item_id, hypothesis_id=getattr(item, 'hypothesis_id', None) or f"h_{item.item_id}",
-                target_text=item.target_text, required_slots=item.required_slots,
+                target_text=item.target_text,
+                required_slots=(
+                    _recommendation_required_slots(
+                        item.target_text, item.required_slots
+                    )
+                    if judgment_mode is JudgmentMode.RECOMMENDATION_RATIONALE
+                    else item.required_slots
+                ),
                 relation_to_original=item.relation_to_original,
+                required_tools=list(item.required_tools),
+                item_type="hypothesis",
+                judgment_mode=judgment_mode,
                 retrieval_goal=RetrievalGoal.VERIFY_HYPOTHESIS, **common,
                 atomic_claims=claim_group.atomic_claims,
                 claim_logic_operator=claim_group.logic_operator,

@@ -52,7 +52,12 @@ def _lcs_slice(doc_text: str, anchor: str) -> str:
 
 
 def _signal_window(doc_text: str, *sources: str) -> str:
-    """从 sources 提数字 + 4-gram，在原文找含信号最多的句窗口。"""
+    """从 sources 提数字 + 4-gram，在原文找含信号最多的句窗口。
+
+    旧实现只从数字出现位置展开窗口；没有数字的普通论点永远无法修复，
+    随后会保留 LLM 改写 anchor。这里同时从高辨识度 4-gram 的原文命中位置
+    生成候选，并要求多信号共同命中，避免一个常见短语把节点错绑到任意段落。
+    """
     key = " ".join(s for s in sources if s)
     if not key:
         return ""
@@ -69,11 +74,16 @@ def _signal_window(doc_text: str, *sources: str) -> str:
         return ""
     best_win = ""
     best_score = 0.0
+    best_hits = 0
     seen_pos: set[int] = set()
-    for num in nums:
+    candidate_signals = [*sorted(nums), *sorted(grams, key=len, reverse=True)]
+    # Bound worst-case scanning for very long LLM content while retaining the most
+    # discriminative signals. Numbers are always kept; grams are capped.
+    candidate_signals = [*sorted(nums), *[g for g in candidate_signals if g not in nums][:80]]
+    for signal in candidate_signals:
         start = 0
         while True:
-            pos = doc_text.find(num, start)
+            pos = doc_text.find(signal, start)
             if pos < 0:
                 break
             start = pos + 1
@@ -83,21 +93,21 @@ def _signal_window(doc_text: str, *sources: str) -> str:
             win = _sentence_window(doc_text, pos)
             if not win:
                 continue
-            score = 0.0
-            for n2 in nums:
-                if n2 in win:
-                    score += 10.0
-            for g in grams:
-                if g in win:
-                    score += 1.0
-            if score > best_score:
+            number_hits = sum(1 for value in nums if value in win)
+            gram_hits = sum(1 for value in grams if value in win)
+            score = number_hits * 10.0 + gram_hits
+            total_hits = number_hits + gram_hits
+            if score > best_score or (score == best_score and total_hits > best_hits):
                 best_score = score
+                best_hits = total_hits
                 best_win = win
-    return best_win if best_score > 0 else ""
+    # A lone generic four-character overlap is not enough to establish provenance.
+    minimum_hits = 1 if nums else 2
+    return best_win if best_score > 0 and best_hits >= minimum_hits else ""
 
 
-def _repair_one(node, doc_text: str, doc_norm: str) -> tuple[str, str | None]:
-    """返回 (新 text_anchor, 命中信号；None=未修保留原值)。"""
+def _repair_one(node, doc_text: str, doc_norm: str) -> tuple[str, str]:
+    """返回 ``(逐字 anchor, 命中方式)``；无法证明时返回空串/``unmapped``。"""
     anchor = node.text_anchor or ""
     content = node.content or ""
 
@@ -111,7 +121,7 @@ def _repair_one(node, doc_text: str, doc_norm: str) -> tuple[str, str | None]:
     if win:
         return win, "signal"
 
-    return anchor, None  # 抽不出，保留 LLM 原值
+    return "", "unmapped"  # 抽不出时禁止保留 LLM 改写 anchor
 
 
 def repair_anchors(tree: ArgumentationTree, doc_text: str) -> ArgumentationTree:
@@ -120,14 +130,22 @@ def repair_anchors(tree: ArgumentationTree, doc_text: str) -> ArgumentationTree:
         return tree
     doc_norm = _normalize(doc_text)
     fixed = 0
+    unmapped = 0
     for node in tree.nodes:
         new_anchor, signal = _repair_one(node, doc_text, doc_norm)
-        if signal is None:
+        if signal == "unmapped":
+            node.text_anchor = ""
+            node.paragraph_id = None
+            unmapped += 1
+            logger.warning("repair_anchors: node %s 无可靠逐字 anchor，标记未映射", node.node_id)
             continue
-        if new_anchor and new_anchor != (node.text_anchor or ""):
+        if new_anchor != (node.text_anchor or ""):
             node.text_anchor = new_anchor
             fixed += 1
-    logger.info("repair_anchors: 修复 %d/%d 个节点 anchor", fixed, len(tree.nodes))
+    logger.info(
+        "repair_anchors: 修复 %d/%d 个节点 anchor，未映射 %d 个",
+        fixed, len(tree.nodes), unmapped,
+    )
     return tree
 
 

@@ -16,8 +16,12 @@ def _authority(item: EvidenceItem) -> float:
         return 0.9
     if item.source_type == SourceType.KNOWLEDGE_BASE:
         return 0.75
+    if item.metadata.get("source_quality_tier") == "LOW":
+        return 0.30
     host = (urlsplit(item.source_ref.url or "").hostname or "").lower()
-    if host.endswith((".gov.cn", ".gov", ".edu.cn", ".edu")):
+    if item.metadata.get("source_quality_tier") == "PREFERRED" or host.endswith(
+        (".gov.cn", ".gov", ".edu.cn", ".edu")
+    ):
         return 0.9
     return 0.55
 

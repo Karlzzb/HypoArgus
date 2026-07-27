@@ -30,6 +30,7 @@ from domain import (
     EvidenceDecision,
     EvidenceVerdict,
     Hypothesis,
+    HypothesisOrigin,
     ParagraphRecord,
     ProgramContext,
     RewriteEligibility,
@@ -114,8 +115,52 @@ def _hypotheses_from_state(state: dict[str, Any]) -> dict[str, list[Hypothesis]]
     }
 
 
+def _hypothesis_owner_map(
+    hypotheses: dict[str, list[Hypothesis]],
+    arguments: list[Argument],
+    paragraphs: list[ParagraphRecord],
+) -> dict[str, tuple[str | None, str]]:
+    argument_by_id = {row.argument_id: row for row in arguments}
+    paragraph_ids = {row.paragraph_id for row in paragraphs}
+    owners: dict[str, tuple[str | None, str]] = {}
+    for owner_key, rows in hypotheses.items():
+        for hypothesis in rows:
+            if hypothesis.paragraph_id not in paragraph_ids:
+                raise ResultProjectionError(
+                    f"Hypothesis {hypothesis.hypothesis_id} 引用了不存在的段落 "
+                    f"{hypothesis.paragraph_id}"
+                )
+            if hypothesis.origin is HypothesisOrigin.PARAGRAPH:
+                if hypothesis.argument_id:
+                    raise ResultProjectionError(
+                        f"Paragraph Hypothesis {hypothesis.hypothesis_id} 不得伪造 Argument"
+                    )
+                owner = (None, hypothesis.paragraph_id)
+            else:
+                argument_id = hypothesis.argument_id or owner_key
+                argument = argument_by_id.get(argument_id)
+                if argument is None:
+                    raise ResultProjectionError(
+                        f"Hypothesis {hypothesis.hypothesis_id} 引用了不存在的 Argument "
+                        f"{argument_id}"
+                    )
+                if hypothesis.paragraph_id != argument.paragraph_id:
+                    raise ResultProjectionError(
+                        f"Hypothesis {hypothesis.hypothesis_id} 的 paragraph_id 未原样传递"
+                    )
+                owner = (argument_id, hypothesis.paragraph_id)
+            previous = owners.get(hypothesis.hypothesis_id)
+            if previous is not None and previous != owner:
+                raise ResultProjectionError(
+                    f"Hypothesis {hypothesis.hypothesis_id} 存在多个归属"
+                )
+            owners[hypothesis.hypothesis_id] = owner
+    return owners
+
+
 def _normalized_text(value: str) -> str:
     return re.sub(r"\s+", "", value or "")
+
 
 
 def _argument_owner_map(
@@ -277,12 +322,21 @@ def _warnings_from_state(state: dict[str, Any]) -> list[ResultWarning]:
     )
     warnings: list[ResultWarning] = []
     if retry_ids:
+        recovered_retry_ids = [
+            paragraph_id for paragraph_id in retry_ids if paragraph_id in fallback_ids
+        ]
         warnings.append(
             ResultWarning(
                 code="REWRITE_LLM_PARTIAL_FAILED",
-                message=f"{len(retry_ids)}个问题段落第一次重写失败，已执行重试。",
+                message=(
+                    f"{len(retry_ids)}个段落第一次生成未通过质量校验，已执行精简重试；"
+                    f"其中{len(recovered_retry_ids)}个使用确定性编辑兜底。"
+                ),
                 paragraph_ids=retry_ids,
-                details={"retry_count": 1},
+                details={
+                    "retry_count": 1,
+                    "fallback_generated_paragraph_ids": recovered_retry_ids,
+                },
             )
         )
     if failed_ids:
@@ -339,9 +393,18 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
     arguments = _arguments_from_state(state)
     argument_by_id = {row.argument_id: row for row in arguments}
     owner_by_argument = _argument_owner_map(arguments, state_paragraphs)
+    state_hypotheses = _hypotheses_from_state(state)
+    owner_by_hypothesis = _hypothesis_owner_map(
+        state_hypotheses, arguments, state_paragraphs
+    )
     decisions = dict(state.get("evidence_decisions") or {})
     argument_decision_ids = set(argument_by_id).intersection(decisions)
-    if len(result.diagnoses) != len(argument_decision_ids):
+    projected_decision_ids = {
+        diagnosis.argument_id
+        for diagnosis in result.diagnoses
+        if diagnosis.argument_id in argument_decision_ids
+    }
+    if projected_decision_ids != argument_decision_ids:
         raise ResultProjectionError("原文 Argument Decision 未完整投影")
 
     diagnosis_by_id = {row.diagnosis_id: row for row in result.diagnoses}
@@ -377,10 +440,21 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
             )
 
     for diagnosis in result.diagnoses:
-        expected_paragraph_id = owner_by_argument.get(diagnosis.argument_id)
+        expected_paragraph_id = (
+            owner_by_argument.get(diagnosis.argument_id)
+            if diagnosis.argument_id
+            else None
+        )
+        if expected_paragraph_id is None and diagnosis.hypothesis_id:
+            owner = owner_by_hypothesis.get(diagnosis.hypothesis_id)
+            expected_paragraph_id = owner[1] if owner is not None else None
         if expected_paragraph_id is None or diagnosis.paragraph_id != expected_paragraph_id:
             raise ResultProjectionError(
-                f"诊断 {diagnosis.diagnosis_id} 未按 Argument 原始归属定位"
+                f"诊断 {diagnosis.diagnosis_id} 未按 Argument/Hypothesis 原始归属定位"
+            )
+        if diagnosis.argument_id is None and diagnosis.hypothesis_id is None:
+            raise ResultProjectionError(
+                f"诊断 {diagnosis.diagnosis_id} 缺少可追溯 Argument/Hypothesis"
             )
         paragraph = paragraph_by_id[diagnosis.paragraph_id]
         if not _normalized_text(diagnosis.target_text) or _normalized_text(
@@ -418,16 +492,27 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
             raise ResultProjectionError(f"修订 {revision.revision_id} original_text 不完整")
         if revision.proposed_text != paragraph.proposed_content:
             raise ResultProjectionError(f"修订 {revision.revision_id} proposed_text 不一致")
+        if not revision.hypothesis_id:
+            raise ResultProjectionError(f"修订 {revision.revision_id} 缺少 Hypothesis")
+        hypothesis_owner = owner_by_hypothesis.get(revision.hypothesis_id)
+        if hypothesis_owner is None or hypothesis_owner[1] != revision.paragraph_id:
+            raise ResultProjectionError(
+                f"修订 {revision.revision_id} 的 Hypothesis 归属错误"
+            )
         if not set(revision.source_ids).issubset(source_by_id):
             raise ResultProjectionError(f"修订 {revision.revision_id} 引用了不存在的 Source")
 
     affected = [
         row for row in result.paragraphs if row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
     ]
-    if any(not row.diagnosis_ids or not row.revision_id or not row.proposed_content for row in affected):
-        raise ResultProjectionError("存在 OPTIMIZE/FIX 段落但没有完整段落修改建议")
-    if len(affected) != len(result.revisions):
-        raise ResultProjectionError("affected_paragraph_count 必须等于 revision_count")
+    if any(not row.diagnosis_ids for row in affected):
+        raise ResultProjectionError("存在 OPTIMIZE/FIX 段落但没有诊断依据")
+    # 新 Rewrite 契约中，诊断覆盖与有效重写覆盖是两个独立指标：问题段落可因
+    # 质量门禁、覆盖率上限等原因暂时没有 revision，不能因此让整个 Job 投影失败。
+    # 已返回的 revision 仍必须完整，并且只能归属于 OPTIMIZE/FIX 段落。
+    affected_ids = {row.paragraph_id for row in affected}
+    if any(row.paragraph_id not in affected_ids for row in result.revisions):
+        raise ResultProjectionError("Revision 必须归属于 OPTIMIZE/FIX 段落")
     if result.summary.paragraph_count != len(result.paragraphs):
         raise ResultProjectionError("summary.paragraph_count 不一致")
     if result.summary.diagnosis_count != len(result.diagnoses):
@@ -481,36 +566,11 @@ class DiagnosisResultProjector:
             for rows in hypotheses_by_argument.values()
             for row in rows
         }
-        hypothesis_owner: dict[str, tuple[str, str]] = {}
-        for argument_id, rows in hypotheses_by_argument.items():
-            argument = argument_by_id.get(argument_id)
-            if argument is None:
-                raise ResultProjectionError(
-                    f"Hypothesis 集合引用了不存在的 Argument {argument_id}"
-                )
-            for hypothesis in rows:
-                if hypothesis.argument_id != argument_id:
-                    raise ResultProjectionError(
-                        f"Hypothesis {hypothesis.hypothesis_id} 的 argument_id 未原样传递"
-                    )
-                if hypothesis.paragraph_id != argument.paragraph_id:
-                    raise ResultProjectionError(
-                        f"Hypothesis {hypothesis.hypothesis_id} 的 paragraph_id 未原样传递"
-                    )
-                hypothesis_owner[hypothesis.hypothesis_id] = (
-                    argument_id,
-                    hypothesis.paragraph_id,
-                )
+        hypothesis_owner = _hypothesis_owner_map(
+            hypotheses_by_argument, arguments, paragraphs
+        )
         for argument in arguments:
             for hypothesis in argument.candidate_hypotheses:
-                if hypothesis.argument_id != argument.argument_id:
-                    raise ResultProjectionError(
-                        f"Hypothesis {hypothesis.hypothesis_id} 的 argument_id 未原样传递"
-                    )
-                if hypothesis.paragraph_id != argument.paragraph_id:
-                    raise ResultProjectionError(
-                        f"Hypothesis {hypothesis.hypothesis_id} 的 paragraph_id 未原样传递"
-                    )
                 hypothesis_by_id.setdefault(hypothesis.hypothesis_id, hypothesis)
                 hypothesis_owner.setdefault(
                     hypothesis.hypothesis_id,
@@ -632,23 +692,46 @@ class DiagnosisResultProjector:
             )
             source_ids = [source_id for source_id in source_ids if source_id in admitted_source_by_id]
             if rewrite_type is RewriteType.EVIDENCE_BACKED and not source_ids:
-                continue
-            if rewrite_type is RewriteType.SAFE_EDITORIAL:
+                raise ResultProjectionError(
+                    f"证据型修订段落 {paragraph_id} 缺少准入 Source"
+                )
+            if rewrite_type in {
+                RewriteType.JUDGMENT_DRIVEN,
+                RewriteType.DOCUMENT_INTERNAL,
+                RewriteType.SAFE_EDITORIAL,
+            }:
                 source_ids = []
+            if metadata is not None and not metadata.hypothesis_ids:
+                raise ResultProjectionError(
+                    f"实质修订段落 {paragraph_id} 的 RewriteMetadata 缺少 Hypothesis"
+                )
             hypothesis_id = (
                 metadata.hypothesis_ids[0]
-                if metadata is not None and metadata.hypothesis_ids
+                if metadata is not None
                 else eligible_rows[0].hypothesis_id
-                if eligible_rows
+                if eligible_rows and eligible_rows[0].hypothesis_id
                 else None
             )
+            if not hypothesis_id:
+                raise ResultProjectionError(
+                    f"实质修订段落 {paragraph_id} 缺少可追溯 Hypothesis"
+                )
+            owner = hypothesis_owner.get(hypothesis_id)
+            if owner is None or owner[1] != paragraph_id:
+                raise ResultProjectionError(
+                    f"修订段落 {paragraph_id} 的 Hypothesis {hypothesis_id} 归属错误"
+                )
             reasons = [
                 decisions[row.hypothesis_id].reason
                 for row in eligible_rows
                 if row.hypothesis_id in decisions and decisions[row.hypothesis_id].reason
             ]
             basis = (
-                "当前未形成准入外部证据，建议降低表述确定性并补充权威来源。"
+                "文档内部裁决确认存在可审计的结构重组机会；全部实质信息均来自原段落。"
+                if rewrite_type is RewriteType.DOCUMENT_INTERNAL
+                else "Evidence Judge 未形成足以采用假说的新事实，仅授权执行预先声明的审慎动作。"
+                if rewrite_type is RewriteType.JUDGMENT_DRIVEN
+                else "基于原文执行轻量编辑，不引入外部事实。"
                 if rewrite_type is RewriteType.SAFE_EDITORIAL
                 else "；".join(
                     (admitted_source_by_id[source_id].snippet or "").strip()
@@ -679,6 +762,102 @@ class DiagnosisResultProjector:
                     basis=basis,
                     source_ids=source_ids,
                 )
+            )
+
+        # Every substantive revision receives a diagnosis tied to the exact
+        # hypothesis that authorised it.  A paragraph hypothesis may legitimately
+        # have no Argument; an Argument hypothesis must preserve its real owner.
+        paragraph_by_id = {row.paragraph_id: row for row in paragraphs}
+        revision_by_paragraph_id = {row.paragraph_id: row for row in revisions}
+        for paragraph_id, revision_id in revision_by_paragraph.items():
+            revision = revision_by_paragraph_id[paragraph_id]
+            hypothesis_id = revision.hypothesis_id
+            if not hypothesis_id:
+                raise ResultProjectionError(
+                    f"实质修订段落 {paragraph_id} 缺少可追溯 Hypothesis"
+                )
+            if any(
+                diagnosis.hypothesis_id == hypothesis_id
+                for diagnosis in diagnoses
+            ):
+                continue
+            owner = hypothesis_owner.get(hypothesis_id)
+            if owner is None or owner[1] != paragraph_id:
+                raise ResultProjectionError(
+                    f"修订段落 {paragraph_id} 的 Hypothesis {hypothesis_id} 归属错误"
+                )
+            owner_argument_id, _ = owner
+            argument = argument_by_id.get(owner_argument_id) if owner_argument_id else None
+            paragraph = paragraph_by_id[paragraph_id]
+            target_text = (
+                argument.source_anchor
+                if argument is not None
+                and argument.source_anchor
+                and _normalized_text(argument.source_anchor)
+                in _normalized_text(paragraph.original_content)
+                else paragraph.original_content.strip()
+            )
+            decision = decisions.get(hypothesis_id)
+            verdict = (
+                decision.effective_verdict
+                if decision is not None
+                else EvidenceVerdict.INCONCLUSIVE
+            )
+            diagnosis_id = f"diag_{len(diagnoses) + 1:03d}"
+            source_ids = list(revision.source_ids)
+            origin = (
+                "ARGUMENT_HYPOTHESIS"
+                if owner_argument_id is not None
+                else "PARAGRAPH_HYPOTHESIS"
+            )
+            diagnoses.append(
+                DiagnosisItem(
+                    diagnosis_id=diagnosis_id,
+                    section_id=paragraph_section.get(paragraph_id),
+                    paragraph_id=paragraph_id,
+                    argument_id=owner_argument_id,
+                    hypothesis_id=hypothesis_id,
+                    diagnosis_origin=origin,
+                    target_text=target_text,
+                    finding_type=FindingType.OPTIMIZATION,
+                    tag=DiagnosisTag(
+                        code=(
+                            "EVIDENCE_REVISION"
+                            if source_ids
+                            else "JUDGMENT_CAUTION"
+                            if owner_argument_id is not None
+                            else "PARAGRAPH_STRUCTURE"
+                        ),
+                        name=(
+                            "证据修订"
+                            if source_ids
+                            else "审慎修订"
+                            if owner_argument_id is not None
+                            else "结构优化"
+                        ),
+                    ),
+                    status=DiagnosisStatus.OPTIMIZE,
+                    status_name="优化",
+                    title=(
+                        "基于证据修订"
+                        if source_ids
+                        else "基于裁决审慎修订"
+                        if owner_argument_id is not None
+                        else "表达与结构优化"
+                    ),
+                    content=(
+                        (decision.reason or revision.reason)[:300]
+                        if decision is not None
+                        else revision.reason[:300]
+                    ),
+                    effective_verdict=verdict.value.upper(),
+                    confidence=(decision.confidence if decision is not None else 1.0),
+                    source_ids=source_ids,
+                    revision_id=revision_id,
+                )
+            )
+            diagnosis_ids_by_paragraph.setdefault(paragraph_id, []).append(
+                diagnosis_id
             )
 
         diagnosis_by_id = {row.diagnosis_id: row for row in diagnoses}
@@ -760,6 +939,28 @@ class DiagnosisResultProjector:
                 affected_paragraph_count=affected_count,
                 revision_count=len(revisions),
                 warning_count=len(warnings),
+                generated_external_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_external_hypothesis_count", 0)),
+                generated_internal_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_internal_hypothesis_count", 0)),
+                generated_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_hypothesis_count", 0)),
+                generated_hypothesis_paragraph_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_hypothesis_paragraph_count", 0)),
+                searched_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("searched_hypothesis_count", 0)),
+                internally_verified_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internally_verified_hypothesis_count", 0)),
+                judged_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("judged_hypothesis_count", 0)),
+                actionable_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("actionable_hypothesis_count", 0)),
+                decision_actionable_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("decision_actionable_hypothesis_count", 0)),
+                decision_action_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("decision_action_rate", 0.0)),
+                applied_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("applied_hypothesis_count", 0)),
+                applied_external_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("applied_external_hypothesis_count", 0)),
+                applied_internal_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("applied_internal_hypothesis_count", 0)),
+                hypothesis_action_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_action_rate", 0.0)),
+                external_hypothesis_action_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("external_hypothesis_action_rate", 0.0)),
+                internal_hypothesis_action_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("internal_hypothesis_action_rate", 0.0)),
+                hypothesis_driven_rewrite_paragraph_count=int(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_driven_rewrite_paragraph_count", 0)),
+                hypothesis_paragraph_coverage=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_paragraph_coverage", 0.0)),
+                hypothesis_content_coverage=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_content_coverage", 0.0)),
+                substantive_without_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("substantive_without_hypothesis_count", 0)),
+                substantive_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("substantive_rewrite_count", len(revisions))),
+                rewrite_coverage_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_coverage_rate", 0.0)),
             ),
             outline=outline,
             paragraphs=result_paragraphs,

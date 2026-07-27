@@ -1,7 +1,6 @@
 """Semantic gates applied immediately before returning a public response."""
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from .claim_logic import apply_claim_logic
@@ -16,15 +15,9 @@ class PublicOutputSemanticError(ValueError):
 
 
 def validate_search_agent_input_semantics(value: SearchAgentInputState) -> None:
-    text = " ".join([
-        value.paragraph.paragraph_text,
-        *(row.target_text for row in value.paragraph.forward_items),
-        *(row.target_text for row in value.paragraph.reverse_items),
-    ])
-    if re.search(r"本校|我校|本单位|本企业", text):
-        organization = value.organization_context
-        if organization is None or not (organization.school_id or organization.tenant_id):
-            raise PublicOutputSemanticError("MISSING_ORGANIZATION_CONTEXT")
+    # Organization scope is injected by the runtime/provider layer.  It is
+    # deliberately not a required ReAct SearchAgent input parameter.
+    del value
 
 
 def validate_public_output_semantics(
@@ -50,16 +43,29 @@ def validate_public_output_semantics(
     citation_by_id = {row.citation_id: row for row in value.citations}
     for citation in value.citations:
         judgment = citation.judgment
+        rationale_support = (
+            judgment.judgment_mode == "RECOMMENDATION_RATIONALE"
+            and judgment.evidence_role == "RATIONALE_SUPPORT"
+            and citation.relation == "SUPPORT"
+        )
         if citation.relation == "SUPPORT" and not judgment.supported_claim_ids:
             errors.append(f"{citation.citation_id}: SUPPORT without claim mapping")
         if citation.relation == "REFUTE" and not judgment.refuted_claim_ids:
             errors.append(f"{citation.citation_id}: REFUTE without claim mapping")
         if citation.relation == "SUPPLEMENT" and (judgment.supported_claim_ids or judgment.refuted_claim_ids):
             errors.append(f"{citation.citation_id}: SUPPLEMENT has conclusive claim mapping")
-        if citation.relation in {"SUPPORT", "REFUTE"}:
-            if judgment.confidence < config.public_citation_min_confidence:
+        if citation.status == "ACCEPTED" and citation.relation in {"SUPPORT", "REFUTE"}:
+            if judgment.confidence < (
+                config.public_rationale_min_confidence
+                if rationale_support
+                else config.public_citation_min_confidence
+            ):
                 errors.append(f"{citation.citation_id}: confidence below admission threshold")
-            if judgment.directness < config.public_citation_min_directness:
+            if judgment.directness < (
+                config.public_rationale_min_directness
+                if rationale_support
+                else config.public_citation_min_directness
+            ):
                 errors.append(f"{citation.citation_id}: directness below admission threshold")
             if not judgment.scope_compatible:
                 errors.append(f"{citation.citation_id}: incompatible scope")
@@ -80,12 +86,25 @@ def validate_public_output_semantics(
             if not mapped.issubset(claim_ids):
                 errors.append(f"{result.task_id}: citation mapped to unknown claim")
             for claim_id in mapped & claim_ids:
-                if not _complete_fact_sentence(citation.content, claim_by_id[claim_id].claim_text):
+                rationale_support = (
+                    citation.judgment.judgment_mode
+                    == "RECOMMENDATION_RATIONALE"
+                    and citation.judgment.evidence_role == "RATIONALE_SUPPORT"
+                    and citation.relation == "SUPPORT"
+                )
+                if (
+                    not rationale_support
+                    and not _complete_fact_sentence(
+                        citation.content, claim_by_id[claim_id].claim_text
+                    )
+                ):
                     errors.append(
                         f"{result.task_id}: citation {citation_id} is not a complete claim-bound fact"
                     )
-                report = check_scope_compatibility(claim_by_id[claim_id].claim_text, citation.content)
-                if not report.compatible:
+                report = check_scope_compatibility(
+                    claim_by_id[claim_id].claim_text, citation.content
+                )
+                if not rationale_support and not report.compatible:
                     errors.append(
                         f"{result.task_id}: citation {citation_id} failed semantic scope recheck "
                         f"({','.join(report.mismatch_reasons)})"
@@ -94,7 +113,17 @@ def validate_public_output_semantics(
             [row.verdict for row in result.atomic_claim_results],
             result.atomic_claim_results[0].logic_role if result.atomic_claim_results else "SINGLE",
         )
-        if result.verdict in {"SUPPORTED", "REFUTED", "CONFLICT"} and atomic_logic != result.verdict:
+        recommendation_ready = (
+            result.judgment_mode == "RECOMMENDATION_RATIONALE"
+            and result.rationale_sufficient
+            and bool(result.supporting_citation_ids)
+            and not result.refuting_citation_ids
+        )
+        if (
+            result.verdict in {"SUPPORTED", "REFUTED", "CONFLICT"}
+            and atomic_logic != result.verdict
+            and not recommendation_ready
+        ):
             errors.append(f"{result.task_id}: verdict conflicts with atomic claim logic")
         expected_word = {
             "SUPPORTED": "支持",
@@ -104,7 +133,12 @@ def validate_public_output_semantics(
         }[result.verdict]
         if expected_word not in result.conclusion_summary:
             errors.append(f"{result.task_id}: summary conflicts with verdict")
-        if result.evidence_gap and not result.evidence_gap.resolved and result.verdict in {"SUPPORTED", "REFUTED"}:
+        if (
+            result.evidence_gap
+            and not result.evidence_gap.resolved
+            and result.verdict in {"SUPPORTED", "REFUTED"}
+            and not recommendation_ready
+        ):
             decisive = atomic_logic == "REFUTED" and any(row.logic_role == "AND" for row in result.atomic_claim_results)
             if not decisive:
                 errors.append(f"{result.task_id}: unresolved gap conflicts with verdict")

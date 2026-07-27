@@ -36,14 +36,19 @@ from search_agent.evidence_retrieval.schemas import (
 
 from domain import (
     Argument,
+    ClaimDirection,
+    ClaimProvenance,
     EvidenceAtomicClaimDecision,
     EvidenceDecision,
+    EvidenceJudgmentMode,
+    EvidenceRole,
     EvidenceVerdict,
     Hypothesis,
     HypothesisRelation,
     ParagraphRecord,
     SessionContext,
     TimeRange,
+    VerificationRoute,
 )
 from infra.retrieval import (
     RetrievalKind,
@@ -61,6 +66,7 @@ __all__ = [
     "map_decisions",
     "map_retrieval_diagnostics",
     "build_search_agent_payload",
+    "build_single_search_agent_payload",
     "SOURCE_TYPE_TO_KIND",
 ]
 
@@ -253,6 +259,11 @@ def map_decisions(output: SearchAgentOutputState) -> dict[str, EvidenceDecision]
         verdict_val = EvidenceVerdict(decision.verdict.casefold())
         mapped[decision.item_id] = EvidenceDecision(
             item_id=decision.item_id,
+            claim_direction=(
+                ClaimDirection.REVERSE_REVISION_HYPOTHESIS
+                if decision.line_type == "reverse"
+                else ClaimDirection.FORWARD_ORIGINAL_CLAIM
+            ),
             paragraph_id=output.paragraph_id,
             target_text=decision.target_text,
             verdict=verdict_val,
@@ -279,9 +290,15 @@ def map_decisions(output: SearchAgentOutputState) -> dict[str, EvidenceDecision]
                 for row in decision.atomic_claim_results
             ],
             evidence_gap=bool(gap and not gap.resolved),
+            evidence_gap_reasons=(
+                [gap.reason] if gap is not None and not gap.resolved else []
+            ),
             missing_slots=list(dict.fromkeys(gap.missing_slots if gap else [])),
             warnings=list(dict.fromkeys(decision.warnings)),
             reason=decision.conclusion_summary,
+            judgment_mode=EvidenceJudgmentMode(decision.judgment_mode),
+            evidence_role=EvidenceRole(decision.evidence_role),
+            rationale_sufficient=decision.rationale_sufficient,
         )
     return mapped
 
@@ -600,6 +617,31 @@ def _time_boundary(query_time_range: TimeRange | None) -> str | None:
     return value or None
 
 
+
+def _forward_target_text(argument: Argument, paragraph: ParagraphRecord) -> str:
+    """Return only source-grounded text for forward verification.
+
+    ``Argument.content`` may be an LLM synthesis.  It is usable only when the
+    parser proved it is verbatim in the canonical paragraph.  Otherwise the
+    immutable ``source_anchor`` is the forward claim; unmapped/low-confidence
+    arguments are excluded before this function is reached.
+    """
+
+    original_norm = re.sub(r"\s+", "", paragraph.original_content or "")
+    content = (argument.content or "").strip()
+    content_norm = re.sub(r"\s+", "", content)
+    if (
+        argument.claim_provenance is ClaimProvenance.VERBATIM
+        and content_norm
+        and content_norm in original_norm
+    ):
+        return content
+    anchor = (argument.source_anchor or argument.source_text or "").strip()
+    anchor_norm = re.sub(r"\s+", "", anchor)
+    if anchor_norm and anchor_norm in original_norm:
+        return anchor
+    return ""
+
 def build_search_agent_payload(
     argument_tree: list[Argument],
     hypotheses: dict[str, list[Hypothesis]],
@@ -613,10 +655,8 @@ def build_search_agent_payload(
     payload、逐段 ainvoke、汇总 citations。每段 payload：
 
     - ``forward_items``：该段 ``argument_tree_ids`` 对应的 ``Argument`` 节点，每节点一条
-      :class:`ForwardItem`（``item_id=argument_id``、``target_text=redact_query(段原文)``、
-      ``required_slots=[]``）。forward ``target_text`` = 段 ``original_content``（``Argument``
-      无文本字段、ADR-0025 代价；同段多节点共享同 target_text、靠 ``item_id`` + 空
-      ``required_slots`` 区分、保留 per-argument 粒度）。
+      :class:`ForwardItem`。``target_text`` 只取解析器已证明位于 canonical 原文中的
+      ``content`` 或 ``source_anchor``；LLM 合成概括和未映射节点不会进入检索。
     - ``reverse_items``：该段节点的 ``hypotheses``，每条假说一个 :class:`ReverseItem`
       （``item_id=hypothesis_id``、``target_text=redact_query(hypothesis.text)``、
       ``relation_to_original`` ← ``HypothesisRelation``、``required_slots=[]``）。
@@ -637,6 +677,14 @@ def build_search_agent_payload(
     argument_ids_by_para = {
         argument.argument_id: argument for argument in argument_tree
     }
+    hypotheses_by_paragraph: dict[str, list[Hypothesis]] = {}
+    for owner_id, rows in hypotheses.items():
+        for hypothesis in rows:
+            if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH:
+                continue
+            if not hypothesis.paragraph_id:
+                continue
+            hypotheses_by_paragraph.setdefault(hypothesis.paragraph_id, []).append(hypothesis)
 
     payloads: list[SearchAgentInputState] = []
     organization_name = _organization_name(paragraph_list)
@@ -657,21 +705,24 @@ def build_search_agent_payload(
                     f"argument {argument.argument_id} paragraph_id={argument.paragraph_id!r} "
                     f"does not match payload paragraph {record.paragraph_id!r}"
                 )
-            forward_items.append(
-                ForwardItem(
-                    item_id=argument.argument_id,
-                    item_type=(
-                        "evidence"
-                        if argument.argument_type.value == "evidence"
-                        else "claim"
-                    ),
-                    target_text=redact_query(argument.content) if argument.content else redacted_para,
-                    required_slots=_required_slots(
-                        redact_query(argument.content) if argument.content else redacted_para
-                    ),
+            forward_target = _forward_target_text(argument, record)
+            if forward_target:
+                redacted_forward = redact_query(forward_target)
+                forward_items.append(
+                    ForwardItem(
+                        item_id=argument.argument_id,
+                        item_type=(
+                            "evidence"
+                            if argument.argument_type.value == "evidence"
+                            else "claim"
+                        ),
+                        target_text=redacted_forward,
+                        required_slots=_required_slots(redacted_forward),
+                    )
                 )
-            )
             for hypothesis in hypotheses.get(argument.argument_id, []):
+                if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH:
+                    continue
                 if not hypothesis.argument_id or hypothesis.argument_id != argument.argument_id:
                     raise ValueError(
                         f"hypothesis {hypothesis.hypothesis_id} has invalid argument_id "
@@ -683,16 +734,46 @@ def build_search_agent_payload(
                         f"{hypothesis.paragraph_id!r} does not match payload paragraph "
                         f"{record.paragraph_id!r}"
                     )
+                verification_target = (
+                    hypothesis.verification_query or hypothesis.text
+                )
                 reverse_items.append(
                     ReverseItem(
                         item_id=hypothesis.hypothesis_id,
-                        target_text=redact_query(hypothesis.text),
+                        target_text=redact_query(verification_target),
                         relation_to_original=_HYPOTHESIS_RELATION_TO_REVERSE[
                             hypothesis.relation
                         ],
-                        required_slots=_required_slots(hypothesis.text),
+                        required_slots=_required_slots(verification_target),
                     )
                 )
+
+        # Paragraph-owned external hypotheses are first-class SearchAgent items.
+        # They intentionally have no argument_id, but still carry a canonical
+        # paragraph_id and must be searched/judged before rewrite.
+        existing_reverse_ids = {item.item_id for item in reverse_items}
+        for hypothesis in hypotheses_by_paragraph.get(record.paragraph_id, []):
+            if hypothesis.hypothesis_id in existing_reverse_ids:
+                continue
+            if hypothesis.argument_id:
+                argument = argument_ids_by_para.get(hypothesis.argument_id)
+                if argument is None or argument.paragraph_id != record.paragraph_id:
+                    raise ValueError(
+                        f"hypothesis {hypothesis.hypothesis_id} references invalid "
+                        f"argument_id={hypothesis.argument_id!r}"
+                    )
+            verification_target = hypothesis.verification_query or hypothesis.text
+            reverse_items.append(
+                ReverseItem(
+                    item_id=hypothesis.hypothesis_id,
+                    target_text=redact_query(verification_target),
+                    relation_to_original=_HYPOTHESIS_RELATION_TO_REVERSE[
+                        hypothesis.relation
+                    ],
+                    required_slots=_required_slots(verification_target),
+                )
+            )
+            existing_reverse_ids.add(hypothesis.hypothesis_id)
         if not forward_items and not reverse_items:
             continue
         context_path = [
@@ -757,6 +838,53 @@ def build_search_agent_payload(
             )
         )
     return payloads
+
+
+def build_single_search_agent_payload(
+    *,
+    request_id: str,
+    document_id: str,
+    paragraph_id: str,
+    paragraph_text: str,
+    original_items: list[dict[str, Any]],
+    user_id: str | None = None,
+    required_tools: list[str] | None = None,
+) -> SearchAgentInputState:
+    """Build the same public SearchAgent input for one evidence-only paragraph.
+
+    The upstream evidence extraction API remains responsible for producing
+    ``original_items``.  This adapter intentionally does not create a
+    hypothesis or a ReverseItem.
+    """
+
+    if not original_items:
+        raise ValueError("single paragraph requires at least one original_items entry")
+    allowed = {"WEB", "KB", "SQ"}
+    required = [str(value).upper() for value in (required_tools or []) if str(value).upper() in allowed]
+    items = []
+    for row in original_items:
+        item_id = str(row.get("item_id") or row.get("evidence_id") or "").strip()
+        content = str(row.get("content") or row.get("evidence") or "").strip()
+        if not item_id or not content:
+            raise ValueError("original_items require non-empty item_id/evidence_id and content")
+        items.append(
+            {
+                "item_id": item_id,
+                "content": content,
+                "paragraph_id": paragraph_id,
+                "required_tools": list(required),
+            }
+        )
+    return SearchAgentInputState(
+        request_id=request_id,
+        document_id=document_id,
+        user_id=user_id,
+        paragraph={
+            "paragraph_id": paragraph_id,
+            "paragraph_text": paragraph_text,
+            "original_items": items,
+        },
+    )
 
 
 # --------------------------------------------------------------------------- #

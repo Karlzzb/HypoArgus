@@ -18,6 +18,7 @@ from .. import config
 from .planner import INITIAL_PARAMS, is_good_enough, next_params, param_key
 from .postprocess import postprocess
 from .scoring import cross_parent_violations
+from .tree_repair import canonicalize_argument_tree
 from .state import (
     AlignmentResult,
     ArgumentationTree,
@@ -88,8 +89,9 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 
 【严格限量——控输出 token，务必遵守】
 - 全树**最多 {config.PARSE_MAX_NODES} 个节点**：1 主论点 + 2-3 分论点 + 每个分论点 2-3 条直接支撑论据。优先选有原文依据、层级清晰的；舍弃细枝末节、纯页码、表格残片。
-- content：节点自身那一句论点/论据，**不超过 50 字**。
-- text_anchor：原文对应片段，**不超过 60 字**（尽量照抄原文，用于后续对齐；代码会再修成逐字，不必逐字苛求）。
+- content：节点自身的简短概括，**不超过 50 字**；不得综合多个不相邻段落生成新结论。
+- text_anchor：必须从原文中**连续逐字复制** 6-60 字，禁止改写、概括、拼接和补词。
+  如果找不到可逐字复制的片段，就不要创建该节点；代码不会把找不到的节点回退到首段。
 - argument_weight：0-100 整数，按以下 rubric 打分：
   - 90-100：带具体数据/统计/权威引源的论据（如"实践教学学时不低于总课时量的50%"）
   - 60-89：有原文直接依据但无具体数据（如"采用工学结合·理实一体课程体系"）
@@ -100,7 +102,8 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 【论据有效性——禁止循环论证，最关键】
 - evidence 必须是**支撑其父论点的具象材料**：具体数据/统计/权威引源/具体事例/原文中更下位的具体表述。**不得是父论点的复述、换皮或同义改写**。
 - **严禁** evidence 的 content 或 text_anchor 与其 parent_id 节点相同或近似——那是用论点自己支撑自己，无效。
-- evidence 的 text_anchor 必须指向与父节点**不同的原文片段**（更具体、更下位），不得复用父节点 anchor。
+- evidence 的 text_anchor 必须指向与父节点**不同的原文逐字片段**（更具体、更下位），不得复用父节点 anchor。
+- 每个节点的 text_anchor 必须能在原文中直接搜索到，且能唯一或高置信定位到该节点所属段落。
 - 若某分论点在原文中找不到独立的具体论据，**宁可给 0 条 evidence，也不要用复述凑数**。
 
 【示例】（仅示形状，非本文内容）
@@ -118,6 +121,22 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 {doc_text}"""
     response = llm.invoke(prompt)
     tree = response if isinstance(response, ArgumentationTree) else ArgumentationTree.model_validate(response)
+
+    # Structured output only validates field shapes; it does not guarantee that
+    # node_id values are globally unique.  Canonicalize before anchor repair and
+    # alignment so duplicate ids can never overwrite alignment-map entries.
+    repair = canonicalize_argument_tree(tree)
+    if repair.changed:
+        duplicate_text = ",".join(repair.duplicate_ids) or "none"
+        print(
+            "     🛠️ 论证树ID修复："
+            f"duplicates={duplicate_text}, renamed={repair.renamed_count}, "
+            f"parent_remapped={repair.remapped_parent_count}, "
+            f"parent_inferred={repair.inferred_parent_count}, "
+            f"parent_cleared={repair.cleared_parent_count}",
+            flush=True,
+        )
+
     # status / paragraph_id 是代码管，LLM 无权填——强制覆盖
     for n in tree.nodes:
         n.status = ArgumentStatus.UNVERIFIED

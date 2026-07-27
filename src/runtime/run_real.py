@@ -290,6 +290,13 @@ async def run_resume_loop(
     configurable: dict[str, Any] = dict(config.get("configurable") or {})
     configurable["thread_id"] = session_id
     config["configurable"] = configurable
+    # Langfuse's LangGraph resume linkage reads ``thread_id`` from callback
+    # metadata (not only from RunnableConfig.configurable). Supplying it
+    # explicitly keeps the initial run and every Command(resume=...) under one
+    # trace instead of displaying each HITL phase as a separate top-level task.
+    metadata: dict[str, Any] = dict(config.get("metadata") or {})
+    metadata["thread_id"] = session_id
+    config["metadata"] = metadata
     config.setdefault("recursion_limit", orch._recursion_limit)
 
     # fresh vs resume：同 thread_id 已有 checkpoint（values 非空）即续跑、不重喂 input；
@@ -305,7 +312,14 @@ async def run_resume_loop(
         if not state.next:
             final: bytes = state.values.get("final_document", b"")
             errors: list[str] = list(state.values.get("errors", []))
-            return RunResult(final_document=final, errors=errors)
+            rewrite_diagnostics = dict(
+                state.values.get("rewrite_diagnostics", {}) or {}
+            )
+            return RunResult(
+                final_document=final,
+                errors=errors,
+                rewrite_diagnostics=rewrite_diagnostics,
+            )
         node = state.next[0]
         payload = _interrupt_payload(state)
         reply: Hitl1Reply | Hitl2Reply
@@ -434,6 +448,119 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     _write_output(args.output, report.final_document)
+
+    diagnostics = dict(report.rewrite_diagnostics or {})
+    if diagnostics:
+        total = int(diagnostics.get("total_paragraph_count", 0) or 0)
+        content = int(diagnostics.get("content_paragraph_count", 0) or 0)
+        substantive = int(diagnostics.get("substantive_rewrite_count", 0) or 0)
+        minor = int(diagnostics.get("editorial_minor_count", 0) or 0)
+        failed = int(diagnostics.get("failed_rewrite_count", 0) or 0)
+        no_op = int(diagnostics.get("no_op_rewrite_count", 0) or 0)
+        llm_calls = int(diagnostics.get("rewrite_llm_call_count", 0) or 0)
+        retries = int(diagnostics.get("quality_retry_count", 0) or 0)
+        initial_rejected = int(
+            diagnostics.get("initial_generation_rejected_count", 0) or 0
+        )
+        deterministic = int(
+            diagnostics.get("deterministic_structural_count", 0) or 0
+        )
+        fallback_attempted = int(
+            diagnostics.get("fallback_attempted_count", 0) or 0
+        )
+        audited_skips = int(diagnostics.get("audited_skip_count", 0) or 0)
+        coverage = float(diagnostics.get("rewrite_coverage_rate", 0.0) or 0.0)
+        content_rate = float(diagnostics.get("paragraph_rewrite_rate", 0.0) or 0.0)
+        generated_hypotheses = int(diagnostics.get("generated_hypothesis_count", 0) or 0)
+        searched_hypotheses = int(diagnostics.get("searched_hypothesis_count", 0) or 0)
+        judged_hypotheses = int(diagnostics.get("judged_hypothesis_count", 0) or 0)
+        applied_hypotheses = int(diagnostics.get("applied_hypothesis_count", 0) or 0)
+        action_rate = float(diagnostics.get("hypothesis_action_rate", 0.0) or 0.0)
+        external_generated = int(diagnostics.get("generated_external_hypothesis_count", 0) or 0)
+        external_applied = int(diagnostics.get("applied_external_hypothesis_count", 0) or 0)
+        external_rate = float(diagnostics.get("external_hypothesis_action_rate", 0.0) or 0.0)
+        internal_generated = int(diagnostics.get("generated_internal_hypothesis_count", 0) or 0)
+        internal_applied = int(diagnostics.get("applied_internal_hypothesis_count", 0) or 0)
+        rule_fallback = int(diagnostics.get("paragraph_rule_fallback_count", 0) or 0)
+        llm_generated = int(diagnostics.get("paragraph_proposal_llm_accepted_count", 0) or 0)
+        generation_errors = list(diagnostics.get("hypothesis_generation_errors", []) or [])
+        without_hypothesis = int(diagnostics.get("substantive_without_hypothesis_count", 0) or 0)
+        action_executor_calls = int(diagnostics.get("action_executor_call_count", 0) or 0)
+        action_executor_successes = int(diagnostics.get("action_executor_success_count", 0) or 0)
+        acceptance_target_met = bool(diagnostics.get("acceptance_target_met", True))
+        acceptance_failures = list(diagnostics.get("acceptance_failures", []) or [])
+        print(
+            "📈 Rewrite summary: "
+            f"total={total}, content={content}, substantive={substantive}, "
+            f"minor={minor}, failed={failed}, no_op={no_op}, "
+            f"coverage={coverage:.2%}, content_rate={content_rate:.2%}, "
+            f"llm_calls={llm_calls}, retries={retries}, "
+            f"initial_rejected={initial_rejected}, deterministic={deterministic}, "
+            f"fallback_attempted={fallback_attempted}, audited_skips={audited_skips}, "
+            f"action_executor={action_executor_successes}/{action_executor_calls}",
+            file=sys.stderr,
+        )
+        print(
+            "🧪 Hypothesis funnel: "
+            f"generated={generated_hypotheses}, searched={searched_hypotheses}, "
+            f"judged={judged_hypotheses}, applied={applied_hypotheses}, "
+            f"action_rate={action_rate:.2%}, "
+            f"external={external_applied}/{external_generated} ({external_rate:.2%}), "
+            f"paragraph_llm={llm_generated}, rule_external_candidates={rule_fallback}, "
+            f"internal={internal_applied}/{internal_generated}, "
+            f"substantive_without_hypothesis={without_hypothesis}",
+            file=sys.stderr,
+        )
+        if not acceptance_target_met:
+            print(
+                "⚠️ Rewrite KPI target not met; result and trace were preserved for diagnosis: "
+                + "; ".join(str(value) for value in acceptance_failures),
+                file=sys.stderr,
+            )
+        if external_generated == 0:
+            print(
+                "❌ No external hypothesis was generated; this run is invalid.",
+                file=sys.stderr,
+            )
+        if searched_hypotheses != external_generated:
+            print(
+                "❌ Not every external hypothesis reached SearchAgent: "
+                f"searched={searched_hypotheses}, generated={external_generated}.",
+                file=sys.stderr,
+            )
+        if internal_generated or deterministic:
+            print(
+                "❌ Deprecated internal/deterministic substantive path was used; "
+                "this run is invalid.",
+                file=sys.stderr,
+            )
+        if generation_errors:
+            print(
+                f"⚠️ Hypothesis generation reported {len(generation_errors)} errors; "
+                "see rewrite_diagnostics.hypothesis_generation_errors.",
+                file=sys.stderr,
+            )
+        if total and not 0.60 <= coverage <= 0.80:
+            print(
+                "⚠️ Full-document substantive rewrite coverage is outside the 60%–80% acceptance range.",
+                file=sys.stderr,
+            )
+        if generated_hypotheses and action_rate < 0.60:
+            print(
+                "⚠️ Hypothesis-driven text application rate is below the 60% acceptance floor.",
+                file=sys.stderr,
+            )
+        if external_generated and external_rate < 0.60:
+            print(
+                "⚠️ External Search/Judgment Hypothesis application rate is below 60%; do not use internal hypotheses to hide this metric.",
+                file=sys.stderr,
+            )
+        if without_hypothesis:
+            print(
+                "❌ Substantive rewrites without Hypothesis were detected.",
+                file=sys.stderr,
+            )
+
     for err in report.errors:
         print(err, file=sys.stderr)
     return 0

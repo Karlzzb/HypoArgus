@@ -49,7 +49,9 @@ class RevisionAction(StrEnum):
 
 class RewriteType(StrEnum):
     EVIDENCE_BACKED = "EVIDENCE_BACKED"
-    SAFE_EDITORIAL = "SAFE_EDITORIAL"
+    JUDGMENT_DRIVEN = "JUDGMENT_DRIVEN"
+    DOCUMENT_INTERNAL = "DOCUMENT_INTERNAL"
+    SAFE_EDITORIAL = "SAFE_EDITORIAL"  # backward-compatible single-paragraph API
 
 
 class ParagraphType(StrEnum):
@@ -112,7 +114,9 @@ class DiagnosisItem(BaseModel):
     diagnosis_id: str
     section_id: str | None = None
     paragraph_id: str
-    argument_id: str
+    argument_id: str | None = None
+    hypothesis_id: str | None = None
+    diagnosis_origin: str = "ARGUMENT"
     target_text: str
     finding_type: FindingType
     tag: DiagnosisTag
@@ -180,6 +184,28 @@ class ResultSummary(BaseModel):
     affected_paragraph_count: int = 0
     revision_count: int = 0
     warning_count: int = 0
+    generated_external_hypothesis_count: int = 0
+    generated_internal_hypothesis_count: int = 0
+    generated_hypothesis_count: int = 0
+    generated_hypothesis_paragraph_count: int = 0
+    searched_hypothesis_count: int = 0
+    internally_verified_hypothesis_count: int = 0
+    judged_hypothesis_count: int = 0
+    actionable_hypothesis_count: int = 0
+    decision_actionable_hypothesis_count: int = 0
+    decision_action_rate: float = 0.0
+    applied_hypothesis_count: int = 0
+    applied_external_hypothesis_count: int = 0
+    applied_internal_hypothesis_count: int = 0
+    hypothesis_action_rate: float = 0.0
+    external_hypothesis_action_rate: float = 0.0
+    internal_hypothesis_action_rate: float = 0.0
+    hypothesis_driven_rewrite_paragraph_count: int = 0
+    hypothesis_paragraph_coverage: float = 0.0
+    hypothesis_content_coverage: float = 0.0
+    substantive_without_hypothesis_count: int = 0
+    substantive_rewrite_count: int = 0
+    rewrite_coverage_rate: float = 0.0
 
 
 class RevisionJobResult(BaseModel):

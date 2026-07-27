@@ -1,0 +1,490 @@
+"""Single-paragraph revision API backed by the shared ReAct SearchAgent."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from fastapi import FastAPI, Header, Request, status
+from pydantic import BaseModel, Field
+
+from agents.judgment import apply_single_evidence_decision
+from agents.retrieval import (
+    build_single_search_agent_payload,
+    map_citations,
+    map_decisions,
+)
+from agents.rewrite_loop import propose_single_paragraph_rewrite
+from api_layer.errors import ApiError, ErrorCode
+from api_layer.evidence_api import _get_chat
+from api_layer.talent_jobs import TalentProgramJobService
+from api_layer.talent_models import (
+    CreateRevisionJobResponse,
+    DiagnosisItem,
+    DiagnosisStatus,
+    DiagnosisTag,
+    EvidenceSource,
+    FindingType,
+    ParagraphType,
+    ResultParagraph,
+    ResultSummary,
+    ResultWarning,
+    RevisionAction,
+    RevisionJobResult,
+    RevisionJobStatus,
+    RevisionSuggestion,
+    RewriteType,
+)
+from domain import DEFAULT_QUERY_TIME_RANGE, ProgramContext, SessionContext
+from infra.retrieval import Source
+
+_SINGLE_PARAGRAPH_MULTIPART_SCHEMA = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["paragraph_id", "paragraph_text"],
+                    "properties": {
+                        "request_id": {"type": "string"},
+                        "document_id": {
+                            "type": "string",
+                            "default": "single-paragraph",
+                        },
+                        "paragraph_id": {"type": "string", "minLength": 1},
+                        "paragraph_text": {"type": "string", "minLength": 1},
+                        "original_items": {
+                            "type": "string",
+                            "description": "JSON array string containing evidence objects",
+                        },
+                        "scheme_name": {"type": "string"},
+                        "major_name": {"type": "string"},
+                        "enrollment_year": {
+                            "type": "integer",
+                            "minimum": 1900,
+                            "maximum": 2200,
+                        },
+                        "employment_region": {"type": "string"},
+                        "keep_original_if_no_issue": {
+                            "type": "boolean",
+                            "default": False,
+                        },
+                    },
+                }
+            }
+        },
+    }
+}
+
+
+class SingleParagraphRevisionRequest(BaseModel):
+    request_id: str | None = None
+    document_id: str = "single-paragraph"
+    paragraph_id: str = Field(min_length=1)
+    paragraph_text: str = Field(min_length=1)
+    # When omitted, the colleague's extraction prompt is called first.
+    original_items: list[dict[str, Any]] = Field(default_factory=list)
+    scheme: ProgramContext | None = None
+    # Explicit opt-out for callers that only want diagnosis.  The default API
+    # contract is revision-oriented and therefore returns one revised version.
+    keep_original_if_no_issue: bool = False
+
+
+def _source_dto(source: Source) -> EvidenceSource:
+    return EvidenceSource(
+        source_id=source.source_id,
+        source_type=source.kind.value,
+        admission_status=source.admission_status,
+        title=source.title,
+        url=source.locator if source.locator and "://" not in source.locator else source.locator,
+        snippet=source.snippet,
+    )
+
+
+def _status_for_verdict(verdict: str) -> DiagnosisStatus:
+    verdict = verdict.upper()
+    if verdict == "SUPPORTED":
+        return DiagnosisStatus.PASS
+    if verdict == "INCONCLUSIVE":
+        return DiagnosisStatus.OPTIMIZE
+    return DiagnosisStatus.FIX
+
+
+def _finding_for_verdict(verdict: str) -> FindingType:
+    verdict = verdict.upper()
+    if verdict == "SUPPORTED":
+        return FindingType.STRENGTH
+    if verdict == "INCONCLUSIVE":
+        return FindingType.OPTIMIZATION
+    return FindingType.PROBLEM
+
+
+async def run_single_paragraph_revision(
+    req: SingleParagraphRevisionRequest,
+    *,
+    user_id: str,
+    retrieval_runtime: Any,
+    rewrite_llm: Any | None,
+) -> RevisionJobResult:
+    request_id = req.request_id or f"single_{uuid4().hex}"
+    item_rows = list(req.original_items)
+    extraction_warnings: list[ResultWarning] = []
+    if not item_rows:
+        from agents.evidence_extraction import extract_paragraph_evidence
+
+        extracted = await extract_paragraph_evidence(req.paragraph_id, req.paragraph_text, _get_chat())
+        item_rows = [
+            {
+                "item_id": item.evidence_id,
+                "content": item.content,
+                "source_anchor": item.source_anchor,
+            }
+            for item in extracted
+        ]
+        if not item_rows:
+            extraction_warnings.append(
+                ResultWarning(
+                    code="NO_ORIGINAL_EVIDENCE",
+                    message="单段落未抽取到可核验的原文论据。",
+                    paragraph_ids=[req.paragraph_id],
+                )
+            )
+    output = None
+    citations_by_item: dict[str, list[Source]] = {}
+    raw_decisions: dict[str, Any] = {}
+    if item_rows:
+        payload = build_single_search_agent_payload(
+            request_id=request_id,
+            document_id=req.document_id,
+            paragraph_id=req.paragraph_id,
+            paragraph_text=req.paragraph_text,
+            original_items=item_rows,
+            user_id=user_id,
+        )
+        raw_output = await retrieval_runtime.ainvoke(payload)
+        from search_agent.evidence_retrieval.public_contracts import SearchAgentOutputState
+
+        output = SearchAgentOutputState.model_validate(raw_output)
+        citations_by_item = map_citations(output)
+        raw_decisions = map_decisions(output)
+    decisions = {
+        item_id: apply_single_evidence_decision(
+            decision,
+            citations_by_item.get(item_id, []),
+        )
+        for item_id, decision in raw_decisions.items()
+    }
+    all_sources: dict[str, Source] = {
+        source.source_id: source
+        for sources in citations_by_item.values()
+        for source in sources
+    }
+
+    rewrite = None
+    if rewrite_llm is not None:
+        rewrite = propose_single_paragraph_rewrite(
+            paragraph_id=req.paragraph_id,
+            original_content=req.paragraph_text,
+            citations=list(all_sources.values()),
+            decisions=list(decisions.values()),
+            session_context=SessionContext(
+                session_id=request_id,
+                user_id=user_id,
+                current_time=datetime.now(),
+                user_prompt="",
+                program_context=req.scheme,
+            ),
+            query_time_range=DEFAULT_QUERY_TIME_RANGE,
+            llm=rewrite_llm,
+            explicit_revision_request=not req.keep_original_if_no_issue,
+        )
+
+    diagnosis_rows: list[DiagnosisItem] = []
+    for index, decision in enumerate(decisions.values()):
+        verdict = decision.effective_verdict.value
+        diagnosis_rows.append(
+            DiagnosisItem(
+                diagnosis_id=f"{request_id}:diagnosis:{index + 1}",
+                paragraph_id=req.paragraph_id,
+                argument_id=decision.item_id,
+                target_text=decision.target_text,
+                finding_type=_finding_for_verdict(verdict),
+                tag=DiagnosisTag(code=f"EVIDENCE_{verdict}", name="证据判断"),
+                status=_status_for_verdict(verdict),
+                status_name=verdict,
+                title="原文论据核验",
+                content=decision.reason or decision.target_text,
+                effective_verdict=verdict,
+                confidence=decision.confidence,
+                source_ids=list(decision.citation_ids),
+            )
+        )
+
+    proposed = dict(rewrite.proposed_rewrites) if rewrite is not None else {}
+    paragraph_status = (
+        DiagnosisStatus.FIX
+        if any(row.status is DiagnosisStatus.FIX for row in diagnosis_rows)
+        else DiagnosisStatus.OPTIMIZE
+        if (
+            any(row.status is DiagnosisStatus.OPTIMIZE for row in diagnosis_rows)
+            or not diagnosis_rows
+        )
+        else DiagnosisStatus.PASS
+    )
+    revisions = []
+    if req.paragraph_id in proposed:
+        metadata = rewrite.rewrite_metadata.get(req.paragraph_id) if rewrite else None
+        source_ids = list(metadata.source_ids) if metadata is not None else []
+        rewrite_type = (
+            RewriteType(metadata.rewrite_type)
+            if metadata is not None
+            else RewriteType.SAFE_EDITORIAL
+        )
+        revisions.append(
+            RevisionSuggestion(
+                revision_id=f"{request_id}:revision:1",
+                paragraph_id=req.paragraph_id,
+                rewrite_type=rewrite_type,
+                action=RevisionAction.REPLACE,
+                target=req.paragraph_text,
+                original_text=req.paragraph_text,
+                proposed_text=proposed[req.paragraph_id],
+                reason=(
+                    metadata.decision_reason
+                    if metadata is not None and metadata.decision_reason
+                    else "根据证据裁决选择相应改写力度；证据不足时仅做保守编辑。"
+                ),
+                basis=(
+                    "ORIGINAL_EVIDENCE"
+                    if source_ids
+                    else "EDITORIAL_ONLY_NO_EXTERNAL_FACT"
+                ),
+                source_ids=source_ids,
+            )
+        )
+
+    warnings = extraction_warnings + [
+        ResultWarning(
+            code=warning.code,
+            message=warning.message,
+            paragraph_ids=[req.paragraph_id],
+        )
+        for warning in (output.warnings if output is not None else [])
+    ]
+    scheme = req.scheme or ProgramContext(
+        scheme_name="unknown",
+        major_name="unknown",
+        enrollment_year=2000,
+        employment_region="unknown",
+    )
+    return RevisionJobResult(
+        job_id=request_id,
+        status=RevisionJobStatus.RESULT_READY,
+        scheme=scheme,
+        diagnosed_at=datetime.now(tz=UTC),
+        summary=ResultSummary(
+            paragraph_count=1,
+            diagnosis_count=len(diagnosis_rows),
+            affected_paragraph_count=int(paragraph_status is not DiagnosisStatus.PASS),
+            revision_count=len(revisions),
+            warning_count=len(warnings),
+        ),
+        paragraphs=[
+            ResultParagraph(
+                paragraph_id=req.paragraph_id,
+                order=0,
+                paragraph_type=ParagraphType.PARAGRAPH,
+                original_content=req.paragraph_text,
+                status=paragraph_status,
+                diagnosis_ids=[row.diagnosis_id for row in diagnosis_rows],
+                revision_id=revisions[0].revision_id if revisions else None,
+                proposed_content=proposed.get(req.paragraph_id),
+            )
+        ],
+        diagnoses=diagnosis_rows,
+        revisions=revisions,
+        sources=[_source_dto(source) for source in all_sources.values()],
+        warnings=warnings,
+    )
+
+
+def register_paragraph_revision_routes(
+    app: FastAPI,
+    *,
+    talent_service: TalentProgramJobService | None,
+    retrieval_runtime: Any | None,
+    rewrite_llm: Any | None,
+) -> None:
+    @app.post(
+        "/api/v1/talent-program/paragraph-revisions",
+        status_code=status.HTTP_202_ACCEPTED,
+        response_model=CreateRevisionJobResponse,
+        tags=["talent-program"],
+        summary="单段落修订（Evidence Extraction + react_search_agent）",
+        openapi_extra=_SINGLE_PARAGRAPH_MULTIPART_SCHEMA,
+    )
+    async def revise_paragraph(
+        request: Request,
+        x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+    ) -> CreateRevisionJobResponse:
+        if not x_user_id:
+            raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
+        if talent_service is None:
+            raise ApiError(ErrorCode.INTERNAL_ERROR, "revision job service 未配置")
+        if retrieval_runtime is None:
+            raise ApiError(ErrorCode.INTERNAL_ERROR, "react_search_agent runtime 未配置")
+        content_type = request.headers.get("content-type", "").lower()
+        if not content_type.startswith("multipart/form-data"):
+            raise ApiError(
+                ErrorCode.PARAM_ERROR,
+                "Content-Type 必须为 multipart/form-data",
+            )
+        form = await request.form()
+
+        def form_text(
+            name: str,
+            *,
+            required: bool = False,
+            preserve_whitespace: bool = False,
+        ) -> str | None:
+            value = form.get(name)
+            if value is None:
+                if required:
+                    raise ApiError(ErrorCode.PARAM_ERROR, f"缺少 {name}")
+                return None
+            if not isinstance(value, str):
+                raise ApiError(ErrorCode.PARAM_ERROR, f"{name} 必须是文本字段")
+            value = value.strip()
+            if required and not value:
+                raise ApiError(ErrorCode.PARAM_ERROR, f"{name} 不能为空")
+            if preserve_whitespace:
+                original_value = form.get(name)
+                assert isinstance(original_value, str)
+                return original_value if original_value.strip() else None
+            return value or None
+
+        paragraph_id = form_text("paragraph_id", required=True)
+        paragraph_text = form_text(
+            "paragraph_text",
+            required=True,
+            preserve_whitespace=True,
+        )
+        assert paragraph_id is not None
+        assert paragraph_text is not None
+        document_id = form_text("document_id") or "single-paragraph"
+        request_id = form_text("request_id")
+        original_items = form_text("original_items")
+        scheme_name = form_text("scheme_name")
+        major_name = form_text("major_name")
+        employment_region = form_text("employment_region")
+        enrollment_year_text = form_text("enrollment_year")
+        enrollment_year: int | None = None
+        if enrollment_year_text is not None:
+            try:
+                enrollment_year = int(enrollment_year_text)
+            except ValueError:
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "enrollment_year 必须是整数",
+                ) from None
+            if enrollment_year < 1900 or enrollment_year > 2200:
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "enrollment_year 必须在 1900 至 2200 之间",
+                )
+        keep_original_text = (form_text("keep_original_if_no_issue") or "false").lower()
+        if keep_original_text in {"true", "1", "yes", "on"}:
+            keep_original_if_no_issue = True
+        elif keep_original_text in {"false", "0", "no", "off"}:
+            keep_original_if_no_issue = False
+        else:
+            raise ApiError(
+                ErrorCode.PARAM_ERROR,
+                "keep_original_if_no_issue 必须是布尔值",
+            )
+
+        item_rows: list[dict[str, Any]] = []
+        if original_items and original_items.strip():
+            try:
+                parsed_items = json.loads(original_items)
+            except json.JSONDecodeError:
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "original_items 必须是合法的 JSON 数组字符串",
+                ) from None
+            if not isinstance(parsed_items, list) or not all(
+                isinstance(item, dict) for item in parsed_items
+            ):
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "original_items 必须是由对象组成的 JSON 数组",
+                )
+            item_rows = parsed_items
+
+        scheme_fields = (scheme_name, major_name, enrollment_year, employment_region)
+        if any(value is not None for value in scheme_fields):
+            if (
+                not scheme_name
+                or not scheme_name.strip()
+                or not major_name
+                or not major_name.strip()
+                or enrollment_year is None
+                or not employment_region
+                or not employment_region.strip()
+            ):
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "scheme_name、major_name、enrollment_year、employment_region 必须同时提供",
+                )
+            scheme = ProgramContext(
+                scheme_name=scheme_name.strip(),
+                major_name=major_name.strip(),
+                enrollment_year=enrollment_year,
+                employment_region=employment_region.strip(),
+            )
+        else:
+            scheme = ProgramContext(
+                scheme_name="unknown",
+                major_name="unknown",
+                enrollment_year=2000,
+                employment_region="unknown",
+            )
+
+        req = SingleParagraphRevisionRequest(
+            request_id=request_id,
+            document_id=document_id,
+            paragraph_id=paragraph_id,
+            paragraph_text=paragraph_text,
+            original_items=item_rows,
+            scheme=scheme,
+            keep_original_if_no_issue=keep_original_if_no_issue,
+        )
+
+        async def runner(job_id: str) -> RevisionJobResult:
+            effective_request = req.model_copy(
+                update={"request_id": job_id, "scheme": scheme},
+                deep=True,
+            )
+            return await run_single_paragraph_revision(
+                effective_request,
+                user_id=x_user_id,
+                retrieval_runtime=retrieval_runtime,
+                rewrite_llm=rewrite_llm,
+            )
+
+        return await talent_service.create_result_job(
+            user_id=x_user_id,
+            program_context=scheme,
+            runner=runner,
+            filename=f"paragraph:{req.document_id}:{req.paragraph_id}",
+        )
+
+
+__all__ = [
+    "SingleParagraphRevisionRequest",
+    "register_paragraph_revision_routes",
+    "run_single_paragraph_revision",
+]

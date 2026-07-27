@@ -10,16 +10,25 @@ ADR-0017：judgment 之后、hitl2 之前新增 ``rewrite_loop`` 节点——对
 （仅触达段），供 hitl2 逐段确认 / 编辑 / 驳回后拼装 ``final_document``。
 """
 
-from agents.rewrite_loop.agent import propose_rewrites
 from agents.rewrite_loop.contract import (
     FakeRewriteLlmClient,
+    ParagraphRewritePlan,
     RewriteLlmCall,
     RewriteLlmClient,
     RewriteLoopOutcome,
     RewriteMetadata,
     SafeEditorialLlmCall,
 )
-from agents.rewrite_loop.eligibility import compute_rewrite_eligibilities
+from agents.rewrite_loop.eligibility import (
+    SingleRewriteEligibility,
+    compute_rewrite_eligibilities,
+    compute_single_rewrite_eligibility,
+)
+from agents.rewrite_loop.semantic_agent import (
+    RewriteAcceptanceError,
+    propose_rewrites,
+    propose_single_paragraph_rewrite,
+)
 
 __all__ = [
     "RewriteLlmClient",
@@ -28,6 +37,11 @@ __all__ = [
     "RewriteLoopOutcome",
     "RewriteMetadata",
     "SafeEditorialLlmCall",
+    "ParagraphRewritePlan",
+    "RewriteAcceptanceError",
     "propose_rewrites",
+    "propose_single_paragraph_rewrite",
     "compute_rewrite_eligibilities",
+    "SingleRewriteEligibility",
+    "compute_single_rewrite_eligibility",
 ]

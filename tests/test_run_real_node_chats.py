@@ -6,7 +6,13 @@
 """
 from __future__ import annotations
 
-from runtime.run_real import _build_node_chats
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+
+from domain import SessionContext
+from runtime.run_real import _build_node_chats, run_resume_loop
 
 
 def test_build_node_chats_per_node_when_not_injected(monkeypatch) -> None:
@@ -47,3 +53,39 @@ def test_build_node_chats_shares_injected_model(monkeypatch) -> None:
     parse_c, hypo_c, rewrite_c = _build_node_chats(sentinel)
 
     assert parse_c is hypo_c is rewrite_c is sentinel
+
+
+@pytest.mark.asyncio
+async def test_resume_loop_exposes_thread_id_to_langfuse_metadata() -> None:
+    seen_configs: list[dict] = []
+
+    class Graph:
+        async def aget_state(self, config):
+            seen_configs.append(config)
+            return SimpleNamespace(
+                values={"final_document": b"done", "errors": []},
+                next=(),
+            )
+
+    orch = SimpleNamespace(graph=Graph(), _recursion_limit=20)
+    result = await run_resume_loop(
+        orch,
+        b"input",
+        session_id="session-1",
+        session_context=SessionContext(
+            session_id="session-1",
+            current_time=datetime(2026, 7, 25),
+        ),
+        interactive=False,
+        session_config={
+            "metadata": {
+                "langfuse_session_id": "session-1",
+                "langfuse_tags": ["real-run"],
+            }
+        },
+    )
+
+    assert result.final_document == b"done"
+    assert seen_configs[0]["configurable"]["thread_id"] == "session-1"
+    assert seen_configs[0]["metadata"]["thread_id"] == "session-1"
+    assert seen_configs[0]["metadata"]["langfuse_session_id"] == "session-1"

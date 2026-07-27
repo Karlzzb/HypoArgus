@@ -1,4 +1,4 @@
-"""One-shot deterministic, benefit-oriented gap query planning."""
+"""Deterministic, benefit-oriented query seeds for task-local gap rounds."""
 from __future__ import annotations
 
 import re
@@ -9,6 +9,12 @@ from .slot_aggregation import SlotType, infer_slot_type
 
 ALLOWED_GAP_REASONS = {
     "MISSING_REQUIRED_SLOTS",
+    "NO_EVIDENCE",
+    "INSUFFICIENT_EFFECTIVE_COUNT",
+    "INSUFFICIENT_DIRECT_EVIDENCE",
+    "INSUFFICIENT_INDEPENDENT_SOURCES",
+    "INSUFFICIENT_AUTHORITY",
+    "LOW_EVIDENCE_SCORE",
 }
 
 
@@ -24,6 +30,30 @@ class GapRetrievalPlan:
 def _claim_parts(task) -> tuple[str, str, str, str, str]:
     target = str(task.target_text)
     claims = list(getattr(task, "atomic_claims", None) or [])
+    recommendation = (
+        str(
+            getattr(
+                getattr(task, "judgment_mode", ""),
+                "value",
+                getattr(task, "judgment_mode", ""),
+            )
+        )
+        == "RECOMMENDATION_RATIONALE"
+    )
+    if recommendation:
+        core_claims = [
+            claim
+            for claim in claims
+            if str(
+                getattr(
+                    getattr(claim, "semantic_role", ""),
+                    "value",
+                    getattr(claim, "semantic_role", ""),
+                )
+            )
+            != "CONTEXT"
+        ]
+        claims = core_claims or claims
     subject_parts = []
     for claim in claims:
         value = str(getattr(claim, "subject", "")).strip()
@@ -103,12 +133,55 @@ def validate_gap_query(query: str, target_text: str) -> bool:
 
 
 def plan_gap_retrieval(task, *, gap_reason: str | None, missing_slots: list[str], round_number: int = 0) -> GapRetrievalPlan:
-    if round_number >= 1 or gap_reason not in ALLOWED_GAP_REASONS or not missing_slots:
+    if round_number < 0 or gap_reason not in ALLOWED_GAP_REASONS:
         return GapRetrievalPlan(False, [], list(missing_slots), round_number, gap_reason)
     subject, years, metrics, numbers, regions = _claim_parts(task)
-    queries = [_slot_query(subject, years, metrics, numbers, regions, slot) for slot in missing_slots if slot]
+    if missing_slots:
+        queries = [
+            _slot_query(subject, years, metrics, numbers, regions, slot)
+            for slot in missing_slots
+            if slot
+        ]
+    else:
+        # Planner receives this as a gap-focused seed, not as a forced Web
+        # query. It may choose WEB, KB or SQ and can rewrite the query.
+        recommendation = (
+            str(
+                getattr(
+                    getattr(task, "judgment_mode", ""),
+                    "value",
+                    getattr(task, "judgment_mode", ""),
+                )
+            )
+            == "RECOMMENDATION_RATIONALE"
+        )
+        query = normalize_query_preserving_numbers(
+            " ".join(
+                value
+                for value in (
+                    years,
+                    regions,
+                    subject,
+                    metrics,
+                    numbers,
+                    (
+                        "必要性 行业趋势 人才需求 课程缺口 能力要求 实践价值 官方"
+                        if recommendation
+                        else "官方 原文 报告"
+                    ),
+                )
+                if value
+            )
+        )
+        queries = [query]
     queries = [query for query in dict.fromkeys(queries) if query and validate_gap_query(query, task.target_text)]
-    return GapRetrievalPlan(bool(queries), queries, list(missing_slots), 1 if queries else round_number, gap_reason)
+    return GapRetrievalPlan(
+        bool(queries),
+        queries,
+        list(missing_slots),
+        round_number + 1 if queries else round_number,
+        gap_reason,
+    )
 
 
 __all__ = ["ALLOWED_GAP_REASONS", "GapRetrievalPlan", "plan_gap_retrieval", "validate_gap_query"]

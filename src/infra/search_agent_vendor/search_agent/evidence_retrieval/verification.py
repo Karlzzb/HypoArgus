@@ -11,11 +11,14 @@ the hypothesis.
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from .config import EvidenceRetrievalConfig
-from .claim_logic import apply_claim_logic, ClaimLogicOperator
+from .claim_logic import apply_claim_logic, ClaimLogicOperator, ClaimSemanticRole
 from .schemas import (
-    EvidenceItem, EvidenceQuality, EvidenceRelation, LineType, SourceType,
-    VerificationResult, VerificationVerdict, map_verdict_to_upstream,
+    EvidenceItem, EvidenceQuality, EvidenceRelation, EvidenceRole, JudgmentMode,
+    LineType, SourceType, VerificationResult, VerificationVerdict,
+    map_verdict_to_upstream,
 )
 
 
@@ -44,6 +47,27 @@ def _authoritative_structured_sufficient(
     return True, "AUTHORITATIVE_STRUCTURED_OVERRIDE"
 
 
+def _traceable_rationale_source(item: EvidenceItem) -> bool:
+    """Recommendation evidence must be a real document/row, never a snippet."""
+
+    if item.snippet_only or not item.quoted_spans:
+        return False
+    if item.source_type == SourceType.WEB:
+        parsed = urlsplit(str(item.source_ref.url or ""))
+        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+    if item.source_type == SourceType.KNOWLEDGE_BASE:
+        return bool(
+            item.source_ref.chunk_id
+            or item.source_ref.file_id
+            or item.source_ref.knowledge_id
+        )
+    return bool(
+        item.source_ref.record_id
+        or item.source_ref.query_execution_id
+        or item.source_ref.dataset_id
+    )
+
+
 def aggregate_verification(
     items: list[EvidenceItem],
     quality: EvidenceQuality,
@@ -51,7 +75,9 @@ def aggregate_verification(
     config: EvidenceRetrievalConfig,
     *,
     atomic_claim_verdicts: dict[str, str] | None = None,
+    atomic_claim_roles: dict[str, ClaimSemanticRole | str] | None = None,
     claim_logic_operator: str | ClaimLogicOperator = ClaimLogicOperator.SINGLE,
+    judgment_mode: JudgmentMode = JudgmentMode.FACT_VERIFICATION,
 ) -> VerificationResult:
     """Compute the final verdict from evidence quality AND atomic claim logic.
 
@@ -93,12 +119,49 @@ def aggregate_verification(
         and not slots_missing  # P0-2: missing_slots blocks GENERIC sufficiency
     )
     structured_override, override_reason = _authoritative_structured_sufficient(items, quality, config)
+    rationale_items = [
+        item
+        for item in items
+        if item.relation == EvidenceRelation.SUPPORT
+        and item.evidence_role == EvidenceRole.RATIONALE_SUPPORT
+        and item.scope_compatible
+        and _traceable_rationale_source(item)
+        and item.judge_confidence >= config.public_rationale_min_confidence
+        and item.scores.directness >= config.public_rationale_min_directness
+    ]
+    high_confidence_refute = any(
+        item.relation == EvidenceRelation.REFUTE
+        and item.judge_confidence >= config.public_citation_min_confidence
+        and item.scores.directness >= config.public_citation_min_directness
+        and bool(item.quoted_spans)
+        and not item.snippet_only
+        and item.scope_compatible
+        for item in items
+    )
+    rationale_sufficient = (
+        judgment_mode == JudgmentMode.RECOMMENDATION_RATIONALE
+        and bool(rationale_items)
+        and not high_confidence_refute
+    )
 
     # P0-1: Compute claim-logic verdict from atomic claim verdicts
     claim_verdict: str | None = None
     if atomic_claim_verdicts:
-        relations = list(atomic_claim_verdicts.values())
-        claim_verdict = apply_claim_logic(relations, claim_logic_operator)
+        claim_ids = list(atomic_claim_verdicts)
+        relations = [atomic_claim_verdicts[claim_id] for claim_id in claim_ids]
+        claim_verdict = apply_claim_logic(
+            relations,
+            claim_logic_operator,
+            semantic_roles=[
+                (atomic_claim_roles or {}).get(
+                    claim_id, ClaimSemanticRole.CORE_FACT
+                )
+                for claim_id in claim_ids
+            ],
+            recommendation=(
+                judgment_mode == JudgmentMode.RECOMMENDATION_RATIONALE
+            ),
+        )
 
     # AND follows Boolean short-circuit semantics: one reliably REFUTED branch
     # refutes the conjunction; it is not an evidence conflict.
@@ -117,14 +180,29 @@ def aggregate_verification(
             quality_verdict = VerificationVerdict.REFUTED
     else:
         quality_verdict = VerificationVerdict.INCONCLUSIVE
+    if (
+        rationale_sufficient
+        and not high_confidence_refute
+    ):
+        quality_verdict = VerificationVerdict.SUPPORTED
+        override_reason = "RECOMMENDATION_RATIONALE"
 
     # P0-1: Atomic Claim verdict takes precedence when it's definitive
     final_verdict = quality_verdict
     override_applied = bool(
-        structured_override
+        (structured_override or rationale_sufficient)
         and quality_verdict in {VerificationVerdict.SUPPORTED, VerificationVerdict.REFUTED}
     )
-    if claim_verdict and claim_verdict in {"SUPPORTED", "REFUTED", "CONFLICT"}:
+    recommendation_support_without_sufficient_rationale = (
+        judgment_mode == JudgmentMode.RECOMMENDATION_RATIONALE
+        and claim_verdict == "SUPPORTED"
+        and not rationale_sufficient
+    )
+    if (
+        claim_verdict
+        and claim_verdict in {"SUPPORTED", "REFUTED", "CONFLICT"}
+        and not recommendation_support_without_sufficient_rationale
+    ):
         final_verdict = VerificationVerdict(claim_verdict)
         override_applied = True
 
@@ -133,7 +211,13 @@ def aggregate_verification(
         str(getattr(claim_logic_operator, "value", claim_logic_operator)).upper() == "AND"
         and claim_verdict == "REFUTED"
     )
-    if slots_missing and final_verdict in {VerificationVerdict.SUPPORTED, VerificationVerdict.REFUTED} and not decisive_and_refute:
+    if (
+        slots_missing
+        and judgment_mode == JudgmentMode.FACT_VERIFICATION
+        and final_verdict
+        in {VerificationVerdict.SUPPORTED, VerificationVerdict.REFUTED}
+        and not decisive_and_refute
+    ):
         final_verdict = VerificationVerdict.INCONCLUSIVE
 
     # Compute confidence and reason
@@ -142,7 +226,12 @@ def aggregate_verification(
         reason = "当前同时存在支持证据和反驳证据，双方证据强度接近，暂无法形成单一确定结论。"
     elif final_verdict == VerificationVerdict.SUPPORTED:
         confidence = min(1.0, quality.final_evidence_score)
-        reason = "已获得多条相互独立且直接相关的证据，证据质量达到配置要求，支持目标内容。"
+        reason = (
+            "高质量可引用证据已充分支撑该建议的前提、必要性或改进价值。"
+            if judgment_mode == JudgmentMode.RECOMMENDATION_RATIONALE
+            and rationale_sufficient
+            else "已获得多条相互独立且直接相关的证据，证据质量达到配置要求，支持目标内容。"
+        )
     elif final_verdict == VerificationVerdict.REFUTED:
         confidence = min(1.0, quality.final_evidence_score)
         reason = "已获得多条相互独立且直接相关的证据，证据质量达到配置要求，反驳目标内容。"
@@ -162,4 +251,16 @@ def aggregate_verification(
         supplementary_evidence_ids=list(dict.fromkeys(x.evidence_id for x in items if x.relation == EvidenceRelation.SUPPLEMENT)),
         sufficiency_path=override_reason or "GENERIC",
         override_applied=override_applied,
+        judgment_mode=judgment_mode,
+        evidence_role=(
+            EvidenceRole.RATIONALE_SUPPORT
+            if rationale_sufficient
+            else EvidenceRole.DIRECT_SUPPORT
+            if final_verdict in {
+                VerificationVerdict.SUPPORTED,
+                VerificationVerdict.REFUTED,
+            }
+            else EvidenceRole.CONTEXT_ONLY
+        ),
+        rationale_sufficient=rationale_sufficient,
     )

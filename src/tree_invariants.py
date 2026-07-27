@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 
-from domain import Argument, ParagraphRecord
+from domain import AlignmentStatus, Argument, ClaimProvenance, ParagraphRecord
 
 __all__ = [
     "TreeInvariantError",
@@ -147,6 +147,15 @@ def validate_paragraph_consistency(
             argument = argument_by_id[aid]
             if not argument.paragraph_id:
                 raise TreeInvariantError(f"argument {aid} is missing canonical paragraph_id")
+            if argument.alignment_status is AlignmentStatus.UNMAPPED:
+                raise TreeInvariantError(f"argument {aid} remains UNMAPPED in canonical tree")
+            if argument.claim_provenance is ClaimProvenance.UNMAPPED:
+                raise TreeInvariantError(f"argument {aid} has UNMAPPED claim provenance")
+            if argument.alignment_confidence < 0.72:
+                raise TreeInvariantError(
+                    f"argument {aid} alignment confidence too low: "
+                    f"{argument.alignment_confidence:.3f}"
+                )
             if argument.paragraph_id != record.paragraph_id:
                 raise TreeInvariantError(
                     f"argument {aid} paragraph_id={argument.paragraph_id!r} does not "

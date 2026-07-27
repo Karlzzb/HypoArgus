@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from .claim_logic import apply_claim_logic
 from .config import EvidenceRetrievalConfig
@@ -291,6 +292,9 @@ def _citation_record(
             scope_mismatch_reasons=item.scope_mismatch_reasons,
             quote_match_mode=_quote_mode(item),
             rejection_reason=rejection_reason.value if rejection_reason else None,
+            judgment_mode=item.judgment_mode.value,
+            evidence_role=item.evidence_role.value,
+            rationale_sufficient=item.rationale_sufficient,
         ),
         provenance=CitationProvenance(
             query_ids=_query_ids(item),
@@ -318,6 +322,29 @@ def _citation(
     config: EvidenceRetrievalConfig,
 ) -> tuple[CitationRecord | None, CitationRejectionReason | None]:
     content = _expanded_fact_quote(item)
+    rationale_support = (
+        item.judgment_mode.value == "RECOMMENDATION_RATIONALE"
+        and item.evidence_role.value == "RATIONALE_SUPPORT"
+        and item.relation == EvidenceRelation.SUPPORT
+    )
+    valid_rationale_locator = True
+    if rationale_support and item.source_type == SourceType.WEB:
+        parsed = urlsplit(str(item.source_ref.url or ""))
+        valid_rationale_locator = (
+            parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+        )
+    elif rationale_support and item.source_type == SourceType.KNOWLEDGE_BASE:
+        valid_rationale_locator = bool(
+            item.source_ref.chunk_id
+            or item.source_ref.file_id
+            or item.source_ref.knowledge_id
+        )
+    elif rationale_support and item.source_type == SourceType.STRUCTURED:
+        valid_rationale_locator = bool(
+            item.source_ref.record_id
+            or item.source_ref.query_execution_id
+            or item.source_ref.dataset_id
+        )
     if item.metadata.get("retrieval_candidate_passthrough") is True:
         if not content:
             return None, CitationRejectionReason.INCOMPLETE_FACT_SENTENCE
@@ -342,10 +369,17 @@ def _citation(
         return None, CitationRejectionReason.INCOMPLETE_FACT_SENTENCE
     if any(reason in _PUBLIC_CITATION_BLOCKERS for reason in item.scope_mismatch_reasons):
         rejection = CitationRejectionReason.PUBLIC_CITATION_BLOCKER
-    elif re.search(
-        r"无法直接(?:支持|确认|反驳|否定)|cannot directly (?:support|refute)",
-        item.reason or "",
-        re.I,
+    elif rationale_support and (
+        item.snippet_only or not item.quoted_spans or not valid_rationale_locator
+    ):
+        rejection = CitationRejectionReason.UNSUPPORTED_REASON
+    elif (
+        item.evidence_role.value != "RATIONALE_SUPPORT"
+        and re.search(
+            r"无法直接(?:支持|确认|反驳|否定)|cannot directly (?:support|refute)",
+            item.reason or "",
+            re.I,
+        )
     ):
         rejection = CitationRejectionReason.UNSUPPORTED_REASON
     else:
@@ -369,13 +403,24 @@ def _citation(
             rejection = rejection or CitationRejectionReason.CLAIM_ID_NOT_FOUND
         elif not item.scope_compatible:
             rejection = rejection or CitationRejectionReason.SCOPE_INCOMPATIBLE
-        elif item.judge_confidence < config.public_citation_min_confidence:
+        elif item.judge_confidence < (
+            config.public_rationale_min_confidence
+            if rationale_support
+            else config.public_citation_min_confidence
+        ):
             rejection = rejection or CitationRejectionReason.LOW_CONFIDENCE
-        elif item.scores.directness < config.public_citation_min_directness:
+        elif item.scores.directness < (
+            config.public_rationale_min_directness
+            if rationale_support
+            else config.public_citation_min_directness
+        ):
             rejection = rejection or CitationRejectionReason.LOW_DIRECTNESS
-        elif any(
-            not _complete_fact_sentence(content, claim_text_by_id[claim_id])
-            for claim_id in mapped_ids
+        elif (
+            item.evidence_role.value != "RATIONALE_SUPPORT"
+            and any(
+                not _complete_fact_sentence(content, claim_text_by_id[claim_id])
+                for claim_id in mapped_ids
+            )
         ):
             rejection = rejection or CitationRejectionReason.CLAIM_QUOTE_MISMATCH
     elif item.relation == EvidenceRelation.SUPPLEMENT:
@@ -565,10 +610,30 @@ def build_public_output(
 
         public_claim_verdicts = {row.claim_id: row.verdict for row in atomic}
         logic_verdict = apply_claim_logic(
-            list(public_claim_verdicts.values()), task.claim_logic_operator
+            list(public_claim_verdicts.values()),
+            task.claim_logic_operator,
+            semantic_roles=[
+                claim.semantic_role for claim in task.atomic_claims
+            ],
+            recommendation=(
+                task.judgment_mode.value == "RECOMMENDATION_RATIONALE"
+            ),
         )
         verdict = result.verification.verdict.value
-        if verdict in {"SUPPORTED", "REFUTED", "CONFLICT"} and logic_verdict != verdict:
+        recommendation_ready = (
+            result.verification.judgment_mode.value
+            == "RECOMMENDATION_RATIONALE"
+            and result.verification.rationale_sufficient
+            and bool(supporting)
+            and not refuting
+            and result.verification.verdict.value
+            not in {"REFUTED", "CONFLICT"}
+        )
+        if recommendation_ready:
+            # A recommendation is supported by evidence for its rationale; it
+            # does not require every non-core modifier to be directly entailed.
+            verdict = "SUPPORTED"
+        elif verdict in {"SUPPORTED", "REFUTED", "CONFLICT"} and logic_verdict != verdict:
             verdict = "INCONCLUSIVE"
         # If internal verdict is INCONCLUSIVE but atomic logic says CONFLICT,
         # upgrade to CONFLICT (V12 P0-9: any claim CONFLICT → overall CONFLICT).
@@ -578,7 +643,12 @@ def build_public_output(
         decisive_and_refuted = (
             task.claim_logic_operator.value == "AND" and logic_verdict == "REFUTED"
         )
-        if unresolved_gap and verdict in {"SUPPORTED", "REFUTED"} and not decisive_and_refuted:
+        if (
+            unresolved_gap
+            and verdict in {"SUPPORTED", "REFUTED"}
+            and not decisive_and_refuted
+            and not recommendation_ready
+        ):
             verdict = "INCONCLUSIVE"
 
         # Hard consistency rule: if final verdict is INCONCLUSIVE but atomic
@@ -618,6 +688,14 @@ def build_public_output(
                 else:
                     _downgraded_atomic.append(acr)
             atomic = _downgraded_atomic
+        recommendation_confidence = max(
+            (
+                row.judgment.confidence
+                for row in accepted_task_citations
+                if row.relation == "SUPPORT"
+            ),
+            default=0.0,
+        )
         decisions.append(
             TaskDecision(
                 task_id=result.task_id,
@@ -628,9 +706,16 @@ def build_public_output(
                 target_text=result.target_text,
                 run_status=result.execution_status.value,
                 verdict=verdict,
-                confidence=result.verification.confidence
-                if verdict != "INCONCLUSIVE"
-                else min(result.verification.confidence, 0.59),
+                confidence=(
+                    max(
+                        result.verification.confidence,
+                        recommendation_confidence,
+                    )
+                    if recommendation_ready
+                    else result.verification.confidence
+                    if verdict != "INCONCLUSIVE"
+                    else min(result.verification.confidence, 0.59)
+                ),
                 conclusion_summary=_conclusion_summary(
                     verdict, task.target_text, atomic, decisive_and_refuted
                 ),
@@ -655,6 +740,27 @@ def build_public_output(
                 if result.evidence_gap
                 else None,
                 warnings=list(dict.fromkeys(warning_codes)),
+                item_type=(
+                    "REVERSE_HYPOTHESIS"
+                    if result.line_type.value == "reverse"
+                    else "ORIGINAL_EVIDENCE"
+                    if task.item_type == "original_evidence"
+                    else "FORWARD_EVIDENCE"
+                    if task.item_type == "evidence"
+                    else "FORWARD_CLAIM"
+                ),
+                observation_refs=[
+                    str(row.get("observation_id"))
+                    for row in diagnostic.get("flow_metrics", {}).get(
+                        "observation_pool", []
+                    )
+                    if str(row.get("task_id")) == result.task_id
+                    and row.get("observation_id")
+                ],
+                termination_reason=result.termination_reason.value,
+                judgment_mode=result.verification.judgment_mode.value,
+                evidence_role=result.verification.evidence_role.value,
+                rationale_sufficient=result.verification.rationale_sufficient,
             )
         )
 

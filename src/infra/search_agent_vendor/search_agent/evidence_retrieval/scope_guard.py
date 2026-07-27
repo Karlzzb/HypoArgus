@@ -5,8 +5,8 @@ import re
 from dataclasses import dataclass, field
 
 from .schemas import (
-    ClaimJudgeResult, EvidenceCandidate, EvidenceRelation, JudgeResult,
-    NeutralReason, RetrievalTask,
+    ClaimJudgeResult, EvidenceCandidate, EvidenceRelation, EvidenceRole,
+    JudgeResult, JudgmentMode, NeutralReason, RetrievalTask,
 )
 
 
@@ -35,6 +35,64 @@ _SUBJECTS = {
     "CORE_COMPONENT": ("核心零部件", "关键零部件", "核心部件", "component market"),
     "COMPLETE_MACHINE": ("整机市场", "整机", "complete robot"),
 }
+_EDU_LOCAL_RESULT_RE = re.compile(
+    r"(?:课程|教学|实验|实训|师资|教师|学生|毕业|就业).{0,18}"
+    r"(?:开出率|完成率|通过率|覆盖率|达成率|占比|人数|学时|学分|生师比)"
+)
+_NORMATIVE_TEXT_RE = re.compile(
+    r"(?:应当|应|要求|规定|必须|不得|原则上|不低于|不少于|不高于|不超过|标准|办法|通知)"
+)
+_ORGANIZATION_RE = re.compile(
+    r"[\u4e00-\u9fffA-Za-z0-9·（）()]{2,36}(?:大学|学院|学校|公司|集团|协会|委员会)"
+)
+_NEGATED_THRESHOLD_RE = re.compile(
+    r"(?:未达到|没有达到|(?<!不)低于|(?<!不)少于|不足|不符合|并非)"
+)
+
+
+def _norm_relation_text(text: str) -> str:
+    value = str(text or "").casefold().replace("％", "%")
+    for old, new in (("不少于", "不低于"), ("至少", "不低于"), ("不得低于", "不低于")):
+        value = value.replace(old, new)
+    return re.sub(r"\s+", "", value)
+
+
+def _repair_obvious_polarity(
+    claim_text: str,
+    evidence_text: str,
+    judgment: ClaimJudgeResult,
+) -> ClaimJudgeResult:
+    """Repair only an exact restatement that the model labelled REFUTE."""
+
+    if (
+        judgment.judgment_mode != JudgmentMode.FACT_VERIFICATION
+        or judgment.relation != EvidenceRelation.REFUTE
+    ):
+        return judgment
+    target = _norm_relation_text(claim_text)
+    evidence = _norm_relation_text(evidence_text)
+    if not target or target not in evidence or _NEGATED_THRESHOLD_RE.search(evidence):
+        return judgment
+    return judgment.model_copy(
+        update={
+            "relation": EvidenceRelation.SUPPORT,
+            "evidence_role": EvidenceRole.DIRECT_SUPPORT,
+            "neutral_reason": None,
+            "override_reason": "POLARITY_GUARD_REFUTE_TO_SUPPORT",
+            "reason": "POLARITY_GUARD: 引文与主张同向",
+        }
+    )
+
+
+def _implicit_local_education_result(text: str) -> bool:
+    value = str(text or "")
+    return bool(_EDU_LOCAL_RESULT_RE.search(value) and not _NORMATIVE_TEXT_RE.search(value))
+
+
+def _organization_entities(text: str) -> set[str]:
+    return {value.strip() for value in _ORGANIZATION_RE.findall(str(text or "")) if value.strip()}
+
+
 _METRICS = {
     "SHIPMENT": ("出货量", "出货", "shipment"),
     "INVENTORY": ("保有量", "存量", "installed base"),
@@ -128,6 +186,20 @@ def check_scope_compatibility(target_text: str, evidence_text: str) -> ScopeComp
     ):
         if target[field_name] and evidence[field_name] and not set(target[field_name]) & set(evidence[field_name]):
             reasons.append(reason)
+
+    # Education-plan claims often omit “本校/本专业” because the current
+    # document supplies that subject implicitly. A policy target or another
+    # institution's achieved rate cannot establish the current plan's actual
+    # achieved result.
+    if _implicit_local_education_result(target_text):
+        target_entities = _organization_entities(target_text)
+        evidence_entities = _organization_entities(evidence_text)
+        if _NORMATIVE_TEXT_RE.search(str(evidence_text or "")):
+            reasons.append("WRONG_STATISTICAL_SCOPE")
+        elif not target_entities and evidence_entities:
+            reasons.append("WRONG_STATISTICAL_SCOPE")
+        elif target_entities and not target_entities.issubset(evidence_entities):
+            reasons.append("WRONG_SUBJECT_SCOPE")
     return ScopeCompatibility(
         compatible=not reasons,
         mismatch_reasons=list(dict.fromkeys(reasons)),
@@ -149,6 +221,23 @@ def _neutral_reason(reasons: list[str]) -> NeutralReason:
     return next((mapping[row] for row in reasons if row in mapping), NeutralReason.IRRELEVANT)
 
 
+def _recommendation_requires_strict_scope(claim_text: str) -> bool:
+    """Only enforce fact-style scope when the proposed action depends on it."""
+
+    value = str(claim_text or "")
+    return bool(
+        re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", value)
+        or re.search(
+            r"\d+(?:\.\d+)?\s*(?:门|项|个|人|家|所|学分|课时|小时|%|％|倍)",
+            value,
+        )
+        or re.search(
+            r"(?:仅限|限定|必须在|截至|面向特定|仅适用于|按照.+(?:政策|标准|条文))",
+            value,
+        )
+    )
+
+
 def apply_claim_scope_guard(
     claim: object,
     candidate: EvidenceCandidate,
@@ -161,6 +250,35 @@ def apply_claim_scope_guard(
         or ""
     )
     evidence_span = " ".join(value for value in judgment.quoted_spans if value).strip()
+    judgment = _repair_obvious_polarity(
+        claim_text,
+        evidence_span or candidate.content,
+        judgment,
+    )
+    if (
+        judgment.judgment_mode == JudgmentMode.RECOMMENDATION_RATIONALE
+        and judgment.evidence_role == EvidenceRole.RATIONALE_SUPPORT
+        and not _recommendation_requires_strict_scope(claim_text)
+        and judgment.neutral_reason
+        not in {
+            NeutralReason.WRONG_ENTITY,
+            NeutralReason.WRONG_METRIC,
+            NeutralReason.WRONG_MARKET_SCOPE,
+            NeutralReason.WRONG_STATISTICAL_SCOPE,
+            NeutralReason.UNIT_MISMATCH,
+        }
+    ):
+        # Recommendation rationale is not a fact identity check: evidence may
+        # establish an industry trend, curriculum gap, necessity or expected
+        # value without repeating the proposed institution/year/region.
+        return judgment.model_copy(
+            update={
+                "scope_compatible": True,
+                "scope_mismatch_reasons": [],
+                "matched_claim_id": judgment.claim_id,
+                "numeric_override_allowed": True,
+            }
+        )
     report = check_scope_compatibility(claim_text, evidence_span or candidate.content)
     explicit = {
         NeutralReason.WRONG_ENTITY: "WRONG_SUBJECT_SCOPE",

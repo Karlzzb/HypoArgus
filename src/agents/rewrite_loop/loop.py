@@ -19,8 +19,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from agents.rewrite_loop.contract import ParagraphRewritePlan
 from agents.rewrite_loop.style_linter import Violation, lint, load_prose
 from domain import Argument, SessionContext, TimeRange
 from infra.retrieval import Source
@@ -50,6 +51,27 @@ class RewriteDraftEnvelope(BaseModel):
     """
 
     rewritten_text: str = ""
+    revised_text: str = ""
+    change_summary: str = ""
+    rewrite_mode: str = ""
+    citations_used: list[str] = Field(default_factory=list)
+    used_citation_ids: list[str] = Field(default_factory=list)
+    rejected_suggestions: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    assertions_added: list[str] = Field(default_factory=list)
+    assertion_citation_map: dict[str, list[str]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def synchronize_text_aliases(self) -> RewriteDraftEnvelope:
+        if not self.rewritten_text and self.revised_text:
+            self.rewritten_text = self.revised_text
+        elif not self.revised_text and self.rewritten_text:
+            self.revised_text = self.rewritten_text
+        if not self.used_citation_ids and self.citations_used:
+            self.used_citation_ids = list(self.citations_used)
+        elif not self.citations_used and self.used_citation_ids:
+            self.citations_used = list(self.used_citation_ids)
+        return self
 
 
 class AuditViolation(BaseModel):
@@ -90,6 +112,7 @@ class RewriteLoopInput:
     session_context: SessionContext
     query_time_range: TimeRange
     decision_reasons: dict[str, str] = field(default_factory=dict)
+    rewrite_plan: ParagraphRewritePlan | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -187,6 +210,43 @@ def _lint_citations(citations: list[Source]) -> list[SimpleNamespace]:
     return [SimpleNamespace(id=s.source_id) for s in citations]
 
 
+def _envelope_evidence_violations(
+    env: RewriteDraftEnvelope,
+    citations: list[Source],
+) -> list[Violation]:
+    """Validate the structured assertion-to-Citation contract."""
+
+    allowed = {source.source_id for source in citations}
+    violations: list[Violation] = []
+    unknown_used = set(env.used_citation_ids) - allowed
+    if unknown_used:
+        violations.append(
+            Violation(
+                rule="rewrite_unknown_used_citation",
+                message=f"used_citation_ids 包含池外 Citation: {sorted(unknown_used)}",
+            )
+        )
+    for assertion in env.assertions_added:
+        mapped = env.assertion_citation_map.get(assertion, [])
+        if not mapped:
+            violations.append(
+                Violation(
+                    rule="rewrite_assertion_without_citation",
+                    message=f"新增外部事实未映射 Citation: {assertion[:80]}",
+                )
+            )
+            continue
+        unknown = set(mapped) - allowed
+        if unknown:
+            violations.append(
+                Violation(
+                    rule="rewrite_assertion_unknown_citation",
+                    message=f"新增断言映射了池外 Citation: {sorted(unknown)}",
+                )
+            )
+    return violations
+
+
 def run_rewrite_full_loop(
     inp: RewriteLoopInput,
     draft_client: RewriteDraftClient,
@@ -217,6 +277,7 @@ def run_rewrite_full_loop(
             citations=_lint_citations(inp.citations),
         )
     )
+    violations.extend(_envelope_evidence_violations(env, inp.citations))
     if inp.citations:
         audit_env = draft_client.audit(rewritten, inp)
         violations.extend(_audit_violations_to_lint(audit_env.violations))
@@ -224,5 +285,7 @@ def run_rewrite_full_loop(
     if violations:
         env = draft_client.draft(inp, style_guide_prose, revise_violations=violations)
         rewritten = env.rewritten_text
+        if _envelope_evidence_violations(env, inp.citations):
+            return None
 
     return rewritten or None

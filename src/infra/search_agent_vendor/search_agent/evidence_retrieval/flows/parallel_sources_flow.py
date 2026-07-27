@@ -1,8 +1,9 @@
-"""Fast one-pass multi-source retrieval without Query Generator, Router or Loop."""
+"""Task-local ReAct retrieval with shared bounded-concurrency infrastructure."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections import defaultdict
@@ -19,9 +20,11 @@ from ..gap_retrieval import plan_gap_retrieval
 from ..judge_batch_planner import JudgeBatch, JudgeBatchPlanner
 from ..metrics import RequestMetricsCollector, TaskMetricsCollector
 from ..numeric_relation import NumericRelationVerifier
+from ..observation_pool import ObservationPool, ObservationStatus
 from ..pair_consistency import check_pair_consistency
 from ..providers.web_content_fetcher import FetchResult
 from ..query_normalization import extract_numeric_expressions, normalize_query_preserving_numbers
+from ..react_planner import PlannerDecision, ReActPlanner
 from ..retrieval_queries import build_kb_query_variants
 from ..retrievers.bm25_retriever import BM25Retriever, tokenize
 from ..schemas import (
@@ -31,9 +34,11 @@ from ..schemas import (
     EvidenceItem,
     EvidenceQuality,
     EvidenceRelation,
+    EvidenceRole,
     EvidenceScores,
     ExecutionStatus,
     JudgeResult,
+    JudgmentMode,
     LineType,
     QueryItem,
     RetrievalTask,
@@ -51,13 +56,33 @@ from ..schemas import (
 )
 from ..scope_guard import apply_claim_scope_guard
 from ..slot_aggregation import aggregate_slot_evidence, normalize_slot_evidence
+from ..structured.intent_agent import RequestedToolCall
+from ..structured.registry import build_structured_tool_registry
 from ..structured.subgraph import StructuredToolCallingSubgraph
 from ..timeout_classification import is_timeout, timeout_layer
 from ..tracing import SafeTraceEmitter
 from ..verification import aggregate_verification
+from ..web_search_audit import write_web_fetch_audit, write_web_search_audit
 
 _PARALLEL_RUNTIME_CACHES: dict[tuple[Any, ...], dict[str, Any]] = {}
 _NUMERIC_VERIFIER = NumericRelationVerifier()
+
+
+def _cleanup_inflight_future(
+    future: asyncio.Future,
+    cache: dict[Any, asyncio.Future],
+    cache_key: Any,
+) -> None:
+    """Remove a singleflight task and consume late failures after waiter timeout."""
+    cache.pop(cache_key, None)
+    if future.cancelled():
+        return
+    try:
+        future.exception()
+    except BaseException:
+        # Retrieving the exception suppresses asyncio's "never retrieved"
+        # warning. Active awaiters still receive the original exception.
+        return
 
 
 def _deterministic_numeric_span(target: str, content: str) -> str:
@@ -94,6 +119,8 @@ def _claim_results_for_candidate(
                 directness=0,
                 neutral_reason="IRRELEVANT",
                 reason="Judge did not return this atomic claim.",
+                judgment_mode=task.judgment_mode,
+                evidence_role=EvidenceRole.CONTEXT_ONLY,
             )
             for claim in task.atomic_claims
         ]
@@ -141,6 +168,9 @@ def _claim_results_for_candidate(
                 if relation == EvidenceRelation.NEUTRAL
                 else None,
                 numeric_override_allowed=relation != EvidenceRelation.NEUTRAL,
+                judgment_mode=judgement.judgment_mode,
+                evidence_role=judgement.evidence_role,
+                rationale_sufficient=judgement.rationale_sufficient,
             )
         )
     return output
@@ -213,6 +243,9 @@ def _claim_evidence_items(
             quote_match_mode=row.quote_match_mode,
             scope_compatible=row.scope_compatible,
             scope_mismatch_reasons=row.scope_mismatch_reasons,
+            judgment_mode=row.judgment_mode,
+            evidence_role=row.evidence_role,
+            rationale_sufficient=row.rationale_sufficient,
         )
         scoped_candidate = candidate.model_copy(
             update={
@@ -719,6 +752,8 @@ def _lexical_rank(
     *,
     top_k: int,
     preferred_domains: list[str] | None = None,
+    low_quality_domains: list[str] | None = None,
+    low_quality_penalty: float = 0.0,
 ) -> list[EvidenceCandidate]:
     """Real BM25 plus deterministic exact-value/title/rank features."""
     if not candidates:
@@ -732,6 +767,9 @@ def _lexical_rank(
     query_tokens = set(tokenize(query))
     exact_values = set(extract_numeric_expressions(query))
     preferred = {value.casefold().lstrip(".") for value in (preferred_domains or [])}
+    low_quality = {
+        value.casefold().lstrip(".") for value in (low_quality_domains or [])
+    }
     output: list[tuple[EvidenceCandidate, float]] = []
     for candidate, bm25 in ranked:
         title_tokens = set(tokenize(candidate.title))
@@ -749,7 +787,25 @@ def _lexical_rank(
                 if any(host == domain or host.endswith("." + domain) for domain in preferred)
                 else 0.0
             )
+            - (
+                low_quality_penalty
+                if any(
+                    host == domain or host.endswith("." + domain)
+                    for domain in low_quality
+                )
+                else 0.0
+            )
         )
+        if any(host == domain or host.endswith("." + domain) for domain in low_quality):
+            candidate.metadata = {
+                **candidate.metadata,
+                "source_quality_tier": "LOW",
+            }
+        elif any(host == domain or host.endswith("." + domain) for domain in preferred):
+            candidate.metadata = {
+                **candidate.metadata,
+                "source_quality_tier": "PREFERRED",
+            }
         candidate.rerank_score = min(1.0, max(0.0, score))
         output.append((candidate, score))
     output.sort(key=lambda item: (item[1], item[0].initial_score), reverse=True)
@@ -1204,6 +1260,7 @@ def _metrics() -> dict[str, Any]:
         "finalize",
     ]
     calls = [
+        "planner_llm",
         "llm_batch_evidence_judge",
         "deterministic_batch_evidence_judge",
         "llm_batch_judge_repair",
@@ -1288,11 +1345,23 @@ def _metrics() -> dict[str, Any]:
             "conflict_count": 0,
             "incomplete_count": 0,
         },
-        "judge_contract": {"neutral_completion_count": 0, "repair_retry_count": 0},
+        "judge_contract": {
+            "neutral_completion_count": 0,
+            "repair_retry_count": 0,
+            "truncated_batch_count": 0,
+            "partial_retry_candidate_count": 0,
+            "partial_retry_recovered_count": 0,
+            "partial_retry_unresolved_count": 0,
+        },
         "judge_relation_distribution": {relation.value: 0 for relation in EvidenceRelation},
         "neutral_reason_distribution": {},
         "structured_tool_calling": {
             "paragraph_count": 0,
+            "planner_call_count": 0,
+            "planner_tool_call_count": 0,
+            "planner_generation_count": 0,
+            "planner_repair_count": 0,
+            "planner_repair_families": [],
             "tool_call_count": 0,
             "structured_intent_call_count": 0,
             "structured_query_count": 0,
@@ -1365,6 +1434,7 @@ class ParallelSourcesFlow:
         self.web_fetch_semaphore = asyncio.Semaphore(config.web_fetch_concurrency)
         self.structured_semaphore = asyncio.Semaphore(config.structured_concurrency)
         self.gap_judge_semaphore = asyncio.Semaphore(config.judge_batch_concurrency)
+        self.worker_semaphore = asyncio.Semaphore(config.worker_concurrency)
         self.structured_ready = asyncio.Event()
         self.judge_planner = JudgeBatchPlanner(
             max_tasks=config.judge_batch_max_tasks,
@@ -1372,12 +1442,86 @@ class ParallelSourcesFlow:
             max_input_tokens=min(
                 config.judge_batch_max_input_tokens, config.judge_model_context_limit
             ),
-            max_output_tokens=config.judge_batch_max_output_tokens,
+            max_output_tokens=max(
+                1000,
+                int(
+                    config.judge_batch_max_output_tokens
+                    * config.judge_batch_output_safety_ratio
+                ),
+            ),
             candidate_max_chars=config.parallel_judge_candidate_max_chars,
             expected_output_tokens_per_candidate=config.judge_expected_output_tokens_per_candidate,
         )
         self.structured_candidates_by_task: dict[str, list[EvidenceCandidate]] = {}
         self.structured_status_by_task: dict[str, str] = {}
+        self.planner_decisions_by_paragraph: dict[str, PlannerDecision] = {}
+        self.planner_families_by_task: dict[str, set[str]] = {}
+        self.planner_queries_by_task: dict[str, dict[str, str]] = {}
+        self.planner_observations: list[dict[str, Any]] = []
+        self.planner_by_paragraph: dict[str, ReActPlanner] = {}
+        self.executed_tool_signatures: dict[str, set[str]] = defaultdict(set)
+        self.seen_candidate_fingerprints: dict[str, set[str]] = defaultdict(set)
+        self.seen_web_urls_by_task: dict[str, set[str]] = defaultdict(set)
+        self.web_fetch_failure_counts: dict[str, int] = defaultdict(int)
+        self.web_fetch_circuit_open: set[str] = set()
+        self.observation_pool = ObservationPool()
+
+    def _record_web_fetch_outcome(
+        self,
+        candidate: EvidenceCandidate,
+        *,
+        failed: bool,
+    ) -> None:
+        url = canonical_url(candidate.source_ref.url or "")
+        if not url:
+            return
+        if not failed:
+            self.web_fetch_failure_counts.pop(url, None)
+            return
+        self.web_fetch_failure_counts[url] += 1
+        is_pdf = ".pdf" in url.casefold().split("?", 1)[0]
+        threshold = (
+            self.config.web_fetch_pdf_failure_threshold
+            if is_pdf
+            else self.config.web_fetch_url_failure_threshold
+        )
+        if self.web_fetch_failure_counts[url] >= threshold:
+            self.web_fetch_circuit_open.add(url)
+            circuit = self.metrics.setdefault(
+                "web_fetch_circuit",
+                {
+                    "opened_url_count": 0,
+                    "skipped_fetch_count": 0,
+                    "opened_urls": [],
+                },
+            )
+            if url not in circuit["opened_urls"]:
+                circuit["opened_urls"].append(url)
+                circuit["opened_url_count"] += 1
+
+    @staticmethod
+    def _tool_call_signature(call: Any, task_id: str) -> str:
+        arguments = dict(getattr(call, "arguments", {}) or {})
+        arguments.pop("target_task_ids", None)
+        for key in ("query", "query_text", "keywords"):
+            if isinstance(arguments.get(key), str):
+                arguments[key] = " ".join(arguments[key].casefold().split())
+        if isinstance(arguments.get("url"), str):
+            arguments["url"] = canonical_url(arguments["url"])
+        return stable_json_hash(
+            {
+                "task_id": task_id,
+                "tool_name": str(getattr(call, "tool_name", "")),
+                "arguments": arguments,
+            }
+        )
+
+    def _remember_planned_calls(self, decision: PlannerDecision) -> None:
+        for call in decision.calls:
+            for task_id in call.arguments.get("target_task_ids") or []:
+                self.executed_tool_signatures[str(task_id)].add(
+                    self._tool_call_signature(call, str(task_id))
+                )
 
     def _batch_judge_uses_llm(self) -> bool:
         """Return whether the injected batch judge performs a real LLM call."""
@@ -1424,23 +1568,41 @@ class ParallelSourcesFlow:
         *,
         structured_healthy: bool,
     ) -> None:
-        """Run exactly one required Tool Calling intent pass per paragraph."""
+        """Run the shared Planner once per paragraph and execute SQ calls.
+
+        WEB and KB are executed by the same plan in ``_retrieve_task``.  SQ
+        receives the already-selected concrete Function Tool calls through the
+        subgraph; it never invokes a second intent LLM.
+        """
         grouped: dict[str, list[RetrievalTask]] = defaultdict(list)
         for task in tasks:
             grouped[task.paragraph_id].append(task)
         metrics = self.metrics["structured_tool_calling"]
         metrics["paragraph_count"] = len(grouped)
         if not structured_healthy:
+            # Planner remains shared by WEB/KB/SQ even when the structured
+            # provider is unavailable.  In that degraded case the registry
+            # simply contains no SQ tools, so the Planner can still select
+            # registered WEB/KB tools and hard-required SQ tasks fail closed.
             metrics["warnings"].append("STRUCTURED_SERVICE_UNHEALTHY")
-            for task in tasks:
-                self.structured_status_by_task[task.task_id] = "structured_unavailable"
-            return
 
         available_scenario_keys = {
             key for key, scenario in scenarios.items() if bool(getattr(scenario, "healthy", True))
-        }
+        } if structured_healthy else set()
+        registry = build_structured_tool_registry(
+            self.deps.structured_client,
+            grouped[next(iter(grouped))][0].organization_context if grouped else {},
+            available_scenario_keys=available_scenario_keys,
+        )
+        planner = ReActPlanner(
+            self.deps.planner_model or self.deps.structured_intent_model,
+            registry,
+            self.config,
+        )
+        for paragraph_id in grouped:
+            self.planner_by_paragraph[paragraph_id] = planner
         subgraph = StructuredToolCallingSubgraph(
-            self.deps.structured_intent_model,
+            None,
             self.deps.structured_client,
             self.trace,
             config=self.config,
@@ -1452,6 +1614,159 @@ class ParallelSourcesFlow:
         )
 
         async def run_paragraph(paragraph_id: str, paragraph_tasks: list[RetrievalTask]):
+            planner_metadata = {
+                "request_id": paragraph_tasks[0].request_id,
+                "paragraph_id": paragraph_id,
+                "task_count": len(paragraph_tasks),
+                "required_tool_families": sorted(
+                    {
+                        family
+                        for task in paragraph_tasks
+                        for family in (task.required_tools or [])
+                    }
+                ),
+                "iteration": int(self.metrics.get("react_iterations", 1)),
+                "prompt_kind_count": len(
+                    {
+                        getattr(task, "prompt_kind", None)
+                        or type(task).__name__
+                        for task in paragraph_tasks
+                    }
+                ),
+            }
+            if planner.model is not None and hasattr(planner.model, "bind_tools"):
+                model_name = (
+                    planner.model
+                    if isinstance(planner.model, str)
+                    else getattr(planner.model, "model_name", None)
+                    or getattr(planner.model, "model", None)
+                    or "planner"
+                )
+                async with self.trace.generation(
+                    "planner.llm",
+                    planner_metadata,
+                    model=str(model_name),
+                    provider="openai_compatible",
+                ) as planner_generation:
+                    decision = await planner.plan(
+                        paragraph_tasks[0].paragraph_text,
+                        paragraph_tasks,
+                        observations=self.observation_pool.snapshot(),
+                    )
+                    if decision.usage:
+                        planner_generation["usage"] = dict(decision.usage)
+                    planner_generation["model"] = decision.model or str(model_name)
+                    planner_generation["output_summary"] = json.dumps(
+                        {
+                            "llm_called": decision.llm_called,
+                            "tool_names": [
+                                call.tool_name for call in decision.calls
+                            ],
+                            "tool_families": [
+                                call.tool_family for call in decision.calls
+                            ],
+                            "required_tool_repairs": list(
+                                decision.required_tool_repairs
+                            ),
+                            "warning_count": len(decision.warnings),
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    planner_generation["_final_metadata"] = {
+                        "tool_call_count": len(decision.calls),
+                        "required_tool_repairs": list(
+                            decision.required_tool_repairs
+                        ),
+                        "warning_count": len(decision.warnings),
+                    }
+                    metrics["planner_generation_count"] = metrics.get(
+                        "planner_generation_count", 0
+                    ) + 1
+            else:
+                decision = await planner.plan(
+                    paragraph_tasks[0].paragraph_text,
+                    paragraph_tasks,
+                    observations=self.observation_pool.snapshot(),
+                )
+            self.planner_decisions_by_paragraph[paragraph_id] = decision
+            self._remember_planned_calls(decision)
+            for task_id, families in decision.families_by_task.items():
+                self.planner_families_by_task[task_id] = set(families)
+            for call in decision.calls:
+                targets = [str(value) for value in call.arguments.get("target_task_ids") or []]
+                for target in targets:
+                    self.observation_pool.add(
+                        observation_id=f"{call.tool_call_id}:{target}",
+                        task_id=target,
+                        iteration=int(self.metrics.get("react_iterations", 1)) - 1,
+                        tool_family=call.tool_family,
+                        tool_name=call.tool_name,
+                        status=ObservationStatus.PLANNED,
+                        query=call.arguments,
+                    )
+                query = call.arguments.get("query")
+                if query:
+                    for task_id in call.arguments.get("target_task_ids") or []:
+                        self.planner_queries_by_task.setdefault(str(task_id), {})[
+                            call.tool_family
+                        ] = str(query)
+            metrics["planner_call_count"] = metrics.get("planner_call_count", 0) + int(
+                decision.llm_called
+            )
+            self.metrics["call_counts"]["planner_llm"] += int(decision.llm_called)
+            metrics["planner_tool_call_count"] = metrics.get("planner_tool_call_count", 0) + len(
+                decision.calls
+            )
+            metrics["planner_repair_count"] = metrics.get(
+                "planner_repair_count", 0
+            ) + len(decision.required_tool_repairs)
+            metrics["planner_repair_families"] = list(
+                dict.fromkeys(
+                    [
+                        *metrics.get("planner_repair_families", []),
+                        *decision.required_tool_repairs,
+                    ]
+                )
+            )
+            metrics["warnings"].extend(decision.warnings)
+            self.planner_observations.append(
+                {
+                    "paragraph_id": paragraph_id,
+                    "tool_names": [call.tool_name for call in decision.calls],
+                    "tool_families": [call.tool_family for call in decision.calls],
+                    "required_tool_repairs": list(decision.required_tool_repairs),
+                    "warnings": list(decision.warnings),
+                }
+            )
+            sq_calls = [
+                RequestedToolCall(
+                    tool_call_id=call.tool_call_id,
+                    tool_name=call.tool_name,
+                    arguments=call.arguments,
+                )
+                for call in decision.calls
+                if call.tool_family == "SQ"
+            ]
+            required_sq = any("SQ" in (task.required_tools or []) for task in paragraph_tasks)
+            if required_sq and not sq_calls:
+                metrics["warnings"].append(f"PLANNER_REQUIRED_TOOL_MISSING:{paragraph_id}:SQ")
+                for task in paragraph_tasks:
+                    if not structured_healthy:
+                        self.structured_status_by_task[task.task_id] = "structured_unavailable"
+                return {
+                    "candidates": [],
+                    "tool_call_records": [],
+                    "metrics": {"structured_query_count": 0, "candidate_count": 0},
+                    "warnings": ["REQUIRED_TOOL_FAILED"],
+                }
+            if not sq_calls:
+                return {
+                    "candidates": [],
+                    "tool_call_records": [],
+                    "metrics": {"structured_query_count": 0, "candidate_count": 0},
+                    "warnings": [],
+                }
             async with self.structured_semaphore:
                 return await subgraph.run(
                     paragraph_tasks[0].request_id,
@@ -1460,6 +1775,7 @@ class ParallelSourcesFlow:
                     paragraph_tasks,
                     paragraph_tasks[0].organization_context,
                     available_scenario_keys=available_scenario_keys,
+                    forced_calls=sq_calls,
                 )
 
         values = await asyncio.gather(
@@ -1505,9 +1821,10 @@ class ParallelSourcesFlow:
             metrics["structured_query_count"] += int(
                 paragraph_metrics.get("structured_query_count", 0)
             )
-            metrics["structured_intent_call_count"] += int(
-                paragraph_metrics.get("intent_llm_call_count", 0)
-            )
+            # The shared Planner call is counted above.  There is deliberately
+            # no nested structured intent LLM call.
+            metrics["structured_intent_call_count"] = 0
+            metrics["planner_call_count"] = metrics.get("planner_call_count", 0)
             metrics["candidate_count"] += int(
                 paragraph_metrics.get("candidate_count", len(candidates))
             )
@@ -1515,15 +1832,6 @@ class ParallelSourcesFlow:
             metrics["timings_ms"][paragraph_id] = paragraph_metrics
             default_status = "no_structured_query" if not candidates else "matched"
             for task in paragraph_tasks:
-                has_explicit_legacy_scenario = any(
-                    isinstance(ref, dict) and (ref.get("scenario_key") or ref.get("scenario_name"))
-                    for ref in task.source_refs
-                )
-                if self.deps.structured_intent_model is None and has_explicit_legacy_scenario:
-                    # Compatibility adapter only: an explicit upstream scenario
-                    # hint may use the legacy matcher when no Tool Calling model
-                    # was injected. V11 production always injects the model.
-                    continue
                 self.structured_status_by_task.setdefault(task.task_id, default_status)
 
     def _merge_candidate_funnel(
@@ -1643,9 +1951,11 @@ class ParallelSourcesFlow:
             finally:
                 if future.done():
                     self.query_inflight.pop(key, None)
-            future.add_done_callback(
-                lambda value, cache=self.query_inflight, cache_key=key: cache.pop(cache_key, None)
-            )
+                future.add_done_callback(
+                    lambda value, cache=self.query_inflight, cache_key=key: _cleanup_inflight_future(
+                        value, cache, cache_key
+                    )
+                )
         return [
             row.model_copy(
                 update={
@@ -1693,11 +2003,11 @@ class ParallelSourcesFlow:
             finally:
                 if future.done():
                     self.content_inflight.pop(url, None)
-            future.add_done_callback(
-                lambda value, cache=self.content_inflight, cache_key=url: cache.pop(
-                    cache_key, None
+                future.add_done_callback(
+                    lambda value, cache=self.content_inflight, cache_key=url: _cleanup_inflight_future(
+                        value, cache, cache_key
+                    )
                 )
-            )
         return FetchResult(
             candidates=[
                 row.model_copy(
@@ -1763,6 +2073,7 @@ class ParallelSourcesFlow:
                         },
                     ) as span:
                         found = await self._cached_search(task, variant)
+                        write_web_search_audit(task, variant, found)
                         diagnostic = dict(found[0].metadata) if found else {}
                         provider_raw_result_count += int(
                             diagnostic.get("provider_raw_result_count", len(found))
@@ -1810,6 +2121,9 @@ class ParallelSourcesFlow:
                 except TimeoutError:
                     self.task_timeouts.add(task.task_id)
                     query_errors[variant.query_id] = "WEB_TIMEOUT"
+                    write_web_search_audit(
+                        task, variant, error="Web query timed out", timed_out=True
+                    )
                     errors.append(
                         ErrorDetail(
                             code=ErrorCode.WEB_TIMEOUT.value,
@@ -1840,6 +2154,16 @@ class ParallelSourcesFlow:
                             else ErrorCode.WEB_PROVIDER_ERROR
                         )
                     query_errors[variant.query_id] = code.value
+                    write_web_search_audit(
+                        task,
+                        variant,
+                        error=(
+                            f"{code.value}: {exc.message}"
+                            if isinstance(exc, RetrievalError)
+                            else f"{type(exc).__name__}: {exc}"
+                        ),
+                        timed_out=is_timeout(exc),
+                    )
                     errors.append(
                         ErrorDetail(
                             code=code.value,
@@ -1926,7 +2250,45 @@ class ParallelSourcesFlow:
                     article_rows,
                     top_k=min(fetch_budget, self.config.web_keep_top_k_urls, len(article_rows)),
                     preferred_domains=self.config.preferred_domains,
+                    low_quality_domains=self.config.low_quality_domains,
+                    low_quality_penalty=self.config.low_quality_domain_rank_penalty,
                 )
+                previously_seen_urls = self.seen_web_urls_by_task[task.task_id]
+                duplicate_url_skipped = sum(
+                    canonical_url(row.source_ref.url or "") in previously_seen_urls
+                    for row in selected
+                )
+                selected = [
+                    row
+                    for row in selected
+                    if canonical_url(row.source_ref.url or "")
+                    not in previously_seen_urls
+                ]
+                previously_seen_urls.update(
+                    canonical_url(row.source_ref.url or "")
+                    for row in selected
+                    if canonical_url(row.source_ref.url or "")
+                )
+                circuit_skipped = sum(
+                    canonical_url(row.source_ref.url or "") in self.web_fetch_circuit_open
+                    for row in selected
+                )
+                if circuit_skipped:
+                    selected = [
+                        row
+                        for row in selected
+                        if canonical_url(row.source_ref.url or "")
+                        not in self.web_fetch_circuit_open
+                    ]
+                    circuit = self.metrics.setdefault(
+                        "web_fetch_circuit",
+                        {
+                            "opened_url_count": len(self.web_fetch_circuit_open),
+                            "skipped_fetch_count": 0,
+                            "opened_urls": sorted(self.web_fetch_circuit_open),
+                        },
+                    )
+                    circuit["skipped_fetch_count"] += circuit_skipped
                 lexical_filtered_count = len(article_rows) - len(selected)
                 filtered_count = len(rows) - len(selected)
                 self.metrics["stage_timings_ms"]["web_filter"] += int(
@@ -1945,21 +2307,39 @@ class ParallelSourcesFlow:
                     "denylist_count": denylist_count,
                     "domain_limit_count": domain_limit_count,
                     "lexical_filtered_count": lexical_filtered_count,
+                    "circuit_skipped_count": circuit_skipped,
+                    "duplicate_url_skipped_count": duplicate_url_skipped,
                 }
             fetch_started = time.monotonic()
             async with self.trace.span(
                 "web.fetch", {**metadata, "url_count": len(selected)}
             ) as span:
+                async def _timed_fetch(candidate: EvidenceCandidate):
+                    started = time.monotonic()
+                    try:
+                        result = await self._cached_fetch(task, candidate)
+                        return result, int((time.monotonic() - started) * 1000)
+                    except BaseException as exc:
+                        return exc, int((time.monotonic() - started) * 1000)
+
                 fetched = await asyncio.gather(
-                    *(self._cached_fetch(task, row) for row in selected), return_exceptions=True
+                    *(_timed_fetch(row) for row in selected)
                 )
                 candidates: list[EvidenceCandidate] = []
                 fetch_success = 0
                 fetch_error = 0
                 snippet_fallback = 0
                 fetch_warnings: list[str] = []
-                for original, value in zip(selected, fetched, strict=True):
+                for original, packed in zip(selected, fetched, strict=True):
+                    value, elapsed_ms = packed
                     if isinstance(value, BaseException):
+                        self._record_web_fetch_outcome(original, failed=True)
+                        write_web_fetch_audit(
+                            task,
+                            original,
+                            error=value,
+                            elapsed_ms=elapsed_ms,
+                        )
                         candidates.append(original)
                         fetch_error += 1
                         snippet_fallback += 1
@@ -1967,6 +2347,13 @@ class ParallelSourcesFlow:
                             f"WEB_FETCH_FALLBACK:{original.source_ref.url}:{type(value).__name__}"
                         )
                     else:
+                        self._record_web_fetch_outcome(
+                            original,
+                            failed=bool(value.errors or value.degraded_to_snippet),
+                        )
+                        write_web_fetch_audit(
+                            task, original, value, elapsed_ms=elapsed_ms
+                        )
                         # Keep the original title/snippet on all fetch errors
                         # and unsupported bodies.  The candidate is explicitly
                         # marked snippet_only; it must never disappear silently.
@@ -2002,6 +2389,8 @@ class ParallelSourcesFlow:
                     candidates,
                     top_k=self.config.web_candidates_per_task,
                     preferred_domains=self.config.preferred_domains,
+                    low_quality_domains=self.config.low_quality_domains,
+                    low_quality_penalty=self.config.low_quality_domain_rank_penalty,
                 )
                 self.metrics["source_candidate_counts"]["web"] += len(candidates)
                 self.metrics["web_fetch_plan"]["web_search_result_count"] += len(rows)
@@ -2165,7 +2554,9 @@ class ParallelSourcesFlow:
             if future.done():
                 self.kb_inflight.pop(key, None)
             future.add_done_callback(
-                lambda _value, cache=self.kb_inflight, cache_key=key: cache.pop(cache_key, None)
+                lambda value, cache=self.kb_inflight, cache_key=key: _cleanup_inflight_future(
+                    value, cache, cache_key
+                )
             )
 
     async def _kb(
@@ -2499,9 +2890,13 @@ class ParallelSourcesFlow:
         return [], [], "no_structured_query"
 
     async def _retrieve_task(self, task: RetrievalTask, scenarios: dict[str, Any]):
-        self.task_deadlines[task.task_id] = min(
-            self.deadline, time.monotonic() + self.config.task_hard_timeout_ms / 1000
-        )
+        if self.config.task_hard_timeout_ms is None:
+            self.task_deadlines[task.task_id] = float("inf")
+        else:
+            self.task_deadlines[task.task_id] = min(
+                self.deadline,
+                time.monotonic() + self.config.task_hard_timeout_ms / 1000,
+            )
         metadata = {
             "request_id": task.request_id,
             "task_id": task.task_id,
@@ -2548,7 +2943,16 @@ class ParallelSourcesFlow:
                         "neutral_query": bool(task.neutral_retrieval_query),
                     }
             query_started = time.monotonic()
-            query, query_terms = _parallel_query_details(task)
+            planner_query = self.planner_queries_by_task.get(task.task_id, {}).get("WEB")
+            if planner_query:
+                query = QueryItem(
+                    query_id=f"{task.task_id}:planner:{len(self.planner_observations)}",
+                    query=planner_query,
+                    purpose="Planner LLM selected Web query",
+                )
+                query_terms = planner_query.split()
+            else:
+                query, query_terms = _parallel_query_details(task)
             task_metrics.stage("query_build", query_started)
             self.metrics.setdefault("query_observations", []).append(
                 {
@@ -2558,10 +2962,19 @@ class ParallelSourcesFlow:
                     "retained_terms": query_terms,
                 }
             )
-            attempted = ["volcano_global_search"]
-            if self.config.public_knowledge_ids or task.selected_knowledge_ids:
-                attempted.append("bisheng_knowledge_retrieve")
-            attempted.append("structured_query")
+            planned_families = self.planner_families_by_task.get(
+                task.task_id,
+                {"WEB", "KB", "SQ"},
+            )
+            attempted: list[str] = []
+            if "WEB" in planned_families:
+                attempted.append("react_web_search")
+            if "KB" in planned_families and (
+                self.config.public_knowledge_ids or task.selected_knowledge_ids
+            ):
+                attempted.append("react_kb_search")
+            if "SQ" in planned_families:
+                attempted.append("sq_scenario_function_tools")
             usage = ToolUsage(web_rounds=1, attempted_tools=attempted)
 
             async def measured(stage: str, awaitable):
@@ -2576,19 +2989,54 @@ class ParallelSourcesFlow:
                 finally:
                     task_metrics.stage(stage, started, timeout=timed_out)
 
+            async def empty_source():
+                return [], []
+
+            async def empty_structured():
+                status = (
+                    "required_tool_missing"
+                    if "SQ" in (task.required_tools or [])
+                    else "not_planned"
+                )
+                return [], [], status
+
+            planner_kb_query = self.planner_queries_by_task.get(task.task_id, {}).get("KB")
             web, public, selected, structured = await asyncio.gather(
-                measured("web", self._web(task, query)),
+                measured(
+                    "web",
+                    self._web(task, query) if "WEB" in planned_families else empty_source(),
+                ),
                 measured(
                     "public_kb",
-                    self._kb(task, self.config.public_knowledge_ids, "configured_public"),
+                    self._kb(
+                        task,
+                        self.config.public_knowledge_ids,
+                        "configured_public",
+                        query_override=planner_kb_query,
+                    )
+                    if "KB" in planned_families
+                    else empty_source(),
                 ),
                 measured(
-                    "selected_kb", self._kb(task, task.selected_knowledge_ids, "upstream_selected")
+                    "selected_kb",
+                    self._kb(
+                        task,
+                        task.selected_knowledge_ids,
+                        "upstream_selected",
+                        query_override=planner_kb_query,
+                    )
+                    if "KB" in planned_families
+                    else empty_source(),
                 ),
-                measured("structured", self._structured(task, scenarios)),
+                measured(
+                    "structured",
+                    self._structured(task, scenarios)
+                    if "SQ" in planned_families
+                    else empty_structured(),
+                ),
             )
-            usage.public_kb_calls = 1 if self.config.public_knowledge_ids else 0
-            usage.selected_kb_calls = 1 if task.selected_knowledge_ids else 0
+            usage.public_kb_calls = 1 if "KB" in planned_families and self.config.public_knowledge_ids else 0
+            usage.selected_kb_calls = 1 if "KB" in planned_families and task.selected_knowledge_ids else 0
             usage.structured_calls = 1 if structured[2] == "matched" else 0
             candidates, dedupe_audit = deduplicate_candidates_with_audit(
                 [*web[0], *public[0], *selected[0], *structured[0]],
@@ -2647,8 +3095,14 @@ class ParallelSourcesFlow:
             self.trace.deactivate_span(context_token)
 
     async def _rank(
-        self, task: RetrievalTask, candidates: list[EvidenceCandidate]
+        self,
+        task: RetrievalTask,
+        candidates: list[EvidenceCandidate],
+        *,
+        total_limit: int | None = None,
+        record_judge_ready: bool = True,
     ) -> list[EvidenceCandidate]:
+        effective_total_limit = total_limit or self.config.total_candidates_per_task
         metadata = {
             "request_id": task.request_id,
             "task_id": task.task_id,
@@ -2686,13 +3140,17 @@ class ParallelSourcesFlow:
                         rows,
                         top_k=min(limit, len(rows)),
                         preferred_domains=self.config.preferred_domains,
+                        low_quality_domains=self.config.low_quality_domains,
+                        low_quality_penalty=self.config.low_quality_domain_rank_penalty,
                     )
                 )
             ranked = _lexical_rank(
                 task.target_text,
                 selected,
-                top_k=min(self.config.total_candidates_per_task, len(selected)),
+                top_k=min(effective_total_limit, len(selected)),
                 preferred_domains=self.config.preferred_domains,
+                low_quality_domains=self.config.low_quality_domains,
+                low_quality_penalty=self.config.low_quality_domain_rank_penalty,
             )
             self.metrics["stage_timings_ms"]["candidate_merge"] += int(
                 (time.monotonic() - started) * 1000
@@ -2704,10 +3162,10 @@ class ParallelSourcesFlow:
                     "web": self.config.web_candidates_per_task,
                     "knowledge_base": self.config.kb_candidates_per_task,
                     "structured": self.config.structured_max_candidates_per_task,
-                    "total": self.config.total_candidates_per_task,
+                    "total": effective_total_limit,
                 },
             }
-            if self.config.evidence_output_mode == "judged":
+            if self.config.evidence_output_mode == "judged" and record_judge_ready:
                 for candidate in ranked:
                     self._increment_funnel(task.task_id, candidate, "judge_ready_count")
             return ranked
@@ -2761,9 +3219,11 @@ class ParallelSourcesFlow:
                 sufficiency_path="CANDIDATE_PASSTHROUGH",
                 override_applied=False,
                 claim_logic_operator=task.claim_logic_operator.value,
+                judgment_mode=task.judgment_mode,
                 atomic_claim_verdicts={
                     claim.claim_id: "INCONCLUSIVE" for claim in task.atomic_claims
                 },
+                evidence_role=EvidenceRole.CONTEXT_ONLY,
             )
             source_fingerprints = {item.source_evidence_fingerprint for item in evidence}
             quality = EvidenceQuality(
@@ -2867,6 +3327,26 @@ class ParallelSourcesFlow:
             ranked_by_task[task.task_id] = ranked
             task_spans[task.task_id] = task_span
             groups.append((task, ranked, build_prepared_context(task)))
+        groups_by_paragraph: dict[str, list[int]] = defaultdict(list)
+        for index, (task, _rows, _context) in enumerate(groups):
+            groups_by_paragraph[task.paragraph_id].append(index)
+        capped_candidate_count = 0
+        for indexes in groups_by_paragraph.values():
+            effective_budget = max(
+                self.config.judge_max_candidates_per_paragraph,
+                len(indexes),
+            )
+            per_task, remainder = divmod(effective_budget, len(indexes))
+            for offset, index in enumerate(indexes):
+                task, rows, context = groups[index]
+                task_limit = per_task + int(offset < remainder)
+                capped = rows[: max(1, task_limit)]
+                capped_candidate_count += max(0, len(rows) - len(capped))
+                groups[index] = (task, capped, context)
+                ranked_by_task[task.task_id] = capped
+        self.metrics.setdefault("candidate_funnel_summary", {})[
+            "paragraph_candidate_cap_drop_count"
+        ] = capped_candidate_count
         mapping: dict[tuple[str, str], JudgeResult] = {}
         judge_errors_by_task: dict[str, list[ErrorDetail]] = defaultdict(list)
         judge_failed_keys: set[tuple[str, str]] = set()
@@ -2980,6 +3460,16 @@ class ParallelSourcesFlow:
                                                 "completed_candidate_ids", []
                                             )
                                         )
+                                    elif diagnostic.get("phase") == "partial_retry":
+                                        self.metrics["judge_contract"][
+                                            "partial_retry_candidate_count"
+                                        ] += int(diagnostic.get("candidate_count") or 0)
+                                        self.metrics["judge_contract"][
+                                            "partial_retry_recovered_count"
+                                        ] += int(diagnostic.get("recovered_count") or 0)
+                                        self.metrics["judge_contract"][
+                                            "partial_retry_unresolved_count"
+                                        ] += int(diagnostic.get("unresolved_count") or 0)
                                     provider_meta = (
                                         diagnostic.get("provider_response_metadata") or {}
                                     )
@@ -2987,6 +3477,13 @@ class ParallelSourcesFlow:
                                         batch_record["raw_response_length"] = int(
                                             diagnostic.get("raw_response_length") or 0
                                         )
+                                        batch_record["output_truncated"] = bool(
+                                            diagnostic.get("output_truncated")
+                                        )
+                                        if batch_record["output_truncated"]:
+                                            self.metrics["judge_contract"][
+                                                "truncated_batch_count"
+                                            ] += 1
                                     diagnostic_summary.append(
                                         {
                                             "phase": diagnostic.get("phase"),
@@ -3001,6 +3498,15 @@ class ParallelSourcesFlow:
                                             else "OK",
                                             "repair_status": diagnostic.get("repair_retry_result")
                                             or "not_used",
+                                            "output_truncated": bool(
+                                                diagnostic.get("output_truncated")
+                                            ),
+                                            "recovered_count": diagnostic.get(
+                                                "recovered_count"
+                                            ),
+                                            "unresolved_count": diagnostic.get(
+                                                "unresolved_count"
+                                            ),
                                             "preview": str(
                                                 diagnostic.get("raw_response_preview", "")
                                             )[:200],
@@ -3184,7 +3690,7 @@ class ParallelSourcesFlow:
             selected_ok,
             _structured_status,
             task_metrics,
-            task_span,
+            _task_span,
         ) in retrieved:
             verification_task_started = time.monotonic()
             evidence: list[EvidenceItem] = []
@@ -3283,7 +3789,14 @@ class ParallelSourcesFlow:
                 atomic_claim_verdicts=_atomic_claim_verdicts(task, evidence)
                 if task.atomic_claims
                 else None,
+                atomic_claim_roles={
+                    claim.claim_id: claim.semantic_role
+                    for claim in task.atomic_claims
+                }
+                if task.atomic_claims
+                else None,
                 claim_logic_operator=task.claim_logic_operator.value,
+                judgment_mode=task.judgment_mode,
             )
             verification = verification.model_copy(
                 update={
@@ -3316,6 +3829,8 @@ class ParallelSourcesFlow:
                     reason="Mandatory selected knowledge retrieval failed; other sources cannot close the task.",
                     sufficiency_path="SELECTED_KB_FAIL_CLOSED",
                     override_applied=False,
+                    judgment_mode=task.judgment_mode,
+                    evidence_role=EvidenceRole.CONTEXT_ONLY,
                 )
             # A conclusive SUPPORTED/REFUTED verdict wins over a TOOL_ERROR
             # status when the surviving evidence is sufficient. Only flip to
@@ -3528,8 +4043,8 @@ class ParallelSourcesFlow:
                 ),
                 missing_slots_before_gap_retrieval=list(quality.missing_slots),
                 missing_slots_after_gap_retrieval=list(quality.missing_slots),
-                gap_retrieval_triggered=gap_plan.triggered,
-                gap_queries=gap_plan.queries,
+                gap_retrieval_triggered=False,
+                gap_queries=[],
                 atomic_claim_count=len(task.atomic_claims),
                 kb_query_variant_count=int(kb_task.get("query_variant_count", 0)),
                 kb_query_result_count_by_query=dict(
@@ -3546,27 +4061,12 @@ class ParallelSourcesFlow:
                 required_slot_candidate_coverage=slot_coverage,
             )
             results.append(result)
-            await self.trace.end_span(
-                task_span,
-                output={
-                    "candidate_count": len(candidates),
-                    "judge_batches": judge_batch_ids,
-                    "judge_completeness_ratio": judge_completeness_ratio,
-                    "verification": verification.verdict.value,
-                    "execution_status": status.value,
-                    "error_count": len(all_errors),
-                },
-                final_metadata={
-                    "judge_candidate_total": judge_candidate_total,
-                    "judge_candidate_completed": judge_candidate_completed,
-                    "judge_candidate_failed": judge_candidate_failed,
-                },
-            )
-        # Evidence gaps trigger one real, deterministic second round.  Keep
-        # this after the shared first Judge so the gap round only handles the
-        # small set of unresolved tasks and cannot duplicate first-round work.
+        # Evidence gaps trigger task-local incremental rounds after the shared
+        # first Judge. Keep every task span open until its own ReAct loop has
+        # stopped; Langfuse cannot attach a child to an already-ended parent.
         result_by_task = {row.task_id: row for row in results}
         retrieved_by_task = {row[0].task_id: row for row in retrieved}
+        task_iteration_counts = {task.task_id: 1 for task, *_ in retrieved}
 
         def gap_eligible(result: RetrievalTaskResult) -> bool:
             # A partial/malformed Judge response is not a retrieval gap. More
@@ -3574,22 +4074,22 @@ class ParallelSourcesFlow:
             # batch Judge's own bounded parse-retry path owns that failure.
             if result.judge_candidate_failed:
                 return False
+            if (
+                result.verification.judgment_mode
+                == JudgmentMode.RECOMMENDATION_RATIONALE
+                and result.verification.rationale_sufficient
+                and result.verification.verdict == VerificationVerdict.SUPPORTED
+            ):
+                return False
             if result.evidence_gap not in {
+                "NO_EVIDENCE",
                 "MISSING_REQUIRED_SLOTS",
+                "INSUFFICIENT_EFFECTIVE_COUNT",
+                "INSUFFICIENT_DIRECT_EVIDENCE",
                 "INSUFFICIENT_INDEPENDENT_SOURCES",
+                "INSUFFICIENT_AUTHORITY",
+                "LOW_EVIDENCE_SCORE",
             }:
-                return False
-            if not result.evidence_items:
-                return False
-            high_relevance = max(
-                (
-                    item.scores.relevance
-                    for item in result.evidence_items
-                    if item.scores is not None
-                ),
-                default=0.0,
-            )
-            if high_relevance < 0.5:
                 return False
             if (
                 result.evidence_gap == "MISSING_REQUIRED_SLOTS"
@@ -3598,18 +4098,164 @@ class ParallelSourcesFlow:
                 return False
             return True
 
-        gap_results = await asyncio.gather(
-            *(
-                self._run_gap_round(
-                    task, result_by_task[task.task_id], retrieved_by_task[task.task_id]
-                )
-                for task, *_ in retrieved
-                if gap_eligible(result_by_task[task.task_id])
+        async def continue_one_task(task: RetrievalTask) -> RetrievalTaskResult:
+            current = result_by_task[task.task_id]
+            if not gap_eligible(current):
+                return current
+            initial_missing_slots = list(current.evidence_quality.missing_slots)
+            all_gap_queries = list(current.gap_queries)
+            no_new_valid_rounds = 0
+
+            def valid_evidence_ids(value: RetrievalTaskResult) -> set[str]:
+                return {
+                    item.evidence_id
+                    for item in value.evidence_items
+                    if item.relation
+                    in {EvidenceRelation.SUPPORT, EvidenceRelation.REFUTE}
+                    and bool(item.quoted_spans)
+                    and not item.snippet_only
+                    and item.scope_compatible
+                    and item.judge_confidence
+                    >= (
+                        self.config.public_rationale_min_confidence
+                        if item.evidence_role == EvidenceRole.RATIONALE_SUPPORT
+                        else self.config.public_citation_min_confidence
+                    )
+                    and item.scores.directness
+                    >= (
+                        self.config.public_rationale_min_directness
+                        if item.evidence_role == EvidenceRole.RATIONALE_SUPPORT
+                        else self.config.public_citation_min_directness
+                    )
+                }
+            # Iteration 0 is the initial retrieval/Judge pass. Every later
+            # iteration belongs only to this SearchTask and receives the
+            # accumulated ObservationPool.
+            gap_round_limit = min(
+                max(0, self.config.max_iterations_per_task - 1),
+                self.config.max_gap_retrieval_rounds_per_task,
             )
-        )
-        for updated in gap_results:
-            result_by_task[updated.task_id] = updated
-        results = [result_by_task[task.task_id] for task, *_ in retrieved]
+            for round_number in range(1, gap_round_limit + 1):
+                task_iteration_counts[task.task_id] = round_number + 1
+                previous_valid_ids = valid_evidence_ids(current)
+                updated = await self._run_gap_round(
+                    task,
+                    current,
+                    retrieved_by_task[task.task_id],
+                    round_number=round_number,
+                )
+                all_gap_queries.extend(updated.gap_queries)
+                new_valid_evidence_count = len(
+                    valid_evidence_ids(updated) - previous_valid_ids
+                )
+                current = updated.model_copy(
+                    update={
+                        "gap_queries": list(dict.fromkeys(all_gap_queries)),
+                        "missing_slots_before_gap_retrieval": initial_missing_slots,
+                    }
+                )
+                if not gap_eligible(current):
+                    break
+                if new_valid_evidence_count == 0:
+                    no_new_valid_rounds += 1
+                else:
+                    no_new_valid_rounds = 0
+                if (
+                    current.termination_reason is TerminationReason.NO_NEW_EVIDENCE
+                    or no_new_valid_rounds
+                    >= self.config.no_new_evidence_round_limit
+                ):
+                    if current.termination_reason is not TerminationReason.MAX_TOOL_CALLS:
+                        current = current.model_copy(
+                            update={"termination_reason": TerminationReason.NO_NEW_EVIDENCE}
+                        )
+                    break
+            else:
+                if gap_eligible(current):
+                    current = current.model_copy(
+                        update={"termination_reason": TerminationReason.MAX_ITERATIONS}
+                    )
+            return current
+
+        try:
+            gap_results = await asyncio.gather(
+                *(
+                    continue_one_task(task)
+                    for task, *_ in retrieved
+                    if gap_eligible(result_by_task[task.task_id])
+                )
+            )
+            for updated in gap_results:
+                result_by_task[updated.task_id] = updated
+            results = [result_by_task[task.task_id] for task, *_ in retrieved]
+            self.metrics.setdefault("react_loop", {})[
+                "per_task_iteration_count"
+            ] = task_iteration_counts
+        finally:
+            # Close each SearchTask only after all of its incremental
+            # Planner/Tool/Judge children have ended. This preserves one
+            # SearchAgent trace tree inside the host LangGraph run.
+            for task, _, candidates, _, _, _, _, _, task_span in retrieved:
+                final_result = result_by_task.get(task.task_id)
+                await self.trace.end_span(
+                    task_span,
+                    output={
+                        "candidate_count": (
+                            final_result.retrieved_candidate_count
+                            if final_result is not None
+                            else len(candidates)
+                        ),
+                        "judge_batches": (
+                            final_result.judge_batches if final_result is not None else []
+                        ),
+                        "judge_completeness_ratio": (
+                            final_result.judge_completeness_ratio
+                            if final_result is not None
+                            else 0.0
+                        ),
+                        "verification": (
+                            final_result.verification.verdict.value
+                            if final_result is not None
+                            else VerificationVerdict.INCONCLUSIVE.value
+                        ),
+                        "execution_status": (
+                            final_result.execution_status.value
+                            if final_result is not None
+                            else ExecutionStatus.ERROR.value
+                        ),
+                        "termination_reason": (
+                            final_result.termination_reason.value
+                            if final_result is not None
+                            else TerminationReason.INTERNAL_ERROR.value
+                        ),
+                        "react_iteration_count": task_iteration_counts.get(
+                            task.task_id, 1
+                        ),
+                        "error_count": (
+                            len(final_result.errors) if final_result is not None else 1
+                        ),
+                    },
+                    final_metadata={
+                        "judge_candidate_total": (
+                            final_result.judge_candidate_total
+                            if final_result is not None
+                            else 0
+                        ),
+                        "judge_candidate_completed": (
+                            final_result.judge_candidate_completed
+                            if final_result is not None
+                            else 0
+                        ),
+                        "judge_candidate_failed": (
+                            final_result.judge_candidate_failed
+                            if final_result is not None
+                            else 0
+                        ),
+                        "react_iteration_count": task_iteration_counts.get(
+                            task.task_id, 1
+                        ),
+                    },
+                )
         self.metrics["stage_timings_ms"]["verification"] += int(
             (time.monotonic() - verification_started) * 1000
         )
@@ -3620,20 +4266,15 @@ class ParallelSourcesFlow:
         task: RetrievalTask,
         result: RetrievalTaskResult,
         retrieved_row: tuple[Any, ...],
+        *,
+        round_number: int,
     ) -> RetrievalTaskResult:
-        """Run one bounded, real retrieval/Judge round for an evidence gap.
-
-        The initial flow intentionally remains one request-level Judge batch.
-        This helper is called only after that batch has produced ``NO_EVIDENCE``
-        or ``MISSING_REQUIRED_SLOTS``.  New candidates are deduplicated against
-        the first round, judged independently, and then folded back into the
-        same verification result.  It never runs a second gap round.
-        """
+        """Run one incremental retrieval/Judge round for one SearchTask."""
         plan = plan_gap_retrieval(
             task,
             gap_reason=result.evidence_gap,
             missing_slots=list(result.evidence_quality.missing_slots),
-            round_number=0,
+            round_number=round_number,
         )
         remaining_ms = self._remaining(1000, task.task_id) * 1000
         # The task/deadline guard above already bounds this round.  Do not
@@ -3647,7 +4288,8 @@ class ParallelSourcesFlow:
         if reason not in reasons:
             reasons.append(reason)
         self.metrics["gap_retrieval"].setdefault("triggered_task_count", 0)
-        self.metrics["gap_retrieval"]["triggered_task_count"] += 1
+        if not result.gap_retrieval_triggered:
+            self.metrics["gap_retrieval"]["triggered_task_count"] += 1
         self.metrics["gap_retrieval"].setdefault("query_count", 0)
         self.metrics["gap_retrieval"]["web_search_count"] = self.metrics["gap_retrieval"].get(
             "web_search_count", 0
@@ -3657,17 +4299,124 @@ class ParallelSourcesFlow:
         )
 
         _, _, original_candidates, original_errors, usage, selected_ok, _, _, _ = retrieved_row
-        existing_keys = {
+        existing_keys = self.seen_candidate_fingerprints[task.task_id]
+        existing_keys.update(
             source_evidence_fingerprint(candidate) for candidate in original_candidates
-        }
+        )
         gap_candidates: list[EvidenceCandidate] = []
         gap_errors: list[ErrorDetail] = []
-        query_items = [
-            QueryItem(
-                query_id=f"{task.task_id}:gap:{index}", query=query, purpose="gap slot retrieval"
+        gap_observations = self.observation_pool.snapshot(task_id=task.task_id)
+        gap_observations.append(
+            {
+                "observation_id": f"{task.task_id}:evidence-gap",
+                "task_id": task.task_id,
+                "iteration": round_number,
+                "tool_family": "JUDGE",
+                "tool_name": "evidence_judge",
+                "status": "EVIDENCE_GAP",
+                "evidence_gap": result.evidence_gap,
+                "missing_slots": list(result.evidence_quality.missing_slots),
+                "suggested_queries": list(plan.queries),
+            }
+        )
+        planner = self.planner_by_paragraph.get(task.paragraph_id)
+        if planner is None:
+            return result
+        # A required tool is required once for the SearchTask, not once per
+        # iteration. The initial plan already enforced it; the gap Planner is
+        # free to choose only the source needed for the missing evidence.
+        incremental_task = task.model_copy(update={"required_tools": []})
+        planner_metadata = {
+            "request_id": task.request_id,
+            "paragraph_id": task.paragraph_id,
+            "task_id": task.task_id,
+            "iteration": round_number + 1,
+            "evidence_gap": result.evidence_gap,
+            "missing_slots": list(result.evidence_quality.missing_slots),
+        }
+        if planner.model is not None and hasattr(planner.model, "bind_tools"):
+            async with self.trace.generation(
+                "planner.llm.incremental",
+                planner_metadata,
+                model=str(
+                    getattr(planner.model, "model_name", None)
+                    or getattr(planner.model, "model", None)
+                    or "planner"
+                ),
+                provider="openai_compatible",
+                parent_run_id=self.trace.task_span_id(task.task_id),
+            ) as planner_span:
+                gap_decision = await planner.plan(
+                    task.paragraph_text,
+                    [incremental_task],
+                    observations=gap_observations,
+                )
+                planner_span["output_summary"] = json.dumps(
+                    {
+                        "tool_names": [call.tool_name for call in gap_decision.calls],
+                        "warning_count": len(gap_decision.warnings),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                if gap_decision.usage:
+                    planner_span["usage"] = dict(gap_decision.usage)
+        else:
+            gap_decision = await planner.plan(
+                task.paragraph_text,
+                [incremental_task],
+                observations=gap_observations,
             )
-            for index, query in enumerate(plan.queries, 1)
-        ]
+            # Deterministic degraded mode still uses the gap-focused query.
+            if plan.queries:
+                for call in gap_decision.calls:
+                    if call.tool_family in {"WEB", "KB"}:
+                        call.arguments["query"] = plan.queries[0]
+
+        unique_calls = []
+        duplicate_call_count = 0
+        tool_budget_exhausted = False
+        for call in gap_decision.calls:
+            if task.task_id not in {
+                str(value) for value in call.arguments.get("target_task_ids") or []
+            }:
+                continue
+            signature = self._tool_call_signature(call, task.task_id)
+            if signature in self.executed_tool_signatures[task.task_id]:
+                duplicate_call_count += 1
+                self.observation_pool.add(
+                    observation_id=f"{call.tool_call_id}:{task.task_id}:deduplicated",
+                    task_id=task.task_id,
+                    iteration=round_number,
+                    tool_family=call.tool_family,
+                    tool_name=call.tool_name,
+                    status=ObservationStatus.SKIPPED,
+                    query=call.arguments,
+                    error_code="DUPLICATE_TOOL_CALL",
+                )
+                continue
+            if (
+                len(self.executed_tool_signatures[task.task_id])
+                >= self.config.max_total_tool_calls_per_task
+            ):
+                tool_budget_exhausted = True
+                self.observation_pool.add(
+                    observation_id=f"{call.tool_call_id}:{task.task_id}:budget",
+                    task_id=task.task_id,
+                    iteration=round_number,
+                    tool_family=call.tool_family,
+                    tool_name=call.tool_name,
+                    status=ObservationStatus.SKIPPED,
+                    query=call.arguments,
+                    error_code="MAX_TOOL_CALLS",
+                )
+                continue
+            self.executed_tool_signatures[task.task_id].add(signature)
+            unique_calls.append(call)
+        self.metrics.setdefault("react_loop", {}).setdefault(
+            "deduplicated_tool_call_count", 0
+        )
+        self.metrics["react_loop"]["deduplicated_tool_call_count"] += duplicate_call_count
         gap_started = time.monotonic()
         async with self.trace.span(
             "gap.retrieve",
@@ -3676,62 +4425,162 @@ class ParallelSourcesFlow:
                 "task_id": task.task_id,
                 "item_id": task.item_id,
                 "line_type": task.line_type.value,
-                "round": 1,
-                "query_count": len(query_items),
+                "round": round_number,
+                "query_count": len(unique_calls),
                 "missing_slots": plan.missing_slots,
             },
             parent_run_id=self.trace.task_span_id(task.task_id),
         ) as gap_span:
-            for query_item in query_items:
-                if self._remaining(1, task.task_id) <= 0:
-                    break
-                self.metrics["gap_retrieval"]["query_count"] += 1
-                # Web and KB are intentionally concurrent for each gap query;
-                # provider calls still obey their own semaphores/deadlines.
-                web_value, kb_value = await asyncio.gather(
-                    self._web(task, query_item),
-                    self._kb(
-                        task,
-                        self.config.public_knowledge_ids,
-                        "configured_public",
-                        query_override=query_item.query,
-                    ),
-                    return_exceptions=True,
-                )
-                self.metrics["gap_retrieval"]["web_search_count"] += 1
-                self.metrics["gap_retrieval"]["kb_retrieve_count"] += int(
-                    bool(self.config.public_knowledge_ids)
-                )
-                for value in (web_value, kb_value):
-                    if isinstance(value, BaseException):
-                        gap_errors.append(
-                            ErrorDetail(
-                                code=ErrorCode.WEB_PROVIDER_ERROR.value
-                                if value is web_value
-                                else ErrorCode.KB_PROVIDER_ERROR.value,
-                                node="gap_retrieve",
-                                tool="web_search"
-                                if value is web_value
-                                else "bisheng_vector_retrieve",
-                                retryable=True,
-                                reason=f"{type(value).__name__}: gap retrieval failed",
-                            )
-                        )
-                        continue
-                    rows, errors = value
-                    # Empty search results are a valid evidence gap, not a
-                    # tool failure; preserve genuine provider/timeouts only.
-                    gap_errors.extend(
-                        error for error in errors if error.code not in {"WEB_NO_RESULT"}
+            async def execute_gap_call(call):
+                query_text = str(call.arguments.get("query") or (plan.queries[0] if plan.queries else task.target_text))
+                if call.tool_family == "WEB":
+                    query_item = QueryItem(
+                        query_id=f"{task.task_id}:gap:{call.tool_call_id}",
+                        query=query_text,
+                        purpose=f"incremental evidence gap: {result.evidence_gap}",
                     )
-                    for candidate in rows:
-                        key = source_evidence_fingerprint(candidate)
-                        if key not in existing_keys:
-                            existing_keys.add(key)
-                            gap_candidates.append(candidate)
+                    rows, errors = await self._web(task, query_item)
+                    return call, rows, errors
+                if call.tool_family == "KB":
+                    values = await asyncio.gather(
+                        self._kb(
+                            task,
+                            self.config.public_knowledge_ids,
+                            "configured_public",
+                            query_override=query_text,
+                        ),
+                        self._kb(
+                            task,
+                            task.selected_knowledge_ids,
+                            "upstream_selected",
+                            query_override=query_text,
+                        ),
+                        return_exceptions=True,
+                    )
+                    rows: list[EvidenceCandidate] = []
+                    errors: list[ErrorDetail] = []
+                    for value in values:
+                        if isinstance(value, BaseException):
+                            errors.append(
+                                ErrorDetail(
+                                    code=ErrorCode.KB_PROVIDER_ERROR.value,
+                                    node="gap_retrieve",
+                                    tool="bisheng_vector_retrieve",
+                                    retryable=True,
+                                    reason=f"{type(value).__name__}: gap KB retrieval failed",
+                                )
+                            )
+                        else:
+                            rows.extend(value[0])
+                            errors.extend(value[1])
+                    return call, rows, errors
+                subgraph = StructuredToolCallingSubgraph(
+                    None,
+                    self.deps.structured_client,
+                    self.trace,
+                    config=self.config,
+                    snapshot_repository=self.deps.structured_snapshot_repository,
+                )
+                value = await subgraph.run(
+                    task.request_id,
+                    task.paragraph_id,
+                    task.paragraph_text,
+                    [task],
+                    task.organization_context,
+                    available_scenario_keys={
+                        definition.scenario_key
+                        for definition in planner.registry.values()
+                        if definition.scenario_key != "no_structured_query"
+                    },
+                    forced_calls=[
+                        RequestedToolCall(
+                            tool_call_id=call.tool_call_id,
+                            tool_name=call.tool_name,
+                            arguments=call.arguments,
+                        )
+                    ],
+                )
+                rows = list(value.get("candidates", []))
+                errors = [
+                    ErrorDetail(
+                        code=ErrorCode.STRUCTURED_UNAVAILABLE.value,
+                        node="gap_retrieve",
+                        tool=call.tool_name,
+                        retryable=True,
+                        reason=str(warning),
+                    )
+                    for warning in value.get("warnings", [])
+                ]
+                return call, rows, errors
+
+            values = await asyncio.gather(
+                *(execute_gap_call(call) for call in unique_calls),
+                return_exceptions=True,
+            )
+            for call, value in zip(unique_calls, values, strict=True):
+                self.metrics["gap_retrieval"]["query_count"] += 1
+                self.metrics["gap_retrieval"]["web_search_count"] += int(
+                    call.tool_family == "WEB"
+                )
+                self.metrics["gap_retrieval"]["kb_retrieve_count"] += int(
+                    call.tool_family == "KB"
+                )
+                if isinstance(value, BaseException):
+                    gap_errors.append(
+                        ErrorDetail(
+                            code=(
+                                ErrorCode.WEB_PROVIDER_ERROR.value
+                                if call.tool_family == "WEB"
+                                else ErrorCode.KB_PROVIDER_ERROR.value
+                                if call.tool_family == "KB"
+                                else ErrorCode.STRUCTURED_UNAVAILABLE.value
+                            ),
+                            node="gap_retrieve",
+                            tool=call.tool_name,
+                            retryable=True,
+                            reason=f"{type(value).__name__}: incremental retrieval failed",
+                        )
+                    )
+                    self.observation_pool.add(
+                        observation_id=f"{call.tool_call_id}:{task.task_id}:failed",
+                        task_id=task.task_id,
+                        iteration=round_number,
+                        tool_family=call.tool_family,
+                        tool_name=call.tool_name,
+                        status=ObservationStatus.FAILED,
+                        query=call.arguments,
+                        error_code=type(value).__name__,
+                    )
+                    continue
+                _, rows, errors = value
+                gap_errors.extend(
+                    error for error in errors if error.code not in {"WEB_NO_RESULT"}
+                )
+                new_refs: list[str] = []
+                for candidate in rows:
+                    key = source_evidence_fingerprint(candidate)
+                    if key not in existing_keys:
+                        existing_keys.add(key)
+                        gap_candidates.append(candidate)
+                        new_refs.append(candidate.candidate_id)
+                self.observation_pool.add(
+                    observation_id=f"{call.tool_call_id}:{task.task_id}:result",
+                    task_id=task.task_id,
+                    iteration=round_number,
+                    tool_family=call.tool_family,
+                    tool_name=call.tool_name,
+                    status=(
+                        ObservationStatus.SUCCESS
+                        if new_refs
+                        else ObservationStatus.EMPTY
+                    ),
+                    query=call.arguments,
+                    result_refs=new_refs,
+                )
             gap_span["output"] = {
-                "round": 1,
-                "query_count": len(query_items),
+                "round": round_number,
+                "query_count": len(unique_calls),
+                "deduplicated_tool_call_count": duplicate_call_count,
                 "new_candidate_count": len(gap_candidates),
                 "error_count": len(gap_errors),
                 "elapsed_ms": int((time.monotonic() - gap_started) * 1000),
@@ -3742,12 +4591,18 @@ class ParallelSourcesFlow:
             self.metrics["gap_retrieval"]["unresolved_task_count"] += 1
             return result.model_copy(
                 update={
+                    "termination_reason": (
+                        TerminationReason.MAX_TOOL_CALLS
+                        if tool_budget_exhausted
+                        else TerminationReason.NO_NEW_EVIDENCE
+                    ),
                     "gap_retrieval_triggered": True,
-                    "gap_queries": plan.queries,
-                    "gap_new_candidates": 0,
-                    "gap_new_evidence": 0,
+                    "gap_queries": list(
+                        dict.fromkeys([*result.gap_queries, *plan.queries])
+                    ),
                     "missing_slots_before_gap_retrieval": list(
-                        result.evidence_quality.missing_slots
+                        result.missing_slots_before_gap_retrieval
+                        or result.evidence_quality.missing_slots
                     ),
                     "missing_slots_after_gap_retrieval": list(
                         result.evidence_quality.missing_slots
@@ -3755,6 +4610,13 @@ class ParallelSourcesFlow:
                     "errors": deduplicate_errors([*result.errors, *gap_errors]),
                 }
             )
+
+        gap_candidates = await self._rank(
+            task,
+            gap_candidates,
+            total_limit=self.config.gap_candidates_per_task,
+            record_judge_ready=False,
+        )
 
         # Gap candidates use the exact same lossless token/candidate planner as
         # the initial round. This prevents per-task calls from bypassing batch
@@ -3791,7 +4653,7 @@ class ParallelSourcesFlow:
                 "repair_count": 0,
                 "timeout": False,
                 "status": "PENDING",
-                "round": 1,
+                "round": round_number,
             }
             self._record_batch_judge_call()
             async with self.gap_judge_semaphore:
@@ -3804,10 +4666,10 @@ class ParallelSourcesFlow:
                         "task_id": task.task_id,
                         "batch_id": batch.batch_id,
                         "candidate_count": batch.candidate_count,
-                        "round": 1,
+                        "round": round_number,
                         "estimated_input_tokens": batch.estimated_input_tokens,
                     },
-                    parent_run_id=self.trace.run_id_for(task.request_id),
+                    parent_run_id=self.trace.task_span_id(task.task_id),
                 ) as judge_span:
                     try:
                         value = await self._measured_deadline_call(
@@ -3830,6 +4692,32 @@ class ParallelSourcesFlow:
                             row.get("phase") == "repair_retry" for row in diagnostics
                         )
                         for diagnostic in diagnostics:
+                            if (
+                                diagnostic.get("phase") == "initial"
+                                and diagnostic.get("output_truncated")
+                            ):
+                                record["output_truncated"] = True
+                                self.metrics["judge_contract"][
+                                    "truncated_batch_count"
+                                ] += 1
+                            if diagnostic.get("phase") == "partial_retry":
+                                for metric_key, diagnostic_key in (
+                                    (
+                                        "partial_retry_candidate_count",
+                                        "candidate_count",
+                                    ),
+                                    (
+                                        "partial_retry_recovered_count",
+                                        "recovered_count",
+                                    ),
+                                    (
+                                        "partial_retry_unresolved_count",
+                                        "unresolved_count",
+                                    ),
+                                ):
+                                    self.metrics["judge_contract"][metric_key] += int(
+                                        diagnostic.get(diagnostic_key) or 0
+                                    )
                             provider_meta = diagnostic.get("provider_response_metadata") or {}
                             usage_data = (
                                 provider_meta.get("usage")
@@ -3991,7 +4879,14 @@ class ParallelSourcesFlow:
             atomic_claim_verdicts=_atomic_claim_verdicts(task, combined_evidence)
             if task.atomic_claims
             else None,
+            atomic_claim_roles={
+                claim.claim_id: claim.semantic_role
+                for claim in task.atomic_claims
+            }
+            if task.atomic_claims
+            else None,
             claim_logic_operator=task.claim_logic_operator.value,
+            judgment_mode=task.judgment_mode,
         )
         verification = verification.model_copy(
             update={
@@ -4087,11 +4982,12 @@ class ParallelSourcesFlow:
                 "missing_slots_before_gap_retrieval": list(result.evidence_quality.missing_slots),
                 "missing_slots_after_gap_retrieval": list(quality.missing_slots),
                 "gap_retrieval_triggered": True,
-                "gap_queries": plan.queries,
-                "gap_new_candidates": len(gap_candidates),
-                "gap_new_evidence": len(extra_evidence),
-                "gap_resolved_slot_count": resolved_slot_count,
-                "gap_verdict_changed": verdict_changed,
+                "gap_queries": list(dict.fromkeys([*result.gap_queries, *plan.queries])),
+                "gap_new_candidates": result.gap_new_candidates + len(gap_candidates),
+                "gap_new_evidence": result.gap_new_evidence + len(extra_evidence),
+                "gap_resolved_slot_count": result.gap_resolved_slot_count
+                + resolved_slot_count,
+                "gap_verdict_changed": result.gap_verdict_changed or verdict_changed,
                 "gap_resolved": resolved,
             }
         )
@@ -4104,41 +5000,115 @@ class ParallelSourcesFlow:
         structured_healthy: bool = True,
     ) -> tuple[list[RetrievalTaskResult], dict[str, Any]]:
         self.started = time.monotonic()
-        execution_budget_ms = max(
-            100, self.config.parallel_flow_timeout_ms - self.config.parallel_finalize_reserve_ms
-        )
-        self.deadline = self.started + execution_budget_ms / 1000
-        try:
-
-            async def prepare_structured() -> None:
-                try:
-                    await self._prepare_structured_tool_calling(
-                        tasks,
-                        scenarios,
-                        structured_healthy=structured_healthy,
-                    )
-                finally:
-                    self.structured_ready.set()
-
-            # Structured routing/query and Web/KB retrieval are independent
-            # source branches. Start them together; each task's Structured arm
-            # waits only for the shared paragraph-level preparation event.
-            structured_prepare_task = asyncio.create_task(prepare_structured())
-            # Forward and reverse retrieval tasks share the same concurrent
-            # fan-out. Once all four sources return, one request-level Batch
-            # Judge call handles both directions together. This preserves
-            # directional concurrency while avoiding two competing LLM calls
-            # and makes the Judge contract genuinely batch-scoped.
-            retrieved = await asyncio.gather(
-                *(self._retrieve_task(task, scenarios) for task in tasks)
+        if self.config.parallel_flow_timeout_ms is None:
+            self.deadline = float("inf")
+        else:
+            execution_budget_ms = max(
+                100,
+                self.config.parallel_flow_timeout_ms
+                - self.config.parallel_finalize_reserve_ms,
             )
-            await structured_prepare_task
+            self.deadline = self.started + execution_budget_ms / 1000
+        try:
+            # Initial Planner/tool/Judge pass runs once for all tasks. Any
+            # continuation is owned by ``_run_gap_round`` and is therefore
+            # task-local and incremental; a completed SearchTask is never
+            # replayed because another task still has an evidence gap.
+            self.metrics["react_iterations"] = 1
+            self.planner_decisions_by_paragraph.clear()
+            self.planner_families_by_task.clear()
+            self.planner_queries_by_task.clear()
+            self.executed_tool_signatures.clear()
+            self.seen_candidate_fingerprints.clear()
+            self.seen_web_urls_by_task.clear()
+            self.web_fetch_failure_counts.clear()
+            self.web_fetch_circuit_open.clear()
+            self.structured_candidates_by_task.clear()
+            self.structured_status_by_task.clear()
+            self.structured_ready.clear()
+            await self._prepare_structured_tool_calling(
+                tasks,
+                scenarios,
+                structured_healthy=structured_healthy,
+            )
+            self.structured_ready.set()
+
+            async def retrieve_with_limit(task: RetrievalTask):
+                async with self.worker_semaphore:
+                    return await self._retrieve_task(task, scenarios)
+
+            retrieved = await asyncio.gather(
+                *(retrieve_with_limit(task) for task in tasks)
+            )
             if self.config.evidence_output_mode == "candidate_passthrough":
                 task_results = await self._passthrough_direction(retrieved)
             else:
                 task_results = await self._judge_direction(retrieved)
             by_task = {row.task_id: row for row in task_results}
             results = [by_task[task.task_id] for task in tasks]
+            continued_task_count = 0
+            for result in results:
+                for family in self.planner_families_by_task.get(result.task_id, set()):
+                    candidates = [
+                        item
+                        for item in result.evidence_items
+                        if (
+                            family == "WEB"
+                            and item.source_type == SourceType.WEB
+                        )
+                        or (
+                            family == "KB"
+                            and item.source_type == SourceType.KNOWLEDGE_BASE
+                        )
+                        or (
+                            family == "SQ"
+                            and item.source_type == SourceType.STRUCTURED
+                        )
+                    ]
+                    self.observation_pool.add(
+                        observation_id=f"{result.task_id}:iteration:1:{family.lower()}",
+                        task_id=result.task_id,
+                        iteration=0,
+                        tool_family=family,
+                        tool_name=f"{family.lower()}_execution",
+                        status=(
+                            ObservationStatus.SUCCESS
+                            if candidates
+                            else ObservationStatus.EMPTY
+                        ),
+                        result_refs=[item.evidence_id for item in candidates[:20]],
+                    )
+                continued_task_count += int(result.gap_retrieval_triggered)
+                self.planner_observations.append(
+                    {
+                        "task_id": result.task_id,
+                        "iteration": 1,
+                        "verdict": result.verification.verdict.value,
+                        "evidence_count": len(result.evidence_items),
+                        "evidence_gap": result.evidence_gap,
+                        "continued": result.gap_retrieval_triggered,
+                    }
+                )
+            react_loop_metrics = self.metrics.setdefault("react_loop", {})
+            per_task_iteration_count = dict(
+                react_loop_metrics.get("per_task_iteration_count") or {}
+            )
+            react_loop_metrics.update(
+                {
+                    "initial_task_count": len(tasks),
+                    "continued_task_count": continued_task_count,
+                    "completed_without_replay_count": len(tasks)
+                    - continued_task_count,
+                    "full_batch_replay_count": 0,
+                    "per_task_iteration_count": per_task_iteration_count,
+                    "max_task_iteration_count": max(
+                        per_task_iteration_count.values(), default=0
+                    ),
+                }
+            )
+            self.metrics["react_iterations"] = react_loop_metrics[
+                "max_task_iteration_count"
+            ]
             # Pair forward/reverse items within each paragraph for an explicit
             # consistency diagnostic.  The check never rewrites a verdict;
             # it exposes contradictory independent conclusions for callers.
@@ -4245,4 +5215,5 @@ class ParallelSourcesFlow:
         )
         self.metrics["langfuse_emit_ms"] = int((time.monotonic() - trace_started) * 1000)
         self.metrics["langfuse_event_queued"] = queued
+        self.metrics["observation_pool"] = self.observation_pool.snapshot()
         return results, self.metrics

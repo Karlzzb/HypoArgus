@@ -91,6 +91,10 @@ class EventType(StrEnum):
     STAGE_COMPLETED = "stage_completed"
     LOG = "log"
     JOB_WARNING = "job_warning"
+    # Internal persistence event. It is deliberately excluded from the
+    # business WebSocket whitelist because its payload contains the complete
+    # RevisionJobResult.
+    RESULT_SNAPSHOT = "result_snapshot"
     RESULT_READY = "result_ready"
     JOB_COMPLETED = "job_completed"
     JOB_FAILED = "job_failed"

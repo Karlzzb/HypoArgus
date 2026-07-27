@@ -8,7 +8,6 @@ judgement when a sentence cannot be parsed deterministically.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -24,6 +23,15 @@ class ClaimLogicOperator(str, Enum):
     SINGLE = "SINGLE"
 
 
+class ClaimSemanticRole(str, Enum):
+    """Semantic importance of an atomic claim inside a task."""
+
+    CORE_FACT = "CORE_FACT"
+    CORE_RECOMMENDATION = "CORE_RECOMMENDATION"
+    CORE_RATIONALE = "CORE_RATIONALE"
+    CONTEXT = "CONTEXT"
+
+
 class AtomicClaim(BaseModel):
     claim_id: str
     subject: str = ""
@@ -35,6 +43,8 @@ class AtomicClaim(BaseModel):
     qualifier: str | None = None
     polarity: str = "POSITIVE"
     source_text_span: str = ""
+    semantic_role: ClaimSemanticRole = ClaimSemanticRole.CORE_FACT
+    required_for_verdict: bool = True
 
 
 class AtomicClaimGroup(BaseModel):
@@ -75,34 +85,94 @@ def _operator(text: str, *, reverse: bool) -> str:
     return "ASSERT"
 
 
-def atomize_claim(text: str, *, line_type: str | None = None) -> AtomicClaimGroup:
+_RECOMMENDATION_CONTEXT_PREFIX = re.compile(
+    r"^(?P<context>(?:根据|依据|按照|参考|参照|考虑到|鉴于|为了|基于|随着|面对|针对|结合)"
+    r"[^，；。]{1,180})[，；]\s*(?P<core>.+)$"
+)
+_RECOMMENDATION_SENTENCE_CONTEXT = re.compile(
+    r"^(?P<context>.+?[。；])\s*"
+    r"(?P<core>(?:建议|应当|应|需要|可|宜|有必要|必须).+)$"
+)
+_RECOMMENDATION_CONNECTOR_CONTEXT = re.compile(
+    r"^(?P<context>.+?[。；])\s*"
+    r"(?:因此|据此|在此基础上|基于此)[，：]?\s*(?P<core>.+)$"
+)
+_RECOMMENDATION_RATIONALE_SUFFIX = re.compile(
+    r"^(?P<core>.+?)(?P<rationale>(?:以便|以期|以提高|以提升|以增强|以确保|以促进|"
+    r"以培养|以适应|以满足|从而|进而|有助于|旨在)[^，；。]*)[。]?$"
+)
+
+
+def _recommendation_parts(original: str) -> list[tuple[str, ClaimSemanticRole, bool]]:
+    """Separate the core action from optional rationale/background text."""
+
+    context = ""
+    core = original.strip()
+    context_match = (
+        _RECOMMENDATION_CONNECTOR_CONTEXT.match(core)
+        or _RECOMMENDATION_SENTENCE_CONTEXT.match(core)
+        or _RECOMMENDATION_CONTEXT_PREFIX.match(core)
+    )
+    if context_match:
+        context = context_match.group("context").strip()
+        core = context_match.group("core").strip()
+
+    rationale = ""
+    rationale_match = _RECOMMENDATION_RATIONALE_SUFFIX.match(core)
+    if rationale_match:
+        core = rationale_match.group("core").strip()
+        rationale = rationale_match.group("rationale").strip()
+
+    parts: list[tuple[str, ClaimSemanticRole, bool]] = []
+    if context:
+        parts.append((context, ClaimSemanticRole.CONTEXT, False))
+    if core:
+        parts.append((core, ClaimSemanticRole.CORE_RECOMMENDATION, True))
+    if rationale:
+        parts.append((rationale, ClaimSemanticRole.CORE_RATIONALE, False))
+    return parts or [(original, ClaimSemanticRole.CORE_RECOMMENDATION, True)]
+
+
+def atomize_claim(
+    text: str,
+    *,
+    line_type: str | None = None,
+    recommendation: bool = False,
+) -> AtomicClaimGroup:
     original = str(text or "").strip()
     reverse = str(line_type or "").lower() == "reverse"
-    separator = re.search(r"且|并且|以及|同时|和|或", original)
-    logic = ClaimLogicOperator.OR if "或" in original else ClaimLogicOperator.AND if separator or re.search(r"[，,；;]", original) else ClaimLogicOperator.SINGLE
-    # Split only on logical conjunctions; commas inside a numeric range stay in
-    # one segment.  If there are no conjunctions, a numeric sentence may still
-    # contain multiple independent clauses separated by Chinese punctuation.
-    parts = [p.strip(" ，,；;。！？?!") for p in re.split(r"(?:且|并且|以及|同时|或)", original) if p.strip(" ，,；;。！？?!")]
-    if len(parts) == 1 and re.search(r"[，,；;]", original):
-        parts = [p.strip() for p in re.split(r"[，,；;]", original) if p.strip()]
+    if recommendation:
+        semantic_parts = _recommendation_parts(original)
+        parts = [part for part, _, _ in semantic_parts]
+        logic = ClaimLogicOperator.SINGLE
+    else:
+        semantic_parts = []
+        separator = re.search(r"且|并且|以及|同时|和|或", original)
+        logic = ClaimLogicOperator.OR if "或" in original else ClaimLogicOperator.AND if separator or re.search(r"[，,；;]", original) else ClaimLogicOperator.SINGLE
+        # Split only on logical conjunctions; commas inside a numeric range stay in
+        # one segment.  If there are no conjunctions, a numeric sentence may still
+        # contain multiple independent clauses separated by Chinese punctuation.
+        parts = [p.strip(" ，,；;。！？?!") for p in re.split(r"(?:且|并且|以及|同时|或)", original) if p.strip(" ，,；;。！？?!")]
+        if len(parts) == 1 and re.search(r"[，,；;]", original):
+            parts = [p.strip() for p in re.split(r"[，,；;]", original) if p.strip()]
     time_only = re.compile(
         r"^(?:预计)?(?:截至|截止|到)?\s*(?:19|20)\d{2}(?:年(?:底|末)?)?$"
         r"|^(?:19|20)\d{2}\s*(?:[-—–~～至到])\s*(?:19|20)\d{2}年?$"
         r"|^未来[一二三四五六七八九十\d]+年$"
     )
-    merged_parts: list[str] = []
-    pending_time = ""
-    for part in parts:
-        if time_only.fullmatch(part.strip()):
-            pending_time = " ".join(filter(None, [pending_time, part.strip()]))
-            continue
-        merged_parts.append("，".join(filter(None, [pending_time, part])))
+    if not recommendation:
+        merged_parts: list[str] = []
         pending_time = ""
-    if pending_time and merged_parts:
-        merged_parts[-1] = "，".join([pending_time, merged_parts[-1]])
-    parts = merged_parts or [original]
-    logic = ClaimLogicOperator.OR if "或" in original else ClaimLogicOperator.AND if len(parts) > 1 else ClaimLogicOperator.SINGLE
+        for part in parts:
+            if time_only.fullmatch(part.strip()):
+                pending_time = " ".join(filter(None, [pending_time, part.strip()]))
+                continue
+            merged_parts.append("，".join(filter(None, [pending_time, part])))
+            pending_time = ""
+        if pending_time and merged_parts:
+            merged_parts[-1] = "，".join([pending_time, merged_parts[-1]])
+        parts = merged_parts or [original]
+        logic = ClaimLogicOperator.OR if "或" in original else ClaimLogicOperator.AND if len(parts) > 1 else ClaimLogicOperator.SINGLE
     claims: list[AtomicClaim] = []
     for index, part in enumerate(parts or [original], 1):
         matches = list(_NUM.finditer(part))
@@ -118,11 +188,23 @@ def atomize_claim(text: str, *, line_type: str | None = None) -> AtomicClaimGrou
         subject = part
         if numbers:
             subject = part[: numbers[0].start()].strip(" ：:，,") or part
+        semantic_role = (
+            semantic_parts[index - 1][1]
+            if recommendation and index <= len(semantic_parts)
+            else ClaimSemanticRole.CORE_FACT
+        )
+        required_for_verdict = (
+            semantic_parts[index - 1][2]
+            if recommendation and index <= len(semantic_parts)
+            else True
+        )
         claims.append(AtomicClaim(
             claim_id=f"a{index}", subject=subject[:120], time_scope=year.group(0) if year else None,
             metric=metric, operator=_operator(part, reverse=reverse), value=value, unit=unit,
             qualifier=part, polarity="NEGATIVE_HYPOTHESIS" if reverse else "POSITIVE",
             source_text_span=part,
+            semantic_role=semantic_role,
+            required_for_verdict=required_for_verdict,
         ))
     if not claims:
         claims = [AtomicClaim(claim_id="a1", subject=original, qualifier=original, polarity="NEGATIVE_HYPOTHESIS" if reverse else "POSITIVE", source_text_span=original)]
@@ -153,12 +235,38 @@ def normalize_reverse_hypothesis(text: str) -> dict[str, Any]:
     }
 
 
-def apply_claim_logic(relations: list[str], operator: ClaimLogicOperator | str, *, polarity: str = "POSITIVE") -> str:
+def apply_claim_logic(
+    relations: list[str],
+    operator: ClaimLogicOperator | str,
+    *,
+    polarity: str = "POSITIVE",
+    semantic_roles: list[ClaimSemanticRole | str] | None = None,
+    recommendation: bool = False,
+) -> str:
     """Aggregate atomic SUPPORT/REFUTE/NEUTRAL relations conservatively."""
     values = [
         {"SUPPORTED": "SUPPORT", "REFUTED": "REFUTE"}.get(str(item).upper(), str(item).upper())
         for item in relations
     ]
+    if recommendation:
+        roles = [
+            role.value if isinstance(role, ClaimSemanticRole) else str(role)
+            for role in (semantic_roles or [])
+        ]
+        core_values = [
+            value
+            for index, value in enumerate(values)
+            if index >= len(roles) or roles[index] != ClaimSemanticRole.CONTEXT.value
+        ]
+        if "CONFLICT" in core_values or (
+            "SUPPORT" in core_values and "REFUTE" in core_values
+        ):
+            return "CONFLICT"
+        if "SUPPORT" in core_values:
+            return "SUPPORTED"
+        if core_values and all(item == "REFUTE" for item in core_values):
+            return "REFUTED"
+        return "INCONCLUSIVE"
     op = operator if isinstance(operator, ClaimLogicOperator) else ClaimLogicOperator(str(operator).upper())
     if op == ClaimLogicOperator.AND:
         if "REFUTE" in values:
@@ -191,4 +299,12 @@ def apply_claim_logic(relations: list[str], operator: ClaimLogicOperator | str, 
     return result
 
 
-__all__ = ["AtomicClaim", "AtomicClaimGroup", "ClaimLogicOperator", "atomize_claim", "normalize_reverse_hypothesis", "apply_claim_logic"]
+__all__ = [
+    "AtomicClaim",
+    "AtomicClaimGroup",
+    "ClaimLogicOperator",
+    "ClaimSemanticRole",
+    "atomize_claim",
+    "normalize_reverse_hypothesis",
+    "apply_claim_logic",
+]

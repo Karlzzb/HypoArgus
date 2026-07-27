@@ -17,7 +17,7 @@ from langgraph.prebuilt import ToolNode
 
 from ..schemas import EvidenceCandidate, RetrievalTask
 from .contracts import StructuredToolCallRecord, StructuredToolResult, utc_now
-from .intent_agent import RequestedToolCall, StructuredIntentAgent
+from .intent_agent import RequestedToolCall
 from .registry import StructuredToolDefinition, build_structured_tool_registry, tools_from_registry
 from .result_mapper import map_structured_tool_result
 
@@ -38,6 +38,7 @@ class StructuredSubgraphState(TypedDict, total=False):
     metrics: dict[str, Any]
     tool_round: int
     repair_feedback: str
+    forced_calls: list[RequestedToolCall]
 
 
 class StructuredToolCallingSubgraph:
@@ -56,7 +57,6 @@ class StructuredToolCallingSubgraph:
         self.snapshot_repository = snapshot_repository
 
     def _build_graph(self, registry: dict[str, StructuredToolDefinition]):
-        intent = StructuredIntentAgent(self.model, registry, config=self.config)
         graph = StateGraph(StructuredSubgraphState)
         tool_node = ToolNode(tools_from_registry(registry), messages_key="structured_messages")
 
@@ -75,12 +75,21 @@ class StructuredToolCallingSubgraph:
 
         async def structured_intent_agent(state: StructuredSubgraphState):
             started = time.monotonic()
-            calls, warnings = await intent.select(
-                state["paragraph_text"],
-                state["tasks"],
-                feedback=state.get("repair_feedback"),
-                organization_context=state.get("organization_context"),
-            )
+            forced_calls = state.get("forced_calls")
+            planner_selected = forced_calls is not None
+            if forced_calls is not None:
+                # New ReAct path: the shared Planner already selected the
+                # concrete SQ Function Tools.  This node only materializes
+                # the ToolNode message; it never invokes another LLM.
+                calls = list(forced_calls)
+                warnings = ["REACT_PLANNER_TOOL_SELECTION"]
+            else:
+                # The old nested StructuredIntentAgent path is intentionally
+                # disabled.  Production callers must provide the shared
+                # Planner's concrete calls; an empty plan is auditable and
+                # cannot silently trigger a second LLM.
+                calls = []
+                warnings = ["REACT_PLANNER_CALLS_REQUIRED"]
             message = AIMessage(
                 content="",
                 tool_calls=[{
@@ -109,9 +118,13 @@ class StructuredToolCallingSubgraph:
                 for warning in warnings
             )
             metrics["intent_llm_call_count"] = (
-                metrics.get("intent_llm_call_count", 0) + int(not deterministic)
+                metrics.get("intent_llm_call_count", 0)
+                + int(not planner_selected and not deterministic)
             )
             metrics["intent_mode"] = (
+                "planner"
+                if planner_selected
+                else
                 "no_match"
                 if "STRUCTURED_NO_MATCH" in warnings
                 else "deterministic"
@@ -306,6 +319,7 @@ class StructuredToolCallingSubgraph:
         organization_context: dict[str, Any] | None = None,
         *,
         available_scenario_keys: set[str] | None = None,
+        forced_calls: list[RequestedToolCall] | None = None,
     ):
         registry = build_structured_tool_registry(
             self.client,
@@ -326,6 +340,7 @@ class StructuredToolCallingSubgraph:
             "metrics": {},
             "tool_round": 0,
             "repair_feedback": "",
+            "forced_calls": forced_calls,
         })
 
 

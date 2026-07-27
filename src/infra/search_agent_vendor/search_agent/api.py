@@ -84,6 +84,7 @@ class SearchAgentRuntime:
         cls,
         *,
         structured_intent_llm_enabled: bool | None = None,
+        planner_llm_enabled: bool | None = None,
         evidence_judge_llm_enabled: bool | None = None,
         evidence_output_mode: str | None = None,
         callbacks: list[Any] | None = None,
@@ -115,15 +116,19 @@ class SearchAgentRuntime:
         else:
             cb = list(callbacks)
 
-        structured_intent_enabled = _resolve_capability(
-            structured_intent_llm_enabled,
-            "SEARCH_AGENT_STRUCTURED_INTENT_LLM_ENABLED",
+        planner_enabled = _resolve_capability(
+            planner_llm_enabled
+            if planner_llm_enabled is not None
+            else structured_intent_llm_enabled,
+            "SEARCH_AGENT_PLANNER_LLM_ENABLED"
+            if planner_llm_enabled is not None
+            else "SEARCH_AGENT_STRUCTURED_INTENT_LLM_ENABLED",
         )
         evidence_judge_enabled = _resolve_capability(
             evidence_judge_llm_enabled,
             "SEARCH_AGENT_EVIDENCE_JUDGE_LLM_ENABLED",
         )
-        if structured_intent_enabled or evidence_judge_enabled:
+        if planner_enabled or evidence_judge_enabled:
             llm = OpenAICompatibleChatClient.from_env(
                 model=config.judge_model,
                 timeout_seconds=config.parallel_batch_judge_timeout_ms / 1000,
@@ -133,7 +138,12 @@ class SearchAgentRuntime:
                 capabilities = ", ".join(
                     name
                     for name, enabled in (
-                        ("Structured Intent", structured_intent_enabled),
+                        (
+                            "Planner"
+                            if planner_llm_enabled is not None
+                            else "Structured Intent / Planner",
+                            planner_enabled,
+                        ),
                         ("Evidence Judge", evidence_judge_enabled),
                     )
                     if enabled
@@ -145,7 +155,8 @@ class SearchAgentRuntime:
             dependencies = EvidenceRetrievalDependencies.with_capabilities(
                 config,
                 llm,
-                structured_intent_llm_enabled=structured_intent_enabled,
+                structured_intent_llm_enabled=planner_enabled,
+                planner_llm_enabled=planner_enabled,
                 evidence_judge_llm_enabled=evidence_judge_enabled,
             )
         else:
@@ -328,11 +339,13 @@ async def ainvoke_search_agent(
     payload: Mapping[str, Any] | Any,
     *,
     structured_intent_llm_enabled: bool | None = None,
+    planner_llm_enabled: bool | None = None,
     evidence_judge_llm_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """One-shot call. Creates a Runtime, invokes, and closes."""
     async with SearchAgentRuntime.from_env(
         structured_intent_llm_enabled=structured_intent_llm_enabled,
+        planner_llm_enabled=planner_llm_enabled,
         evidence_judge_llm_enabled=evidence_judge_llm_enabled,
     ) as runtime:
         return await runtime.ainvoke(payload)

@@ -78,6 +78,48 @@ __all__ = [
 ]
 
 
+def _internal_arithmetic_claim_polarity(text: str) -> int:
+    """Return +1 for consistency, -1 for an asserted mismatch, else 0."""
+
+    value = re.sub(r"\s+", "", text or "")
+    if not value:
+        return 0
+    if re.search(
+        r"(?:不存在|没有|未发现|无)(?:明显)?(?:误差|错误|偏差|矛盾|遗漏|不一致)",
+        value,
+    ):
+        return 1
+    if re.search(
+        r"(?:不一致|不相等|不吻合|不准确|错误|误差|偏差|矛盾|遗漏|有误|算错)",
+        value,
+    ):
+        return -1
+    if re.search(
+        r"(?:一致|相等|吻合|准确|正确|无误|可由.+(?:合计|总计).+验证)",
+        value,
+    ):
+        return 1
+    return 0
+
+
+def _internal_arithmetic_verdict(
+    calculation_status: InternalCalculationStatus,
+    hypothesis_text: str,
+) -> EvidenceVerdict:
+    """Map calculator truth to the polarity of the judged proposition."""
+
+    polarity = _internal_arithmetic_claim_polarity(hypothesis_text)
+    if calculation_status is InternalCalculationStatus.UNCOMPUTABLE or polarity == 0:
+        return EvidenceVerdict.INCONCLUSIVE
+    document_is_consistent = calculation_status is InternalCalculationStatus.CONSISTENT
+    proposition_asserts_consistency = polarity > 0
+    return (
+        EvidenceVerdict.SUPPORTED
+        if document_is_consistent == proposition_asserts_consistency
+        else EvidenceVerdict.REFUTED
+    )
+
+
 # --------------------------------------------------------------------------- #
 # verdict → 域状态映射（ADR-0008 对称：原文侧 ↔ 假说侧三态）
 # --------------------------------------------------------------------------- #
@@ -497,13 +539,23 @@ def apply_evidence_decisions(
                     "DOCUMENT_INTERNAL_CALCULATION",
                     calculation.status.value,
                 ]
-                if calculation.status is InternalCalculationStatus.CONSISTENT:
-                    verdict = EvidenceVerdict.SUPPORTED
-                elif calculation.status is InternalCalculationStatus.INCONSISTENT:
-                    verdict = EvidenceVerdict.REFUTED
-                else:
+                verdict = _internal_arithmetic_verdict(
+                    calculation.status,
+                    hypothesis.text,
+                )
+                if verdict is EvidenceVerdict.INCONCLUSIVE:
                     confidence = 0.0
                     evidence_gap = True
+                else:
+                    proposition = (
+                        "CONSISTENCY_ASSERTION"
+                        if _internal_arithmetic_claim_polarity(hypothesis.text) > 0
+                        else "MISMATCH_ASSERTION"
+                    )
+                    reason = (
+                        f"{calculation.reason}; calculator={calculation.status.value}; "
+                        f"hypothesis_polarity={proposition}; verdict={verdict.value}"
+                    )
             combined_decisions[hypothesis.hypothesis_id] = EvidenceDecision(
                 item_id=hypothesis.hypothesis_id,
                 claim_direction=ClaimDirection.REVERSE_REVISION_HYPOTHESIS,

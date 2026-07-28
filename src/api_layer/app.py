@@ -156,6 +156,7 @@ def create_app(
     talent_ws_service: BusinessWSSenderService | None = None,
     retrieval_runtime: object | None = None,
     rewrite_llm: object | None = None,
+    langfuse_handler: object | None = None,
 ) -> FastAPI:
     """装配 FastAPI 应用。
 
@@ -168,6 +169,8 @@ def create_app(
     ``documents_dir`` 缺省 ``None`` → 列仓库根 ``markdown/``（:func:`default_documents_dir`），
     供前端文档选择器（S1·PRD §4.9）；传入路径则改源（日后迁 ``documents/`` 即可）。
     ``ops_service`` 注入则挂 ``GET /health`` + ``GET /metrics``（T-08·PRD §11）；缺省不挂。
+    ``langfuse_handler`` 透传给单段落修订链路，使 Evidence Extraction、SearchAgent 和
+    Rewrite LLM 与全文接口一样按 ``job_id`` 聚合到 Langfuse session。
     """
 
     deps = _AppDeps(
@@ -461,6 +464,7 @@ def create_app(
         talent_service=deps.talent_service,
         retrieval_runtime=retrieval_runtime,
         rewrite_llm=rewrite_llm,
+        langfuse_handler=langfuse_handler,
     )
 
     return app

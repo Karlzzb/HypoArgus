@@ -68,6 +68,42 @@ _PARALLEL_RUNTIME_CACHES: dict[tuple[Any, ...], dict[str, Any]] = {}
 _NUMERIC_VERIFIER = NumericRelationVerifier()
 
 
+def _has_admissible_decisive_evidence(
+    result: RetrievalTaskResult,
+    config: EvidenceRetrievalConfig,
+) -> bool:
+    """Return whether a definitive verdict already has citation-grade proof."""
+
+    expected_relation = (
+        EvidenceRelation.SUPPORT
+        if result.verification.verdict is VerificationVerdict.SUPPORTED
+        else EvidenceRelation.REFUTE
+        if result.verification.verdict is VerificationVerdict.REFUTED
+        else None
+    )
+    if expected_relation is None:
+        return False
+    return any(
+        item.relation is expected_relation
+        and bool(item.quoted_spans)
+        and not item.snippet_only
+        and item.scope_compatible
+        and item.judge_confidence
+        >= (
+            config.public_rationale_min_confidence
+            if item.evidence_role is EvidenceRole.RATIONALE_SUPPORT
+            else config.public_citation_min_confidence
+        )
+        and item.scores.directness
+        >= (
+            config.public_rationale_min_directness
+            if item.evidence_role is EvidenceRole.RATIONALE_SUPPORT
+            else config.public_citation_min_directness
+        )
+        for item in result.evidence_items
+    )
+
+
 def _cleanup_inflight_future(
     future: asyncio.Future,
     cache: dict[Any, asyncio.Future],
@@ -4085,6 +4121,12 @@ class ParallelSourcesFlow:
             # batch Judge's own bounded parse-retry path owns that failure.
             if result.judge_candidate_failed:
                 return False
+            # A definitive verdict backed by at least one admissible,
+            # scope-compatible body quote has completed this SearchTask.
+            # Missing optional slots or an independent-source preference must
+            # not replay retrieval after the proposition is already settled.
+            if _has_admissible_decisive_evidence(result, self.config):
+                return False
             if (
                 result.verification.judgment_mode
                 == JudgmentMode.RECOMMENDATION_RATIONALE
@@ -4293,21 +4335,6 @@ class ParallelSourcesFlow:
         # large; V10 requires one gap attempt whenever budget remains.
         if not plan.triggered or remaining_ms <= 1:
             return result
-        self.metrics["gap_retrieval"]["triggered_count"] += 1
-        reason = str(result.evidence_gap or "UNKNOWN")
-        reasons = self.metrics["gap_retrieval"].setdefault("reasons", [])
-        if reason not in reasons:
-            reasons.append(reason)
-        self.metrics["gap_retrieval"].setdefault("triggered_task_count", 0)
-        if not result.gap_retrieval_triggered:
-            self.metrics["gap_retrieval"]["triggered_task_count"] += 1
-        self.metrics["gap_retrieval"].setdefault("query_count", 0)
-        self.metrics["gap_retrieval"]["web_search_count"] = self.metrics["gap_retrieval"].get(
-            "web_search_count", 0
-        )
-        self.metrics["gap_retrieval"]["kb_retrieve_count"] = self.metrics["gap_retrieval"].get(
-            "kb_retrieve_count", 0
-        )
 
         _, _, original_candidates, original_errors, usage, selected_ok, _, _, _ = retrieved_row
         existing_keys = self.seen_candidate_fingerprints[task.task_id]
@@ -4428,6 +4455,35 @@ class ParallelSourcesFlow:
             "deduplicated_tool_call_count", 0
         )
         self.metrics["react_loop"]["deduplicated_tool_call_count"] += duplicate_call_count
+        if not unique_calls:
+            # Planner proposed only calls already present in ObservationPool,
+            # or the per-task tool budget is exhausted.  This is a terminal
+            # no-new-evidence condition, not a performed Gap Retrieval.
+            return result.model_copy(
+                update={
+                    "termination_reason": (
+                        TerminationReason.MAX_TOOL_CALLS
+                        if tool_budget_exhausted
+                        else TerminationReason.NO_NEW_EVIDENCE
+                    )
+                }
+            )
+
+        self.metrics["gap_retrieval"]["triggered_count"] += 1
+        reason = str(result.evidence_gap or "UNKNOWN")
+        reasons = self.metrics["gap_retrieval"].setdefault("reasons", [])
+        if reason not in reasons:
+            reasons.append(reason)
+        self.metrics["gap_retrieval"].setdefault("triggered_task_count", 0)
+        if not result.gap_retrieval_triggered:
+            self.metrics["gap_retrieval"]["triggered_task_count"] += 1
+        self.metrics["gap_retrieval"].setdefault("query_count", 0)
+        self.metrics["gap_retrieval"]["web_search_count"] = self.metrics["gap_retrieval"].get(
+            "web_search_count", 0
+        )
+        self.metrics["gap_retrieval"]["kb_retrieve_count"] = self.metrics["gap_retrieval"].get(
+            "kb_retrieve_count", 0
+        )
         gap_started = time.monotonic()
         async with self.trace.span(
             "gap.retrieve",

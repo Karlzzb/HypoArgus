@@ -124,7 +124,10 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     ):
         await saver.setup()
         retrieval_runtime = lazy_search_agent_runtime()
-        rewrite_llm = QwenRewriteLlmClient(build_node_chat_model("REWRITE"))
+        rewrite_llm = QwenRewriteLlmClient(
+            build_node_chat_model("REWRITE"),
+            callbacks=([langfuse_handler] if langfuse_handler is not None else None),
+        )
         orch = Orchestrator(
             agents=_real_agents(retrieval_runtime, rewrite_llm),
             checkpointer=saver,
@@ -148,7 +151,10 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
             visibility=visibility,
         )
         talent_service = TalentProgramJobService(
-            LangGraphBusinessEngine(orch),
+            LangGraphBusinessEngine(
+                orch,
+                langfuse_handler=langfuse_handler,
+            ),
             trace_store,
             file_parser=parse_file_to_markdown,
             session_cache=session_cache,
@@ -175,6 +181,7 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
                 talent_ws_service=talent_ws_service,
                 retrieval_runtime=retrieval_runtime,
                 rewrite_llm=rewrite_llm,
+                langfuse_handler=langfuse_handler,
             )
             server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, loop="asyncio"))
             await server.serve()

@@ -2105,6 +2105,21 @@ def quality_review(
         and epistemic_shift.detected
         and operation_name != "SEMANTIC_LOCKED_REWRITE"
     )
+    # The Action Executor intentionally edits one exact target inside a much
+    # larger paragraph.  Measuring only whole-paragraph similarity made valid
+    # local semantic-lock rewrites look insignificant.  Promote the result only
+    # when the replacement is itself substantive relative to that exact target;
+    # degree-word and punctuation-only edits remain rejected.
+    force_semantic_action_substantive = (
+        operation_name == "SEMANTIC_LOCKED_REWRITE"
+        and epistemic_shift.detected
+        and _substantive_change(
+            epistemic_target,
+            epistemic_replacement,
+            mode=mode,
+            validated_external_assertion=False,
+        )
+    )
     if epistemic_shift.only_degree_word_change:
         violations.append("ONLY_DEGREE_WORD_CHANGE")
 
@@ -2142,7 +2157,7 @@ def quality_review(
         validated_external_assertion=bool(assertion_map) and not violations,
         deterministic_change_type=deterministic_change_type,
     )
-    if force_epistemic_substantive:
+    if force_epistemic_substantive or force_semantic_action_substantive:
         grade = "SUBSTANTIVE"
         violations = [
             violation

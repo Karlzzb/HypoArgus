@@ -1,0 +1,41 @@
+name: 企业类型与实习生分布
+description: 按企业标签类型（产教融合/专精特新/500强等）统计某专业实习生的企业类型分布
+
+sql: |
+  SELECT
+    CASE l.type
+      WHEN 0 THEN '产教融合型企业'
+      WHEN 1 THEN '专精特新中小企业'
+      WHEN 2 THEN '专精特新小巨人企业'
+      WHEN 3 THEN '500强'
+      WHEN 4 THEN '上市企业'
+      WHEN 5 THEN '科技型中小企业'
+      WHEN 6 THEN '创新型中小企业'
+      WHEN 7 THEN '高新技术企业'
+      ELSE '其他'
+    END AS label_type,
+    COUNT(DISTINCT e.uncid) AS enterprise_count,
+    COUNT(DISTINCT j.student_id) AS student_count
+  FROM gxy_streaming.gxy_students s
+    INNER JOIN gxy_streaming.gxy_job j ON s.student_id = j.student_id
+    INNER JOIN core_db.enterprise e ON j.company_code = e.uncid
+    LEFT JOIN core_db.enterprise_label l ON e.uncid = l.company_code AND l.is_deleted = 0
+  WHERE s.major_name LIKE :major_name
+    AND j.is_deleted = 0
+  GROUP BY label_type
+  ORDER BY student_count DESC
+
+params:
+  major_name:
+    type: string
+    required: true
+    description: 专业名称，支持模糊匹配
+    wildcard: like
+
+return:
+  columns:
+    - {name: label_type, description: 企业标签类型}
+    - {name: enterprise_count, description: 该类型企业数量}
+    - {name: student_count, description: 该类型企业实习生人数}
+
+limit: 20

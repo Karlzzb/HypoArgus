@@ -1,0 +1,31 @@
+name: 企业实习合作规模分布
+description: 按企业规模(ent_size)统计某专业实习合作企业的数量与实习生人数，反映校企合作的企业规模结构
+
+sql: |
+  SELECT
+    e.ent_size AS ent_size,
+    COUNT(DISTINCT e.uncid) AS enterprise_count,
+    COUNT(DISTINCT j.student_id) AS intern_count
+  FROM gxy_streaming.gxy_job j
+    INNER JOIN core_db.enterprise e ON j.company_code = e.uncid
+    INNER JOIN gxy_streaming.gxy_students s ON j.student_id = s.student_id
+  WHERE s.major_name LIKE :major_name
+    AND j.is_deleted = 0
+    AND e.ent_size IS NOT NULL AND e.ent_size != ''
+  GROUP BY e.ent_size
+  ORDER BY intern_count DESC
+
+params:
+  major_name:
+    type: string
+    required: true
+    description: 专业名称，支持模糊匹配，如"物联网"
+    wildcard: like
+
+return:
+  columns:
+    - {name: ent_size, description: 企业规模类型}
+    - {name: enterprise_count, description: 该规模类型的企业数量}
+    - {name: intern_count, description: 该规模类型的实习生人数}
+
+limit: 20

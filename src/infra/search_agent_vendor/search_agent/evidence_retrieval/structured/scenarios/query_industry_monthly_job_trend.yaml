@@ -1,0 +1,42 @@
+name: 行业月度岗位发布趋势
+description: 按行业大类×月份统计岗位发布数量与平均薪资，支持行业名称模糊过滤，输出月度趋势
+
+sql: |
+  SELECT
+    DATE_FORMAT(j.publish_time, '%Y-%m') AS publish_month,
+    j.trade_value_level1 AS industry_name,
+    COUNT(*) AS job_count,
+    ROUND(AVG((j.salary_start + j.salary_end) / 2), 2) AS avg_salary
+  FROM gxy_dw.dwd_job_detail j
+  WHERE j.publish_time >= :start_date
+    AND j.publish_time < :end_date
+    AND j.salary_start > 0 AND j.salary_end > 0
+    AND j.trade_value_level1 IS NOT NULL AND j.trade_value_level1 != ''
+    AND (:industry_name = '' OR j.trade_value_level1 LIKE :industry_name)
+  GROUP BY publish_month, j.trade_value_level1
+  ORDER BY publish_month, job_count DESC
+
+params:
+  start_date:
+    type: string
+    required: true
+    description: 起始日期 'YYYY-MM-DD'
+  end_date:
+    type: string
+    required: true
+    description: 结束日期（左开区间）'YYYY-MM-DD'
+  industry_name:
+    type: string
+    required: false
+    default: ""
+    description: 行业大类名称过滤，留空查全部行业
+    wildcard: like
+
+return:
+  columns:
+    - {name: publish_month, description: 发布月份}
+    - {name: industry_name, description: 行业大类}
+    - {name: job_count, description: 岗位发布数}
+    - {name: avg_salary, description: 平均薪资}
+
+limit: 100

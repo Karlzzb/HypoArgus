@@ -26,6 +26,12 @@ _TOOL_NAMES = {
     "scenario_10": "query_major_internship_distribution",
     "scenario_11": "query_major_student_growth",
     "scenario_12": "query_student_origin_internship_city",
+    "scenario_13": "query_enterprise_size_distribution",
+    "scenario_14": "query_industry_monthly_job_trend",
+    "scenario_15": "query_major_matched_salary_ranking",
+    "scenario_16": "query_intern_report_submission_rate",
+    "scenario_17": "query_enterprise_type_intern_distribution",
+    "scenario_18": "query_regional_salary_ranking",
 }
 
 

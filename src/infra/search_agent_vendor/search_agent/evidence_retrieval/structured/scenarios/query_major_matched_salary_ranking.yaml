@@ -1,0 +1,59 @@
+name: 专业对口岗位薪资排行榜
+description: 根据专业名称定位推荐对口岗位，按平均薪资从高到低排名，输出对口岗位的薪资统计
+
+sql: |
+  WITH major_jobs AS (
+    SELECT DISTINCT md.major_dict_value, md.recommended_jobs
+    FROM gxy_streaming.gxy_major_dict md
+    WHERE md.major_dict_value LIKE :major_name
+      AND md.recommended_jobs IS NOT NULL AND md.recommended_jobs != ''
+  ),
+  job_salary AS (
+    SELECT
+      jd.job_name,
+      COUNT(*) AS job_count,
+      ROUND(AVG((jd.salary_start + jd.salary_end) / 2), 2) AS avg_salary,
+      ROUND(PERCENTILE_APPROX((jd.salary_start + jd.salary_end) / 2, 0.50), 2) AS median_salary
+    FROM gxy_dw.dwd_job_detail jd
+    WHERE jd.salary_start > 0 AND jd.salary_end > 0
+      AND jd.publish_time >= :start_date
+      AND jd.publish_time < :end_date
+    GROUP BY jd.job_name
+  )
+  SELECT
+    js.job_name,
+    js.job_count,
+    js.avg_salary,
+    js.median_salary,
+    ROW_NUMBER() OVER (ORDER BY js.avg_salary DESC) AS salary_rank
+  FROM job_salary js
+  WHERE EXISTS (
+    SELECT 1 FROM major_jobs m
+    WHERE LOCATE(m.major_dict_value, js.job_name) > 0
+  )
+  ORDER BY salary_rank
+
+params:
+  major_name:
+    type: string
+    required: true
+    description: 专业名称，支持模糊匹配
+    wildcard: like
+  start_date:
+    type: string
+    required: true
+    description: 岗位发布起始日期 'YYYY-MM-DD'
+  end_date:
+    type: string
+    required: true
+    description: 岗位发布结束日期（左开区间）'YYYY-MM-DD'
+
+return:
+  columns:
+    - {name: job_name, description: 岗位名称}
+    - {name: job_count, description: 岗位发布数}
+    - {name: avg_salary, description: 平均薪资}
+    - {name: median_salary, description: 薪资中位数}
+    - {name: salary_rank, description: 薪资排名}
+
+limit: 20

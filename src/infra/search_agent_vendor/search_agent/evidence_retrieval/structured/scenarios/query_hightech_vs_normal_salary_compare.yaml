@@ -1,6 +1,6 @@
 # 场景5：高新技术企业 vs 其他企业实习薪资差异分析
 # 域：企业基础数据（core_db）+ 岗位数据（gxy_dw）
-# 桥接：enterprise.company_id = enterprise_label.company_id；enterprise.uncid = dwd_job_detail.company_code
+# 桥接：enterprise.uncid = enterprise_label.company_code；enterprise.uncid = dwd_job_detail.company_code
 # 分组：A 组=命中"高新技术企业"标签的企业岗位；B 组=未命中该标签的企业岗位
 # 泛化：标签类型可参数化；薪资统计含均值/中位数/样本量/分位数
 name: 高新技术企业与其他企业实习薪资差异分析
@@ -30,7 +30,7 @@ sql: |
     FROM
       core_db.enterprise e
       LEFT JOIN core_db.enterprise_label l
-        ON e.company_id = l.company_id AND l.is_deleted = 0
+        ON e.uncid = l.company_code AND l.is_deleted = 0
     GROUP BY e.company_id, e.uncid, e.ent_name
   ),
   job_salary AS (

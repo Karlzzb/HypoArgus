@@ -1,0 +1,44 @@
+name: 区域岗位薪资排名
+description: 按城市统计岗位平均薪资并排名，支持按岗位名称过滤，输出薪资最高的城市
+
+sql: |
+  SELECT
+    j.city AS city,
+    COUNT(*) AS job_count,
+    ROUND(AVG((j.salary_start + j.salary_end) / 2), 2) AS avg_salary,
+    ROUND(PERCENTILE_APPROX((j.salary_start + j.salary_end) / 2, 0.50), 2) AS median_salary,
+    ROW_NUMBER() OVER (ORDER BY AVG((j.salary_start + j.salary_end) / 2) DESC) AS salary_rank
+  FROM gxy_dw.dwd_job_detail j
+  WHERE j.salary_start > 0 AND j.salary_end > 0
+    AND j.city IS NOT NULL AND j.city != ''
+    AND j.publish_time >= :start_date
+    AND j.publish_time < :end_date
+    AND (:position_name = '' OR j.job_name LIKE :position_name)
+  GROUP BY j.city
+  ORDER BY salary_rank
+
+params:
+  start_date:
+    type: string
+    required: true
+    description: 岗位发布起始日期 'YYYY-MM-DD'
+  end_date:
+    type: string
+    required: true
+    description: 岗位发布结束日期（左开区间）'YYYY-MM-DD'
+  position_name:
+    type: string
+    required: false
+    default: ""
+    description: 岗位名称过滤，留空查全部岗位
+    wildcard: like
+
+return:
+  columns:
+    - {name: city, description: 城市}
+    - {name: job_count, description: 岗位发布数}
+    - {name: avg_salary, description: 平均薪资}
+    - {name: median_salary, description: 薪资中位数}
+    - {name: salary_rank, description: 薪资排名}
+
+limit: 20

@@ -22,9 +22,15 @@ _SCENARIO_FILES = {
     "scenario_7": "query_position_skill_tag_atlas.yaml",
     "scenario_8": "query_region_industry_job_demand.yaml",
     "scenario_9": "query_region_industry_salary_heatmap.yaml",
-    "scenario_10": "query_student_attendance.yaml",
+    "scenario_10": "query_major_intern_job_distribution.yaml",
     "scenario_11": "query_student_job.yaml",
     "scenario_12": "query_student_origin_intern_city.yaml",
+    "scenario_13": "query_enterprise_size_distribution.yaml",
+    "scenario_14": "query_industry_monthly_job_trend.yaml",
+    "scenario_15": "query_major_matched_salary_ranking.yaml",
+    "scenario_16": "query_intern_report_submission_rate.yaml",
+    "scenario_17": "query_enterprise_type_intern_distribution.yaml",
+    "scenario_18": "query_regional_salary_ranking.yaml",
 }
 _PARAM = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
 _QUALIFIED_TABLE = re.compile(

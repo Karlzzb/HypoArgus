@@ -1,0 +1,45 @@
+name: 实习报告提交率分析
+description: 按学年统计某专业学生中提交实习报告的人数与提交率，反映实习过程管理质量
+
+sql: |
+  WITH student_base AS (
+    SELECT DISTINCT s.student_id, s.grade
+    FROM gxy_streaming.gxy_students s
+    INNER JOIN gxy_streaming.gxy_major m ON s.major_id = m.major_id
+    WHERE m.major_name LIKE :major_name
+      AND s.grade IS NOT NULL AND s.grade != ''
+      AND s.grade BETWEEN :start_year AND :end_year
+  )
+  SELECT
+    sb.grade AS academic_year,
+    COUNT(DISTINCT sb.student_id) AS total_students,
+    COUNT(DISTINCT r.student_id) AS report_count,
+    ROUND(COUNT(DISTINCT r.student_id) * 100.0 / NULLIF(COUNT(DISTINCT sb.student_id), 0), 2) AS submission_rate
+  FROM student_base sb
+  LEFT JOIN gxy_streaming.gxy_report r ON sb.student_id = r.student_id
+  GROUP BY sb.grade
+  ORDER BY sb.grade
+
+params:
+  major_name:
+    type: string
+    required: true
+    description: 专业名称，支持模糊匹配
+    wildcard: like
+  start_year:
+    type: string
+    required: true
+    description: 起始学年，如 '2020级'
+  end_year:
+    type: string
+    required: true
+    description: 结束学年，如 '2024级'
+
+return:
+  columns:
+    - {name: academic_year, description: 学年（年级）}
+    - {name: total_students, description: 该学年学生总人数}
+    - {name: report_count, description: 提交实习报告的人数}
+    - {name: submission_rate, description: 报告提交率（百分比）}
+
+limit: 20

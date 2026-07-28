@@ -1,4 +1,4 @@
-"""Read-only registry for the 12 audited structured business scenarios."""
+"""Read-only registry for the 18 audited structured business scenarios."""
 
 from __future__ import annotations
 
@@ -161,6 +161,80 @@ SCENARIO_REGISTRY: dict[str, dict[str, Any]] = {
                            "description": "专业名称过滤，支持模糊匹配"}
         },
         "return_columns": ["metric_type", "dim_value", "cnt"]
+    },
+
+    "scenario_13": {
+        "scenario_name": "企业实习合作规模分布",
+        "description": "按企业规模(ent_size)统计某专业实习合作企业的数量与实习生人数，反映校企合作的企业规模结构",
+        "keywords": ["企业规模", "合作企业", "规模分布", "大中小企业", "合作深度"],
+        "params": {
+            "major_name": {"type": "string", "required": True, "wildcard": "like",
+                           "description": "专业名称，支持模糊匹配"}
+        },
+        "return_columns": ["ent_size", "enterprise_count", "intern_count"]
+    },
+
+    "scenario_14": {
+        "scenario_name": "行业月度岗位发布趋势",
+        "description": "按行业大类×月份统计岗位发布数量与平均薪资，支持行业名称模糊过滤，输出月度趋势",
+        "keywords": ["行业趋势", "岗位发布", "月度趋势", "行业岗位", "发布数量"],
+        "params": {
+            "start_date": {"type": "string", "required": True, "description": "起始日期 'YYYY-MM-DD'"},
+            "end_date": {"type": "string", "required": True, "description": "结束日期（左开区间）'YYYY-MM-DD'"},
+            "industry_name": {"type": "string", "required": False, "default": "", "wildcard": "like",
+                              "description": "行业大类名称过滤，留空查全部行业"}
+        },
+        "return_columns": ["publish_month", "industry_name", "job_count", "avg_salary"]
+    },
+
+    "scenario_15": {
+        "scenario_name": "专业对口岗位薪资排行榜",
+        "description": "根据专业名称定位推荐对口岗位，按平均薪资从高到低排名，输出对口岗位的薪资统计",
+        "keywords": ["对口薪资", "薪资排行", "岗位薪资", "专业薪资排名", "对口岗位"],
+        "params": {
+            "major_name": {"type": "string", "required": True, "wildcard": "like",
+                           "description": "专业名称，支持模糊匹配"},
+            "start_date": {"type": "string", "required": True, "description": "岗位发布起始日期 'YYYY-MM-DD'"},
+            "end_date": {"type": "string", "required": True, "description": "岗位发布结束日期（左开区间）'YYYY-MM-DD'"}
+        },
+        "return_columns": ["job_name", "job_count", "avg_salary", "median_salary", "salary_rank"]
+    },
+
+    "scenario_16": {
+        "scenario_name": "实习报告提交率分析",
+        "description": "按学年统计某专业学生中提交实习报告的人数与提交率，反映实习过程管理质量",
+        "keywords": ["报告提交率", "实习报告", "提交率", "报告完成率", "实习管理"],
+        "params": {
+            "major_name": {"type": "string", "required": True, "wildcard": "like",
+                           "description": "专业名称，支持模糊匹配"},
+            "start_year": {"type": "string", "required": True, "description": "起始学年，如 '2020级'"},
+            "end_year": {"type": "string", "required": True, "description": "结束学年，如 '2024级'"}
+        },
+        "return_columns": ["academic_year", "total_students", "report_count", "submission_rate"]
+    },
+
+    "scenario_17": {
+        "scenario_name": "企业类型与实习生分布",
+        "description": "按企业标签类型（产教融合/专精特新/500强等）统计某专业实习生的企业类型分布",
+        "keywords": ["企业类型", "企业标签", "实习生分布", "合作企业类型", "产教融合"],
+        "params": {
+            "major_name": {"type": "string", "required": True, "wildcard": "like",
+                           "description": "专业名称，支持模糊匹配"}
+        },
+        "return_columns": ["label_type", "enterprise_count", "student_count"]
+    },
+
+    "scenario_18": {
+        "scenario_name": "区域岗位薪资排名",
+        "description": "按城市统计岗位平均薪资并排名，支持按岗位名称过滤，输出薪资最高的城市",
+        "keywords": ["区域薪资", "城市薪资", "薪资排名", "地区薪资对比", "薪资最高"],
+        "params": {
+            "start_date": {"type": "string", "required": True, "description": "岗位发布起始日期 'YYYY-MM-DD'"},
+            "end_date": {"type": "string", "required": True, "description": "岗位发布结束日期（左开区间）'YYYY-MM-DD'"},
+            "position_name": {"type": "string", "required": False, "default": "", "wildcard": "like",
+                              "description": "岗位名称过滤，留空查全部岗位"}
+        },
+        "return_columns": ["city", "job_count", "avg_salary", "median_salary", "salary_rank"]
     }
 }
 

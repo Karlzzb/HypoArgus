@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 
@@ -90,6 +91,8 @@ async def extract_paragraph_evidence(
     paragraph_id: str,
     paragraph_text: str,
     chat_model: BaseChatModel | None = None,
+    *,
+    config: dict[str, Any] | None = None,
 ) -> list[EvidenceItem]:
     """提取单个段落的**所有**真实论据（节点的 API）。
 
@@ -109,7 +112,8 @@ async def extract_paragraph_evidence(
         chat_model = build_qwen_chat_model()
     llm = chat_model.with_structured_output(ParagraphEvidenceResult)
     result: ParagraphEvidenceResult = await llm.ainvoke(
-        _EVIDENCE_EXTRACTION_PROMPT.format(paragraph_text=text)
+        _EVIDENCE_EXTRACTION_PROMPT.format(paragraph_text=text),
+        config=config or {},
     )
     items: list[EvidenceItem] = []
     for idx, ext in enumerate(result.items or []):
@@ -134,6 +138,8 @@ async def extract_evidence_batch(
     paragraphs: list[tuple[str, str]],
     chat_model: BaseChatModel | None = None,
     max_concurrency: int = 4,
+    *,
+    config: dict[str, Any] | None = None,
 ) -> list[EvidenceItem]:
     """批量并发提取：每个段落一次调用，结果展平。
 
@@ -148,7 +154,12 @@ async def extract_evidence_batch(
 
     async def _one(pid: str, ptext: str) -> list[EvidenceItem]:
         async with sem:
-            return await extract_paragraph_evidence(pid, ptext, chat)
+            return await extract_paragraph_evidence(
+                pid,
+                ptext,
+                chat,
+                config=config,
+            )
 
     per_paragraph = await asyncio.gather(
         *(_one(pid, ptext) for pid, ptext in paragraphs)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from typing import Any
@@ -19,8 +20,9 @@ from agents.retrieval import (
 from agents.rewrite_loop import propose_single_paragraph_rewrite
 from api_layer.errors import ApiError, ErrorCode
 from api_layer.evidence_api import _get_chat
-from api_layer.talent_jobs import TalentProgramJobService
+from api_layer.talent_jobs import JobProgressReporter, TalentProgramJobService
 from api_layer.talent_models import (
+    BusinessStageCode,
     CreateRevisionJobResponse,
     DiagnosisItem,
     DiagnosisStatus,
@@ -122,20 +124,83 @@ def _finding_for_verdict(verdict: str) -> FindingType:
     return FindingType.PROBLEM
 
 
+def _status_name(status: DiagnosisStatus) -> str:
+    return {
+        DiagnosisStatus.PASS: "通过",
+        DiagnosisStatus.OPTIMIZE: "优化",
+        DiagnosisStatus.FIX: "修正",
+    }[status]
+
+
+def _langfuse_config(
+    handler: Any | None,
+    *,
+    job_id: str,
+    user_id: str,
+    phase: str,
+) -> dict[str, Any]:
+    """Build one direct-call RunnableConfig for the paragraph API.
+
+    The paragraph flow does not enter the full-document LangGraph, so callback
+    propagation has to be explicit for Evidence Extraction and SearchAgent.
+    All phases share ``job_id`` as Langfuse session id and are grouped together
+    in the Langfuse UI.
+    """
+
+    if handler is None:
+        return {}
+    return {
+        "callbacks": [handler],
+        "run_name": f"talent-program-paragraph-{phase}",
+        "metadata": {
+            "langfuse_session_id": job_id,
+            "langfuse_user_id": user_id or "anonymous",
+            "langfuse_tags": [
+                "talent-program",
+                "single-paragraph-revision",
+                phase,
+            ],
+            "job_id": job_id,
+            "job_type": "SINGLE_PARAGRAPH_REVISION",
+            "workflow_code": "SINGLE_PARAGRAPH_REVISION_V2",
+            "phase": phase,
+        },
+    }
+
+
 async def run_single_paragraph_revision(
     req: SingleParagraphRevisionRequest,
     *,
     user_id: str,
     retrieval_runtime: Any,
     rewrite_llm: Any | None,
+    progress_reporter: JobProgressReporter | None = None,
+    langfuse_handler: Any | None = None,
 ) -> RevisionJobResult:
     request_id = req.request_id or f"single_{uuid4().hex}"
     item_rows = list(req.original_items)
     extraction_warnings: list[ResultWarning] = []
+    if progress_reporter is not None:
+        await progress_reporter.start_stage(
+            BusinessStageCode.CLAIM_EXTRACTION,
+            progress=11,
+            code="CLAIM_EXTRACTION_STARTED",
+            message="正在提取段落中的关键表述。",
+        )
     if not item_rows:
         from agents.evidence_extraction import extract_paragraph_evidence
 
-        extracted = await extract_paragraph_evidence(req.paragraph_id, req.paragraph_text, _get_chat())
+        extracted = await extract_paragraph_evidence(
+            req.paragraph_id,
+            req.paragraph_text,
+            _get_chat(),
+            config=_langfuse_config(
+                langfuse_handler,
+                job_id=request_id,
+                user_id=user_id,
+                phase="evidence-extraction",
+            ),
+        )
         item_rows = [
             {
                 "item_id": item.evidence_id,
@@ -152,9 +217,33 @@ async def run_single_paragraph_revision(
                     paragraph_ids=[req.paragraph_id],
                 )
             )
+    if progress_reporter is not None:
+        await progress_reporter.progress(
+            20,
+            code="CLAIM_EXTRACTION_COMPLETED",
+            message=(
+                f"已提取{len(item_rows)}项待核验内容。"
+                if item_rows
+                else "未提取到可核验内容，将按原文进行保守分析。"
+            ),
+            metrics={"item_count": len(item_rows)},
+        )
+
     output = None
     citations_by_item: dict[str, list[Source]] = {}
     raw_decisions: dict[str, Any] = {}
+    if progress_reporter is not None:
+        await progress_reporter.start_stage(
+            BusinessStageCode.SOURCE_RETRIEVAL,
+            progress=25,
+            code="SOURCE_RETRIEVAL_STARTED",
+            message=(
+                f"正在检索{len(item_rows)}项内容的相关资料。"
+                if item_rows
+                else "当前没有可检索的核验项，正在继续整理分析结果。"
+            ),
+            metrics={"item_count": len(item_rows)},
+        )
     if item_rows:
         payload = build_single_search_agent_payload(
             request_id=request_id,
@@ -164,12 +253,43 @@ async def run_single_paragraph_revision(
             original_items=item_rows,
             user_id=user_id,
         )
-        raw_output = await retrieval_runtime.ainvoke(payload)
+        raw_output = await retrieval_runtime.ainvoke(
+            payload,
+            config=_langfuse_config(
+                langfuse_handler,
+                job_id=request_id,
+                user_id=user_id,
+                phase="source-retrieval",
+            ),
+        )
         from search_agent.evidence_retrieval.public_contracts import SearchAgentOutputState
 
         output = SearchAgentOutputState.model_validate(raw_output)
         citations_by_item = map_citations(output)
         raw_decisions = map_decisions(output)
+    if progress_reporter is not None:
+        await progress_reporter.progress(
+            60,
+            code="SOURCE_RETRIEVAL_COMPLETED",
+            message=(
+                f"资料检索完成，已获得{sum(len(rows) for rows in citations_by_item.values())}条可映射来源。"
+                if item_rows
+                else "无需执行外部资料检索。"
+            ),
+            metrics={
+                "item_count": len(item_rows),
+                "task_result_count": len(raw_decisions),
+                "source_count": sum(len(rows) for rows in citations_by_item.values()),
+            },
+        )
+
+    if progress_reporter is not None:
+        await progress_reporter.start_stage(
+            BusinessStageCode.EVIDENCE_JUDGMENT,
+            progress=66,
+            code="EVIDENCE_JUDGMENT_STARTED",
+            message="正在核对资料与段落表述是否一致。",
+        )
     decisions = {
         item_id: apply_single_evidence_decision(
             decision,
@@ -182,10 +302,43 @@ async def run_single_paragraph_revision(
         for sources in citations_by_item.values()
         for source in sources
     }
+    if progress_reporter is not None:
+        await progress_reporter.progress(
+            76,
+            code="EVIDENCE_JUDGMENT_COMPLETED",
+            message=f"已完成{len(decisions)}项证据判断。",
+            metrics={
+                "decision_count": len(decisions),
+                "unique_source_count": len(all_sources),
+            },
+        )
 
+    if progress_reporter is not None:
+        await progress_reporter.start_stage(
+            BusinessStageCode.PARAGRAPH_REWRITE,
+            progress=82,
+            code="PARAGRAPH_REWRITE_STARTED",
+            message="正在根据核验结果生成段落修订建议。",
+        )
     rewrite = None
-    if rewrite_llm is not None:
-        rewrite = propose_single_paragraph_rewrite(
+    effective_rewrite_llm = rewrite_llm
+    if langfuse_handler is not None and rewrite_llm is not None:
+        with_observability = getattr(rewrite_llm, "with_observability", None)
+        if callable(with_observability):
+            rewrite_config = _langfuse_config(
+                langfuse_handler,
+                job_id=request_id,
+                user_id=user_id,
+                phase="paragraph-rewrite",
+            )
+            effective_rewrite_llm = with_observability(
+                callbacks=list(rewrite_config.get("callbacks") or []),
+                metadata=dict(rewrite_config.get("metadata") or {}),
+                run_name=str(rewrite_config.get("run_name") or ""),
+            )
+    if effective_rewrite_llm is not None:
+        rewrite = await asyncio.to_thread(
+            propose_single_paragraph_rewrite,
             paragraph_id=req.paragraph_id,
             original_content=req.paragraph_text,
             citations=list(all_sources.values()),
@@ -198,13 +351,26 @@ async def run_single_paragraph_revision(
                 program_context=req.scheme,
             ),
             query_time_range=DEFAULT_QUERY_TIME_RANGE,
-            llm=rewrite_llm,
+            llm=effective_rewrite_llm,
             explicit_revision_request=not req.keep_original_if_no_issue,
+        )
+    if progress_reporter is not None:
+        generated_count = len(rewrite.proposed_rewrites) if rewrite is not None else 0
+        await progress_reporter.progress(
+            92,
+            code="PARAGRAPH_REWRITE_COMPLETED",
+            message=(
+                "段落修订建议已生成。"
+                if generated_count
+                else "段落分析完成，当前未生成可用的自动修订文本。"
+            ),
+            metrics={"generated_rewrite_count": generated_count},
         )
 
     diagnosis_rows: list[DiagnosisItem] = []
     for index, decision in enumerate(decisions.values()):
         verdict = decision.effective_verdict.value
+        diagnosis_status = _status_for_verdict(verdict)
         diagnosis_rows.append(
             DiagnosisItem(
                 diagnosis_id=f"{request_id}:diagnosis:{index + 1}",
@@ -213,8 +379,8 @@ async def run_single_paragraph_revision(
                 target_text=decision.target_text,
                 finding_type=_finding_for_verdict(verdict),
                 tag=DiagnosisTag(code=f"EVIDENCE_{verdict}", name="证据判断"),
-                status=_status_for_verdict(verdict),
-                status_name=verdict,
+                status=diagnosis_status,
+                status_name=_status_name(diagnosis_status),
                 title="原文论据核验",
                 content=decision.reason or decision.target_text,
                 effective_verdict=verdict,
@@ -288,7 +454,7 @@ async def run_single_paragraph_revision(
         summary=ResultSummary(
             paragraph_count=1,
             diagnosis_count=len(diagnosis_rows),
-            affected_paragraph_count=int(paragraph_status is not DiagnosisStatus.PASS),
+            affected_paragraph_count=int(bool(diagnosis_rows or revisions)),
             revision_count=len(revisions),
             warning_count=len(warnings),
         ),
@@ -317,6 +483,7 @@ def register_paragraph_revision_routes(
     talent_service: TalentProgramJobService | None,
     retrieval_runtime: Any | None,
     rewrite_llm: Any | None,
+    langfuse_handler: Any | None = None,
 ) -> None:
     @app.post(
         "/api/v1/talent-program/paragraph-revisions",
@@ -422,7 +589,34 @@ def register_paragraph_revision_routes(
                     ErrorCode.PARAM_ERROR,
                     "original_items 必须是由对象组成的 JSON 数组",
                 )
-            item_rows = parsed_items
+            normalized_items: list[dict[str, Any]] = []
+            for index, item in enumerate(parsed_items, start=1):
+                item_id = item.get("item_id") or item.get("evidence_id")
+                content = item.get("content")
+                source_anchor = item.get("source_anchor")
+                if not isinstance(item_id, str) or not item_id.strip():
+                    raise ApiError(
+                        ErrorCode.PARAM_ERROR,
+                        f"original_items[{index}] 必须提供非空 item_id 或 evidence_id",
+                    )
+                if not isinstance(content, str) or not content.strip():
+                    raise ApiError(
+                        ErrorCode.PARAM_ERROR,
+                        f"original_items[{index}].content 必须是非空字符串",
+                    )
+                if source_anchor is not None and not isinstance(source_anchor, str):
+                    raise ApiError(
+                        ErrorCode.PARAM_ERROR,
+                        f"original_items[{index}].source_anchor 必须是字符串",
+                    )
+                normalized_items.append(
+                    {
+                        "item_id": item_id.strip(),
+                        "content": content.strip(),
+                        "source_anchor": (source_anchor.strip() if source_anchor else None),
+                    }
+                )
+            item_rows = normalized_items
 
         scheme_fields = (scheme_name, major_name, enrollment_year, employment_region)
         if any(value is not None for value in scheme_fields):
@@ -463,7 +657,10 @@ def register_paragraph_revision_routes(
             keep_original_if_no_issue=keep_original_if_no_issue,
         )
 
-        async def runner(job_id: str) -> RevisionJobResult:
+        async def runner(
+            job_id: str,
+            progress_reporter: JobProgressReporter,
+        ) -> RevisionJobResult:
             effective_request = req.model_copy(
                 update={"request_id": job_id, "scheme": scheme},
                 deep=True,
@@ -473,6 +670,8 @@ def register_paragraph_revision_routes(
                 user_id=x_user_id,
                 retrieval_runtime=retrieval_runtime,
                 rewrite_llm=rewrite_llm,
+                progress_reporter=progress_reporter,
+                langfuse_handler=langfuse_handler,
             )
 
         return await talent_service.create_result_job(

@@ -1380,8 +1380,8 @@ class QwenRewriteLlmClient:
     的重写段落 str（``chapter_summary`` / ``reference_list`` / ``lint_report`` / ``revised``
     在 seam 边界丢弃）。构造器单必填参 ``chat_model``（runtime 注入点
     ``QwenRewriteLlmClient(chat)`` 不变），``style_guide`` 从包内路径加载（不经构造器传）、
-    thinking 默认关（恒关）、callbacks 经 ``config={"callbacks":...}`` 透传到每次 ``invoke``
-    （不经 ``chat.bind(callbacks=...)``，避免 langfuse GENERATION 被跳过）。
+    thinking 默认关（恒关）、callbacks / metadata 经每次 ``invoke`` 的 RunnableConfig 透传
+    （不经 ``chat.bind(callbacks=...)``，避免 Langfuse GENERATION 被跳过）。
 
     draft 每个 Prompt 变体只调用一次，空输出由段落级编排切精简 Prompt；audit 使用
     ``max_attempts`` 做退化重试，``violations: []`` 合法且不阻断，耗尽返空
@@ -1397,6 +1397,8 @@ class QwenRewriteLlmClient:
         thinking_budget: int | None = None,
         max_attempts: int = 3,
         callbacks: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_name: str = "",
     ) -> None:
         self._chat = chat_model
         self._method = method
@@ -1404,9 +1406,44 @@ class QwenRewriteLlmClient:
         self._thinking_budget = thinking_budget
         self._max_attempts = max_attempts
         self._callbacks = list(callbacks) if callbacks else []
+        self._metadata = dict(metadata) if metadata else {}
+        self._run_name = run_name.strip()
         self._draft_chain: Any = None
         self._audit_chain: Any = None
         self._action_chain: Any = None
+
+    def with_observability(
+        self,
+        *,
+        callbacks: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_name: str = "",
+    ) -> "QwenRewriteLlmClient":
+        """Return a request-scoped clone with callbacks and trace metadata.
+
+        The server keeps one process-wide rewrite adapter.  Mutating its callback
+        list per request would mix concurrent users, so direct API flows create a
+        lightweight clone that reuses the same chat model and immutable settings.
+        """
+
+        return QwenRewriteLlmClient(
+            self._chat,
+            method=self._method,
+            enable_thinking=self._enable_thinking,
+            thinking_budget=self._thinking_budget,
+            max_attempts=self._max_attempts,
+            callbacks=callbacks,
+            metadata=metadata,
+            run_name=run_name,
+        )
+
+    def _invoke_config(self, operation: str) -> dict[str, Any]:
+        config: dict[str, Any] = {"callbacks": self._callbacks}
+        if self._metadata:
+            config["metadata"] = self._metadata
+        base_name = self._run_name or "rewrite"
+        config["run_name"] = f"{base_name}-{operation}"
+        return config
 
     def _get_draft_chain(self) -> Any:
         if self._draft_chain is None:
@@ -1465,7 +1502,7 @@ class QwenRewriteLlmClient:
             result: RewriteDraftEnvelope | None = None
             try:
                 structured = chain.invoke(
-                    prompt, config={"callbacks": self._callbacks}
+                    prompt, config=self._invoke_config("draft")
                 )
                 if isinstance(structured, RewriteDraftEnvelope):
                     result = structured
@@ -1487,7 +1524,7 @@ class QwenRewriteLlmClient:
                         self._chat,
                         prompt,
                         RewriteDraftEnvelope,
-                        config={"callbacks": self._callbacks},
+                        config=self._invoke_config("draft-fallback"),
                     )
                     assert isinstance(fallback, RewriteDraftEnvelope)
                     result = fallback
@@ -1530,7 +1567,9 @@ class QwenRewriteLlmClient:
         last_exc: BaseException | None = None
         for attempt in range(1, self._max_attempts + 1):
             try:
-                result = chain.invoke(prompt, config={"callbacks": self._callbacks})
+                result = chain.invoke(
+                    prompt, config=self._invoke_config("audit")
+                )
             except BaseException as exc:  # noqa: BLE001 — 自审不抛、降级为空
                 last_exc = exc
                 logger.warning(
@@ -1616,7 +1655,9 @@ class QwenRewriteLlmClient:
         chain = self._get_action_chain()
         result: JudgmentActionExecutionEnvelope | None = None
         try:
-            value = chain.invoke(prompt, config={"callbacks": self._callbacks})
+            value = chain.invoke(
+                prompt, config=self._invoke_config("judgment-action")
+            )
             if isinstance(value, JudgmentActionExecutionEnvelope):
                 result = value
         except BaseException as exc:  # noqa: BLE001
@@ -1631,7 +1672,7 @@ class QwenRewriteLlmClient:
                     self._chat,
                     prompt,
                     JudgmentActionExecutionEnvelope,
-                    config={"callbacks": self._callbacks},
+                    config=self._invoke_config("judgment-action-fallback"),
                 )
                 assert isinstance(fallback, JudgmentActionExecutionEnvelope)
                 result = fallback
@@ -1678,7 +1719,9 @@ class QwenRewriteLlmClient:
         attempt_limit = 1
         for attempt in range(1, attempt_limit + 1):
             try:
-                result = chain.invoke(prompt, config={"callbacks": self._callbacks})
+                result = chain.invoke(
+                    prompt, config=self._invoke_config("safe-editorial")
+                )
             except BaseException as exc:  # noqa: BLE001 - outer loop records failure
                 last_exc = exc
                 logger.warning(

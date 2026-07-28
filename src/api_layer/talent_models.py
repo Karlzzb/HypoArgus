@@ -22,8 +22,30 @@ class RevisionJobStatus(StrEnum):
     FAILED = "FAILED"
 
 
+class RevisionJobType(StrEnum):
+    FULL_DOCUMENT_REVISION = "FULL_DOCUMENT_REVISION"
+    SINGLE_PARAGRAPH_REVISION = "SINGLE_PARAGRAPH_REVISION"
+
+
 class BusinessStageCode(StrEnum):
+    # Full-document workflow (10 user-facing stages).
     DOCUMENT_PARSE = "DOCUMENT_PARSE"
+    CHAPTER_RECOGNITION = "CHAPTER_RECOGNITION"
+    SOURCE_LOCATION_CHECK = "SOURCE_LOCATION_CHECK"
+    CONTENT_SEGMENTATION = "CONTENT_SEGMENTATION"
+    CONTENT_ALIGNMENT = "CONTENT_ALIGNMENT"
+    STRUCTURE_VALIDATION = "STRUCTURE_VALIDATION"
+    CLAIM_EXTRACTION = "CLAIM_EXTRACTION"
+    SOURCE_RETRIEVAL = "SOURCE_RETRIEVAL"
+    EVIDENCE_AND_REWRITE = "EVIDENCE_AND_REWRITE"
+    RESULT_VALIDATION = "RESULT_VALIDATION"
+
+    # Single-paragraph-only stages.
+    PARAGRAPH_LOAD = "PARAGRAPH_LOAD"
+    EVIDENCE_JUDGMENT = "EVIDENCE_JUDGMENT"
+    PARAGRAPH_REWRITE = "PARAGRAPH_REWRITE"
+
+    # Legacy V10 values retained so historical jobs can still be recovered.
     STRUCTURE_ANALYSIS = "STRUCTURE_ANALYSIS"
     COMPLIANCE_CHECK = "COMPLIANCE_CHECK"
     FULL_DIAGNOSIS = "FULL_DIAGNOSIS"
@@ -72,6 +94,8 @@ class CreateRevisionJobResponse(BaseModel):
 class RevisionJobStatusResponse(BaseModel):
     job_id: str
     status: RevisionJobStatus
+    job_type: RevisionJobType
+    workflow_code: str
     current_stage: BusinessStageCode | None = None
     progress: int = Field(default=0, ge=0, le=100)
     warning_count: int = 0
@@ -270,6 +294,7 @@ __all__ = [
     "RevisionJobResult",
     "RevisionJobStatus",
     "RevisionJobStatusResponse",
+    "RevisionJobType",
     "RevisionSuggestion",
     "StructuredSnapshotResult",
     "RewriteType",

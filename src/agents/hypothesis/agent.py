@@ -59,6 +59,22 @@ __all__ = ["HypothesisCoverageError", "propose_hypotheses"]
 _DEFAULT_MAX_CONCURRENCY = 8
 _HYPOTHESIS_TYPES = frozenset({ArgumentType.EVIDENCE, ArgumentType.SUB_CLAIM})
 _SPACE_RE = re.compile(r"\s+")
+_QUESTION_END_RE = re.compile(r"[?？]+\s*$")
+_QUESTION_WORD_RE = re.compile(
+    r"(?:是否|能否|可否|有无|是不是|为什么|为何|如何|怎样|怎么|"
+    r"多久|多少|哪一?|何时|何地|何种)"
+)
+_VERIFICATION_REQUEST_RE = re.compile(
+    r"(?:请|需|需要|应当|应)?(?:进一步|外部)?(?:核验|验证|核实|确认|查证|检查)"
+)
+_VERIFICATION_SUFFIX_RE = re.compile(
+    r"[，,；;。]?\s*(?:请|需|需要|应当|有待)?(?:进一步|外部)?"
+    r"(?:核验|验证|核实|确认|查证|检查).*$"
+)
+_UNCERTAINTY_ERROR_RE = re.compile(
+    r"(?:可能|或许|疑似|似乎|有可能)(?=(?:存在|出现|包含|含有)?"
+    r"(?:误差|错误|偏差|矛盾|不一致|不准确|遗漏))"
+)
 _GENERIC_QUERY_TERMS = (
     "核验", "原文", "主张", "准确性", "适用范围", "时效性", "外部证据",
     "是否", "建议", "增加", "改写", "培养方案",
@@ -81,6 +97,52 @@ def _should_hypothesize(argument: Argument) -> bool:
 
 def _norm(value: str) -> str:
     return _SPACE_RE.sub("", value or "").casefold()
+
+
+def _normalize_hypothesis_statement(
+    value: str,
+    *,
+    source_claim: str,
+) -> str:
+    """Return one declarative proposition for Judgment.
+
+    Retrieval queries may be questions, but ``Hypothesis.text`` is the object
+    that Evidence Judge decides.  A question or an instruction such as
+    ``需要进一步核实`` has no truth value and previously let Judge decide
+    whether a source answered the question instead of whether it supported the
+    proposition.  Preserve explicit error/mismatch assertions, remove their
+    hedging/request suffix, and otherwise fall back to the exact source claim.
+    """
+
+    text = (value or "").strip()
+    source = (source_claim or "").strip()
+    if not text:
+        return source
+
+    # ``可能存在误差，需要核实`` contains a usable falsifiable proposition.
+    # Keep that polarity while removing the epistemic hedge and instruction.
+    normalized = _UNCERTAINTY_ERROR_RE.sub("", text)
+    normalized = _VERIFICATION_SUFFIX_RE.sub("", normalized).strip(" ，,；;。")
+    has_error_assertion = bool(
+        re.search(r"(?:误差|错误|偏差|矛盾|不一致|不准确|遗漏)", normalized)
+    )
+    if has_error_assertion and "是否" not in normalized:
+        return f"{normalized}。"
+
+    is_question = bool(
+        _QUESTION_END_RE.search(text) or _QUESTION_WORD_RE.search(text)
+    )
+    is_request = bool(_VERIFICATION_REQUEST_RE.search(text))
+    if is_question or is_request:
+        # The exact source claim is already locatable and declarative.  It is a
+        # safer Judgment target than inventing a positive/negative answer to an
+        # open question emitted by the proposal model.
+        return source
+
+    normalized = _QUESTION_END_RE.sub("", normalized).strip()
+    if not normalized or _QUESTION_WORD_RE.search(normalized):
+        return source
+    return normalized if normalized.endswith(("。", "！", "!")) else f"{normalized}。"
 
 
 def _claim_query_overlap(claim: str, query: str) -> float:
@@ -162,13 +224,17 @@ def _coerce_proposal(
     fallback_query: str,
     original_content: str,
 ) -> Hypothesis | None:
-    text = (proposal.text or "").strip()
-    query = (proposal.verification_query or fallback_query or text).strip()
     source_claim = _exact_source_claim(
         proposal.source_claim,
         fallback=fallback_query,
         original_content=original_content,
     )
+    raw_text = (proposal.text or "").strip()
+    text = _normalize_hypothesis_statement(
+        raw_text,
+        source_claim=source_claim,
+    )
+    query = (proposal.verification_query or fallback_query or raw_text or text).strip()
     if len(_norm(text)) < 8 or len(_norm(query)) < 4 or len(_norm(source_claim)) < 4:
         return None
     if original_content.count(source_claim) != 1:
@@ -229,7 +295,11 @@ def _coerce_proposal(
         refuted_action=refuted,
         conflict_action=conflict,
         inconclusive_action=inconclusive,
-        generation_method="LLM",
+        generation_method=(
+            "LLM_NORMALIZED"
+            if _norm(text) != _norm(raw_text)
+            else "LLM"
+        ),
         claim_type_hint=claim_type_decision.claim_type,
         rewrite_risk=(
             (proposal.rewrite_risk or "").strip()

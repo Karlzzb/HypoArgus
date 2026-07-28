@@ -35,6 +35,7 @@ from api_layer.talent_models import (
     RevisionJobResult,
     RevisionJobStatus,
     RevisionJobStatusResponse,
+    RevisionJobType,
 )
 from api_layer.trace_store import EventType, TraceEvent, TraceEventStoreBase
 from domain import ProgramContext, RewriteEligibilitySummary, SessionContext
@@ -53,12 +54,128 @@ def looks_like_binary_document_text(value: str) -> bool:
         "\x00" in normalized[:1024]
     )
 
-STAGES: dict[BusinessStageCode, tuple[str, int, int, int]] = {
-    BusinessStageCode.DOCUMENT_PARSE: ("解析原文", 1, 0, 20),
-    BusinessStageCode.STRUCTURE_ANALYSIS: ("拆分章节结构", 2, 20, 35),
-    BusinessStageCode.COMPLIANCE_CHECK: ("合规性检测", 3, 35, 90),
-    BusinessStageCode.FULL_DIAGNOSIS: ("全文诊断", 4, 90, 100),
+
+@dataclass(frozen=True)
+class BusinessStageDefinition:
+    code: BusinessStageCode
+    name: str
+    index: int
+    start_progress: int
+    end_progress: int
+
+
+@dataclass(frozen=True)
+class WorkflowProfile:
+    code: str
+    version: str
+    job_type: RevisionJobType
+    stages: tuple[BusinessStageDefinition, ...]
+
+    def stage(self, code: BusinessStageCode) -> BusinessStageDefinition:
+        for stage in self.stages:
+            if stage.code is code:
+                return stage
+        raise KeyError(f"stage {code.value} is not part of workflow {self.code}")
+
+
+FULL_DOCUMENT_WORKFLOW = WorkflowProfile(
+    code="FULL_DOCUMENT_REVISION_V2",
+    version="2.0",
+    job_type=RevisionJobType.FULL_DOCUMENT_REVISION,
+    stages=(
+        BusinessStageDefinition(BusinessStageCode.DOCUMENT_PARSE, "解析文档", 1, 0, 8),
+        BusinessStageDefinition(BusinessStageCode.CHAPTER_RECOGNITION, "识别章节结构", 2, 8, 16),
+        BusinessStageDefinition(BusinessStageCode.SOURCE_LOCATION_CHECK, "校对原文位置", 3, 16, 22),
+        BusinessStageDefinition(BusinessStageCode.CONTENT_SEGMENTATION, "拆分文档内容", 4, 22, 32),
+        BusinessStageDefinition(BusinessStageCode.CONTENT_ALIGNMENT, "对齐内容结构", 5, 32, 40),
+        BusinessStageDefinition(BusinessStageCode.STRUCTURE_VALIDATION, "检查结构质量", 6, 40, 48),
+        BusinessStageDefinition(BusinessStageCode.CLAIM_EXTRACTION, "提取待核验内容", 7, 48, 58),
+        BusinessStageDefinition(BusinessStageCode.SOURCE_RETRIEVAL, "检索相关资料", 8, 58, 80),
+        BusinessStageDefinition(BusinessStageCode.EVIDENCE_AND_REWRITE, "核验证据并生成修订", 9, 80, 95),
+        BusinessStageDefinition(BusinessStageCode.RESULT_VALIDATION, "校验并整理结果", 10, 95, 100),
+    ),
+)
+
+SINGLE_PARAGRAPH_WORKFLOW = WorkflowProfile(
+    code="SINGLE_PARAGRAPH_REVISION_V2",
+    version="2.0",
+    job_type=RevisionJobType.SINGLE_PARAGRAPH_REVISION,
+    stages=(
+        BusinessStageDefinition(BusinessStageCode.PARAGRAPH_LOAD, "读取所选段落", 1, 0, 8),
+        BusinessStageDefinition(BusinessStageCode.CLAIM_EXTRACTION, "提取待核验内容", 2, 8, 22),
+        BusinessStageDefinition(BusinessStageCode.SOURCE_RETRIEVAL, "检索相关资料", 3, 22, 62),
+        BusinessStageDefinition(BusinessStageCode.EVIDENCE_JUDGMENT, "核验证据", 4, 62, 78),
+        BusinessStageDefinition(BusinessStageCode.PARAGRAPH_REWRITE, "生成修订建议", 5, 78, 94),
+        BusinessStageDefinition(BusinessStageCode.RESULT_VALIDATION, "校验并整理结果", 6, 94, 100),
+    ),
+)
+
+WORKFLOW_PROFILES: dict[RevisionJobType, WorkflowProfile] = {
+    FULL_DOCUMENT_WORKFLOW.job_type: FULL_DOCUMENT_WORKFLOW,
+    SINGLE_PARAGRAPH_WORKFLOW.job_type: SINGLE_PARAGRAPH_WORKFLOW,
 }
+
+_STAGE_ACTIVITY_MESSAGES: dict[BusinessStageCode, tuple[str, ...]] = {
+    BusinessStageCode.DOCUMENT_PARSE: (
+        "正在读取文档正文、标题和表格内容。",
+        "文档解析仍在进行，复杂版式可能需要更多时间。",
+    ),
+    BusinessStageCode.CHAPTER_RECOGNITION: (
+        "正在识别章节层级和主要内容。",
+        "正在分析章节之间的结构关系。",
+    ),
+    BusinessStageCode.SOURCE_LOCATION_CHECK: (
+        "正在核对分析结果与原文位置。",
+        "正在修复部分内容的原文定位。",
+    ),
+    BusinessStageCode.CONTENT_SEGMENTATION: (
+        "正在拆分正文、列表和表格内容。",
+        "正在处理较长章节并检查内容边界。",
+    ),
+    BusinessStageCode.CONTENT_ALIGNMENT: (
+        "正在建立章节、段落与论点之间的关联。",
+        "正在核对内容之间的对应关系。",
+    ),
+    BusinessStageCode.STRUCTURE_VALIDATION: (
+        "正在检查文档结构分析是否完整。",
+        "正在优化需要重新处理的内容块。",
+    ),
+    BusinessStageCode.CLAIM_EXTRACTION: (
+        "正在提取需要核验的关键表述。",
+        "正在分析可能需要补充或调整的内容。",
+    ),
+    BusinessStageCode.SOURCE_RETRIEVAL: (
+        "正在查询与当前内容相关的资料。",
+        "多个资料源正在并行检索。",
+        "正在筛选不同来源中的有效信息。",
+    ),
+    BusinessStageCode.EVIDENCE_AND_REWRITE: (
+        "正在核对资料与原文表述是否一致。",
+        "正在根据证据判断生成修订建议。",
+    ),
+    BusinessStageCode.RESULT_VALIDATION: (
+        "正在检查修订内容并整理诊断结果。",
+        "正在完成结果一致性校验。",
+    ),
+    BusinessStageCode.PARAGRAPH_LOAD: (
+        "正在读取并准备所选段落。",
+    ),
+    BusinessStageCode.EVIDENCE_JUDGMENT: (
+        "正在判断资料能否支持当前表述。",
+        "正在核对不同资料之间的一致性。",
+    ),
+    BusinessStageCode.PARAGRAPH_REWRITE: (
+        "正在根据核验结果生成段落修订建议。",
+        "正在检查修订内容是否保持原意。",
+    ),
+}
+
+try:
+    _ACTIVITY_INTERVAL_SECONDS = max(
+        5.0, float(os.environ.get("HYPOARGUS_WS_ACTIVITY_INTERVAL_SECONDS", "10"))
+    )
+except ValueError:
+    _ACTIVITY_INTERVAL_SECONDS = 10.0
 
 
 def _result_timing_metrics(
@@ -90,7 +207,7 @@ def _result_timing_metrics(
 
 
 StageCallback = Callable[[str], Awaitable[None]]
-ResultJobRunner = Callable[[str], Awaitable[RevisionJobResult]]
+ResultJobRunner = Callable[[str, "JobProgressReporter"], Awaitable[RevisionJobResult]]
 
 
 class BusinessPipelineEngine(Protocol):
@@ -106,16 +223,64 @@ class BusinessPipelineEngine(Protocol):
 
 
 class LangGraphBusinessEngine:
-    """Drive the existing checkpointed graph to the HITL-2 result pause."""
+    """Drive the existing checkpointed graph to the HITL-2 result pause.
 
-    def __init__(self, orchestrator: Orchestrator) -> None:
+    The business API is a separate entry point from ``runtime.run_real``.  It
+    therefore has to inject the Langfuse callback explicitly when driving the
+    graph; otherwise API-created jobs are invisible in Langfuse even though
+    direct CLI runs are traced.
+    """
+
+    def __init__(
+        self,
+        orchestrator: Orchestrator,
+        *,
+        langfuse_handler: Any | None = None,
+    ) -> None:
         self._orchestrator = orchestrator
+        self._langfuse_handler = langfuse_handler
 
-    def _config(self, job_id: str) -> dict[str, Any]:
+    def _state_config(self, job_id: str) -> dict[str, Any]:
+        """Minimal checkpoint config used by state reads and recovery."""
+
         return {
             "configurable": {"thread_id": job_id},
             "recursion_limit": self._orchestrator._recursion_limit,
         }
+
+    def _drive_config(
+        self,
+        job_id: str,
+        *,
+        user_id: str,
+        phase: str,
+    ) -> dict[str, Any]:
+        """Graph execution config with optional Langfuse observability.
+
+        A full-document API job currently drives the graph twice because of the
+        HITL-1 interrupt/resume boundary.  Both root runs use ``job_id`` as the
+        Langfuse session id, so Langfuse groups them under one business job while
+        the ``phase`` metadata keeps the two execution segments distinguishable.
+        """
+
+        config = self._state_config(job_id)
+        config["run_name"] = f"talent-program-full-document-{phase}"
+        if self._langfuse_handler is not None:
+            config["callbacks"] = [self._langfuse_handler]
+            config["metadata"] = {
+                "langfuse_session_id": job_id,
+                "langfuse_user_id": user_id or "anonymous",
+                "langfuse_tags": [
+                    "talent-program",
+                    "full-document-revision",
+                    phase,
+                ],
+                "job_id": job_id,
+                "job_type": RevisionJobType.FULL_DOCUMENT_REVISION.value,
+                "workflow_code": FULL_DOCUMENT_WORKFLOW.code,
+                "phase": phase,
+            }
+        return config
 
     async def _drive(
         self,
@@ -141,25 +306,33 @@ class LangGraphBusinessEngine:
     ) -> dict[str, Any]:
         """Drive the graph through rewrite_loop and stop at the HITL-2 pause."""
 
-        config = self._config(job_id)
+        state_config = self._state_config(job_id)
         await self._drive(
             {
                 "original_doc": markdown.encode("utf-8"),
                 "session_context": session_context,
                 "program_context": session_context.program_context,
             },
-            config,
+            self._drive_config(
+                job_id,
+                user_id=session_context.user_id,
+                phase="document-structure",
+            ),
             on_node_started,
         )
-        state = await self._orchestrator.graph.aget_state(config)
+        state = await self._orchestrator.graph.aget_state(state_config)
         if not state.next or state.next[0] != "hitl1":
             raise RuntimeError(f"expected HITL-1 pause, got {state.next!r}")
         await self._drive(
             Command(resume=Hitl1Reply(action=Hitl1Action.ACCEPT)),
-            config,
+            self._drive_config(
+                job_id,
+                user_id=session_context.user_id,
+                phase="evidence-revision",
+            ),
             on_node_started,
         )
-        state = await self._orchestrator.graph.aget_state(config)
+        state = await self._orchestrator.graph.aget_state(state_config)
         if not state.next or state.next[0] != "hitl2":
             raise RuntimeError(f"expected HITL-2 pause, got {state.next!r}")
         # result_project 由调用方在该暂停点执行；V1 不自动 resume HITL-2。
@@ -172,15 +345,25 @@ class LangGraphBusinessEngine:
     ) -> dict[str, Any]:
         """Resume from HITL-2 pause to terminal state; returns final state dict."""
 
-        config = self._config(job_id)
-        await self._orchestrator.graph.ainvoke(Command(resume=reply), config=config)
-        state = await self._orchestrator.graph.aget_state(config)
+        state_config = self._state_config(job_id)
+        before = await self._orchestrator.graph.aget_state(state_config)
+        session_context = dict(before.values).get("session_context")
+        user_id = str(getattr(session_context, "user_id", "") or "")
+        await self._orchestrator.graph.ainvoke(
+            Command(resume=reply),
+            config=self._drive_config(
+                job_id,
+                user_id=user_id,
+                phase="hitl2-resume",
+            ),
+        )
+        state = await self._orchestrator.graph.aget_state(state_config)
         if state.next:
             raise RuntimeError(f"hitl2 resume did not reach terminal state: {state.next!r}")
         return dict(state.values)
 
     async def get_state(self, job_id: str) -> dict[str, Any]:
-        state = await self._orchestrator.graph.aget_state(self._config(job_id))
+        state = await self._orchestrator.graph.aget_state(self._state_config(job_id))
         return dict(state.values)
 
 
@@ -190,6 +373,7 @@ class RevisionJobRecord:
     user_id: str
     filename: str
     program_context: ProgramContext
+    job_type: RevisionJobType
     file_bytes: bytes = b""  # pdf/docx 原始 bytes（file 路径）；text 路径为空
     file_kind: str = ""  # "pdf" / "docx"；text 路径为空
     markdown: str = ""  # text 路径直传的 markdown（不转换）；file 路径为空
@@ -203,6 +387,70 @@ class RevisionJobRecord:
     result: RevisionJobResult | None = None
     event_seq: int = -1
     task: asyncio.Task[None] | None = None
+    event_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    stage_started_at: float = field(default_factory=perf_counter, repr=False)
+    last_visible_event_at: float = field(default_factory=perf_counter, repr=False)
+    activity_cursor: int = 0
+    emitted_stage_events: set[tuple[str, str]] = field(default_factory=set, repr=False)
+    structure_retry_round: int = 0
+    structure_retry_announced: bool = False
+
+
+class JobProgressReporter:
+    """Small callback facade used by non-LangGraph jobs such as paragraph revision."""
+
+    def __init__(self, service: "TalentProgramJobService", record: RevisionJobRecord) -> None:
+        self._service = service
+        self._record = record
+
+    async def start_stage(
+        self,
+        stage: BusinessStageCode,
+        *,
+        code: str,
+        message: str,
+        progress: int | None = None,
+        metrics: dict[str, Any] | None = None,
+    ) -> None:
+        await self._service._transition(self._record, stage)
+        if progress is not None:
+            await self._service._progress(
+                self._record,
+                progress,
+                code=code,
+                message=message,
+                metrics=metrics,
+            )
+
+    async def progress(
+        self,
+        progress: int,
+        *,
+        code: str,
+        message: str,
+        metrics: dict[str, Any] | None = None,
+    ) -> None:
+        await self._service._progress(
+            self._record,
+            progress,
+            code=code,
+            message=message,
+            metrics=metrics,
+        )
+
+    async def activity(
+        self,
+        *,
+        code: str,
+        message: str,
+        metrics: dict[str, Any] | None = None,
+    ) -> None:
+        await self._service._activity(
+            self._record,
+            code=code,
+            message=message,
+            metrics=metrics,
+        )
 
 
 class TalentProgramJobService:
@@ -263,6 +511,7 @@ class TalentProgramJobService:
             file_kind=file_kind,
             markdown=markdown,
             program_context=program_context,
+            job_type=RevisionJobType.FULL_DOCUMENT_REVISION,
         )
         self._jobs[job_id] = record
         if self._session_cache is not None:
@@ -298,6 +547,7 @@ class TalentProgramJobService:
             user_id=user_id,
             filename=filename,
             program_context=program_context,
+            job_type=RevisionJobType.SINGLE_PARAGRAPH_REVISION,
         )
         self._jobs[job_id] = record
         if self._session_cache is not None:
@@ -388,6 +638,25 @@ class TalentProgramJobService:
             if EventType.JOB_FAILED in event_types
             else RevisionJobStatus.RUNNING
         )
+        started_event = next(
+            (event for event in events if event.event_type is EventType.JOB_STARTED),
+            None,
+        )
+        raw_job_type = (
+            started_event.payload.get("job_type")
+            if started_event is not None
+            else None
+        )
+        try:
+            job_type = RevisionJobType(str(raw_job_type))
+        except (TypeError, ValueError):
+            # V10 business events did not carry a job type. Historical
+            # single-paragraph jobs always persisted a result snapshot.
+            job_type = (
+                RevisionJobType.SINGLE_PARAGRAPH_REVISION
+                if snapshot_event is not None and not state
+                else RevisionJobType.FULL_DOCUMENT_REVISION
+            )
         last_stage = next(
             (
                 event.payload.get("stage", {}).get("code")
@@ -398,7 +667,12 @@ class TalentProgramJobService:
             ),
             None,
         )
-        progress = max(int(event.payload.get("progress", 0)) for event in events)
+        progress_values = [
+            int(value)
+            for event in events
+            if isinstance((value := event.payload.get("progress")), (int, float))
+        ]
+        progress = max(progress_values, default=0)
         record = RevisionJobRecord(
             job_id=job_id,
             user_id=owner,
@@ -407,6 +681,7 @@ class TalentProgramJobService:
             file_kind="",
             markdown="",
             program_context=program_context,
+            job_type=job_type,
             status=status,
             current_stage=BusinessStageCode(last_stage) if last_stage else None,
             progress=progress,
@@ -457,16 +732,34 @@ class TalentProgramJobService:
 
         started = perf_counter()
         record.status = RevisionJobStatus.RUNNING
+        pulse_stop = asyncio.Event()
+        pulse_task: asyncio.Task[None] | None = None
         try:
-            await self._emit(record, EventType.JOB_STARTED, {"progress": 0})
-            await self._transition(record, BusinessStageCode.COMPLIANCE_CHECK)
+            await self._emit(
+                record,
+                EventType.JOB_STARTED,
+                self._job_started_payload(record),
+            )
+            await self._transition(record, BusinessStageCode.PARAGRAPH_LOAD)
+            pulse_task = asyncio.create_task(
+                self._activity_loop(record, pulse_stop),
+                name=f"talent-program-activity-{record.job_id}",
+            )
             await self._progress(
                 record,
-                45,
-                code="PARAGRAPH_REVISION_STARTED",
-                message="正在执行单段落检索、证据裁决与重写。",
+                5,
+                code="PARAGRAPH_LOADED",
+                message="已读取所选段落，正在准备分析。",
             )
-            result = await runner(record.job_id)
+            reporter = JobProgressReporter(self, record)
+            result = await runner(record.job_id, reporter)
+            await self._transition(record, BusinessStageCode.RESULT_VALIDATION)
+            await self._progress(
+                record,
+                97,
+                code="PARAGRAPH_RESULT_VALIDATION_STARTED",
+                message="正在校验并整理单段落修订结果。",
+            )
             result = result.model_copy(
                 update={
                     "job_id": record.job_id,
@@ -498,26 +791,19 @@ class TalentProgramJobService:
                 EventType.RESULT_SNAPSHOT,
                 {"result": result.model_dump(mode="json")},
             )
-            await self._transition(record, BusinessStageCode.FULL_DIAGNOSIS)
             await self._progress(
                 record,
-                95,
+                99,
                 code="PARAGRAPH_RESULT_PROJECTED",
-                message="单段落修订结果已生成。",
-            )
-            _, _, _, end = STAGES[BusinessStageCode.FULL_DIAGNOSIS]
-            record.progress = end
-            await self._emit(
-                record,
-                EventType.STAGE_COMPLETED,
-                {
-                    "stage": self._stage_payload(
-                        BusinessStageCode.FULL_DIAGNOSIS, "COMPLETED"
-                    ),
-                    "progress": 100,
+                message="单段落诊断与修订建议已整理完成。",
+                metrics={
+                    "diagnosis_count": result.summary.diagnosis_count,
+                    "revision_count": result.summary.revision_count,
+                    "source_count": len(result.sources),
                 },
             )
             record.status = RevisionJobStatus.RESULT_READY
+            await self._complete_current_stage(record)
             await self._emit(
                 record,
                 EventType.RESULT_READY,
@@ -552,12 +838,19 @@ class TalentProgramJobService:
                 EventType.JOB_FAILED,
                 {"error": code, "message": "任务执行失败"},
             )
+        finally:
+            pulse_stop.set()
+            if pulse_task is not None:
+                await asyncio.gather(pulse_task, return_exceptions=True)
 
     async def status(self, job_id: str, user_id: str) -> RevisionJobStatusResponse:
         record = await self._owned(job_id, user_id)
+        profile = self._profile(record)
         return RevisionJobStatusResponse(
             job_id=record.job_id,
             status=record.status,
+            job_type=record.job_type,
+            workflow_code=profile.code,
             current_stage=record.current_stage,
             progress=record.progress,
             warning_count=record.warning_count,
@@ -575,44 +868,133 @@ class TalentProgramJobService:
             raise ApiError(ErrorCode.RESULT_NOT_READY, "诊断结果尚未准备完成")
         return record.result.model_copy(update={"status": record.status}, deep=True)
 
+    @staticmethod
+    def _profile(record: RevisionJobRecord) -> WorkflowProfile:
+        return WORKFLOW_PROFILES[record.job_type]
+
+    def _job_started_payload(self, record: RevisionJobRecord) -> dict[str, Any]:
+        profile = self._profile(record)
+        return {
+            "progress": 0,
+            "job_type": record.job_type.value,
+            "workflow": {
+                "code": profile.code,
+                "version": profile.version,
+                "total": len(profile.stages),
+                "stages": [
+                    {
+                        "code": stage.code.value,
+                        "name": stage.name,
+                        "index": stage.index,
+                        "start_progress": stage.start_progress,
+                        "end_progress": stage.end_progress,
+                    }
+                    for stage in profile.stages
+                ],
+            },
+        }
+
     async def _emit(
         self, record: RevisionJobRecord, event_type: EventType, payload: dict[str, Any]
     ) -> None:
-        record.event_seq += 1
-        await self._trace_store.append(
-            TraceEvent(
-                session_id=record.job_id,
-                trace_id=business_trace_id(record.job_id),
-                event_seq=record.event_seq,
-                event_type=event_type,
-                payload=payload,
-                ts=datetime.now(tz=UTC),
+        # Activity pulses run concurrently with the main pipeline. Serialize
+        # sequence allocation and append so replay order remains deterministic.
+        async with record.event_lock:
+            record.event_seq += 1
+            await self._trace_store.append(
+                TraceEvent(
+                    session_id=record.job_id,
+                    trace_id=business_trace_id(record.job_id),
+                    event_seq=record.event_seq,
+                    event_type=event_type,
+                    payload=payload,
+                    ts=datetime.now(tz=UTC),
+                )
             )
-        )
+            if event_type is not EventType.RESULT_SNAPSHOT:
+                record.last_visible_event_at = perf_counter()
 
     async def _transition(self, record: RevisionJobRecord, stage: BusinessStageCode) -> None:
         if record.current_stage is stage:
             return
+        profile = self._profile(record)
+        target = profile.stage(stage)
         if record.current_stage is not None:
-            _, _, _, end = STAGES[record.current_stage]
-            record.progress = end
+            current = profile.stage(record.current_stage)
+            if target.index < current.index:
+                # Parser retries revisit segment/align internally. Keep the
+                # user-facing workflow monotonic and report the retry as activity.
+                await self._activity(
+                    record,
+                    code="STAGE_RETRY_RUNNING",
+                    message="检测到部分内容需要重新处理，正在继续优化。",
+                )
+                return
+            record.progress = max(record.progress, current.end_progress)
             await self._emit(
                 record,
                 EventType.STAGE_COMPLETED,
                 {
-                    "stage": self._stage_payload(record.current_stage, "COMPLETED"),
-                    "progress": end,
+                    "stage": self._stage_payload(record, current.code, "COMPLETED"),
+                    "progress": record.progress,
                 },
             )
+
+            # Some nested LangGraph implementations expose only their outer
+            # node through ``astream_events``. If a downstream node starts, all
+            # intervening workflow stages have necessarily completed. Emit
+            # compact start/completed pairs so the UI never leaves holes in the
+            # dynamic workflow, while keeping the sequence monotonic.
+            for skipped in profile.stages[current.index : target.index - 1]:
+                record.current_stage = skipped.code
+                record.progress = max(record.progress, skipped.start_progress)
+                await self._emit(
+                    record,
+                    EventType.STAGE_STARTED,
+                    {
+                        "stage": self._stage_payload(record, skipped.code, "RUNNING"),
+                        "progress": record.progress,
+                        "auto_bridged": True,
+                    },
+                )
+                record.progress = max(record.progress, skipped.end_progress)
+                await self._emit(
+                    record,
+                    EventType.STAGE_COMPLETED,
+                    {
+                        "stage": self._stage_payload(record, skipped.code, "COMPLETED"),
+                        "progress": record.progress,
+                        "auto_bridged": True,
+                    },
+                )
         record.current_stage = stage
-        _, _, start, _ = STAGES[stage]
-        record.progress = start
+        record.progress = max(record.progress, target.start_progress)
+        record.stage_started_at = perf_counter()
+        record.activity_cursor = 0
+        record.emitted_stage_events.clear()
+        if stage is BusinessStageCode.STRUCTURE_VALIDATION:
+            record.structure_retry_round = 0
+            record.structure_retry_announced = False
         await self._emit(
             record,
             EventType.STAGE_STARTED,
             {
-                "stage": self._stage_payload(stage, "RUNNING"),
-                "progress": start,
+                "stage": self._stage_payload(record, stage, "RUNNING"),
+                "progress": record.progress,
+            },
+        )
+
+    async def _complete_current_stage(self, record: RevisionJobRecord) -> None:
+        if record.current_stage is None:
+            return
+        definition = self._profile(record).stage(record.current_stage)
+        record.progress = max(record.progress, definition.end_progress)
+        await self._emit(
+            record,
+            EventType.STAGE_COMPLETED,
+            {
+                "stage": self._stage_payload(record, record.current_stage, "COMPLETED"),
+                "progress": record.progress,
             },
         )
 
@@ -623,57 +1005,242 @@ class TalentProgramJobService:
         *,
         code: str,
         message: str,
+        metrics: dict[str, Any] | None = None,
+        progress_mode: str = "DETERMINATE",
+        deduplicate: bool = True,
     ) -> None:
-        """Persist a coarse business milestone without leaking graph internals."""
+        """Persist a user-facing business milestone without leaking graph internals.
 
+        LangGraph may expose both an outer node and its nested node with the same
+        business meaning.  De-duplicate milestone codes within the current stage
+        so the user does not see identical messages twice.
+        """
+
+        event_key = (EventType.STAGE_PROGRESS.value, code)
+        if deduplicate and event_key in record.emitted_stage_events:
+            return
+        if deduplicate:
+            record.emitted_stage_events.add(event_key)
         record.progress = max(record.progress, min(progress, 100))
-        await self._emit(
-            record,
-            EventType.STAGE_PROGRESS,
-            {
-                "stage": (
-                    self._stage_payload(record.current_stage, "RUNNING")
-                    if record.current_stage is not None
-                    else None
-                ),
-                "progress": record.progress,
-                "code": code,
-                "message": message,
-            },
-        )
+        payload: dict[str, Any] = {
+            "stage": (
+                self._stage_payload(record, record.current_stage, "RUNNING")
+                if record.current_stage is not None
+                else None
+            ),
+            "progress": record.progress,
+            "progress_mode": progress_mode,
+            "code": code,
+            "message": message,
+        }
+        if metrics:
+            payload["metrics"] = metrics
+        await self._emit(record, EventType.STAGE_PROGRESS, payload)
 
-    @staticmethod
-    def _stage_payload(stage: BusinessStageCode, status: str) -> dict[str, Any]:
-        name, index, _, _ = STAGES[stage]
+    async def _activity(
+        self,
+        record: RevisionJobRecord,
+        *,
+        code: str,
+        message: str,
+        metrics: dict[str, Any] | None = None,
+        deduplicate: bool = True,
+    ) -> None:
+        """Emit an idle-window update without inventing additional progress."""
+
+        event_key = (EventType.STAGE_PROGRESS.value, code)
+        if deduplicate and event_key in record.emitted_stage_events:
+            return
+        if deduplicate:
+            record.emitted_stage_events.add(event_key)
+        payload: dict[str, Any] = {
+            "stage": (
+                self._stage_payload(record, record.current_stage, "RUNNING")
+                if record.current_stage is not None
+                else None
+            ),
+            "progress": record.progress,
+            "progress_mode": "INDETERMINATE",
+            "activity": True,
+            "code": code,
+            "message": message,
+            "elapsed_seconds": max(0, int(perf_counter() - record.stage_started_at)),
+        }
+        if metrics:
+            payload["metrics"] = metrics
+        # Reuse stage_progress so both existing UI consumers immediately receive
+        # activity text without requiring a new WebSocket event type.
+        await self._emit(record, EventType.STAGE_PROGRESS, payload)
+
+    async def _activity_loop(
+        self,
+        record: RevisionJobRecord,
+        stop_event: asyncio.Event,
+    ) -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                return
+            except TimeoutError:
+                pass
+            if record.status is not RevisionJobStatus.RUNNING or record.current_stage is None:
+                continue
+            now = perf_counter()
+            if now - record.last_visible_event_at < _ACTIVITY_INTERVAL_SECONDS:
+                continue
+            messages = _STAGE_ACTIVITY_MESSAGES.get(record.current_stage)
+            if not messages:
+                continue
+            message = messages[record.activity_cursor % len(messages)]
+            record.activity_cursor += 1
+            await self._activity(
+                record,
+                code="STAGE_STILL_RUNNING",
+                message=message,
+                deduplicate=False,
+            )
+
+    def _stage_payload(
+        self,
+        record: RevisionJobRecord,
+        stage: BusinessStageCode,
+        status: str,
+    ) -> dict[str, Any]:
+        profile = self._profile(record)
+        definition = profile.stage(stage)
         return {
             "code": stage.value,
-            "name": name,
-            "index": index,
-            "total": 4,
+            "name": definition.name,
+            "index": definition.index,
+            "total": len(profile.stages),
             "status": status,
         }
 
     async def _on_node_started(self, record: RevisionJobRecord, node_name: str) -> None:
-        if node_name in {"hypothesis_propose", "retrieval", "decision_apply"}:
-            await self._transition(record, BusinessStageCode.COMPLIANCE_CHECK)
-            node_progress = {
-                "hypothesis_propose": 45,
-                "retrieval": 60,
-                "decision_apply": 82,
-            }[node_name]
+        if node_name in {"parse+partition", "parse_tree"}:
+            await self._transition(record, BusinessStageCode.CHAPTER_RECOGNITION)
             await self._progress(
                 record,
-                node_progress,
-                code="COMPLIANCE_PROGRESS",
-                message="正在完成取证与证据裁决。",
+                11,
+                code="CHAPTER_RECOGNITION_STARTED",
+                message="正在识别章节层级和主要内容。",
+            )
+        elif node_name == "repair_anchors":
+            await self._transition(record, BusinessStageCode.SOURCE_LOCATION_CHECK)
+            await self._progress(
+                record,
+                18,
+                code="SOURCE_LOCATION_CHECK_STARTED",
+                message="正在核对分析结果与原文位置。",
+            )
+        elif node_name == "segment":
+            if record.current_stage is BusinessStageCode.STRUCTURE_VALIDATION:
+                record.structure_retry_round += 1
+                if not record.structure_retry_announced:
+                    record.structure_retry_announced = True
+                    await self._activity(
+                        record,
+                        code="STRUCTURE_OPTIMIZATION_STARTED",
+                        message="检测到部分内容需要调整，正在优化拆分和关联结果。",
+                        metrics={"retry_round": record.structure_retry_round},
+                    )
+            else:
+                await self._transition(record, BusinessStageCode.CONTENT_SEGMENTATION)
+                await self._progress(
+                    record,
+                    25,
+                    code="CONTENT_SEGMENTATION_STARTED",
+                    message="正在拆分正文、列表和表格内容。",
+                )
+        elif node_name == "align":
+            if record.current_stage is not BusinessStageCode.STRUCTURE_VALIDATION:
+                await self._transition(record, BusinessStageCode.CONTENT_ALIGNMENT)
+                await self._progress(
+                    record,
+                    35,
+                    code="CONTENT_ALIGNMENT_STARTED",
+                    message="正在建立章节、段落与论点之间的关联。",
+                )
+        elif node_name == "evaluate":
+            first_check = record.current_stage is not BusinessStageCode.STRUCTURE_VALIDATION
+            await self._transition(record, BusinessStageCode.STRUCTURE_VALIDATION)
+            if first_check:
+                await self._progress(
+                    record,
+                    43,
+                    code="STRUCTURE_VALIDATION_STARTED",
+                    message="正在检查内容拆分和结构关联是否完整。",
+                )
+        elif node_name == "post_process":
+            await self._transition(record, BusinessStageCode.STRUCTURE_VALIDATION)
+            await self._progress(
+                record,
+                47,
+                code="STRUCTURE_VALIDATION_COMPLETING",
+                message=(
+                    "结构优化完成，正在整理分析结果。"
+                    if record.structure_retry_announced
+                    else "结构检查完成，正在整理分析结果。"
+                ),
+                metrics=(
+                    {"retry_rounds": record.structure_retry_round}
+                    if record.structure_retry_round
+                    else None
+                ),
+            )
+        elif node_name == "hypothesis_propose":
+            await self._transition(record, BusinessStageCode.CLAIM_EXTRACTION)
+            await self._progress(
+                record,
+                52,
+                code="CLAIM_EXTRACTION_STARTED",
+                message="正在提取需要核验的关键表述。",
+            )
+        elif node_name == "retrieval":
+            await self._transition(record, BusinessStageCode.SOURCE_RETRIEVAL)
+            await self._progress(
+                record,
+                62,
+                code="SOURCE_RETRIEVAL_STARTED",
+                message="正在检索公开资料、知识库和结构化数据。",
+            )
+        elif node_name in {"batch_prepare", "prefetch_shared_resources"}:
+            if record.current_stage is BusinessStageCode.SOURCE_RETRIEVAL:
+                await self._activity(
+                    record,
+                    code="SOURCE_RETRIEVAL_PREPARING",
+                    message="正在规划检索范围并准备相关资料源。",
+                )
+        elif node_name == "run_retrieval_tasks":
+            if record.current_stage is BusinessStageCode.SOURCE_RETRIEVAL:
+                await self._activity(
+                    record,
+                    code="SOURCE_RETRIEVAL_RUNNING",
+                    message="多个资料源正在并行检索，请稍候。",
+                )
+        elif node_name == "batch_finalize":
+            if record.current_stage is BusinessStageCode.SOURCE_RETRIEVAL:
+                await self._progress(
+                    record,
+                    78,
+                    code="SOURCE_RETRIEVAL_COMPLETING",
+                    message="资料检索已完成，正在整理候选来源。",
+                )
+        elif node_name == "decision_apply":
+            await self._transition(record, BusinessStageCode.EVIDENCE_AND_REWRITE)
+            await self._progress(
+                record,
+                84,
+                code="EVIDENCE_JUDGMENT_COMPLETED",
+                message="资料核验已完成，正在归纳判断结果。",
             )
         elif node_name == "rewrite_loop":
-            await self._transition(record, BusinessStageCode.FULL_DIAGNOSIS)
+            await self._transition(record, BusinessStageCode.EVIDENCE_AND_REWRITE)
             await self._progress(
                 record,
-                95,
+                87,
                 code="REWRITE_ELIGIBILITY_STARTED",
-                message="正在计算可修订项。",
+                message="正在确定需要修订的内容。",
             )
 
     async def _emit_rewrite_outcome(
@@ -687,249 +1254,296 @@ class TalentProgramJobService:
         )
         diagnostics = dict(state.get("rewrite_diagnostics") or {})
         retrieval = dict(state.get("retrieval_diagnostics") or {})
+
+        retrieval_candidates = int(retrieval.get("retrieval_candidate_count", 0))
+        mapped_sources = int(retrieval.get("mapped_source_count", 0))
+        admitted_sources = int(retrieval.get("admitted_citation_count", 0))
         await self._emit(
             record,
             EventType.LOG,
             {
-                "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
                 "level": "INFO",
                 "code": "CITATION_GATE_COMPLETED",
                 "message": (
-                    f"已映射{int(retrieval.get('mapped_source_count', 0))}条来源，"
-                    f"其中{int(retrieval.get('admitted_citation_count', 0))}条进入支持证据。"
+                    f"已获取{retrieval_candidates}条候选资料，"
+                    f"其中{admitted_sources}条可直接作为修订依据。"
                 ),
                 "metrics": {
-                    key: retrieval.get(key, 0)
-                    for key in (
-                        "retrieval_candidate_count",
-                        "raw_citation_record_count",
-                        "citation_with_task_ids_count",
-                        "task_to_item_mapping_count",
-                        "unmatched_citation_task_id_count",
-                        "decision_supporting_citation_id_count",
-                        "missing_supporting_source_id_count",
-                        "mapped_source_count",
-                        "admitted_citation_count",
-                        "citation_accepted_count",
-                        "citation_degraded_count",
-                        "citation_rejection_reason_counts",
-                    )
+                    "retrieval_candidate_count": retrieval_candidates,
+                    "mapped_source_count": mapped_sources,
+                    "admitted_citation_count": admitted_sources,
+                    "citation_accepted_count": int(retrieval.get("citation_accepted_count", 0)),
+                    "citation_degraded_count": int(retrieval.get("citation_degraded_count", 0)),
+                    "raw_citation_record_count": int(retrieval.get("raw_citation_record_count", 0)),
                 },
             },
         )
+
         if bool(state.get("rewrite_recovery_attempted", False)):
             recovery_ids = list(state.get("rewrite_recovery_hypothesis_ids") or [])
             await self._emit(
                 record,
                 EventType.LOG,
                 {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                    "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
                     "level": "INFO",
                     "code": "EVIDENCE_RECOVERY_STARTED",
-                    "message": f"已对{len(recovery_ids)}条高优先级假设执行一次定向补证。",
-                    "metrics": {"hypothesis_ids": recovery_ids},
+                    "message": f"正在为{len(recovery_ids)}项证据不足的内容补充检索。",
+                    "metrics": {"item_count": len(recovery_ids)},
                 },
             )
             await self._emit(
                 record,
                 EventType.LOG,
                 {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                    "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
                     "level": "INFO",
                     "code": "EVIDENCE_RECOVERY_COMPLETED",
                     "message": (
-                        "定向补证完成："
-                        f"{int(state.get('rewrite_recovery_supported_count', 0))}条获得支持。"
+                        "补充检索完成："
+                        f"{int(state.get('rewrite_recovery_supported_count', 0))}项获得有效支持。"
                     ),
                     "metrics": {
-                        "decision_count": int(
-                            state.get("rewrite_recovery_decision_count", 0)
-                        ),
-                        "supported_count": int(
-                            state.get("rewrite_recovery_supported_count", 0)
-                        ),
+                        "decision_count": int(state.get("rewrite_recovery_decision_count", 0)),
+                        "supported_count": int(state.get("rewrite_recovery_supported_count", 0)),
                     },
                 },
             )
+
         eligible_hypotheses = int(summary.get("eligible_hypotheses", 0))
         eligible_paragraphs = int(summary.get("eligible_paragraphs", 0))
+        planned = int(diagnostics.get("planned_paragraph_count", eligible_paragraphs))
         generated_hypotheses = int(diagnostics.get("generated_hypothesis_count", 0))
         searched_hypotheses = int(diagnostics.get("searched_hypothesis_count", 0))
         internally_verified = int(diagnostics.get("internally_verified_hypothesis_count", 0))
         judged_hypotheses = int(diagnostics.get("judged_hypothesis_count", 0))
         decision_actionable = int(diagnostics.get("decision_actionable_hypothesis_count", 0))
         applied_hypotheses = int(diagnostics.get("applied_hypothesis_count", 0))
-        hypothesis_action_rate = float(diagnostics.get("hypothesis_action_rate", 0.0))
-        external_action_rate = float(diagnostics.get("external_hypothesis_action_rate", 0.0))
-        generated = int(diagnostics.get("generated_rewrite_count", 0))
-        substantive = int(diagnostics.get("substantive_rewrite_count", generated))
-        planned = int(diagnostics.get("planned_paragraph_count", eligible_paragraphs))
-        evidence_backed = int(diagnostics.get("evidence_backed_rewrite_count", 0))
-        safe_generated = int(diagnostics.get("safe_editorial_rewrite_count", 0))
-        safe_calls = int(diagnostics.get("safe_rewrite_llm_call_count", 0))
-        safe_candidates = int(diagnostics.get("safe_candidate_paragraph_count", 0))
         await self._emit(
             record,
             EventType.LOG,
             {
-                "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
                 "level": "INFO",
                 "code": "HYPOTHESIS_FUNNEL_COMPLETED",
                 "message": (
-                    f"假说漏斗：生成{generated_hypotheses}条，外部检索{searched_hypotheses}条，"
-                    f"文内验证{internally_verified}条，完成裁决{judged_hypotheses}条，"
-                    f"形成裁决动作{decision_actionable}条，最终影响正文{applied_hypotheses}条。"
+                    f"已处理{generated_hypotheses}项待核验内容，"
+                    f"其中{judged_hypotheses}项完成判断，"
+                    f"{decision_actionable}项形成明确处理建议。"
                 ),
                 "metrics": {
                     "generated_hypothesis_count": generated_hypotheses,
-                    "generated_external_hypothesis_count": int(diagnostics.get("generated_external_hypothesis_count", 0)),
-                    "generated_internal_hypothesis_count": int(diagnostics.get("generated_internal_hypothesis_count", 0)),
                     "searched_hypothesis_count": searched_hypotheses,
                     "internally_verified_hypothesis_count": internally_verified,
                     "judged_hypothesis_count": judged_hypotheses,
                     "decision_actionable_hypothesis_count": decision_actionable,
                     "applied_hypothesis_count": applied_hypotheses,
-                    "hypothesis_action_rate": hypothesis_action_rate,
-                    "external_hypothesis_action_rate": external_action_rate,
-                    "internal_hypothesis_action_rate": float(diagnostics.get("internal_hypothesis_action_rate", 0.0)),
-                    "substantive_without_hypothesis_count": int(diagnostics.get("substantive_without_hypothesis_count", 0)),
                 },
             },
         )
+
+        blocked_reason_counts = dict(summary.get("blocked_reason_counts") or {})
         await self._emit(
             record,
             EventType.LOG,
             {
-                "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
                 "level": "INFO",
                 "code": "REWRITE_ELIGIBILITY_COMPLETED",
-                "message": (
-                    f"已规划{planned}个正文段落，其中{eligible_paragraphs}个进入生成。"
-                ),
+                "message": f"已评估{planned}个正文段落，其中{eligible_paragraphs}个进入修订生成。",
                 "metrics": {
                     "eligible_hypothesis_count": eligible_hypotheses,
                     "eligible_paragraph_count": eligible_paragraphs,
                     "planned_paragraph_count": planned,
-                    "blocked_reason_counts": summary.get("blocked_reason_counts", {}),
+                    "blocked_paragraph_count": sum(
+                        int(value) for value in blocked_reason_counts.values()
+                        if isinstance(value, (int, float))
+                    ),
                 },
             },
         )
-        if eligible_paragraphs == 0:
-            await self._emit(
+        await self._progress(
+            record,
+            89,
+            code="REWRITE_ELIGIBILITY_COMPLETED",
+            message=(
+                f"已确定{eligible_paragraphs}个需要生成修订建议的段落。"
+                if eligible_paragraphs
+                else "未发现满足自动修订条件的正文内容。"
+            ),
+            metrics={
+                "eligible_paragraph_count": eligible_paragraphs,
+                "planned_paragraph_count": planned,
+            },
+        )
+
+        rewrite_calls = int(diagnostics.get("rewrite_llm_call_count", 0))
+        safe_calls = int(diagnostics.get("safe_rewrite_llm_call_count", 0))
+        generated = int(diagnostics.get("generated_rewrite_count", 0))
+        substantive = int(diagnostics.get("substantive_rewrite_count", generated))
+        evidence_backed = int(diagnostics.get("evidence_backed_rewrite_count", 0))
+        safe_generated = int(diagnostics.get("safe_editorial_rewrite_count", 0))
+        returned_text_count = int(diagnostics.get("returned_text_count", generated))
+        failed_rewrite_count = int(diagnostics.get("failed_rewrite_count", 0))
+        empty_ids = list(diagnostics.get("empty_generation_paragraph_ids") or [])
+        errors = list(diagnostics.get("errors") or [])
+        chain_failed = bool(diagnostics.get("chain_failed", False))
+        target_count = int(diagnostics.get("target_count", eligible_paragraphs))
+
+        public_rewrite_metrics = {
+            "target_count": target_count,
+            "rewrite_llm_call_count": rewrite_calls,
+            "safe_rewrite_llm_call_count": safe_calls,
+            "returned_text_count": returned_text_count,
+            "generated_rewrite_count": generated,
+            "substantive_rewrite_count": substantive,
+            "evidence_backed_rewrite_count": evidence_backed,
+            "safe_editorial_rewrite_count": safe_generated,
+            "failed_rewrite_count": failed_rewrite_count,
+            "empty_generation_count": len(empty_ids),
+            "error_count": len(errors),
+        }
+
+        if eligible_paragraphs > 0:
+            await self._progress(
                 record,
-                EventType.LOG,
-                {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
-                    "level": "INFO",
-                    "code": "NO_REWRITE_ELIGIBLE_HYPOTHESIS",
-                    "message": "本次没有通过全部证据准入条件的可修订假设。",
+                91,
+                code="REWRITE_GENERATION_STARTED",
+                message="正在依据核验结果生成段落修订建议。",
+                metrics={
+                    "eligible_paragraph_count": eligible_paragraphs,
+                    "eligible_hypothesis_count": eligible_hypotheses,
                 },
             )
-        if eligible_paragraphs > 0:
             await self._emit(
                 record,
                 EventType.LOG,
                 {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                    "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
                     "level": "INFO",
-                    "code": "REWRITE_LLM_STARTED",
-                    "message": "正在按Hypothesis裁决动作生成段落修订建议。",
+                    "code": "REWRITE_LLM_COMPLETED",
+                    "message": f"已生成{generated}段文本，其中{substantive}段通过质量校验。",
+                    "metrics": public_rewrite_metrics,
+                },
+            )
+            await self._emit(
+                record,
+                EventType.LOG,
+                {
+                    "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
+                    "level": "INFO",
+                    "code": "EVIDENCE_BACKED_REWRITE_COMPLETED",
+                    "message": f"已生成{evidence_backed}条有资料依据的修订建议。",
                     "metrics": {
-                        "eligible_hypothesis_count": eligible_hypotheses,
+                        "evidence_backed_rewrite_count": evidence_backed,
+                        "rewrite_llm_call_count": rewrite_calls,
+                    },
+                },
+            )
+            if safe_calls:
+                await self._emit(
+                    record,
+                    EventType.LOG,
+                    {
+                        "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
+                        "level": "INFO",
+                        "code": "SAFE_EDITORIAL_REWRITE_COMPLETED",
+                        "message": f"已生成{safe_generated}条不新增外部事实的编辑型修订建议。",
+                        "metrics": {
+                            "safe_rewrite_llm_call_count": safe_calls,
+                            "safe_generated_rewrite_count": safe_generated,
+                        },
+                    },
+                )
+        else:
+            await self._emit(
+                record,
+                EventType.LOG,
+                {
+                    "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
+                    "level": "INFO",
+                    "code": "NO_REWRITE_TARGET",
+                    "message": "本次未发现满足自动修订条件的正文内容，未调用重写模型。",
+                    "metrics": {
+                        "planned_paragraph_count": planned,
                         "eligible_paragraph_count": eligible_paragraphs,
                     },
                 },
             )
-        await self._emit(
-            record,
-            EventType.LOG,
-            {
-                "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
-                "level": "INFO",
-                "code": "REWRITE_LLM_COMPLETED",
-                "message": (
-                    f"已返回{generated}段文本，其中{substantive}段通过质量校验。"
-                ),
-                "metrics": diagnostics,
-            },
+
+        attempted = (
+            target_count > 0
+            or eligible_paragraphs > 0
+            or rewrite_calls > 0
+            or safe_calls > 0
         )
-        await self._emit(
-            record,
-            EventType.LOG,
-            {
-                "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
-                "level": "INFO",
-                "code": "EVIDENCE_BACKED_REWRITE_COMPLETED",
-                "message": f"已生成{evidence_backed}条证据支持型修订建议。",
-                "metrics": {
-                    "evidence_backed_rewrite_count": evidence_backed,
-                    "rewrite_llm_call_count": int(
-                        diagnostics.get("rewrite_llm_call_count", 0)
-                    ),
-                },
-            },
+        failed = (
+            chain_failed
+            or bool(errors)
+            or bool(empty_ids)
+            or failed_rewrite_count > 0
+            or (eligible_paragraphs > 0 and rewrite_calls == 0 and safe_calls == 0 and generated == 0)
+            or (rewrite_calls > 0 and generated == 0)
+            or (safe_calls > 0 and safe_generated == 0)
         )
-        if safe_candidates or safe_calls:
-            await self._emit(
-                record,
-                EventType.LOG,
-                {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
-                    "level": "INFO",
-                    "code": "SAFE_EDITORIAL_REWRITE_STARTED",
-                    "message": f"正在执行{safe_candidates}个已通过文内裁决的结构型Hypothesis。",
-                    "metrics": {
-                        "safe_candidate_paragraph_count": safe_candidates,
-                    },
-                },
-            )
-            await self._emit(
-                record,
-                EventType.LOG,
-                {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
-                    "level": "INFO",
-                    "code": "SAFE_EDITORIAL_REWRITE_COMPLETED",
-                    "message": f"文内结构Hypothesis执行完成，已生成{safe_generated}条实质修订。",
-                    "metrics": {
-                        "safe_candidate_paragraph_count": safe_candidates,
-                        "safe_rewrite_llm_call_count": safe_calls,
-                        "safe_generated_rewrite_count": safe_generated,
-                    },
-                },
-            )
-        empty_ids = list(diagnostics.get("empty_generation_paragraph_ids") or [])
-        errors = list(diagnostics.get("errors") or [])
-        if generated == 0 or empty_ids or errors:
+        if attempted and failed:
             record.warning_count += 1
-            code = (
-                "SAFE_REWRITE_EMPTY_OUTPUT"
-                if safe_calls and safe_generated == 0
-                else "REWRITE_LLM_EMPTY_OUTPUT"
-                if empty_ids or generated == 0
-                else "REWRITE_LLM_PARTIAL_FAILED"
-            )
+            if safe_calls > 0 and safe_generated == 0 and rewrite_calls == 0:
+                warning_code = "SAFE_REWRITE_EMPTY_OUTPUT"
+                warning_message = "部分内容已进入编辑型修订，但未生成可用文本。"
+            elif generated == 0:
+                warning_code = "REWRITE_LLM_EMPTY_OUTPUT"
+                warning_message = "部分内容已进入自动修订，但未生成可用文本。"
+            else:
+                warning_code = "REWRITE_LLM_PARTIAL_FAILED"
+                warning_message = "部分自动修订未完整生成，已保留其余可用结果。"
             await self._emit(
                 record,
                 EventType.JOB_WARNING,
                 {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
-                    "code": code,
-                    "message": (
-                        "存在可操作诊断，但保守修订建议未能生成。"
-                        if safe_calls and safe_generated == 0
-                        else "已形成可修订依据，但自动重写未完整生成。"
-                    ),
-                    "metrics": diagnostics,
+                    "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
+                    "code": warning_code,
+                    "message": warning_message,
+                    "metrics": public_rewrite_metrics,
                 },
             )
+
+        await self._progress(
+            record,
+            94,
+            code=(
+                "REWRITE_GENERATION_COMPLETED"
+                if eligible_paragraphs > 0
+                else "REWRITE_GENERATION_SKIPPED"
+            ),
+            message=(
+                f"修订建议生成完成，共获得{substantive}条可用结果。"
+                if eligible_paragraphs > 0
+                else "无需生成自动修订，正在整理诊断结果。"
+            ),
+            metrics={
+                "substantive_rewrite_count": substantive,
+                "eligible_paragraph_count": eligible_paragraphs,
+            },
+        )
 
     async def _run(self, record: RevisionJobRecord) -> None:
         total_started = perf_counter()
         record.status = RevisionJobStatus.RUNNING
+        pulse_stop = asyncio.Event()
+        pulse_task: asyncio.Task[None] | None = None
         try:
-            await self._emit(record, EventType.JOB_STARTED, {"progress": 0})
+            await self._emit(
+                record,
+                EventType.JOB_STARTED,
+                self._job_started_payload(record),
+            )
             await self._transition(record, BusinessStageCode.DOCUMENT_PARSE)
+            pulse_task = asyncio.create_task(
+                self._activity_loop(record, pulse_stop),
+                name=f"talent-program-activity-{record.job_id}",
+            )
             pdf_parse_started = perf_counter()
             if record.file_bytes:
                 # file 路径：pdf/docx 经转换服务 → markdown
@@ -965,9 +1579,10 @@ class TalentProgramJobService:
                 pdf_parse_ms = int((perf_counter() - pdf_parse_started) * 1000)
                 await self._progress(
                     record,
-                    15,
+                    7,
                     code="FILE_PARSED",
                     message=f"{file_kind} 文件解析完成。",
+                    metrics={"character_count": len(markdown)},
                 )
                 await self._emit(
                     record,
@@ -993,9 +1608,10 @@ class TalentProgramJobService:
                 pdf_parse_ms = 0
                 await self._progress(
                     record,
-                    15,
+                    7,
                     code="MARKDOWN_LOADED",
-                    message="Markdown 文本已加载。",
+                    message="文档文本已加载。",
+                    metrics={"character_count": len(markdown)},
                 )
                 await self._emit(
                     record,
@@ -1007,7 +1623,7 @@ class TalentProgramJobService:
                         "message": "Markdown 文本直接加载（未走转换服务）。",
                     },
                 )
-            await self._transition(record, BusinessStageCode.STRUCTURE_ANALYSIS)
+            await self._transition(record, BusinessStageCode.CHAPTER_RECOGNITION)
             session_context = SessionContext(
                 session_id=record.job_id,
                 user_id=record.user_id,
@@ -1027,17 +1643,37 @@ class TalentProgramJobService:
                 session_context,
                 lambda node: self._on_node_started(record, node),
             )
-            if record.current_stage is BusinessStageCode.STRUCTURE_ANALYSIS:
-                await self._transition(record, BusinessStageCode.COMPLIANCE_CHECK)
-            if record.current_stage is BusinessStageCode.COMPLIANCE_CHECK:
-                await self._transition(record, BusinessStageCode.FULL_DIAGNOSIS)
+            current_index = (
+                self._profile(record).stage(record.current_stage).index
+                if record.current_stage is not None
+                else 0
+            )
+            evidence_stage = self._profile(record).stage(
+                BusinessStageCode.EVIDENCE_AND_REWRITE
+            )
+            if current_index < evidence_stage.index:
+                await self._transition(record, BusinessStageCode.EVIDENCE_AND_REWRITE)
+                await self._progress(
+                    record,
+                    90,
+                    code="REWRITE_GENERATION_COMPLETING",
+                    message="正在整理证据判断和修订建议。",
+                )
             await self._emit_rewrite_outcome(record, state)
+
             # 2) result_project 必须先完成（在 hitl2 pause 时投影，结果写 record.result）
+            await self._transition(record, BusinessStageCode.RESULT_VALIDATION)
+            await self._progress(
+                record,
+                96,
+                code="RESULT_PROJECTION_STARTED",
+                message="正在校验修订内容并整理诊断结果。",
+            )
             await self._emit(
                 record,
                 EventType.LOG,
                 {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                    "stage_code": BusinessStageCode.RESULT_VALIDATION.value,
                     "level": "INFO",
                     "code": "RESULT_PROJECTION_STARTED",
                     "message": "正在生成三列诊断结果。",
@@ -1059,7 +1695,7 @@ class TalentProgramJobService:
                     record,
                     EventType.LOG,
                     {
-                        "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                        "stage_code": BusinessStageCode.RESULT_VALIDATION.value,
                         "level": "ERROR",
                         "code": "RESULT_PROJECTION_FAILED",
                         "message": f"诊断结果投影失败：{type(exc).__name__}",
@@ -1080,7 +1716,7 @@ class TalentProgramJobService:
                     record,
                     EventType.LOG,
                     {
-                        "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                        "stage_code": BusinessStageCode.RESULT_VALIDATION.value,
                         "level": "ERROR",
                         "code": "RESULT_PROJECTION_FAILED",
                         "message": (
@@ -1097,7 +1733,7 @@ class TalentProgramJobService:
                 record,
                 EventType.LOG,
                 {
-                    "stage_code": BusinessStageCode.FULL_DIAGNOSIS.value,
+                    "stage_code": BusinessStageCode.RESULT_VALIDATION.value,
                     "level": "INFO",
                     "code": "RESULT_PROJECTION_COMPLETED",
                     "message": (
@@ -1117,18 +1753,23 @@ class TalentProgramJobService:
                     },
                 },
             )
-            # 4) V9 在 HITL-2 pause 停止：结果交给 Java 下游继续处理。
-            _, _, _, end = STAGES[BusinessStageCode.FULL_DIAGNOSIS]
-            record.progress = end
-            await self._emit(
+            await self._progress(
                 record,
-                EventType.STAGE_COMPLETED,
-                {
-                    "stage": self._stage_payload(BusinessStageCode.FULL_DIAGNOSIS, "COMPLETED"),
-                    "progress": 100,
+                99,
+                code="RESULT_VALIDATION_COMPLETED",
+                message=(
+                    f"已完成{len(result.diagnoses)}条诊断和"
+                    f"{len(result.revisions)}条修订建议的整理。"
+                ),
+                metrics={
+                    "paragraph_count": len(result.paragraphs),
+                    "diagnosis_count": len(result.diagnoses),
+                    "revision_count": len(result.revisions),
                 },
             )
+            # 4) V9 在 HITL-2 pause 停止：结果交给 Java 下游继续处理。
             record.status = RevisionJobStatus.RESULT_READY
+            await self._complete_current_stage(record)
             await self._emit(
                 record,
                 EventType.RESULT_READY,
@@ -1163,6 +1804,10 @@ class TalentProgramJobService:
                 EventType.JOB_FAILED,
                 {"error": code, "message": "任务执行失败"},
             )
+        finally:
+            pulse_stop.set()
+            if pulse_task is not None:
+                await asyncio.gather(pulse_task, return_exceptions=True)
 
     async def aclose(self) -> None:
         tasks = [record.task for record in self._jobs.values() if record.task is not None]
@@ -1174,7 +1819,10 @@ class TalentProgramJobService:
 
 __all__ = [
     "BusinessPipelineEngine",
+    "FULL_DOCUMENT_WORKFLOW",
+    "JobProgressReporter",
     "LangGraphBusinessEngine",
     "MAX_PDF_BYTES",
+    "SINGLE_PARAGRAPH_WORKFLOW",
     "TalentProgramJobService",
 ]

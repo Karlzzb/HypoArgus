@@ -162,7 +162,10 @@ def _hypothesis_id(paragraph_id: str, query: str) -> str:
 
 def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
     query = anchor or record.summary or record.original_content[:300]
-    preliminary_text = f"核验原文主张“{anchor}”的准确性、适用范围与时效性。"
+    # ``Hypothesis.text`` is the proposition decided by Evidence Judge, never
+    # a search instruction.  The retrieval-oriented wording belongs solely in
+    # ``verification_query``.
+    preliminary_text = anchor
     claim_type_decision = classify_claim_type(
         anchor,
         paragraph_text=record.original_content,

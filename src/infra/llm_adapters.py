@@ -47,6 +47,7 @@ from agents.rewrite_loop.loop import (
     RewriteLoopInput,
     run_rewrite_full_loop,
 )
+from agents.rewrite_loop.quality import normalize_for_comparison
 from agents.rewrite_loop.style_linter import STYLE_GUIDE_PATH, Violation
 from domain import Argument, ArgumentType, Hypothesis, ParagraphRecord, SessionContext, TimeRange
 from infra.retrieval import Source
@@ -1371,6 +1372,52 @@ ProgramContext：{program}
 """
 
 
+def _build_user_instruction_prompt(
+    paragraph_id: str,
+    original_content: str,
+    comment: str,
+    quotes: list[str],
+    *,
+    compact_retry: bool = False,
+) -> str:
+    quote_block = "\n".join(f"- {value}" for value in quotes) or "（整段）"
+    retry = (
+        "\n上一轮为空、与原文等同或未形成实质变化。本轮必须返回一版非空、"
+        "可直接替换原段落且有实质变化的文本。\n"
+        if compact_retry
+        else ""
+    )
+    return f"""你是人才培养方案的用户指令重写器。本次请求来自用户主动划词或批注意见，
+不经过 Search、Evidence Judge 或 Rewrite Gate；用户指令是本次唯一改写目标。
+
+必须遵守：
+1. 严格执行“用户意见”，输出完整段落，不只输出被划选的短语；
+2. 划选文本仅用于定位和理解重点，不限制整段必要的句法调整；
+3. 必须产生实质性改写，禁止原样返回、只改空格标点或只添加连接词；
+4. 原样保护原文已有的数字、单位、专名、政策名称、课程名称、规范强度和事实关系；
+5. 不得新增原文没有的外部事实、数字、政策、机构结论、行业结论或 Citation；
+6. 若用户要求扩写，只能展开原文已有含义，不得补造事实；
+7. 若用户意见同时包含“是否正确、对不对、核实”等事实核验请求：
+   本接口不回答正误，不修改相关数字、代码、专名或事实值，不添加核验结论；
+   但仍必须执行同一意见中其余口吻、结构、精简或表达类改写，不能原样返回；
+8. 保持标题、Markdown 表格、列表编号、图片、脚注和换行结构；
+9. rewritten_text/revised_text 填写同一份完整替换文本；used_citation_ids、
+   assertions_added、assertion_citation_map 均为空。
+{retry}
+[段落 ID]
+{paragraph_id}
+
+[用户意见]
+{comment}
+
+[划选提示]
+{quote_block}
+
+[段落原文]
+{original_content}
+"""
+
+
 class QwenRewriteLlmClient:
     """逐段重写提议 LLM seam 的真实 adapter（``RewriteLlmClient`` Protocol 的第二 adapter）。
 
@@ -1684,6 +1731,49 @@ class QwenRewriteLlmClient:
                 )
                 return None
         return result
+
+    def propose_user_instruction(
+        self,
+        paragraph_id: str,
+        original_content: str,
+        comment: str,
+        quotes: list[str],
+    ) -> str | None:
+        """Rewrite a user-selected paragraph without entering evidence judgment."""
+
+        chain = self._get_draft_chain()
+        for attempt in (1, 2):
+            prompt = _build_user_instruction_prompt(
+                paragraph_id,
+                original_content,
+                comment,
+                quotes,
+                compact_retry=attempt == 2,
+            )
+            try:
+                result = chain.invoke(
+                    prompt,
+                    config=self._invoke_config(
+                        "user-instruction"
+                        if attempt == 1
+                        else "user-instruction-retry"
+                    ),
+                )
+            except BaseException as exc:  # noqa: BLE001
+                logger.warning(
+                    "rewrite[user_instruction] attempt %d failed: %s: %s",
+                    attempt,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
+            if isinstance(result, RewriteDraftEnvelope):
+                value = (result.rewritten_text or result.revised_text or "").strip()
+                if value and normalize_for_comparison(value) != normalize_for_comparison(
+                    original_content
+                ):
+                    return value
+        return None
 
     def propose_safe_editorial(
         self,

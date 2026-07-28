@@ -270,6 +270,61 @@ def _unique(values: list[str]) -> list[str]:
     return list(dict.fromkeys(value for value in values if value))
 
 
+_ALLOWED_OPERATIONS_BY_POLICY: dict[
+    RewritePolicy, tuple[EpistemicOperation, ...]
+] = {
+    RewritePolicy.CAUTIOUS_OUTCOME_REWRITE: (
+        EpistemicOperation.FACT_TO_GOAL,
+        EpistemicOperation.FACT_TO_PLAN,
+        EpistemicOperation.FACT_TO_CONDITION,
+        EpistemicOperation.ADD_VERIFICATION_BOUNDARY,
+    ),
+    RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE: (
+        EpistemicOperation.FACT_TO_GOAL,
+        EpistemicOperation.FACT_TO_CONDITION,
+        EpistemicOperation.ADD_SCOPE_LIMITATION,
+        EpistemicOperation.ADD_VERIFICATION_BOUNDARY,
+    ),
+    RewritePolicy.WEAKEN_CAUSALITY: (
+        EpistemicOperation.WEAKEN_CAUSALITY,
+        EpistemicOperation.FACT_TO_CONDITION,
+    ),
+    RewritePolicy.CLARIFY_QUANTIFIED_SCOPE: (
+        EpistemicOperation.CLARIFY_STATISTICAL_SCOPE,
+        EpistemicOperation.ADD_SCOPE_LIMITATION,
+    ),
+    RewritePolicy.PRESERVE_NORMATIVE_STRENGTH: (
+        EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+    ),
+    RewritePolicy.PRESERVE_CONFIGURATION: (
+        EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+    ),
+    RewritePolicy.PRESERVE_METADATA: (
+        EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+    ),
+    RewritePolicy.PRESERVE_FORM_FIELD: (
+        EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+    ),
+    RewritePolicy.PRESERVE_AND_CLARIFY: (
+        EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
+    ),
+}
+
+
+def _infer_epistemic_operation(
+    policy: RewritePolicy,
+    target: str,
+    replacement: str,
+) -> EpistemicOperation:
+    """Infer a missing executor operation from policy and the exact target edit."""
+
+    for operation in _ALLOWED_OPERATIONS_BY_POLICY.get(policy, ()):
+        shift = detect_epistemic_shift(target, replacement, operation.value)
+        if shift.detected and not shift.only_degree_word_change:
+            return operation
+    return EpistemicOperation.NO_SAFE_OPERATION
+
+
 def _apply_action_execution(
     original: str,
     unit: RewriteActionUnit,
@@ -307,61 +362,34 @@ def _apply_action_execution(
         return "", "ACTION_EXECUTOR_EMPTY_REPLACEMENT"
     if replacement == target:
         return "", RewriteBlockReason.NO_OP_REWRITE.value
-    allowed_operations = {
-        RewritePolicy.CAUTIOUS_OUTCOME_REWRITE: {
-            EpistemicOperation.FACT_TO_GOAL,
-            EpistemicOperation.FACT_TO_PLAN,
-            EpistemicOperation.FACT_TO_CONDITION,
-            EpistemicOperation.ADD_VERIFICATION_BOUNDARY,
-        },
-        RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE: {
-            EpistemicOperation.FACT_TO_GOAL,
-            EpistemicOperation.FACT_TO_CONDITION,
-            EpistemicOperation.ADD_SCOPE_LIMITATION,
-            EpistemicOperation.ADD_VERIFICATION_BOUNDARY,
-        },
-        RewritePolicy.WEAKEN_CAUSALITY: {
-            EpistemicOperation.WEAKEN_CAUSALITY,
-            EpistemicOperation.FACT_TO_CONDITION,
-        },
-        RewritePolicy.CLARIFY_QUANTIFIED_SCOPE: {
-            EpistemicOperation.CLARIFY_STATISTICAL_SCOPE,
-            EpistemicOperation.ADD_SCOPE_LIMITATION,
-        },
-        RewritePolicy.PRESERVE_NORMATIVE_STRENGTH: {
-            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
-        },
-        RewritePolicy.PRESERVE_CONFIGURATION: {
-            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
-        },
-        RewritePolicy.PRESERVE_METADATA: {
-            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
-        },
-        RewritePolicy.PRESERVE_FORM_FIELD: {
-            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
-        },
-        RewritePolicy.PRESERVE_AND_CLARIFY: {
-            EpistemicOperation.SEMANTIC_LOCKED_REWRITE,
-        },
-    }.get(unit.rewrite_policy)
+    allowed_operations = _ALLOWED_OPERATIONS_BY_POLICY.get(unit.rewrite_policy)
+    if allowed_operations is None:
+        return "", "REWRITE_POLICY_NOT_EXECUTABLE"
+
+    effective_operation = result.epistemic_operation
+    if effective_operation is EpistemicOperation.NO_SAFE_OPERATION:
+        effective_operation = _infer_epistemic_operation(
+            unit.rewrite_policy,
+            target,
+            replacement,
+        )
+        if effective_operation is EpistemicOperation.NO_SAFE_OPERATION:
+            return "", "EPISTEMIC_OPERATION_NOT_VISIBLE"
+        # Keep the inferred operation on the envelope so the downstream quality
+        # review audits the exact target/replacement pair with the same semantic
+        # contract instead of falling back to whole-paragraph similarity.
+        result.epistemic_operation = effective_operation
+
     shift = detect_epistemic_shift(
         target,
         replacement,
-        result.epistemic_operation.value,
+        effective_operation.value,
     )
     if shift.only_degree_word_change:
         return "", "ONLY_DEGREE_WORD_CHANGE"
-    if allowed_operations is None:
-        return "", "REWRITE_POLICY_NOT_EXECUTABLE"
-    if (
-        result.epistemic_operation is not EpistemicOperation.NO_SAFE_OPERATION
-        and result.epistemic_operation not in allowed_operations
-    ):
+    if effective_operation not in allowed_operations:
         return "", "EPISTEMIC_OPERATION_POLICY_MISMATCH"
-    if (
-        result.epistemic_operation is not EpistemicOperation.NO_SAFE_OPERATION
-        and not shift.detected
-    ):
+    if not shift.detected:
         return "", "EPISTEMIC_OPERATION_NOT_VISIBLE"
     return original.replace(target, replacement, 1), None
 

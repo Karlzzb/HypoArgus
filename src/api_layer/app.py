@@ -52,6 +52,7 @@ from api_layer.talent_models import (
     RevisionJobResult,
     RevisionJobStatusResponse,
 )
+from api_layer.user_instruction_api import register_user_instruction_routes
 from api_layer.ws import WSSenderService
 from domain import ProgramContext
 
@@ -354,14 +355,15 @@ def create_app(
             if enrollment_year < 1900 or enrollment_year > 2200:
                 raise ApiError(ErrorCode.PARAM_ERROR, "enrollment_year 必须为合理四位年份")
 
-            # file（pdf/docx）与 text（markdown/plain text）必须且只能传一个。
-            # file 走 MinerU 转换服务；text 直接进入切分，不调用 MinerU。
+            # file 走 MinerU，text 直接进入切分。部分 API 调试工具在取消
+            # 勾选 text 后仍会把输入框中的旧值发送出来；只要上传了 file，
+            # 服务端就明确采用 file 并忽略残留 text。
             has_file = file is not None
             has_text = bool(text and text.strip())
-            if has_file == has_text:
+            if not has_file and not has_text:
                 raise ApiError(
                     ErrorCode.PARAM_ERROR,
-                    "file 与 text 必须且只能传一个",
+                    "file 与 text 至少传一个",
                 )
 
             file_bytes = b""
@@ -463,6 +465,11 @@ def create_app(
         app,
         talent_service=deps.talent_service,
         retrieval_runtime=retrieval_runtime,
+        rewrite_llm=rewrite_llm,
+        langfuse_handler=langfuse_handler,
+    )
+    register_user_instruction_routes(
+        app,
         rewrite_llm=rewrite_llm,
         langfuse_handler=langfuse_handler,
     )

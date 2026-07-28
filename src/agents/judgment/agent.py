@@ -47,7 +47,6 @@ from agents.judgment.contract import (
 )
 from agents.judgment.polarity import reconcile_evidence_decision
 from agents.merge import merge, merge_with_partials
-from agents.rewrite_loop.eligibility import compute_rewrite_eligibilities
 from agents.verification.internal_calculator import (
     InternalCalculationStatus,
     calculate_internal_claim,
@@ -105,19 +104,78 @@ def _internal_arithmetic_claim_polarity(text: str) -> int:
 def _internal_arithmetic_verdict(
     calculation_status: InternalCalculationStatus,
     hypothesis_text: str,
+    expected_value: float | None = None,
+    observed_value: float | None = None,
 ) -> EvidenceVerdict:
     """Map calculator truth to the polarity of the judged proposition."""
 
-    polarity = _internal_arithmetic_claim_polarity(hypothesis_text)
-    if calculation_status is InternalCalculationStatus.UNCOMPUTABLE or polarity == 0:
+    if calculation_status is InternalCalculationStatus.UNCOMPUTABLE:
         return EvidenceVerdict.INCONCLUSIVE
-    document_is_consistent = calculation_status is InternalCalculationStatus.CONSISTENT
-    proposition_asserts_consistency = polarity > 0
-    return (
-        EvidenceVerdict.SUPPORTED
-        if document_is_consistent == proposition_asserts_consistency
-        else EvidenceVerdict.REFUTED
+
+    polarity = _internal_arithmetic_claim_polarity(hypothesis_text)
+    if polarity:
+        document_is_consistent = calculation_status is InternalCalculationStatus.CONSISTENT
+        proposition_asserts_consistency = polarity > 0
+        return (
+            EvidenceVerdict.SUPPORTED
+            if document_is_consistent == proposition_asserts_consistency
+            else EvidenceVerdict.REFUTED
+        )
+
+    # Direct numeric hypotheses often state the corrected proposition instead
+    # of using words such as “错误/不一致”, e.g. “合计应为12而非19”.  The
+    # calculator has already established the expected and observed values, so
+    # judge the asserted total against those values rather than treating the
+    # absence of a polarity keyword as an unknown proposition.
+    if expected_value is None or observed_value is None:
+        return EvidenceVerdict.INCONCLUSIVE
+
+    compact = re.sub(r"\s+", "", hypothesis_text or "")
+    number = r"(-?\d+(?:\.\d+)?)"
+    positive_patterns = (
+        rf"(?:合计|总计|总和)(?:应当|应该|应)?(?:为|是|等于)?{number}",
+        rf"(?:正确值|正确合计|正确总计|分项加总)(?:应当|应该|应)?(?:为|是|等于)?{number}",
+        rf"(?:应当|应该|应)(?:为|是|等于){number}",
+        rf"(?:不是|并非){number}(?:而是|应为){number}",
     )
+    negative_patterns = (
+        rf"(?:而非|而不是|并非|不是){number}",
+    )
+
+    asserted_values: list[float] = []
+    rejected_values: list[float] = []
+    for pattern in positive_patterns:
+        for match in re.finditer(pattern, compact):
+            groups = [value for value in match.groups() if value is not None]
+            # “不是19而是12” has two captures; the final value is the asserted
+            # total and the first one is explicitly rejected.
+            if len(groups) > 1:
+                rejected_values.append(float(groups[0]))
+            asserted_values.append(float(groups[-1]))
+    for pattern in negative_patterns:
+        rejected_values.extend(
+            float(match.group(1)) for match in re.finditer(pattern, compact)
+        )
+
+    close = lambda left, right: abs(left - right) <= 0.05  # noqa: E731
+    expected_asserted = any(close(value, expected_value) for value in asserted_values)
+    observed_asserted = any(close(value, observed_value) for value in asserted_values)
+    expected_rejected = any(close(value, expected_value) for value in rejected_values)
+    observed_rejected = any(close(value, observed_value) for value in rejected_values)
+
+    if expected_asserted and not expected_rejected:
+        return EvidenceVerdict.SUPPORTED
+    if expected_rejected:
+        return EvidenceVerdict.REFUTED
+    if (
+        calculation_status is InternalCalculationStatus.INCONSISTENT
+        and observed_asserted
+        and not observed_rejected
+    ):
+        return EvidenceVerdict.REFUTED
+    if observed_rejected and calculation_status is InternalCalculationStatus.INCONSISTENT:
+        return EvidenceVerdict.SUPPORTED
+    return EvidenceVerdict.INCONCLUSIVE
 
 
 # --------------------------------------------------------------------------- #
@@ -542,15 +600,23 @@ def apply_evidence_decisions(
                 verdict = _internal_arithmetic_verdict(
                     calculation.status,
                     hypothesis.text,
+                    calculation.expected_value,
+                    calculation.observed_value,
                 )
                 if verdict is EvidenceVerdict.INCONCLUSIVE:
                     confidence = 0.0
-                    evidence_gap = True
+                    evidence_gap = (
+                        calculation.status
+                        is InternalCalculationStatus.UNCOMPUTABLE
+                    )
                 else:
+                    polarity = _internal_arithmetic_claim_polarity(hypothesis.text)
                     proposition = (
                         "CONSISTENCY_ASSERTION"
-                        if _internal_arithmetic_claim_polarity(hypothesis.text) > 0
+                        if polarity > 0
                         else "MISMATCH_ASSERTION"
+                        if polarity < 0
+                        else "DIRECT_NUMERIC_ASSERTION"
                     )
                     reason = (
                         f"{calculation.reason}; calculator={calculation.status.value}; "
@@ -574,6 +640,8 @@ def apply_evidence_decisions(
                 evidence_gap_reasons=(
                     ["INTERNAL_CALCULATION_UNCOMPUTABLE"]
                     if evidence_gap
+                    else ["INTERNAL_CALCULATION_POLARITY_UNKNOWN"]
+                    if verdict is EvidenceVerdict.INCONCLUSIVE
                     else []
                 ),
                 missing_slots=[],
@@ -736,6 +804,10 @@ def apply_evidence_decisions(
     merged = merge_with_partials(argument_tree, argument_credibility, updated_hypotheses, merge)
     impacted = impact(merged)
     final = consistency(impacted, paragraph_list)
+    # Lazy import keeps ``agents.rewrite_loop`` and ``agents.judgment`` usable
+    # from either import order; eligibility itself imports the claim classifier.
+    from agents.rewrite_loop.eligibility import compute_rewrite_eligibilities
+
     rewrite_eligibilities, rewrite_summary = compute_rewrite_eligibilities(
         final,
         citations,

@@ -443,6 +443,14 @@ class RewriteLlmClient(Protocol):
         rewrite_plan: ParagraphRewritePlan | None = None,
     ) -> JudgmentActionExecutionEnvelope | None: ...
 
+    def propose_user_instruction(
+        self,
+        paragraph_id: str,
+        original_content: str,
+        comment: str,
+        quotes: list[str],
+    ) -> str | None: ...
+
 
 @dataclass(frozen=True)
 class RewriteLlmCall:
@@ -505,11 +513,32 @@ class FakeRewriteLlmClient:
             str | None,
         ]
         | None = None,
+        user_instruction_factory: Callable[
+            [str, str, str, list[str]], str | None
+        ]
+        | None = None,
     ) -> None:
         self._propose_factory = propose_factory
         self._safe_propose_factory = safe_propose_factory
+        self._user_instruction_factory = user_instruction_factory
         self.calls: list[RewriteLlmCall] = []
         self.safe_calls: list[SafeEditorialLlmCall] = []
+
+    def propose_user_instruction(
+        self,
+        paragraph_id: str,
+        original_content: str,
+        comment: str,
+        quotes: list[str],
+    ) -> str | None:
+        if self._user_instruction_factory is None:
+            return None
+        return self._user_instruction_factory(
+            paragraph_id,
+            original_content,
+            comment,
+            list(quotes),
+        )
 
     def propose_rewrite(
         self,

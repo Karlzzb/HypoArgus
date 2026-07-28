@@ -253,15 +253,22 @@ async def run_single_paragraph_revision(
             original_items=item_rows,
             user_id=user_id,
         )
-        raw_output = await retrieval_runtime.ainvoke(
-            payload,
-            config=_langfuse_config(
-                langfuse_handler,
-                job_id=request_id,
-                user_id=user_id,
-                phase="source-retrieval",
-            ),
-        )
+        try:
+            raw_output = await retrieval_runtime.ainvoke(
+                payload,
+                config=_langfuse_config(
+                    langfuse_handler,
+                    job_id=request_id,
+                    user_id=user_id,
+                    phase="source-retrieval",
+                ),
+            )
+        except TypeError as exc:
+            # Preserve compatibility with lightweight/offline runtimes whose
+            # historical ``ainvoke`` seam accepted only the payload.
+            if "config" not in str(exc):
+                raise
+            raw_output = await retrieval_runtime.ainvoke(payload)
         from search_agent.evidence_retrieval.public_contracts import SearchAgentOutputState
 
         output = SearchAgentOutputState.model_validate(raw_output)

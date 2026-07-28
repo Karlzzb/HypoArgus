@@ -104,6 +104,59 @@ def _has_admissible_decisive_evidence(
     )
 
 
+def _incremental_retrieval_has_expected_benefit(
+    *,
+    result: RetrievalTaskResult,
+    plan: Any,
+    observations: list[dict[str, Any]],
+    executed_call_count: int,
+    max_tool_calls: int,
+    config: EvidenceRetrievalConfig,
+) -> tuple[bool, str]:
+    """Reject an incremental Planner call when no useful new action remains."""
+
+    if _has_admissible_decisive_evidence(result, config):
+        return False, "DECISIVE_ADMISSIBLE_EVIDENCE_PRESENT"
+    if not plan.triggered or not plan.queries:
+        return False, "NO_ACTIONABLE_GAP_QUERY"
+    if executed_call_count >= max_tool_calls:
+        return False, "TOOL_BUDGET_EXHAUSTED"
+
+    previous_queries: set[str] = set()
+    used_families: set[str] = set()
+    for observation in observations:
+        family = str(observation.get("tool_family") or "").upper()
+        if family not in {"WEB", "KB", "SQ"}:
+            continue
+        used_families.add(family)
+        query = observation.get("query")
+        if isinstance(query, dict):
+            query = (
+                query.get("query")
+                or query.get("q")
+                or query.get("text")
+                or query.get("keyword")
+            )
+        normalized = normalize_query_preserving_numbers(str(query or ""))
+        if normalized:
+            previous_queries.add(normalized)
+
+    planned_queries = {
+        normalize_query_preserving_numbers(str(query))
+        for query in plan.queries
+        if normalize_query_preserving_numbers(str(query))
+    }
+    if planned_queries - previous_queries:
+        return True, "NOVEL_GAP_QUERY"
+
+    # A repeated seed may still be useful when the initial Planner never tried
+    # one of the registered source families. Once WEB/KB/SQ were all attempted,
+    # replaying the same semantic query has no expected information gain.
+    if {"WEB", "KB", "SQ"} - used_families:
+        return True, "UNTRIED_SOURCE_FAMILY"
+    return False, "NO_NOVEL_QUERY_OR_SOURCE"
+
+
 def _cleanup_inflight_future(
     future: asyncio.Future,
     cache: dict[Any, asyncio.Future],
@@ -4357,6 +4410,42 @@ class ParallelSourcesFlow:
                 "suggested_queries": list(plan.queries),
             }
         )
+        has_benefit, benefit_reason = _incremental_retrieval_has_expected_benefit(
+            result=result,
+            plan=plan,
+            observations=gap_observations,
+            executed_call_count=len(
+                self.executed_tool_signatures[task.task_id]
+            ),
+            max_tool_calls=self.config.max_total_tool_calls_per_task,
+            config=self.config,
+        )
+        benefit_metrics = self.metrics["gap_retrieval"].setdefault(
+            "benefit_gate_reasons", {}
+        )
+        benefit_metrics[benefit_reason] = benefit_metrics.get(benefit_reason, 0) + 1
+        if not has_benefit:
+            self.metrics["gap_retrieval"]["skipped_low_benefit_count"] = (
+                self.metrics["gap_retrieval"].get(
+                    "skipped_low_benefit_count", 0
+                )
+                + 1
+            )
+            self.observation_pool.add(
+                observation_id=(
+                    f"{task.task_id}:incremental-benefit:{round_number}"
+                ),
+                task_id=task.task_id,
+                iteration=round_number,
+                tool_family="PLANNER",
+                tool_name="incremental_benefit_gate",
+                status=ObservationStatus.SKIPPED,
+                query={"queries": list(plan.queries)},
+                error_code=benefit_reason,
+            )
+            return result.model_copy(
+                update={"termination_reason": TerminationReason.NO_NEW_EVIDENCE}
+            )
         planner = self.planner_by_paragraph.get(task.paragraph_id)
         if planner is None:
             return result

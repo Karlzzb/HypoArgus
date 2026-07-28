@@ -74,6 +74,7 @@ class RewriteType(StrEnum):
     JUDGMENT_DRIVEN = "JUDGMENT_DRIVEN"
     DOCUMENT_INTERNAL = "DOCUMENT_INTERNAL"
     SAFE_EDITORIAL = "SAFE_EDITORIAL"  # backward-compatible single-paragraph API
+    USER_INSTRUCTION = "USER_INSTRUCTION"
 
 
 class ParagraphType(StrEnum):

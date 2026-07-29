@@ -34,13 +34,16 @@ class EvidenceRetrievalConfig(BaseModel):
     bocha_ai_search_enabled: bool = True
     bocha_ai_search_path: str = "/v1/ai-search"
     bocha_ai_search_count: int = Field(default=10, ge=1, le=50)
-    bocha_ai_search_answer: bool = True
+    # The generated AI answer is not citation evidence and is intentionally
+    # ignored by the adapter. Request only the referenced source list so the
+    # semantic channel remains enabled without paying answer-generation time.
+    bocha_ai_search_answer: bool = False
     bocha_ai_answer_diagnostic_chars: int = Field(default=600, ge=0, le=2000)
     bocha_dual_channel_rank_boost: float = Field(default=0.12, ge=0, le=0.5)
     # Web + AI Search share one provider quota.  Without a shared limiter the
     # hybrid client doubled the outer WEB concurrency and triggered a burst of
     # provider failures on full-document jobs.
-    bocha_request_concurrency: int = Field(default=2, ge=1, le=16)
+    bocha_request_concurrency: int = Field(default=6, ge=1, le=16)
     volcano_base_url: str = "https://open.volcengineapi.com"
     volcano_search_path: str = "/api/v1/search"
     volcano_api_key: SecretStr | None = Field(default=None, repr=False)
@@ -114,9 +117,9 @@ class EvidenceRetrievalConfig(BaseModel):
     # One focused initial query per task.  The task-local ReAct continuation
     # may add a genuinely different query only when the aggregate Judge still
     # reports a concrete evidence gap.
-    # Planner query + authoritative-domain query + retrieval seed.  Two
-    # queries systematically missed either the exact proposition or the
-    # authoritative source in production documents.
+    # One proposition-focused query plus one authority-oriented variant. Bocha
+    # executes Web Search and AI Search for each query, so increasing this to
+    # three would create six provider requests per task before any gap round.
     initial_query_count: int = Field(default=2, ge=1, le=10)
     web_doc_count: int = Field(default=12, ge=1, le=50)
     web_max_snippet_length: int = Field(default=300, ge=50, le=2000)

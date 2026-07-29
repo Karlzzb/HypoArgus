@@ -32,7 +32,7 @@ __all__ = [
     "PdfParseError",
 ]
 
-DEFAULT_DOC_PARSE_BASE_URL = "https://shx1.dc.huixingyun.com:58302"
+DEFAULT_DOC_PARSE_BASE_URL = "https://shx1.dc.huixingyun.com:53932"
 DOC_PARSE_TIMEOUT = float(os.environ.get("DOC_PARSE_TIMEOUT", "300"))
 
 # 按 extension 选 multipart content-type；未知扩展名当 PDF（兜底）。

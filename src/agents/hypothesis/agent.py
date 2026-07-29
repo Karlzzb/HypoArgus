@@ -17,6 +17,7 @@ import hashlib
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 from agents.hypothesis.contract import (
     HypothesisGenerationOutcome,
@@ -57,6 +58,7 @@ from domain import (
 __all__ = ["HypothesisCoverageError", "propose_hypotheses"]
 
 _DEFAULT_MAX_CONCURRENCY = 8
+_HYPOTHESIS_BATCH_SIZE = 8
 _HYPOTHESIS_TYPES = frozenset({ArgumentType.EVIDENCE, ArgumentType.SUB_CLAIM})
 _SPACE_RE = re.compile(r"\s+")
 _QUESTION_END_RE = re.compile(r"[?？]+\s*$")
@@ -427,14 +429,22 @@ def propose_hypotheses(
     }
     rejection_reasons: Counter[str] = Counter()
 
-    def propose_argument(
+    def propose_argument_from_raw(
         argument: Argument,
+        raw: list[HypothesisProposal] | None,
+        preset_error: str | None = None,
     ) -> tuple[Argument, Hypothesis | None, str | None, int, Counter[str]]:
         record = paragraph_by_argument_id.get(argument.argument_id)
         if record is None:
             return argument, None, "ARGUMENT_OWNER_NOT_FOUND", 0, Counter()
         try:
-            raw = llm.propose(argument, record.summary, record.original_content)
+            if raw is None and preset_error is None:
+                raw = llm.propose(
+                    argument,
+                    record.summary,
+                    record.original_content,
+                )
+            raw = list(raw or [])
             hypothesis, reasons = _best_proposal(
                 raw,
                 owner_id=argument.argument_id,
@@ -444,31 +454,97 @@ def propose_hypotheses(
                 fallback_query=argument.source_anchor or argument.source_text,
                 original_content=record.original_content,
             )
-            return argument, hypothesis, None, len(raw or []), reasons
+            return argument, hypothesis, preset_error, len(raw), reasons
         except Exception as exc:  # noqa: BLE001
             return argument, None, f"{type(exc).__name__}: {exc}", 0, Counter()
 
     argument_candidates: list[tuple[Argument, Hypothesis]] = []
     if eligible:
-        workers = min(max(1, max_concurrency), len(eligible))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            for argument, hypothesis, error, raw_count, reasons in executor.map(
-                propose_argument, eligible
-            ):
-                diagnostics["argument_proposal_raw_count"] = int(
-                    diagnostics["argument_proposal_raw_count"]
-                ) + raw_count
-                rejection_reasons.update(reasons)
-                if error:
-                    diagnostics["argument_proposal_error_count"] = int(
-                        diagnostics["argument_proposal_error_count"]
-                    ) + 1
-                    diagnostics["errors"] = [
-                        *list(diagnostics["errors"]),
-                        {"owner_id": argument.argument_id, "error": error},
-                    ]
-                if hypothesis is not None:
-                    argument_candidates.append((argument, hypothesis))
+        batch_method = getattr(llm, "propose_batch", None)
+        argument_results: list[
+            tuple[Argument, Hypothesis | None, str | None, int, Counter[str]]
+        ] = []
+        if callable(batch_method):
+            chunks = [
+                eligible[index : index + _HYPOTHESIS_BATCH_SIZE]
+                for index in range(0, len(eligible), _HYPOTHESIS_BATCH_SIZE)
+            ]
+
+            def propose_argument_batch(
+                chunk: list[Argument],
+            ) -> tuple[
+                list[Argument],
+                dict[str, list[HypothesisProposal]],
+                str | None,
+            ]:
+                items = []
+                for argument in chunk:
+                    record = paragraph_by_argument_id[argument.argument_id]
+                    items.append(
+                        {
+                            "owner_id": argument.argument_id,
+                            "kind": "argument",
+                            "argument_type": argument.argument_type.value,
+                            "paragraph_id": record.paragraph_id,
+                            "paragraph_summary": record.summary,
+                            "source_anchor": (
+                                argument.source_anchor
+                                or argument.source_text
+                                or ""
+                            ),
+                            "original_content": record.original_content,
+                        }
+                    )
+                try:
+                    return chunk, dict(batch_method(items) or {}), None
+                except Exception as exc:  # noqa: BLE001
+                    return chunk, {}, f"{type(exc).__name__}: {exc}"
+
+            workers = min(max(1, max_concurrency), len(chunks))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(copy_context().run, propose_argument_batch, chunk)
+                    for chunk in chunks
+                ]
+                for future in futures:
+                    chunk, values, error = future.result()
+                    argument_results.extend(
+                        propose_argument_from_raw(
+                            argument,
+                            values.get(argument.argument_id, []),
+                            error,
+                        )
+                        for argument in chunk
+                    )
+        else:
+            workers = min(max(1, max_concurrency), len(eligible))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(
+                        copy_context().run,
+                        propose_argument_from_raw,
+                        argument,
+                        None,
+                    )
+                    for argument in eligible
+                ]
+                argument_results = [future.result() for future in futures]
+
+        for argument, hypothesis, error, raw_count, reasons in argument_results:
+            diagnostics["argument_proposal_raw_count"] = int(
+                diagnostics["argument_proposal_raw_count"]
+            ) + raw_count
+            rejection_reasons.update(reasons)
+            if error:
+                diagnostics["argument_proposal_error_count"] = int(
+                    diagnostics["argument_proposal_error_count"]
+                ) + 1
+                diagnostics["errors"] = [
+                    *list(diagnostics["errors"]),
+                    {"owner_id": argument.argument_id, "error": error},
+                ]
+            if hypothesis is not None:
+                argument_candidates.append((argument, hypothesis))
 
     # Rank all Argument candidates and retain only the strongest candidate per
     # paragraph.  Additional proposals are audit diagnostics, not executable
@@ -546,6 +622,8 @@ def propose_hypotheses(
 
     def propose_paragraph_record(
         record: ParagraphRecord,
+        raw_override: list[HypothesisProposal] | None = None,
+        preset_error: str | None = None,
     ) -> tuple[
         ParagraphRecord,
         Hypothesis | None,
@@ -555,13 +633,28 @@ def propose_hypotheses(
     ]:
         hypothesis: Hypothesis | None = None
         reasons: Counter[str] = Counter()
-        error: str | None = None
+        error: str | None = preset_error
         deterministic = rule_based_external_hypotheses(record, limit=1)
         # Do not decide the verification route from one rule-selected anchor
         # before the paragraph proposal model sees the full paragraph.  That
         # shortcut collapsed externally verifiable facts into local editorial
         # tasks and made coverage look healthy while Search was bypassed.
-        if callable(paragraph_method):
+        if raw_override is not None:
+            raw = list(raw_override)
+            hypothesis, reasons = _best_proposal(
+                raw,
+                owner_id=paragraph_owner_key(record.paragraph_id),
+                paragraph_id=record.paragraph_id,
+                argument_id="",
+                origin=HypothesisOrigin.PARAGRAPH,
+                fallback_query=(
+                    claim_anchors(record.original_content, limit=1)[0]
+                    if claim_anchors(record.original_content, limit=1)
+                    else record.original_content[:300]
+                ),
+                original_content=record.original_content,
+            )
+        elif callable(paragraph_method):
             try:
                 raw = paragraph_method(
                     record.paragraph_id,
@@ -603,9 +696,69 @@ def propose_hypotheses(
         if paragraph_id not in candidates_by_paragraph
     ]
     if uncovered:
-        workers = min(max(1, max_concurrency), len(uncovered))
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            results = list(executor.map(propose_paragraph_record, uncovered))
+        batch_method = getattr(llm, "propose_batch", None)
+        if callable(batch_method):
+            chunks = [
+                uncovered[index : index + _HYPOTHESIS_BATCH_SIZE]
+                for index in range(0, len(uncovered), _HYPOTHESIS_BATCH_SIZE)
+            ]
+
+            def propose_paragraph_batch(
+                chunk: list[ParagraphRecord],
+            ) -> tuple[
+                list[ParagraphRecord],
+                dict[str, list[HypothesisProposal]],
+                str | None,
+            ]:
+                items = [
+                    {
+                        "owner_id": paragraph_owner_key(record.paragraph_id),
+                        "kind": "paragraph",
+                        "argument_type": "",
+                        "paragraph_id": record.paragraph_id,
+                        "paragraph_summary": record.summary,
+                        "source_anchor": "",
+                        "original_content": record.original_content,
+                    }
+                    for record in chunk
+                ]
+                try:
+                    return chunk, dict(batch_method(items) or {}), None
+                except Exception as exc:  # noqa: BLE001
+                    return chunk, {}, f"{type(exc).__name__}: {exc}"
+
+            workers = min(max(1, max_concurrency), len(chunks))
+            results = []
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(copy_context().run, propose_paragraph_batch, chunk)
+                    for chunk in chunks
+                ]
+                for future in futures:
+                    chunk, values, error = future.result()
+                    results.extend(
+                        propose_paragraph_record(
+                            record,
+                            values.get(
+                                paragraph_owner_key(record.paragraph_id),
+                                [],
+                            ),
+                            error,
+                        )
+                        for record in chunk
+                    )
+        else:
+            workers = min(max(1, max_concurrency), len(uncovered))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    executor.submit(
+                        copy_context().run,
+                        propose_paragraph_record,
+                        record,
+                    )
+                    for record in uncovered
+                ]
+                results = [future.result() for future in futures]
         for record, hypothesis, used_llm, error, reasons in results:
             diagnostics["paragraph_proposal_attempted_count"] = int(
                 diagnostics["paragraph_proposal_attempted_count"]

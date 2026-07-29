@@ -25,7 +25,7 @@ from ..observation_pool import ObservationPool, ObservationStatus
 from ..pair_consistency import check_pair_consistency
 from ..providers.web_content_fetcher import FetchResult
 from ..query_normalization import extract_numeric_expressions, normalize_query_preserving_numbers
-from ..react_planner import PlannerDecision, ReActPlanner
+from ..react_planner import PlannerDecision, PlannerToolCall, ReActPlanner
 from ..retrieval_queries import build_kb_query_variants
 from ..retrievers.bm25_retriever import BM25Retriever, tokenize
 from ..schemas import (
@@ -105,6 +105,35 @@ def _has_admissible_decisive_evidence(
     )
 
 
+def _has_admissible_rewrite_evidence(
+    result: RetrievalTaskResult,
+    config: EvidenceRetrievalConfig,
+) -> bool:
+    """Return whether Search already produced a citation usable by Rewrite."""
+
+    return any(
+        item.relation in {EvidenceRelation.SUPPORT, EvidenceRelation.REFUTE}
+        and bool(item.quoted_spans)
+        and not item.snippet_only
+        and item.scope_compatible
+        and item.evidence_role
+        in {EvidenceRole.DIRECT_SUPPORT, EvidenceRole.RATIONALE_SUPPORT}
+        and item.judge_confidence
+        >= (
+            config.public_rationale_min_confidence
+            if item.evidence_role is EvidenceRole.RATIONALE_SUPPORT
+            else config.public_citation_min_confidence
+        )
+        and item.scores.directness
+        >= (
+            config.public_rationale_min_directness
+            if item.evidence_role is EvidenceRole.RATIONALE_SUPPORT
+            else config.public_citation_min_directness
+        )
+        for item in result.evidence_items
+    )
+
+
 def _incremental_retrieval_has_expected_benefit(
     *,
     result: RetrievalTaskResult,
@@ -118,6 +147,8 @@ def _incremental_retrieval_has_expected_benefit(
 
     if _has_admissible_decisive_evidence(result, config):
         return False, "DECISIVE_ADMISSIBLE_EVIDENCE_PRESENT"
+    if _has_admissible_rewrite_evidence(result, config):
+        return False, "ADMISSIBLE_REWRITE_EVIDENCE_PRESENT"
     if not plan.triggered or not plan.queries:
         return False, "NO_ACTIONABLE_GAP_QUERY"
     if executed_call_count >= max_tool_calls:
@@ -4350,6 +4381,12 @@ class ParallelSourcesFlow:
             # not replay retrieval after the proposition is already settled.
             if _has_admissible_decisive_evidence(result, self.config):
                 return False
+            # A locally admissible quote can already drive a bounded
+            # INCONCLUSIVE rewrite even when the aggregate proposition remains
+            # unresolved.  Do not spend another Web/Fetch/Judge round trying
+            # to turn every such task into SUPPORTED.
+            if _has_admissible_rewrite_evidence(result, self.config):
+                return False
             if (
                 result.verification.judgment_mode
                 == JudgmentMode.RECOMMENDATION_RATIONALE
@@ -4616,68 +4653,58 @@ class ParallelSourcesFlow:
             return result.model_copy(
                 update={"termination_reason": TerminationReason.NO_NEW_EVIDENCE}
             )
-        planner = self.planner_by_paragraph.get(task.paragraph_id)
-        if planner is None:
-            return result
-        # A required tool is required once for the SearchTask, not once per
-        # iteration. The initial plan already enforced it; the gap Planner is
-        # free to choose only the source needed for the missing evidence.
-        incremental_task = task.model_copy(update={"required_tools": []})
-        planner_metadata = {
-            "request_id": task.request_id,
-            "paragraph_id": task.paragraph_id,
-            "task_id": task.task_id,
-            "iteration": round_number + 1,
-            "evidence_gap": result.evidence_gap,
-            "missing_slots": list(result.evidence_quality.missing_slots),
-        }
-        if planner.model is not None and hasattr(planner.model, "bind_tools"):
-            async with self.trace.generation(
-                "planner.llm.incremental",
-                planner_metadata,
-                model=str(
-                    getattr(planner.model, "model_name", None)
-                    or getattr(planner.model, "model", None)
-                    or "planner"
-                ),
-                provider="openai_compatible",
-                parent_run_id=self.trace.task_span_id(task.task_id),
-            ) as planner_span:
-                gap_decision = await planner.plan(
-                    task.paragraph_text,
-                    [incremental_task],
-                    observations=gap_observations,
-                )
-                planner_span["output_summary"] = json.dumps(
-                    {
-                        "tool_names": [call.tool_name for call in gap_decision.calls],
-                        "warning_count": len(gap_decision.warnings),
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-                if gap_decision.usage:
-                    planner_span["usage"] = dict(gap_decision.usage)
-        else:
-            gap_decision = await planner.plan(
-                task.paragraph_text,
-                [incremental_task],
-                observations=gap_observations,
-            )
-            # Deterministic degraded mode still uses the gap-focused query.
-            if plan.queries:
-                for call in gap_decision.calls:
-                    if call.tool_family in {"WEB", "KB"}:
-                        call.arguments["query"] = plan.queries[0]
-
-        unique_calls = []
-        duplicate_call_count = 0
-        tool_budget_exhausted = False
         permanent_web_failure = any(
             error.code == ErrorCode.WEB_PROVIDER_ERROR.value
             and not error.retryable
             for error in result.errors
         )
+        # The initial Planner LLM already selected the registered tools.
+        # Evidence Judge has now produced a concrete evidence_gap and
+        # plan_gap_retrieval has produced its focused query. Re-running the
+        # Planner for every unresolved SearchTask duplicated 72 model calls in
+        # the production trace without adding new information.
+        gap_decision = PlannerDecision(
+            warnings=["INCREMENTAL_PLAN_FROM_EVIDENCE_GAP"],
+            llm_called=False,
+        )
+        if permanent_web_failure:
+            knowledge_ids = list(
+                dict.fromkeys(
+                    [
+                        *self.config.public_knowledge_ids,
+                        *task.selected_knowledge_ids,
+                    ]
+                )
+            )
+            if knowledge_ids:
+                gap_decision.add_call(
+                    PlannerToolCall(
+                        tool_call_id=f"{task.task_id}:gap:{round_number}:kb",
+                        tool_name="react_kb_search",
+                        tool_family="KB",
+                        arguments={
+                            "query": plan.queries[0],
+                            "target_task_ids": [task.task_id],
+                            "knowledge_ids": knowledge_ids,
+                        },
+                    )
+                )
+        else:
+            gap_decision.add_call(
+                PlannerToolCall(
+                    tool_call_id=f"{task.task_id}:gap:{round_number}:web",
+                    tool_name="react_web_search",
+                    tool_family="WEB",
+                    arguments={
+                        "query": plan.queries[0],
+                        "target_task_ids": [task.task_id],
+                    },
+                )
+            )
+
+        unique_calls = []
+        duplicate_call_count = 0
+        tool_budget_exhausted = False
         for call in gap_decision.calls:
             if task.task_id not in {
                 str(value) for value in call.arguments.get("target_task_ids") or []
@@ -4826,6 +4853,7 @@ class ParallelSourcesFlow:
                     config=self.config,
                     snapshot_repository=self.deps.structured_snapshot_repository,
                 )
+                initial_planner = self.planner_by_paragraph.get(task.paragraph_id)
                 value = await subgraph.run(
                     task.request_id,
                     task.paragraph_id,
@@ -4834,7 +4862,11 @@ class ParallelSourcesFlow:
                     task.organization_context,
                     available_scenario_keys={
                         definition.scenario_key
-                        for definition in planner.registry.values()
+                        for definition in (
+                            initial_planner.registry.values()
+                            if initial_planner is not None
+                            else []
+                        )
                         if definition.scenario_key != "no_structured_query"
                     },
                     forced_calls=[

@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import threading
+import time
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
@@ -53,6 +56,45 @@ from domain import Argument, ArgumentType, Hypothesis, ParagraphRecord, SessionC
 from infra.retrieval import Source
 
 logger = logging.getLogger(__name__)
+
+_REWRITE_RATE_LIMIT_LOCK = threading.Lock()
+_REWRITE_RATE_LIMIT_UNTIL = 0.0
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    value = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        marker in value
+        for marker in (
+            "ratelimit",
+            "rate limit",
+            "429",
+            "insufficient_quota",
+            "token-limit",
+            "tokens per minute",
+            "tpm",
+        )
+    )
+
+
+def _mark_rewrite_rate_limit() -> None:
+    global _REWRITE_RATE_LIMIT_UNTIL
+    delay = max(
+        1.0,
+        float(os.environ.get("HYPOARGUS_REWRITE_429_BACKOFF_SECONDS", "8")),
+    )
+    with _REWRITE_RATE_LIMIT_LOCK:
+        _REWRITE_RATE_LIMIT_UNTIL = max(
+            _REWRITE_RATE_LIMIT_UNTIL,
+            time.monotonic() + delay,
+        )
+
+
+def _wait_for_rewrite_rate_limit_window() -> None:
+    with _REWRITE_RATE_LIMIT_LOCK:
+        remaining = _REWRITE_RATE_LIMIT_UNTIL - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
 
 __all__ = [
     "QwenParseLlmClient",
@@ -248,6 +290,33 @@ def _build_paragraph_propose_prompt(
     )
 
 
+def _build_batch_propose_prompt(items: list[dict[str, str]]) -> str:
+    """Build a compact multi-owner hypothesis request.
+
+    The previous production path repeated the complete system contract once
+    for every paragraph.  A document with 70+ content paragraphs therefore
+    spent several minutes before Search even started.  This prompt keeps the
+    same output contract while amortising the instructions across a small
+    batch.  Each owner is still independently validated by the domain layer.
+    """
+
+    return (
+        "你是全文修订的可核验假说生成器。请对下面每个 owner 独立处理，"
+        "每个 owner 最多生成 1 条假说；标题、目录、纯编号或没有可核验主张时返回空 proposals。"
+        "假说必须针对输入原文中真实存在且可定位的主张，不得凭空新增课程、技术、政策、数字或机构。"
+        "source_claim 必须逐字摘录原文中的完整主张；verification_query 只用于检索，"
+        "应核验与 source_claim 相同的主体、对象和关系。"
+        "必须填写 text、relation、confidence、source_claim、verification_query、"
+        "evidence_requirement、supported_action、refuted_action、conflict_action、"
+        "inconclusive_action。relation 仅允许 oppose、advance、expand。"
+        "四种 action 必须分别说明支持、反驳、冲突、证据不足时如何修改正文；"
+        "INCONCLUSIVE 只能收紧原文口径或删除无证据强归因，不得采用未证实新事实。"
+        "输出 items，且每项 owner_id 必须与输入完全一致，不得合并或遗漏 owner。\n\n"
+        "输入：\n"
+        + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
 def _format_hypotheses(hypotheses: dict[str, list[Hypothesis]]) -> str:
     if not hypotheses:
         return "（暂无假设）"
@@ -329,6 +398,15 @@ class _ProposalsEnvelope(BaseModel):
     """假设提案信封：包裹 list 以适配 function-calling 的对象 schema。"""
 
     proposals: list[HypothesisProposal] = []
+
+
+class _OwnedProposalsEnvelope(BaseModel):
+    owner_id: str
+    proposals: list[HypothesisProposal] = Field(default_factory=list)
+
+
+class _BatchProposalsEnvelope(BaseModel):
+    items: list[_OwnedProposalsEnvelope] = Field(default_factory=list)
 
 
 class _ParseTreeEnvelope(BaseModel):
@@ -613,6 +691,7 @@ class QwenHypothesisLlmClient:
         self._method = method
         self._max_attempts = max(1, int(max_attempts))
         self._propose_chain: Any = None
+        self._batch_propose_chain: Any = None
 
     def _get_propose_chain(self) -> Any:
         if self._propose_chain is None:
@@ -620,6 +699,42 @@ class QwenHypothesisLlmClient:
                 _ProposalsEnvelope, method=self._method
             )
         return self._propose_chain
+
+    def _get_batch_propose_chain(self) -> Any:
+        if self._batch_propose_chain is None:
+            self._batch_propose_chain = self._chat.with_structured_output(
+                _BatchProposalsEnvelope, method=self._method
+            )
+        return self._batch_propose_chain
+
+    def propose_batch(
+        self,
+        items: list[dict[str, str]],
+    ) -> dict[str, list[HypothesisProposal]]:
+        """Generate a small batch without replaying one large prompt per owner.
+
+        Batch failure deliberately does not issue an immediate JSON fallback:
+        the caller already owns deterministic per-paragraph fallback, while a
+        second large provider call would double TPM pressure.
+        """
+
+        if not items:
+            return {}
+        value = self._get_batch_propose_chain().invoke(
+            _build_batch_propose_prompt(items)
+        )
+        if isinstance(value, dict):
+            value = _BatchProposalsEnvelope.model_validate(value)
+        if not isinstance(value, _BatchProposalsEnvelope):
+            raise TypeError(
+                f"unexpected hypothesis batch output: {type(value).__name__}"
+            )
+        expected = {str(item.get("owner_id") or "") for item in items}
+        return {
+            row.owner_id: list(row.proposals)
+            for row in value.items
+            if row.owner_id in expected
+        }
 
     @staticmethod
     def _coerce_envelope(value: Any) -> _ProposalsEnvelope:
@@ -1573,6 +1688,57 @@ class QwenRewriteLlmClient:
             )
         return self._action_chain
 
+    def _invoke_draft_prompt_with_rate_limit(
+        self,
+        prompt: str,
+    ) -> RewriteDraftEnvelope:
+        """Invoke one draft with shared TPM backoff and bounded fallback."""
+
+        chain = self._get_draft_chain()
+        last_exc: BaseException | None = None
+        for provider_attempt in (1, 2):
+            _wait_for_rewrite_rate_limit_window()
+            try:
+                structured = chain.invoke(
+                    prompt,
+                    config=self._invoke_config("draft"),
+                )
+                if isinstance(structured, RewriteDraftEnvelope):
+                    if structured.rewritten_text.strip():
+                        return structured
+                    break
+                logger.warning(
+                    "rewrite[draft] structured returned %s",
+                    type(structured).__name__,
+                )
+                break
+            except BaseException as exc:  # noqa: BLE001
+                last_exc = exc
+                if _is_rate_limit_error(exc) and provider_attempt == 1:
+                    _mark_rewrite_rate_limit()
+                    logger.warning(
+                        "rewrite[draft] provider rate limited; applying one "
+                        "shared backoff retry without JSON fallback"
+                    )
+                    continue
+                break
+
+        if last_exc is not None and _is_rate_limit_error(last_exc):
+            raise last_exc
+        try:
+            fallback = _invoke_json_fallback(
+                self._chat,
+                prompt,
+                RewriteDraftEnvelope,
+                config=self._invoke_config("draft-fallback"),
+            )
+            assert isinstance(fallback, RewriteDraftEnvelope)
+            return fallback
+        except BaseException as exc:  # noqa: BLE001
+            if last_exc is not None:
+                raise last_exc from exc
+            raise
+
     def draft(
         self,
         inp: RewriteLoopInput,
@@ -1590,6 +1756,8 @@ class QwenRewriteLlmClient:
         prompt = _build_rewrite_draft_prompt(
             inp, style_guide_prose, revise_violations=revise_violations
         )
+        return self._invoke_draft_prompt_with_rate_limit(prompt)
+
         last_result: RewriteDraftEnvelope | None = None
         last_exc: BaseException | None = None
         # Paragraph-level orchestration owns the one compact retry. Repeating
@@ -1769,6 +1937,9 @@ class QwenRewriteLlmClient:
                 type(exc).__name__,
                 exc,
             )
+            if _is_rate_limit_error(exc):
+                _mark_rewrite_rate_limit()
+                return None
         if result is None:
             try:
                 fallback = _invoke_json_fallback(

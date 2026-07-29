@@ -1523,7 +1523,7 @@ def propose_rewrites(
         for index, record in enumerate(paragraph_list)
         if record.paragraph_id in actionable_by_paragraph
     ]
-    configured = max(1, int(os.environ.get("HYPOARGUS_REWRITE_CONCURRENCY", "12")))
+    configured = max(1, int(os.environ.get("HYPOARGUS_REWRITE_CONCURRENCY", "8")))
     if work:
         with ThreadPoolExecutor(
             max_workers=min(configured, len(work)),

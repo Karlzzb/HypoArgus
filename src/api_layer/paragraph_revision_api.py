@@ -21,6 +21,7 @@ from agents.rewrite_loop import propose_single_paragraph_rewrite
 from api_layer.errors import ApiError, ErrorCode
 from api_layer.evidence_api import _get_chat
 from api_layer.result_projector import (
+    align_revision_pairs,
     _normalized_rewrite_text,
     _public_diagnosis_content,
     _public_revision_basis,
@@ -459,7 +460,7 @@ async def run_single_paragraph_revision(
         enrollment_year=2000,
         employment_region="unknown",
     )
-    return RevisionJobResult(
+    result = RevisionJobResult(
         job_id=request_id,
         status=RevisionJobStatus.RESULT_READY,
         scheme=scheme,
@@ -488,6 +489,7 @@ async def run_single_paragraph_revision(
         sources=[_source_dto(source) for source in all_sources.values()],
         warnings=warnings,
     )
+    return align_revision_pairs(result)
 
 
 def register_paragraph_revision_routes(

@@ -51,6 +51,56 @@ class ResultProjectionError(RuntimeError):
     """Pipeline state cannot be projected into a truthful business result."""
 
 
+def align_revision_pairs(result: RevisionJobResult) -> RevisionJobResult:
+    """Keep the two public paragraph/revision views on one canonical text.
+
+    ``paragraphs[].original_content`` is the source-of-truth text supplied by
+    the parser (or by the single-paragraph request).  Older jobs and some
+    recovery paths can carry a rewrite payload produced from a normalized
+    Markdown view, which may add a heading or an image marker.  Exposing that
+    value as ``revisions[].original_text`` makes the two API views disagree.
+    Always project the revision's original text from the same paragraph row and
+    mirror the accepted proposal back to ``proposed_content``.
+    """
+
+    paragraph_by_id = {row.paragraph_id: row for row in result.paragraphs}
+    revision_by_paragraph: dict[str, RevisionSuggestion] = {}
+    revisions: list[RevisionSuggestion] = []
+    for revision in result.revisions:
+        paragraph = paragraph_by_id.get(revision.paragraph_id)
+        if paragraph is None:
+            revisions.append(revision)
+            continue
+        canonical_original = paragraph.original_content
+        aligned = revision.model_copy(
+            update={
+                "original_text": canonical_original,
+                "target": canonical_original,
+            },
+            deep=True,
+        )
+        revisions.append(aligned)
+        revision_by_paragraph[revision.paragraph_id] = aligned
+
+    paragraphs = [
+        paragraph.model_copy(
+            update={
+                "proposed_content": (
+                    revision_by_paragraph[paragraph.paragraph_id].proposed_text
+                    if paragraph.paragraph_id in revision_by_paragraph
+                    else paragraph.proposed_content
+                )
+            },
+            deep=True,
+        )
+        for paragraph in result.paragraphs
+    ]
+    return result.model_copy(
+        update={"paragraphs": paragraphs, "revisions": revisions},
+        deep=True,
+    )
+
+
 def _heading_info(text: str) -> tuple[int, str] | None:
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
     markdown = re.match(r"^(#{1,6})\s+(.+?)\s*$", first_line)
@@ -1187,6 +1237,7 @@ class DiagnosisResultProjector:
             structured_snapshots=structured_snapshots,
             warnings=warnings,
         )
+        result = align_revision_pairs(result)
         validate_result_integrity(result, state)
         return result
 
@@ -1194,5 +1245,6 @@ class DiagnosisResultProjector:
 __all__ = [
     "DiagnosisResultProjector",
     "ResultProjectionError",
+    "align_revision_pairs",
     "validate_result_integrity",
 ]

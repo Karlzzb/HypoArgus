@@ -26,6 +26,7 @@ from api_layer.errors import ApiError, ErrorCode
 from api_layer.result_projector import (
     DiagnosisResultProjector,
     ResultProjectionError,
+    align_revision_pairs,
     validate_result_integrity,
 )
 from api_layer.session_cache import SessionCacheBase
@@ -722,7 +723,7 @@ class TalentProgramJobService:
             )
             try:
                 if snapshot_result is not None:
-                    record.result = snapshot_result.model_copy(
+                    record.result = align_revision_pairs(snapshot_result).model_copy(
                         update={"job_id": job_id, "status": status},
                         deep=True,
                     )
@@ -784,7 +785,7 @@ class TalentProgramJobService:
                 code="PARAGRAPH_RESULT_VALIDATION_STARTED",
                 message="正在校验并整理单段落修订结果。",
             )
-            result = result.model_copy(
+            result = align_revision_pairs(result).model_copy(
                 update={
                     "job_id": record.job_id,
                     "status": RevisionJobStatus.RESULT_READY,

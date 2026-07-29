@@ -17,6 +17,30 @@ class EvidenceRetrievalConfig(BaseModel):
     shadow_mode: bool = True
 
     # === 外部服务地址与凭据（只能由系统环境配置，请求不可覆盖） ===
+    web_search_provider: Literal["bocha", "volcano"] = "bocha"
+    # Bocha is the preferred discovery provider.  A document job must not
+    # collapse when its account is temporarily unavailable or out of quota, so
+    # an already configured Volcano client is used as the runtime fallback.
+    web_search_fallback_enabled: bool = True
+    bocha_base_url: str = "https://api.bocha.cn"
+    bocha_search_path: str = "/v1/web-search"
+    bocha_api_key: SecretStr | None = Field(default=None, repr=False)
+    bocha_summary: bool = True
+    bocha_freshness: str = "noLimit"
+    bocha_summary_max_chars: int = Field(default=1000, ge=100, le=4000)
+    # AI Search is a second semantic discovery channel.  Its generated answer
+    # is diagnostic/planning context only; citations still require Fetch from
+    # the returned webpage URL.
+    bocha_ai_search_enabled: bool = True
+    bocha_ai_search_path: str = "/v1/ai-search"
+    bocha_ai_search_count: int = Field(default=10, ge=1, le=50)
+    bocha_ai_search_answer: bool = True
+    bocha_ai_answer_diagnostic_chars: int = Field(default=600, ge=0, le=2000)
+    bocha_dual_channel_rank_boost: float = Field(default=0.12, ge=0, le=0.5)
+    # Web + AI Search share one provider quota.  Without a shared limiter the
+    # hybrid client doubled the outer WEB concurrency and triggered a burst of
+    # provider failures on full-document jobs.
+    bocha_request_concurrency: int = Field(default=2, ge=1, le=16)
     volcano_base_url: str = "https://open.volcengineapi.com"
     volcano_search_path: str = "/api/v1/search"
     volcano_api_key: SecretStr | None = Field(default=None, repr=False)
@@ -76,7 +100,7 @@ class EvidenceRetrievalConfig(BaseModel):
     max_total_rounds_per_item: int = Field(default=3, ge=1)
     # Initial retrieval is not counted.  Once a verdict already maps to a
     # bounded rewrite mode, recovery must not consume the full ReAct budget.
-    max_gap_retrieval_rounds_per_task: int = Field(default=2, ge=0, le=8)
+    max_gap_retrieval_rounds_per_task: int = Field(default=1, ge=0, le=8)
     max_web_rounds_per_item: int = Field(default=2, ge=1)
     max_public_kb_calls_per_item: int = Field(default=1, ge=0)
     max_selected_kb_calls_per_item: int = Field(default=1, ge=0)
@@ -90,19 +114,24 @@ class EvidenceRetrievalConfig(BaseModel):
     # One focused initial query per task.  The task-local ReAct continuation
     # may add a genuinely different query only when the aggregate Judge still
     # reports a concrete evidence gap.
-    initial_query_count: int = Field(default=1, ge=1, le=10)
-    web_doc_count: int = Field(default=10, ge=1, le=50)
+    # Planner query + authoritative-domain query + retrieval seed.  Two
+    # queries systematically missed either the exact proposition or the
+    # authoritative source in production documents.
+    initial_query_count: int = Field(default=2, ge=1, le=10)
+    web_doc_count: int = Field(default=12, ge=1, le=50)
     web_max_snippet_length: int = Field(default=300, ge=50, le=2000)
     web_query_max_length: int = Field(default=500, ge=50, le=1000)
     web_max_image_count_per_doc: int = Field(default=1, ge=0, le=10)
-    web_keep_top_k_urls: int = Field(default=4, ge=1)
-    web_keep_top_k_chunks: int = Field(default=4, ge=1)
-    web_fetch_top_n: int = Field(default=2, ge=1, le=10)
-    web_candidates_per_task: int = Field(default=2, ge=1, le=10)
+    web_keep_top_k_urls: int = Field(default=6, ge=1)
+    web_keep_top_k_chunks: int = Field(default=6, ge=1)
+    # Two URLs made a single blocked/PDF page erase most tasks.  Four keeps the
+    # provider's semantic top results while still bounding Fetch/Judge cost.
+    web_fetch_top_n: int = Field(default=6, ge=1, le=10)
+    web_candidates_per_task: int = Field(default=5, ge=1, le=10)
     kb_candidates_per_task: int = Field(default=2, ge=1, le=12)
-    total_candidates_per_task: int = Field(default=5, ge=3, le=24)
+    total_candidates_per_task: int = Field(default=8, ge=3, le=24)
     gap_candidates_per_task: int = Field(default=2, ge=1, le=8)
-    web_search_timeout_ms: int = Field(default=1500, ge=100)
+    web_search_timeout_ms: int = Field(default=8000, ge=100)
     web_fetch_timeout_ms: int = Field(default=3000, ge=100)
     web_retry_count: int = Field(default=1, ge=0, le=5)
     web_max_response_bytes: int = Field(default=2_000_000, ge=1024)
@@ -130,7 +159,7 @@ class EvidenceRetrievalConfig(BaseModel):
     # No global wall-clock cutoff for the ReAct flow.
     parallel_flow_timeout_ms: int | None = Field(default=None, ge=1)
     parallel_finalize_reserve_ms: int = Field(default=100, ge=0, le=1000)
-    parallel_web_search_timeout_ms: int = Field(default=5000, ge=100)
+    parallel_web_search_timeout_ms: int = Field(default=12000, ge=100)
     parallel_web_fetch_timeout_ms: int = Field(default=8000, ge=100)
     parallel_kb_timeout_ms: int = Field(default=12000, ge=100)
     parallel_structured_timeout_ms: int = Field(default=8000, ge=100)
@@ -145,8 +174,8 @@ class EvidenceRetrievalConfig(BaseModel):
     batch_judge_raw_preview_chars: int = Field(default=6000, ge=400, le=8000)
     # Compact neutral-only output makes four task groups safe while amortizing
     # provider round trips. The token planner remains the final hard bound.
-    judge_batch_max_tasks: int = Field(default=4, ge=1, le=24)
-    judge_batch_max_candidates: int = Field(default=24, ge=1, le=60)
+    judge_batch_max_tasks: int = Field(default=3, ge=1, le=24)
+    judge_batch_max_candidates: int = Field(default=8, ge=1, le=60)
     # Paragraph-level cap applied after task ranking. Every SearchTask retains
     # at least one candidate, so the effective cap expands when a paragraph
     # legitimately contains more tasks than this configured budget.
@@ -156,10 +185,13 @@ class EvidenceRetrievalConfig(BaseModel):
     # tokens even when the model context window is much larger.  Atomic-claim
     # judging emits one result per candidate/claim pair, so the planner must
     # bound expected completion size as well as prompt size.
-    judge_batch_max_output_tokens: int = Field(default=7000, ge=1000, le=65536)
+    # qwen-turbo currently truncates near 4096 output tokens. Keep every batch
+    # below that real provider ceiling rather than trusting a larger configured
+    # context value and losing otherwise valid candidate judgments.
+    judge_batch_max_output_tokens: int = Field(default=3200, ge=1000, le=65536)
     judge_batch_output_safety_ratio: float = Field(default=0.75, ge=0.4, le=1.0)
     judge_batch_concurrency: int = Field(default=8, ge=1, le=16)
-    judge_expected_output_tokens_per_candidate: int = Field(default=180, ge=20, le=500)
+    judge_expected_output_tokens_per_candidate: int = Field(default=240, ge=20, le=500)
     # If a provider still truncates or omits some candidates, re-judge only
     # those missing candidates once.  No verdict is inferred or auto-filled.
     batch_judge_partial_retry_enabled: bool = True
@@ -175,10 +207,26 @@ class EvidenceRetrievalConfig(BaseModel):
             "wenku.baidu.com",
             "qikan.com",
             "fx361.com",
+            "daodoc.com",
+            "jnw.cc",
+            "zixin.com.cn",
+            "zhihu.com",
+            "download.csdn.net",
+            "taodocs.com",
+            "cwjedu.com",
+            "jiaoyubao.cn",
+            "zikaosw.cn",
+            "wiki.cnki.com.cn",
         ]
     )
     preferred_domains: list[str] = Field(
-        default_factory=lambda: ["gov.cn", "moe.gov.cn", "edu.cn"]
+        default_factory=lambda: [
+            "gov.cn",
+            "moe.gov.cn",
+            "edu.cn",
+            "news.cn",
+            "xhsz.news.cn",
+        ]
     )
     low_quality_domains: list[str] = Field(
         default_factory=lambda: [
@@ -188,9 +236,10 @@ class EvidenceRetrievalConfig(BaseModel):
             "toutiao.com",
             "sohu.com",
             "baike.com",
+            "scholat.com",
         ]
     )
-    low_quality_domain_rank_penalty: float = Field(default=0.18, ge=0, le=1)
+    low_quality_domain_rank_penalty: float = Field(default=0.32, ge=0, le=1)
     web_fetch_url_failure_threshold: int = Field(default=2, ge=1, le=10)
     web_fetch_pdf_failure_threshold: int = Field(default=1, ge=1, le=10)
     max_results_per_domain: int = Field(default=1, ge=0)
@@ -315,6 +364,21 @@ class EvidenceRetrievalConfig(BaseModel):
         except Exception:
             pass
         names = {
+            "web_search_provider": "WEB_SEARCH_PROVIDER",
+            "web_search_fallback_enabled": "WEB_SEARCH_FALLBACK_ENABLED",
+            "bocha_base_url": "BOCHA_SEARCH_BASE_URL",
+            "bocha_api_key": "BOCHA_SEARCH_API_KEY",
+            "bocha_search_path": "BOCHA_SEARCH_PATH",
+            "bocha_summary": "BOCHA_SEARCH_SUMMARY",
+            "bocha_freshness": "BOCHA_SEARCH_FRESHNESS",
+            "bocha_summary_max_chars": "BOCHA_SEARCH_SUMMARY_MAX_CHARS",
+            "bocha_ai_search_enabled": "BOCHA_AI_SEARCH_ENABLED",
+            "bocha_ai_search_path": "BOCHA_AI_SEARCH_PATH",
+            "bocha_ai_search_count": "BOCHA_AI_SEARCH_COUNT",
+            "bocha_ai_search_answer": "BOCHA_AI_SEARCH_ANSWER",
+            "bocha_ai_answer_diagnostic_chars": "BOCHA_AI_ANSWER_DIAGNOSTIC_CHARS",
+            "bocha_dual_channel_rank_boost": "BOCHA_DUAL_CHANNEL_RANK_BOOST",
+            "bocha_request_concurrency": "BOCHA_REQUEST_CONCURRENCY",
             "volcano_base_url": "VOLCANO_SEARCH_BASE_URL",
             "volcano_api_key": "VOLCANO_SEARCH_API_KEY",
             "volcano_search_path": "VOLCANO_SEARCH_PATH",

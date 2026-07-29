@@ -9,6 +9,12 @@ from typing import Any
 from .config import EvidenceRetrievalConfig
 from .evidence_judge import DeterministicEvidenceJudge, EvidenceJudge, SingleJudgeBatchAdapter
 from .providers.bisheng_retrieve import BishengRetrieveClient
+from .providers.bocha_web import (
+    BochaAISearchClient,
+    BochaHybridSearchClient,
+    BochaWebSearchClient,
+    FallbackWebSearchClient,
+)
 from .providers.doris_query import DorisQueryClient
 from .providers.volcano_web import VolcanoWebSearchClient
 from .providers.web_content_fetcher import WebContentFetcher
@@ -109,7 +115,32 @@ class EvidenceRetrievalDependencies:
 
     def complete(self, config: EvidenceRetrievalConfig) -> EvidenceRetrievalDependencies:
         if self.web_search is None:
-            self.web_search = VolcanoWebSearchClient(config)
+            if config.web_search_provider == "bocha":
+                web = BochaWebSearchClient(config)
+                ai = BochaAISearchClient(
+                    config,
+                    runtime_state=web._runtime_state,
+                )
+                primary = (
+                    BochaHybridSearchClient(
+                        web,
+                        ai,
+                    )
+                    if config.bocha_ai_search_enabled
+                    else web
+                )
+                if (
+                    config.web_search_fallback_enabled
+                    and config.volcano_api_key is not None
+                ):
+                    self.web_search = FallbackWebSearchClient(
+                        primary,
+                        VolcanoWebSearchClient(config),
+                    )
+                else:
+                    self.web_search = primary
+            else:
+                self.web_search = VolcanoWebSearchClient(config)
         if self.web_fetcher is None:
             self.web_fetcher = WebContentFetcher(config)
         if self.kb_client is None:

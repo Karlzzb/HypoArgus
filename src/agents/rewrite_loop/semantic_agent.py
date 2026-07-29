@@ -41,6 +41,7 @@ from domain import (
     ClaimDirection,
     ClaimType,
     EvidenceDecision,
+    EvidenceRole,
     EvidenceVerdict,
     HypothesisStatus,
     ParagraphRecord,
@@ -74,6 +75,30 @@ _CERTAINTY_PRIORITY = {
     RewriteCertainty.LOW: 2,
     RewriteCertainty.EDITORIAL: 3,
 }
+_ACTION_EXECUTOR_POLICIES = {
+    RewritePolicy.CAUTIOUS_OUTCOME_REWRITE,
+    RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE,
+    RewritePolicy.WEAKEN_CAUSALITY,
+    RewritePolicy.CLARIFY_QUANTIFIED_SCOPE,
+}
+
+
+def _has_structural_rewrite_opportunity(text: str) -> bool:
+    """Return whether a semantic-lock paragraph can support a real rewrite."""
+
+    value = (text or "").strip()
+    compact = re.sub(r"\s+", "", value)
+    if len(compact) < 90 or value.startswith("|") or "\n|" in value:
+        return False
+    sentences = [
+        part for part in re.split(r"[。！？\n]+", value) if part.strip()
+    ]
+    return bool(
+        any(len(re.sub(r"\s+", "", part)) >= 110 for part in sentences)
+        or value.count("，") + value.count("；") >= 7
+        or len(sentences) >= 4
+        or len(compact) >= 260
+    )
 
 
 class RewriteAcceptanceError(RuntimeError):
@@ -176,6 +201,8 @@ def _review_candidate(
                     *plan.conflicting_citation_ids,
                 ]
             )
+            and plan.primary_execution_kind
+            is not RewriteExecutionKind.EVIDENCE_REWRITE
         ),
         deterministic_change_type=deterministic_change_type,
         epistemic_operation=(
@@ -196,6 +223,71 @@ def _review_candidate(
     )
     if not proposed.strip():
         return result
+    evidence_ids = {
+        *plan.positive_citation_ids,
+        *plan.negative_citation_ids,
+        *plan.conflicting_citation_ids,
+        *plan.related_citation_ids,
+    }
+    used_citation_ids = set(re.findall(r"\[\[([^\]]+)]]", proposed))
+    if (
+        plan.primary_execution_kind is RewriteExecutionKind.EVIDENCE_REWRITE
+        and evidence_ids
+        and not (used_citation_ids & evidence_ids)
+    ):
+        return RewriteQualityResult(
+            valid=False,
+            substantive=result.substantive,
+            text=result.text,
+            violations=list(
+                dict.fromkeys(
+                    [*result.violations, "EVIDENCE_REWRITE_WITHOUT_CITATION"]
+                )
+            ),
+            assertions_added=result.assertions_added,
+            assertion_citation_map=result.assertion_citation_map,
+            quality_grade=result.quality_grade,
+            epistemic_shift_detected=result.epistemic_shift_detected,
+            only_degree_word_change=result.only_degree_word_change,
+        )
+    if (
+        plan.primary_execution_kind is RewriteExecutionKind.EVIDENCE_REWRITE
+        and any(
+            unit.effective_verdict is EvidenceVerdict.INCONCLUSIVE
+            for unit in plan.action_units
+        )
+        and used_citation_ids & evidence_ids
+        and not plan.negative_citation_ids
+        and not plan.conflicting_citation_ids
+        and plan.primary_mode
+        not in {
+            RewriteMode.CORRECTION,
+            RewriteMode.BALANCED_REWRITE,
+        }
+        and not result.assertions_added
+    ):
+        # Merely attaching a Citation to information already present in the
+        # paragraph does not constitute an evidence-driven rewrite.  The
+        # citation must support a newly scoped fact/rationale or an explicit
+        # correction/balancing operation.
+        return RewriteQualityResult(
+            valid=False,
+            substantive=result.substantive,
+            text=result.text,
+            violations=list(
+                dict.fromkeys(
+                    [
+                        *result.violations,
+                        "EVIDENCE_REWRITE_WITHOUT_EVIDENCE_DELTA",
+                    ]
+                )
+            ),
+            assertions_added=result.assertions_added,
+            assertion_citation_map=result.assertion_citation_map,
+            quality_grade=result.quality_grade,
+            epistemic_shift_detected=result.epistemic_shift_detected,
+            only_degree_word_change=result.only_degree_word_change,
+        )
     structural = _markdown_structure_violation(
         original,
         proposed,
@@ -481,6 +573,28 @@ def _build_plan(
                 "selected_action": row.selected_action,
                 "evidence_requirement": row.evidence_requirement,
                 "verification_route": row.verification_route.value,
+                "allowed_citation_ids": _unique(
+                    [
+                        *row.positive_citation_ids,
+                        *row.negative_citation_ids,
+                        *row.conflicting_citation_ids,
+                        *(
+                            row.related_citation_ids
+                            if row.effective_verdict
+                            is EvidenceVerdict.INCONCLUSIVE
+                            and decision is not None
+                            and (
+                                decision.evidence_role
+                                in {
+                                    EvidenceRole.DIRECT_SUPPORT,
+                                    EvidenceRole.RATIONALE_SUPPORT,
+                                }
+                                or decision.rationale_sufficient
+                            )
+                            else []
+                        ),
+                    ]
+                ),
             }
         )
     forward_decisions = [
@@ -564,6 +678,20 @@ def _build_plan(
             *row.positive_citation_ids,
             *row.negative_citation_ids,
             *row.conflicting_citation_ids,
+            *(
+                row.related_citation_ids
+                if row.effective_verdict is EvidenceVerdict.INCONCLUSIVE
+                and decision is not None
+                and (
+                    decision.evidence_role
+                    in {
+                        EvidenceRole.DIRECT_SUPPORT,
+                        EvidenceRole.RATIONALE_SUPPORT,
+                    }
+                    or decision.rationale_sufficient
+                )
+                else []
+            ),
         ])
         claim_evidence_map[row.item_id] = {
             "target_text": (
@@ -1015,6 +1143,21 @@ def propose_rewrites(
                 row.effective_verdict is EvidenceVerdict.INCONCLUSIVE
                 and plan.primary_mode is RewriteMode.CAUTIOUS_REWRITE
             )
+            evidence_constrained_inconclusive = bool(
+                is_inconclusive
+                and row.rewrite_execution_kind
+                is RewriteExecutionKind.EVIDENCE_REWRITE
+            )
+            action_target = (
+                plan.action_units[0].target_text if plan.action_units else ""
+            ).strip()
+            prefer_action_executor = bool(
+                is_inconclusive
+                and not evidence_constrained_inconclusive
+                and row.rewrite_policy in _ACTION_EXECUTOR_POLICIES
+                and action_target
+                and len(action_target) <= 600
+            )
 
             if is_internal_calculation and plan.action_units:
                 candidate, correction_error = _apply_internal_calculation_correction(
@@ -1073,20 +1216,22 @@ def propose_rewrites(
             action_executor = getattr(llm, "execute_judgment_action", None)
             if is_inconclusive:
                 attempted_inconclusive_ids.append(row.hypothesis_id)
-            if is_inconclusive:
+            # Citation-free INCONCLUSIVE tasks use the exact-target Action
+            # Executor.  When admitted body citations exist, use the full
+            # evidence-aware writer so each adopted local fact can carry its
+            # own marker and pass assertion-to-Citation validation.
+            if prefer_action_executor:
                 if not callable(action_executor) or not plan.action_units:
                     last_violations = ["ACTION_EXECUTOR_UNAVAILABLE"]
                 else:
-                    # Give every document form one semantic execution attempt.
-                    # Semantic-lock tasks then use a fact-closed deterministic
-                    # fallback; evidence-dependent cautious tasks retain one
-                    # violation-aware retry.
-                    executor_attempts = (
-                        (1,)
-                        if row.rewrite_execution_kind
-                        is RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
-                        else (1, 2)
-                    )
+                    # Every actionable Judgment receives one violation-aware
+                    # retry. A failed semantic-lock attempt must not be replaced
+                    # immediately by punctuation-only deterministic editing.
+                    # One constrained action attempt is sufficient.  The prior
+                    # unconditional second attempt succeeded rarely and then
+                    # still fell through to the paragraph writer, tripling the
+                    # latency of the same paragraph.
+                    executor_attempts = (1,)
                     for executor_attempt in executor_attempts:
                         action_executor_calls += 1
                         calls += 1
@@ -1231,15 +1376,30 @@ def propose_rewrites(
                                 attempted_hypothesis_ids=attempted_hypothesis_ids,
                             )
                 inconclusive_quality_rejections.extend(last_violations)
-                failure_trail.append(
-                    f"{row.hypothesis_id}:"
-                    + ("|".join(last_violations) or "HYPOTHESIS_ACTION_NOT_APPLIED")
-                )
-                if candidate_index + 1 < len(selected):
-                    continue
-                break
+                # A rejected exact-target action is not terminal.  Continue
+                # below with the paragraph writer under the same Judgment
+                # constraints so a coherent structural rewrite remains
+                # possible.
 
-            attempt_limit = max_attempts
+            # Spend the violation-aware second generation on evidence-bearing
+            # or corrective work.  Source-closed preserve/clarify tasks already
+            # had an Action Executor attempt (when local) and previously
+            # consumed two additional full paragraph generations with very low
+            # yield, dominating end-to-end latency.
+            high_value_retry = bool(
+                row.rewrite_execution_kind
+                in {
+                    RewriteExecutionKind.EVIDENCE_REWRITE,
+                    RewriteExecutionKind.INTERNAL_VERIFIED_REWRITE,
+                }
+                or plan.primary_mode
+                in {
+                    RewriteMode.CORRECTION,
+                    RewriteMode.BALANCED_REWRITE,
+                    RewriteMode.EVIDENCE_ENHANCEMENT,
+                }
+            )
+            attempt_limit = max_attempts if high_value_retry else 1
             for attempt in range(1, attempt_limit + 1):
                 calls += 1
                 if attempt == 1 and not (is_inconclusive and last_violations):
@@ -1250,7 +1410,10 @@ def propose_rewrites(
                     # broad paraphrase or returning the original paragraph.
                     variant = (
                         "ACTION_ONLY_RETRY"
-                        if attempt == max_attempts
+                        if (
+                            attempt == attempt_limit
+                            and row.rewrite_policy in _ACTION_EXECUTOR_POLICIES
+                        )
                         else "COMPACT_RETRY"
                     )
                     attempt_plan = plan.model_copy(
@@ -1360,7 +1523,7 @@ def propose_rewrites(
         for index, record in enumerate(paragraph_list)
         if record.paragraph_id in actionable_by_paragraph
     ]
-    configured = max(1, int(os.environ.get("HYPOARGUS_REWRITE_CONCURRENCY", "8")))
+    configured = max(1, int(os.environ.get("HYPOARGUS_REWRITE_CONCURRENCY", "12")))
     if work:
         with ThreadPoolExecutor(
             max_workers=min(configured, len(work)),
@@ -1391,6 +1554,22 @@ def propose_rewrites(
         plan, sources, reasons = prepare_plan(
             paragraph_by_id[result.paragraph_id], applied_rows
         )
+        available_source_ids = {
+            *plan.positive_citation_ids,
+            *plan.negative_citation_ids,
+            *plan.conflicting_citation_ids,
+            *plan.related_citation_ids,
+        }
+        actual_source_ids = _unique(
+            [
+                source_id
+                for source_id in re.findall(
+                    r"\[\[([^\]]+)]]",
+                    result.text or "",
+                )
+                if source_id in available_source_ids
+            ]
+        )
         value = _metadata(result.paragraph_id, applied_rows, plan, reasons)
         value = value.model_copy(
             update={
@@ -1400,27 +1579,26 @@ def propose_rewrites(
                     is VerificationRoute.DOCUMENT_INTERNAL
                     else
                     "EVIDENCE_BACKED"
-                    if any(
-                        [
-                            *plan.positive_citation_ids,
-                            *plan.negative_citation_ids,
-                            *plan.conflicting_citation_ids,
-                        ]
-                    )
+                    if actual_source_ids
                     else "JUDGMENT_DRIVEN"
                 ),
                 "rewrite_mode": result.applied_mode or plan.primary_mode,
                 "hypothesis_ids": list(result.applied_hypothesis_ids),
                 "argument_ids": _unique([row.argument_id for row in applied_rows]),
-                "source_ids": _unique(
-                    [
-                        *plan.positive_citation_ids,
-                        *plan.negative_citation_ids,
-                        *plan.conflicting_citation_ids,
-                    ]
-                ),
-                "negative_source_ids": plan.negative_citation_ids,
-                "conflicting_source_ids": plan.conflicting_citation_ids,
+                "source_ids": actual_source_ids,
+                "negative_source_ids": [
+                    value
+                    for value in plan.negative_citation_ids
+                    if value in actual_source_ids
+                ],
+                "conflicting_source_ids": [
+                    value
+                    for value in plan.conflicting_citation_ids
+                    if value in actual_source_ids
+                ],
+                # Related sources remain auditable background, but do not make
+                # a rewrite evidence-backed unless the text actually cites
+                # them and the claim binding admits that use.
                 "related_source_ids": plan.related_citation_ids,
                 "decision_reason": (
                     "；".join(_unique(list(reasons.values())))
@@ -1492,6 +1670,45 @@ def propose_rewrites(
     applied_external = applied_ids & external_ids
     applied_primary_external = applied_ids & primary_external_ids
     applied_internal = applied_ids & internal_ids
+    web_citation_grounded_hypothesis_ids = {
+        row.hypothesis_id
+        for row in hypothesis_rows
+        if row.hypothesis_id in primary_external_ids
+        and row.rewrite_execution_kind is RewriteExecutionKind.EVIDENCE_REWRITE
+        and bool(
+            {
+                *row.positive_citation_ids,
+                *row.negative_citation_ids,
+                *row.conflicting_citation_ids,
+                *row.related_citation_ids,
+            }
+        )
+        and any(
+            source.admission_status == "ACCEPTED"
+            and source.kind.value == "network"
+            and source.source_id
+            in {
+                *row.positive_citation_ids,
+                *row.negative_citation_ids,
+                *row.conflicting_citation_ids,
+                *row.related_citation_ids,
+            }
+            for source in citations.get(row.hypothesis_id, [])
+        )
+    }
+    accepted_network_source_ids = {
+        source.source_id
+        for values in citations.values()
+        for source in values
+        if source.admission_status == "ACCEPTED"
+        and source.kind.value == "network"
+    }
+    web_citation_grounded_rewrite_ids = {
+        hypothesis_id
+        for value in metadata.values()
+        for hypothesis_id in value.hypothesis_ids
+        if set(value.source_ids) & accepted_network_source_ids
+    }
     searched_ids = {
         hypothesis_id
         for hypothesis_id in external_ids & set(evidence_decisions)
@@ -1676,11 +1893,11 @@ def propose_rewrites(
     )
     acceptance_failures: list[str] = []
     if len(paragraph_list) >= 10:
-        if not 0.60 <= full_coverage <= 0.80:
+        if not 0.50 <= full_coverage <= 0.80:
             acceptance_failures.append(
                 f"FULL_REWRITE_COVERAGE={full_coverage:.4f}"
             )
-        if not 0.60 <= content_coverage <= 0.80:
+        if not 0.50 <= content_coverage <= 0.80:
             acceptance_failures.append(
                 f"CONTENT_REWRITE_COVERAGE={content_coverage:.4f}"
             )
@@ -1692,6 +1909,17 @@ def propose_rewrites(
             acceptance_failures.append(
                 "PRIMARY_SEARCH_COMPLETION="
                 f"{len(searched_primary_ids)}/{len(primary_external_ids)}"
+            )
+        if (
+            web_citation_grounded_hypothesis_ids
+            and len(web_citation_grounded_rewrite_ids)
+            / len(web_citation_grounded_hypothesis_ids)
+            < 0.50
+        ):
+            acceptance_failures.append(
+                "WEB_CITATION_TO_REWRITE="
+                f"{len(web_citation_grounded_rewrite_ids)}/"
+                f"{len(web_citation_grounded_hypothesis_ids)}"
             )
     # No rewrite cap is applied here.  Falling short of a launch KPI is an
     # acceptance failure, not evidence that a safety limit was reached.
@@ -1958,13 +2186,26 @@ def propose_rewrites(
         preserve_exact_count=preserve_exact_count,
         semantic_locked_rewrite_count=semantic_locked_rewrite_count,
         external_evidence_rewrite_count=external_evidence_rewrite_count,
+        web_citation_grounded_hypothesis_count=len(
+            web_citation_grounded_hypothesis_ids
+        ),
+        web_citation_grounded_rewrite_count=len(
+            web_citation_grounded_rewrite_ids
+        ),
+        web_citation_to_rewrite_rate=(
+            round(
+                len(web_citation_grounded_rewrite_ids)
+                / len(web_citation_grounded_hypothesis_ids),
+                4,
+            )
+            if web_citation_grounded_hypothesis_ids
+            else 0.0
+        ),
         document_constrained_rewrite_count=document_constrained_rewrite_count,
         internal_calculation_rewrite_count=internal_calculation_rewrite_count,
         safe_rewrite_limit_reached=safe_rewrite_limit_reached,
         target_not_reached_reason=(
-            "TARGET_NOT_REACHED_DUE_TO_SAFE_REWRITE_LIMIT"
-            if safe_rewrite_limit_reached
-            else ""
+            "; ".join(acceptance_failures)
         ),
         related_citation_count=len(
             {

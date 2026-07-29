@@ -34,6 +34,48 @@ from infra.llm_adapters import _build_judgment_prompt
 from infra.retrieval import RetrievalKind
 
 
+async def test_trace_proxy_keeps_search_events_under_explicit_parent() -> None:
+    """A non-Langfuse wrapper must not turn Search spans into root traces."""
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.starts: list[dict[str, object]] = []
+            self.ends: list[dict[str, object]] = []
+            self._runs: dict[object, object] = {}
+
+        def on_chain_start(self, _serialized, _inputs, **kwargs):
+            self.starts.append(dict(kwargs))
+
+        def on_chain_end(self, _outputs, **kwargs):
+            self.ends.append(dict(kwargs))
+
+    class Proxy:
+        # Deliberately lives in this test module, like the production counting
+        # proxy lives in api_layer.langfuse_wrap.
+        def __init__(self, target) -> None:
+            self.target = target
+
+        def __getattr__(self, name):
+            return getattr(self.target, name)
+
+    recorder = Recorder()
+    trace = SafeTraceEmitter(
+        EvidenceRetrievalConfig(),
+        callbacks=[Proxy(recorder)],
+    )
+    parent_id = "12345678-1234-5678-1234-567812345678"
+    trace.bind_parent("request-parented", {"parent_run_id": parent_id})
+
+    await trace.emit(
+        "planner.completed",
+        {"request_id": "request-parented", "task_id": "task-1"},
+    )
+
+    assert len(recorder.starts) == 2
+    assert str(recorder.starts[0]["parent_run_id"]) == parent_id
+    assert recorder.starts[1]["parent_run_id"] == recorder.starts[0]["run_id"]
+
+
 async def test_candidate_passthrough_skips_judge_and_reaches_judgment_prompt() -> None:
     class ForbiddenJudge:
         uses_llm = False

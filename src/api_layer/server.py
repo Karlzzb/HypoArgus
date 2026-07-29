@@ -117,6 +117,12 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     redactor = Redactor(default_redaction_config())
     langfuse_handler = wrap_langfuse_handler(build_langfuse_callback(), metrics)
 
+    def langfuse_handler_factory(trace_id: str) -> Any | None:
+        return wrap_langfuse_handler(
+            build_langfuse_callback(trace_id=trace_id),
+            metrics,
+        )
+
     async with (
         build_async_checkpointer() as saver,
         PostgresSessionCache(resolve_pg_dsn()) as session_cache,
@@ -126,7 +132,6 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
         retrieval_runtime = lazy_search_agent_runtime()
         rewrite_llm = QwenRewriteLlmClient(
             build_node_chat_model("REWRITE"),
-            callbacks=([langfuse_handler] if langfuse_handler is not None else None),
         )
         orch = Orchestrator(
             agents=_real_agents(retrieval_runtime, rewrite_llm),
@@ -154,6 +159,7 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
             LangGraphBusinessEngine(
                 orch,
                 langfuse_handler=langfuse_handler,
+                langfuse_handler_factory=langfuse_handler_factory,
             ),
             trace_store,
             file_parser=parse_file_to_markdown,

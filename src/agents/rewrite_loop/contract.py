@@ -368,6 +368,9 @@ class RewriteLoopOutcome(BaseModel):
     preserve_exact_count: int = 0
     semantic_locked_rewrite_count: int = 0
     external_evidence_rewrite_count: int = 0
+    web_citation_grounded_hypothesis_count: int = 0
+    web_citation_grounded_rewrite_count: int = 0
+    web_citation_to_rewrite_rate: float = 0.0
     document_constrained_rewrite_count: int = 0
     internal_calculation_rewrite_count: int = 0
     safe_rewrite_limit_reached: bool = False

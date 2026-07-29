@@ -184,7 +184,12 @@ class _LazySearchAgentRuntime:
     async def _ensure_runtime_on_worker(self) -> Any:
         return self._get_runtime()
 
-    async def _isolated_invoke(self, awaitable: Any) -> dict[str, Any]:
+    async def _isolated_invoke(
+        self,
+        awaitable: Any,
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         # PRD §Q4 收尾：vendored 检索子图是 stateless/one-shot，绝不可继承主图 orchestrator
         # 的 checkpointer。但 ``run_coroutine_threadsafe`` 会把调用方（主图 threadpool worker、
         # ``var_child_runnable_config`` 已装主图含 AsyncPostgresSaver 的 config）的 contextvar
@@ -201,21 +206,75 @@ class _LazySearchAgentRuntime:
         from langchain_core.runnables.config import var_child_runnable_config
 
         parent_config = var_child_runnable_config.get()
+        explicit_callbacks = (config or {}).get("callbacks") or []
         parent_callbacks = (parent_config or {}).get("callbacks") or []
-        filtered_config = {"callbacks": parent_callbacks} if parent_callbacks else None
+        callbacks = explicit_callbacks or parent_callbacks
+        filtered_config = {"callbacks": callbacks} if callbacks else None
         token = var_child_runnable_config.set(filtered_config)
         try:
             return cast(dict[str, Any], await awaitable)
         finally:
             var_child_runnable_config.reset(token)
 
-    async def ainvoke(self, payload: Any) -> dict[str, Any]:
-        runtime = await self._get_runtime_async()
-        return await self._isolated_invoke(runtime.ainvoke(payload))
+    async def ainvoke(
+        self,
+        payload: Any,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        worker_loop = _get_worker_loop()
+        if asyncio.get_running_loop() is worker_loop:
+            runtime = self._get_runtime()
+            return await self._isolated_invoke(
+                runtime.ainvoke(payload),
+                config=config,
+            )
+        future = asyncio.run_coroutine_threadsafe(
+            self._ainvoke_on_worker(payload, config=config),
+            worker_loop,
+        )
+        return cast(dict[str, Any], await asyncio.wrap_future(future))
 
-    async def ainvoke_batch(self, payloads: list[Any]) -> dict[str, Any]:
-        runtime = await self._get_runtime_async()
-        return await self._isolated_invoke(runtime.ainvoke_batch(payloads))
+    async def ainvoke_batch(
+        self,
+        payloads: list[Any],
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        worker_loop = _get_worker_loop()
+        if asyncio.get_running_loop() is worker_loop:
+            runtime = self._get_runtime()
+            return await self._isolated_invoke(
+                runtime.ainvoke_batch(payloads),
+                config=config,
+            )
+        future = asyncio.run_coroutine_threadsafe(
+            self._ainvoke_batch_on_worker(payloads, config=config),
+            worker_loop,
+        )
+        return cast(dict[str, Any], await asyncio.wrap_future(future))
+
+    async def _ainvoke_on_worker(
+        self,
+        payload: Any,
+        *,
+        config: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        runtime = self._get_runtime()
+        return await self._isolated_invoke(
+            runtime.ainvoke(payload),
+            config=config,
+        )
+
+    async def _ainvoke_batch_on_worker(
+        self,
+        payloads: list[Any],
+        *,
+        config: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        runtime = self._get_runtime()
+        return await self._isolated_invoke(
+            runtime.ainvoke_batch(payloads),
+            config=config,
+        )
 
     async def aclose(self) -> None:
         runtime = self._runtime

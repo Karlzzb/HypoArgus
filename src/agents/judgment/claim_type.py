@@ -85,8 +85,13 @@ _PROGRAM_VALUE_RE = re.compile(
 _STRONG_NORMATIVE_CONTEXT = (
     "硬性毕业门槛",
     "硬性要求",
+    "强制要求",
+    "毕业要求",
     "必须取得",
+    "至少一项",
+    "在校期间取得",
     "方可毕业",
+    "方能毕业",
     "不可置换",
     "不得",
     "须取得",
@@ -187,6 +192,32 @@ def _matches(text: str, signals: tuple[str, ...]) -> list[str]:
     return [signal for signal in signals if signal in text]
 
 
+def _compact_length(text: str) -> int:
+    return len(re.sub(r"\s+", "", text or ""))
+
+
+def _field_like_claim(
+    claim: str,
+    signals: tuple[str, ...],
+    *,
+    max_length: int,
+) -> list[str]:
+    """Match administrative fields without classifying an entire prose section.
+
+    A long curriculum paragraph may mention a professional name, code, reviewer
+    or course setting incidentally.  Those tokens do not make the paragraph a
+    metadata/configuration field.
+    """
+
+    matched = _matches(claim, signals)
+    if not matched or _compact_length(claim) > max_length:
+        return []
+    sentence_count = len(
+        [value for value in re.split(r"[。！？；\n]+", claim) if value.strip()]
+    )
+    return matched if sentence_count <= 2 else []
+
+
 def classify_claim_type(
     source_claim: str,
     *,
@@ -211,14 +242,14 @@ def classify_claim_type(
     rules.append(
         (
             ClaimType.FORM_FIELD,
-            _matches(context, _FORM_FIELD),
+            _field_like_claim(claim, _FORM_FIELD, max_length=120),
             "命中审批、签字、上传或附录字段",
         )
     )
     rules.append(
         (
             ClaimType.METADATA_FACT,
-            _matches(claim, _METADATA),
+            _field_like_claim(claim, _METADATA, max_length=100),
             "命中专业或文档元数据字段",
         )
     )
@@ -240,8 +271,33 @@ def classify_claim_type(
                 "目标位于毕业门槛、强制要求或制度执行语境",
             )
         )
-    metadata_context_signals = _matches(context, _METADATA_HEADINGS)
-    if metadata_context_signals and len(re.sub(r"\s+", "", claim)) <= 40:
+    # Metadata context is derived from the heading only.  Looking for words
+    # such as “审核” in the whole paragraph/hypothesis caused ordinary
+    # curriculum rules and certificate claims to be misclassified as metadata.
+    heading_context = "\n".join(
+        [
+            heading_path,
+            *[
+                line.strip()
+                for line in paragraph_text.splitlines()
+                if line.lstrip().startswith("#")
+            ][-2:],
+        ]
+    )
+    metadata_context_signals = _matches(heading_context, _METADATA_HEADINGS)
+    metadata_value_like = bool(
+        _field_like_claim(claim, _METADATA, max_length=100)
+        or re.fullmatch(
+            r"(?:[\u4e00-\u9fffA-Za-z（）()·\s]{2,30}\s*)?"
+            r"(?:\d{4,6}|[A-Za-z]{1,8}\d{2,8})",
+            claim,
+        )
+    )
+    if (
+        metadata_context_signals
+        and metadata_value_like
+        and len(re.sub(r"\s+", "", claim)) <= 40
+    ):
         rules.append(
             (
                 ClaimType.METADATA_FACT,
@@ -309,7 +365,11 @@ def classify_claim_type(
             "命中已经发生或取得的经验性成效",
         )
     )
-    program_signals = _matches(claim, _PROGRAM_CONFIGURATION)
+    program_signals = _field_like_claim(
+        claim,
+        _PROGRAM_CONFIGURATION,
+        max_length=180,
+    )
     program_value = _PROGRAM_VALUE_RE.search(claim)
     if program_value:
         program_signals.append(program_value.group(0))

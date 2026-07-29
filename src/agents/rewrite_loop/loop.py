@@ -251,6 +251,8 @@ def run_rewrite_full_loop(
     inp: RewriteLoopInput,
     draft_client: RewriteDraftClient,
     style_guide_path: str | Path,
+    *,
+    enable_llm_repair: bool = True,
 ) -> str | None:
     """逐段 ``draft → lint → audit → revise一次`` full loop，emit ``str | None``。
 
@@ -278,6 +280,15 @@ def run_rewrite_full_loop(
         )
     )
     violations.extend(_envelope_evidence_violations(env, inp.citations))
+    if not enable_llm_repair:
+        # Production performs the authoritative comparison, assertion/Citation
+        # gate and policy checks in ``semantic_agent._review_candidate``.  Do
+        # not multiply every paragraph into draft→audit→revise here.  Structured
+        # evidence-contract violations are still fail-closed; local prose/style
+        # violations are returned to the outer deterministic gate.
+        if _envelope_evidence_violations(env, inp.citations):
+            return None
+        return rewritten or None
     if inp.citations:
         audit_env = draft_client.audit(rewritten, inp)
         violations.extend(_audit_violations_to_lint(audit_env.violations))

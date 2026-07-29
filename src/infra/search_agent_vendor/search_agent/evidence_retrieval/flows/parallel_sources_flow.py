@@ -8,6 +8,7 @@ import re
 import time
 from collections import defaultdict
 from typing import Any
+from urllib.parse import urlparse
 
 from ..chunk_context import build_adjacent_context
 from ..claim_logic import atomize_claim, normalize_reverse_hypothesis
@@ -141,6 +142,17 @@ def _incremental_retrieval_has_expected_benefit(
         if normalized:
             previous_queries.add(normalized)
 
+    permanent_web_failure = any(
+        error.code == ErrorCode.WEB_PROVIDER_ERROR.value and not error.retryable
+        for error in result.errors
+    )
+    remaining_families = {"WEB", "KB", "SQ"} - used_families
+    # A provider-level permanent failure (quota/auth/forbidden) cannot be
+    # repaired by rephrasing the query.  Once the other registered families
+    # have also been attempted, another gap round has zero expected gain.
+    if permanent_web_failure and not (remaining_families - {"WEB"}):
+        return False, "WEB_PROVIDER_PERMANENTLY_UNAVAILABLE"
+
     planned_queries = {
         normalize_query_preserving_numbers(str(query))
         for query in plan.queries
@@ -152,7 +164,7 @@ def _incremental_retrieval_has_expected_benefit(
     # A repeated seed may still be useful when the initial Planner never tried
     # one of the registered source families. Once WEB/KB/SQ were all attempted,
     # replaying the same semantic query has no expected information gain.
-    if {"WEB", "KB", "SQ"} - used_families:
+    if remaining_families:
         return True, "UNTRIED_SOURCE_FAMILY"
     return False, "NO_NOVEL_QUERY_OR_SOURCE"
 
@@ -417,6 +429,7 @@ def build_web_query_variants(
     """
     group = atomize_claim(task.target_text, line_type=task.line_type.value)
     retrieval_query = str(task.retrieval_query or "").strip()
+    planner_query = str(primary.query or "").strip() if primary is not None else ""
     claims = group.atomic_claims or []
     # Use only the first claim's subject for query, not all claims' subjects
     first_claim = claims[0] if claims else None
@@ -442,6 +455,18 @@ def build_web_query_variants(
                     tokens.append(token)
         return " ".join(tokens).strip()
 
+    def bounded_query(value: str, max_length: int = 120) -> str:
+        """Bound a query before validation while retaining its leading intent."""
+
+        compact = " ".join(str(value or "").split())
+        if len(compact) <= max_length:
+            return compact
+        shortened = compact[:max_length].rstrip()
+        # Avoid leaving a truncated year or decimal at the boundary.
+        shortened = re.sub(r"(?:19|20)\d{0,2}$", "", shortened).rstrip()
+        shortened = re.sub(r"\d+\.$", "", shortened).rstrip()
+        return shortened
+
     # Variant 1: time + subject + metric (neutral fact)
     v1 = join_unique(times, subject, metrics)
     # Variant 2: time + subject + numbers (numeric fact)
@@ -454,20 +479,73 @@ def build_web_query_variants(
     # attempts when the neutral and numeric variants collapse to the same
     # text (common for short English numeric claims).
     v5 = join_unique(times, subject, metrics, "官方", "数据")
+    authority_source = " ".join(
+        value
+        for value in (task.target_text, retrieval_query, planner_query)
+        if value
+    )
+    education_markers = (
+        "教育部",
+        "职业教育",
+        "高等职业",
+        "专业代码",
+        "专业目录",
+        "人才培养",
+        "教学标准",
+        "学制",
+        "学分",
+        "课程",
+        "顶岗实习",
+    )
+    authority_site = (
+        "site:moe.gov.cn"
+        if any(marker in authority_source for marker in education_markers)
+        else "site:gov.cn"
+    )
+    recommendation_terms = (
+        "专业教学标准 岗位能力 课程设置"
+        if task.judgment_mode is JudgmentMode.RECOMMENDATION_RATIONALE
+        and any(marker in authority_source for marker in education_markers)
+        else ""
+    )
+    authority_query = join_unique(
+        authority_site,
+        subject,
+        numbers,
+        metrics,
+        times,
+        recommendation_terms,
+    )
     # ``retrieval_query`` is explicitly generated for retrieval and may be a
     # question.  It is a query seed only; task.target_text remains the
     # declarative proposition used by atomization and Evidence Judge.
-    raw = [retrieval_query, v1, v2, v3, v4, v5]
-    # Do not insert primary.query (full target_text) as first variant;
-    # structured variants are shorter and more effective.
+    # The Planner-selected query is the first-class execution decision. The
+    # previous implementation ignored ``primary`` and silently replaced the
+    # Planner output with a deterministic task query, which made the Planner's
+    # authority/source choice ineffective.
+    raw = [
+        (planner_query, "planner selected"),
+        (authority_query, "authoritative source"),
+        (retrieval_query, "retrieval seed"),
+        (v1, "neutral fact"),
+        (v2, "numeric fact"),
+        (v3, "authoritative report"),
+        (v4, "statistics"),
+        (v5, "official data"),
+    ]
     output: list[QueryItem] = []
     seen: set[str] = set()
-    for index, value in enumerate(raw, 1):
+    for value, purpose in raw:
         value = normalize_query_preserving_numbers(value)
         value = re.sub(r"(?<=\d)(?=[A-Za-z\u3400-\u9fff])", " ", value)
         value = re.sub(r"(?<=[A-Za-z\u3400-\u9fff])(?=\d)", " ", value)
+        value = bounded_query(value)
         validation_source = (
-            retrieval_query if retrieval_query and value == retrieval_query else task.target_text
+            planner_query
+            if planner_query and value == normalize_query_preserving_numbers(planner_query)
+            else retrieval_query
+            if retrieval_query and value == normalize_query_preserving_numbers(retrieval_query)
+            else task.target_text
         )
         if not validate_web_query(value, source_text=validation_source):
             continue
@@ -479,16 +557,8 @@ def build_web_query_variants(
         output.append(
             QueryItem(
                 query_id=query_id,
-                query=value[:120],
-                purpose=(
-                    "neutral fact"
-                    if index == 1
-                    else "numeric fact"
-                    if index == 2
-                    else "concise fact"
-                    if index == 3
-                    else "authoritative report"
-                ),
+                query=value,
+                purpose=purpose,
             )
         )
         if len(output) >= max(1, max_variants):
@@ -820,6 +890,8 @@ def _apply_domain_filter(
 def _apply_domain_filter_with_audit(
     candidates: list[EvidenceCandidate],
     config: EvidenceRetrievalConfig,
+    *,
+    enforce_domain_limit: bool = True,
 ) -> tuple[list[EvidenceCandidate], int, int]:
     """Return rows plus separate denylist and per-domain limit counts."""
     from urllib.parse import urlparse
@@ -833,7 +905,11 @@ def _apply_domain_filter_with_audit(
         if any(host == domain or host.endswith("." + domain) for domain in denylist):
             denied += 1
             continue
-        if config.max_results_per_domain and counts.get(host, 0) >= config.max_results_per_domain:
+        if (
+            enforce_domain_limit
+            and config.max_results_per_domain
+            and counts.get(host, 0) >= config.max_results_per_domain
+        ):
             limited += 1
             continue
         counts[host] = counts.get(host, 0) + 1
@@ -855,7 +931,12 @@ def _lexical_rank(
     low_quality_domains: list[str] | None = None,
     low_quality_penalty: float = 0.0,
 ) -> list[EvidenceCandidate]:
-    """Real BM25 plus deterministic exact-value/title/rank features."""
+    """Preserve Bocha semantic order, then refine it with body relevance.
+
+    Bocha already performs hybrid retrieval and semantic reranking.  The local
+    scorer must select the best fetched body window, not replace that ranking
+    with a mostly lexical one.
+    """
     if not candidates:
         return []
     from urllib.parse import urlparse
@@ -877,16 +958,29 @@ def _lexical_rank(
         rank = max(1, int(candidate.metadata.get("rank") or 999))
         host = (urlparse(candidate.source_ref.url or "").hostname or "").casefold()
         exact_hits = sum(value in body for value in exact_values)
+        provider_channels = candidate.metadata.get("provider_channels") or []
+        dual_channel = bool(
+            candidate.metadata.get("dual_channel_match")
+            or (
+                isinstance(provider_channels, list)
+                and len(set(map(str, provider_channels))) > 1
+            )
+        )
+        provider_score = max(
+            candidate.initial_score,
+            1.0 / rank,
+        )
         score = (
-            0.62 * (bm25 / max_bm25)
-            + 0.12 * (len(query_tokens & title_tokens) / max(1, len(query_tokens)))
-            + 0.10 * min(1.0, exact_hits / max(1, len(exact_values)))
-            + 0.10 / rank
+            0.38 * provider_score
+            + 0.30 * (bm25 / max_bm25)
+            + 0.10 * (len(query_tokens & title_tokens) / max(1, len(query_tokens)))
+            + 0.08 * min(1.0, exact_hits / max(1, len(exact_values)))
             + (
-                0.06
+                0.10
                 if any(host == domain or host.endswith("." + domain) for domain in preferred)
                 else 0.0
             )
+            + (0.04 if dual_channel else 0.0)
             - (
                 low_quality_penalty
                 if any(
@@ -1255,7 +1349,12 @@ def get_parallel_shared_cache(
     """Return a process-wide cache shared by separately built batch graphs."""
     provider_namespace: Any = "production"
     if dependencies is not None:
-        production_names = {"VolcanoWebSearchClient", "BishengRetrieveClient"}
+        production_names = {
+            "BochaWebSearchClient",
+            "FallbackWebSearchClient",
+            "VolcanoWebSearchClient",
+            "BishengRetrieveClient",
+        }
         names = {
             dependencies.web_search.__class__.__name__,
             dependencies.kb_client.__class__.__name__,
@@ -2125,6 +2224,11 @@ class ParallelSourcesFlow:
     async def _web(
         self, task: RetrievalTask, query: QueryItem
     ) -> tuple[list[EvidenceCandidate], list[ErrorDetail]]:
+        web_tool = getattr(
+            self.deps.web_search,
+            "provider_name",
+            "web_search",
+        )
         # Search A first, then bounded B/C/D fallbacks until we have enough
         # distinct URLs for a task-level fetch plan.  This avoids the V10.1
         # failure mode where one empty query suppresses the entire Web branch.
@@ -2228,7 +2332,7 @@ class ParallelSourcesFlow:
                         ErrorDetail(
                             code=ErrorCode.WEB_TIMEOUT.value,
                             node="parallel_web",
-                            tool="volcano_global_search",
+                            tool=web_tool,
                             retryable=True,
                             reason=f"Web query {variant.query_id} timed out",
                         )
@@ -2253,6 +2357,7 @@ class ParallelSourcesFlow:
                             if is_timeout(exc)
                             else ErrorCode.WEB_PROVIDER_ERROR
                         )
+                        details = {}
                     query_errors[variant.query_id] = code.value
                     write_web_search_audit(
                         task,
@@ -2268,11 +2373,39 @@ class ParallelSourcesFlow:
                         ErrorDetail(
                             code=code.value,
                             node="parallel_web",
-                            tool="volcano_global_search",
-                            retryable=True,
+                            tool=web_tool,
+                            retryable=(
+                                exc.retryable
+                                if isinstance(exc, RetrievalError)
+                                else is_timeout(exc)
+                            ),
                             reason=(
                                 f"Web query {variant.query_id} failed: {code.value}: "
                                 f"{exc.message}"
+                                + (
+                                    " ["
+                                    + ", ".join(
+                                        f"{key}={details[key]}"
+                                        for key in (
+                                            "provider_availability",
+                                            "http_status",
+                                            "provider_code",
+                                            "provider_message",
+                                        )
+                                        if details.get(key) not in (None, "")
+                                    )
+                                    + "]"
+                                    if any(
+                                        details.get(key) not in (None, "")
+                                        for key in (
+                                            "provider_availability",
+                                            "http_status",
+                                            "provider_code",
+                                            "provider_message",
+                                        )
+                                    )
+                                    else ""
+                                )
                                 if isinstance(exc, RetrievalError)
                                 else f"Web query {variant.query_id} failed: {type(exc).__name__}"
                             ),
@@ -2321,7 +2454,7 @@ class ParallelSourcesFlow:
                     ErrorDetail(
                         code=ErrorCode.WEB_NO_RESULT.value,
                         node="parallel_web",
-                        tool="volcano_global_search",
+                        tool=web_tool,
                         retryable=True,
                         reason="All Web query variants returned no results",
                     )
@@ -2340,46 +2473,83 @@ class ParallelSourcesFlow:
                     )
                 ]
                 non_article_path_count = len(rows) - len(article_rows)
-                article_rows, denylist_count, domain_limit_count = _apply_domain_filter_with_audit(
-                    article_rows, self.config
-                )
-                domain_filtered = denylist_count + domain_limit_count
-                fetch_budget = max(2, self.config.web_fetch_top_n)
-                selected = _lexical_rank(
-                    query.query,
+                article_rows, denylist_count, _ = _apply_domain_filter_with_audit(
                     article_rows,
-                    top_k=min(fetch_budget, self.config.web_keep_top_k_urls, len(article_rows)),
+                    self.config,
+                    enforce_domain_limit=False,
+                )
+                fetch_budget = max(2, self.config.web_fetch_top_n)
+                previously_seen_urls = self.seen_web_urls_by_task[task.task_id]
+                duplicate_url_skipped = sum(
+                    canonical_url(row.source_ref.url or "") in previously_seen_urls
+                    for row in article_rows
+                )
+                circuit_skipped = sum(
+                    canonical_url(row.source_ref.url or "") in self.web_fetch_circuit_open
+                    for row in article_rows
+                )
+                eligible_rows = [
+                    row
+                    for row in article_rows
+                    if canonical_url(row.source_ref.url or "")
+                    not in previously_seen_urls
+                    and canonical_url(row.source_ref.url or "")
+                    not in self.web_fetch_circuit_open
+                ]
+                ranked_rows = _lexical_rank(
+                    query.query,
+                    eligible_rows,
+                    top_k=len(eligible_rows),
                     preferred_domains=self.config.preferred_domains,
                     low_quality_domains=self.config.low_quality_domains,
                     low_quality_penalty=self.config.low_quality_domain_rank_penalty,
                 )
-                previously_seen_urls = self.seen_web_urls_by_task[task.task_id]
-                duplicate_url_skipped = sum(
-                    canonical_url(row.source_ref.url or "") in previously_seen_urls
-                    for row in selected
+                ranked_rows, _, domain_limit_count = _apply_domain_filter_with_audit(
+                    ranked_rows,
+                    self.config,
+                    enforce_domain_limit=True,
                 )
-                selected = [
+                selection_limit = min(
+                    fetch_budget,
+                    self.config.web_keep_top_k_urls,
+                    len(ranked_rows),
+                )
+                preferred = {
+                    value.casefold().lstrip(".")
+                    for value in self.config.preferred_domains
+                }
+                preferred_rows = [
                     row
-                    for row in selected
-                    if canonical_url(row.source_ref.url or "")
-                    not in previously_seen_urls
+                    for row in ranked_rows
+                    for host in [
+                        (urlparse(row.source_ref.url or "").hostname or "")
+                        .casefold()
+                        .rstrip(".")
+                    ]
+                    if host
+                    and any(
+                        host == domain or host.endswith("." + domain)
+                        for domain in preferred
+                    )
                 ]
+                # Keep up to two authoritative documents in every task fetch
+                # plan when the provider actually returned them. Remaining
+                # slots still follow the hybrid semantic ranking.
+                selected = preferred_rows[: min(2, selection_limit)]
+                selected_ids = {row.candidate_id for row in selected}
+                selected.extend(
+                    row
+                    for row in ranked_rows
+                    if row.candidate_id not in selected_ids
+                )
+                selected = selected[:selection_limit]
+                domain_filtered = denylist_count + domain_limit_count
                 previously_seen_urls.update(
                     canonical_url(row.source_ref.url or "")
                     for row in selected
                     if canonical_url(row.source_ref.url or "")
                 )
-                circuit_skipped = sum(
-                    canonical_url(row.source_ref.url or "") in self.web_fetch_circuit_open
-                    for row in selected
-                )
                 if circuit_skipped:
-                    selected = [
-                        row
-                        for row in selected
-                        if canonical_url(row.source_ref.url or "")
-                        not in self.web_fetch_circuit_open
-                    ]
                     circuit = self.metrics.setdefault(
                         "web_fetch_circuit",
                         {
@@ -2567,7 +2737,7 @@ class ParallelSourcesFlow:
                 ErrorDetail(
                     code=ErrorCode.WEB_TIMEOUT.value,
                     node="parallel_web",
-                    tool="volcano_global_search",
+                    tool=web_tool,
                     retryable=True,
                     reason="parallel Web deadline reached",
                 )
@@ -2584,7 +2754,7 @@ class ParallelSourcesFlow:
                     ErrorDetail(
                         code=ErrorCode.WEB_TIMEOUT.value,
                         node="parallel_web",
-                        tool="volcano_global_search",
+                        tool=web_tool,
                         retryable=True,
                         reason="Web provider request timed out",
                         timeout_layer=layer,
@@ -2596,7 +2766,7 @@ class ParallelSourcesFlow:
                 ErrorDetail(
                     code=ErrorCode.WEB_PROVIDER_ERROR.value,
                     node="parallel_web",
-                    tool="volcano_global_search",
+                    tool=web_tool,
                     retryable=True,
                     reason=f"{type(exc).__name__}: Web failed",
                 )
@@ -4503,10 +4673,29 @@ class ParallelSourcesFlow:
         unique_calls = []
         duplicate_call_count = 0
         tool_budget_exhausted = False
+        permanent_web_failure = any(
+            error.code == ErrorCode.WEB_PROVIDER_ERROR.value
+            and not error.retryable
+            for error in result.errors
+        )
         for call in gap_decision.calls:
             if task.task_id not in {
                 str(value) for value in call.arguments.get("target_task_ids") or []
             }:
+                continue
+            if permanent_web_failure and call.tool_family == "WEB":
+                self.observation_pool.add(
+                    observation_id=(
+                        f"{call.tool_call_id}:{task.task_id}:provider-unavailable"
+                    ),
+                    task_id=task.task_id,
+                    iteration=round_number,
+                    tool_family=call.tool_family,
+                    tool_name=call.tool_name,
+                    status=ObservationStatus.SKIPPED,
+                    query=call.arguments,
+                    error_code="WEB_PROVIDER_PERMANENTLY_UNAVAILABLE",
+                )
                 continue
             signature = self._tool_call_signature(call, task.task_id)
             if signature in self.executed_tool_signatures[task.task_id]:
@@ -4682,6 +4871,11 @@ class ParallelSourcesFlow:
                     call.tool_family == "KB"
                 )
                 if isinstance(value, BaseException):
+                    retryable = (
+                        value.retryable
+                        if isinstance(value, RetrievalError)
+                        else is_timeout(value)
+                    )
                     gap_errors.append(
                         ErrorDetail(
                             code=(
@@ -4693,7 +4887,7 @@ class ParallelSourcesFlow:
                             ),
                             node="gap_retrieve",
                             tool=call.tool_name,
-                            retryable=True,
+                            retryable=retryable,
                             reason=f"{type(value).__name__}: incremental retrieval failed",
                         )
                     )

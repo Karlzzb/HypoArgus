@@ -816,13 +816,28 @@ def _build_rewrite_prompt(
                 if target:
                     line += f"\n  存在分歧的假说：{target}"
             elif verdict == "INCONCLUSIVE" and action:
-                # The raw, unverified hypothesis is deliberately not presented
-                # as writable content.  Only its pre-declared source-closed
-                # cautious action may reach the writer.
+                allowed_citations = [
+                    str(value)
+                    for value in row.get("allowed_citation_ids", [])
+                    if str(value)
+                ]
                 line = f"- [执行动作 {item_id} | INCONCLUSIVE] {action}"
                 if target:
                     line += f"\n  待限定原文主张：{target}"
-                line += "\n  约束：不得采用未证实假说，只能处理上述原文主张的确定性或口径。"
+                if allowed_citations:
+                    line += (
+                        "\n  已准入局部证据："
+                        + "、".join(allowed_citations)
+                        + "\n  约束：整体假说仍未完全证实；但可把引用正文直接支持的"
+                        "局部事实写入对应句并紧邻标注 Citation，或依据反驳证据删除/"
+                        "纠正原文中的错误局部命题。不得把局部证据外推为当前学校已实施、"
+                        "已达成或必须执行整个建议。"
+                    )
+                else:
+                    line += (
+                        "\n  约束：不得采用未证实假说，只能处理上述原文主张的"
+                        "确定性或口径，不得新增外部事实。"
+                    )
             else:
                 continue
             if requirement:
@@ -880,8 +895,9 @@ def _build_rewrite_prompt(
         "删除或弱化；CONFLICT 改为条件化/分情况/并列观点；INCONCLUSIVE 只能降低确定性、"
         "删除无证据强归因或做编辑优化。\n"
         "- REVERSE_REVISION_HYPOTHESIS 是修订建议：SUPPORTED 可采用；REFUTED 不得采用，"
-        "只作为负向约束；CONFLICT 仅部分或条件化采用；INCONCLUSIVE 只能审慎表达，禁止"
-        "新增确定事实。\n"
+        "只作为负向约束；CONFLICT 仅部分或条件化采用；INCONCLUSIVE 不等于无证据："
+        "若该 item 的 allowed_citation_ids 非空，可写入这些引用直接支持的局部事实或"
+        "理由并逐句标注，但不得宣称整个假说已证实；若为空，则只能做原文封闭式审慎编辑。\n"
         "- 同一段落的兼容动作必须合并为一版文本。allowed_assertions 是可写边界，"
         "forbidden_assertions 与 rejected_hypothesis_ids 是硬禁止项。claim_evidence_map 按item_id"
         "绑定主张与允许Citation，任何新增断言只能使用其对应item允许的source_id，禁止在段落来源池中交叉取用。\n"
@@ -980,6 +996,9 @@ REWRITE_COMPACT_RETRY_INSTRUCTIONS = """\
 13. 对 FORMAL_STYLE_VIOLATION / BROKEN_CJK_TOKEN_SPACING / ORIGINAL_DOMAIN_TERM_DROPPED /
     SEMANTIC_INTENSITY_CHANGED，恢复正式公文语气、中文专名、具体机制及程度范围限定词。
 14. RATIONALE_SUPPORT 只能写成建议，禁止写成课程‘已增加/已设置/已实施’。
+15. 对 EVIDENCE_REWRITE_WITHOUT_EVIDENCE_DELTA，不得只给原文已有句子挂 Citation；
+    必须从准入引文中提取一条与目标命题直接相关的新局部事实、必要性理由或适用边界，
+    写入对应句并紧邻标注 [[source_id]]。若素材不能提供这种证据增量，则返回空文本。
 """
 
 
@@ -1204,6 +1223,27 @@ def _build_judgment_action_prompt(
                 "INSUBSTANTIVE_REWRITE": (
                     "若无法完成可见的结构、重复或逻辑改进，返回executed=false。"
                 ),
+                "LOW_VALUE_SEMANTIC_LOCKED_REWRITE": (
+                    "禁止只替换几个近义词。长段应压缩重复论述并重组至少两个句子或层次；"
+                    "短句应完成明确的句法重组，否则返回executed=false。"
+                ),
+                "REWRITE_DUPLICATED_CONTENT": (
+                    "删除新增的重复句、重复注释或重复列表项，每项信息只保留一次。"
+                ),
+                "COMPLIANCE_CLAIM_STRENGTHENED": (
+                    "不得把“对接”强化成“逐项匹配/完全符合”；改为限定范围或需要逐项核验。"
+                ),
+                "COMPLIANCE_SCOPE_LIMITATION_NOT_VISIBLE": (
+                    "必须明确写出适用条件、适用范围、需结合实际核验或仅供对照，"
+                    "不能只换一个合规动词。"
+                ),
+                "OUTCOME_REWRITE_ACTION_NOT_VISIBLE": (
+                    "只有原文明确声称成效已经发生时，才能改为目标、计划或待评价结果；"
+                    "不得用近义词替换冒充成效降级。"
+                ),
+                "OUTCOME_POLICY_APPLIED_TO_NORMATIVE_REQUIREMENT": (
+                    "该目标属于必须、至少、方可等规范要求，禁止改成目标、计划、争取或预期。"
+                ),
             }.get(code)
             if guidance and guidance not in violation_guidance:
                 violation_guidance.append(guidance)
@@ -1233,7 +1273,12 @@ def _build_judgment_action_prompt(
         "禁止在原句后机械追加“待核验/以最终为准”而不改变核心主张。\n"
         "6. target_before必须逐字等于原文定位主张；executed=true时replacement_text必须"
         "是非空且有实质变化的局部替换文本；无法安全执行则executed=false并填写skip_reason。\n\n"
-        "7. epistemic_operation必须且只能选择下列一个枚举："
+        "7. 质量要求：禁止只做“依据→根据、实行→实施、唯一→独特”等近义词替换。"
+        "当target_before超过300字且策略为PRESERVE_*时，必须在不改变事实的前提下完成"
+        "实质冗余压缩和句群重组：通常压缩5%～20%，至少重组两个句子或两个并列层次；"
+        "不得把自然、准确的原词替换成抽象生硬词。表格不得增删行列，也不得重复注释。"
+        "短目标必须完成明确的句法、范围、因果或规范表达改进，而不是只改几个字。\n"
+        "8. epistemic_operation必须且只能选择下列一个枚举："
         "WEAKEN_ABSOLUTE_CLAIM、FACT_TO_GOAL、FACT_TO_PLAN、FACT_TO_CONDITION、"
         "ADD_SCOPE_LIMITATION、ADD_VERIFICATION_BOUNDARY、WEAKEN_CAUSALITY、"
         "CLARIFY_STATISTICAL_SCOPE、SEMANTIC_LOCKED_REWRITE、"
@@ -1465,7 +1510,7 @@ class QwenRewriteLlmClient:
         callbacks: list[Any] | None = None,
         metadata: dict[str, Any] | None = None,
         run_name: str = "",
-    ) -> "QwenRewriteLlmClient":
+    ) -> QwenRewriteLlmClient:
         """Return a request-scoped clone with callbacks and trace metadata.
 
         The server keeps one process-wide rewrite adapter.  Mutating its callback
@@ -1485,7 +1530,13 @@ class QwenRewriteLlmClient:
         )
 
     def _invoke_config(self, operation: str) -> dict[str, Any]:
-        config: dict[str, Any] = {"callbacks": self._callbacks}
+        config: dict[str, Any] = {}
+        # Do not overwrite the active LangGraph child CallbackManager with an
+        # empty or process-global handler list.  Omitting this key allows
+        # LangChain to inherit the current node parent, including in copied
+        # worker-thread contexts.
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
         if self._metadata:
             config["metadata"] = self._metadata
         base_name = self._run_name or "rewrite"
@@ -1669,7 +1720,12 @@ class QwenRewriteLlmClient:
             decision_reasons=dict(decision_reasons or {}),
             rewrite_plan=rewrite_plan,
         )
-        return run_rewrite_full_loop(inp, self, STYLE_GUIDE_PATH)
+        return run_rewrite_full_loop(
+            inp,
+            self,
+            STYLE_GUIDE_PATH,
+            enable_llm_repair=False,
+        )
 
     def execute_judgment_action(
         self,

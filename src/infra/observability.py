@@ -24,11 +24,17 @@ docstring）。本模块只负责构造那个 callback handler——把 Langfuse
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 from pathlib import Path
 from typing import Any
 
-__all__ = ["build_langfuse_callback", "langfuse_env_present"]
+__all__ = [
+    "build_langfuse_callback",
+    "langfuse_env_present",
+    "stable_langfuse_trace_id",
+]
 
 
 def _load_env_file(path: Path) -> None:
@@ -62,7 +68,22 @@ def langfuse_env_present() -> bool:
     )
 
 
-def build_langfuse_callback() -> Any | None:
+def stable_langfuse_trace_id(value: str) -> str:
+    """Return the 32-hex trace id required by the Langfuse SDK.
+
+    Business job ids already end in a UUID-like 32-hex token.  Reusing that
+    token lets the two LangGraph drives on either side of HITL-1 belong to one
+    Langfuse trace.  Non-standard ids are mapped deterministically instead of
+    creating another unrelated root trace.
+    """
+
+    match = re.search(r"([0-9a-fA-F]{32})$", str(value or "").strip())
+    if match:
+        return match.group(1).lower()
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()[:32]
+
+
+def build_langfuse_callback(*, trace_id: str | None = None) -> Any | None:
     """构造 Langfuse LangChain callback handler；未配置 / 未安装时返回 ``None``。
 
     先 ``setdefault`` 加载 cwd 下 ``.env``（不覆盖已导出的环境变量），再检查三变量齐全；
@@ -78,4 +99,8 @@ def build_langfuse_callback() -> Any | None:
         from langfuse.langchain import CallbackHandler
     except ImportError:
         return None
+    if trace_id:
+        return CallbackHandler(
+            trace_context={"trace_id": stable_langfuse_trace_id(trace_id)}
+        )
     return CallbackHandler()

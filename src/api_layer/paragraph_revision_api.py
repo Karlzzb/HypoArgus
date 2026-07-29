@@ -20,6 +20,12 @@ from agents.retrieval import (
 from agents.rewrite_loop import propose_single_paragraph_rewrite
 from api_layer.errors import ApiError, ErrorCode
 from api_layer.evidence_api import _get_chat
+from api_layer.result_projector import (
+    _normalized_rewrite_text,
+    _public_diagnosis_content,
+    _public_revision_basis,
+    _public_revision_reason,
+)
 from api_layer.talent_jobs import JobProgressReporter, TalentProgramJobService
 from api_layer.talent_models import (
     BusinessStageCode,
@@ -389,7 +395,11 @@ async def run_single_paragraph_revision(
                 status=diagnosis_status,
                 status_name=_status_name(diagnosis_status),
                 title="原文论据核验",
-                content=decision.reason or decision.target_text,
+                content=_public_diagnosis_content(
+                    decision,
+                    decision.target_text,
+                    decision.target_text,
+                ),
                 effective_verdict=verdict,
                 confidence=decision.confidence,
                 source_ids=list(decision.citation_ids),
@@ -408,7 +418,11 @@ async def run_single_paragraph_revision(
         else DiagnosisStatus.PASS
     )
     revisions = []
-    if req.paragraph_id in proposed:
+    if (
+        req.paragraph_id in proposed
+        and _normalized_rewrite_text(req.paragraph_text)
+        != _normalized_rewrite_text(proposed[req.paragraph_id])
+    ):
         metadata = rewrite.rewrite_metadata.get(req.paragraph_id) if rewrite else None
         source_ids = list(metadata.source_ids) if metadata is not None else []
         rewrite_type = (
@@ -425,16 +439,8 @@ async def run_single_paragraph_revision(
                 target=req.paragraph_text,
                 original_text=req.paragraph_text,
                 proposed_text=proposed[req.paragraph_id],
-                reason=(
-                    metadata.decision_reason
-                    if metadata is not None and metadata.decision_reason
-                    else "根据证据裁决选择相应改写力度；证据不足时仅做保守编辑。"
-                ),
-                basis=(
-                    "ORIGINAL_EVIDENCE"
-                    if source_ids
-                    else "EDITORIAL_ONLY_NO_EXTERNAL_FACT"
-                ),
+                reason=_public_revision_reason(metadata, rewrite_type),
+                basis=_public_revision_basis(rewrite_type),
                 source_ids=source_ids,
             )
         )
@@ -474,7 +480,7 @@ async def run_single_paragraph_revision(
                 status=paragraph_status,
                 diagnosis_ids=[row.diagnosis_id for row in diagnosis_rows],
                 revision_id=revisions[0].revision_id if revisions else None,
-                proposed_content=proposed.get(req.paragraph_id),
+                proposed_content=revisions[0].proposed_text if revisions else None,
             )
         ],
         diagnoses=diagnosis_rows,

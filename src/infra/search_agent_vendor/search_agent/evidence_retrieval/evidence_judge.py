@@ -8,21 +8,22 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
 
 from .config import EvidenceRetrievalConfig
 from .errors import ErrorCode
-from .prompt_loader import load_prompt
 from .prompt_factory import PromptFactory
+from .prompt_loader import load_prompt
 from .schemas import (
     ClaimJudgeResult,
     ErrorDetail,
     EvidenceCandidate,
     EvidenceItem,
-    EvidenceRole,
     EvidenceRelation,
+    EvidenceRole,
     EvidenceScores,
     JudgeResult,
     JudgmentMode,
@@ -1173,6 +1174,56 @@ def normalize_judge_item(
     return normalized, warnings
 
 
+def _unique_near_candidate_key(
+    task_id: str | None,
+    candidate_id: str,
+    candidate_keys: list[tuple[str, str]],
+) -> tuple[str, str] | None:
+    """Repair a one/two-character LLM transcription error without positional binding.
+
+    Candidate IDs are random, long stable identifiers.  A unique near match is
+    safe to repair; task IDs alone are not, because tasks in the same request
+    share a long prefix.  We therefore select by candidate ID first and use the
+    task ID only as a compatibility check.
+    """
+
+    value = str(candidate_id or "").strip()
+    if len(value) < 12:
+        return None
+    ranked: list[tuple[float, tuple[str, str]]] = []
+    for key in candidate_keys:
+        candidate_value = key[1]
+        if abs(len(value) - len(candidate_value)) > 2:
+            continue
+        ratio = SequenceMatcher(
+            None,
+            value,
+            candidate_value,
+            autojunk=False,
+        ).ratio()
+        if ratio >= 0.94:
+            ranked.append((ratio, key))
+    ranked.sort(key=lambda row: row[0], reverse=True)
+    if not ranked:
+        return None
+    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.03:
+        return None
+    best_ratio, best_key = ranked[0]
+    if best_ratio < 0.94:
+        return None
+    if task_id:
+        task_value = str(task_id).strip()
+        task_ratio = SequenceMatcher(
+            None,
+            task_value,
+            best_key[0],
+            autojunk=False,
+        ).ratio()
+        if abs(len(task_value) - len(best_key[0])) > 3 or task_ratio < 0.94:
+            return None
+    return best_key
+
+
 def map_judge_results_to_candidates(
     parsed_items: list[dict[str, Any]],
     candidates: dict[tuple[str, str], EvidenceCandidate],
@@ -1201,7 +1252,27 @@ def map_judge_results_to_candidates(
             key: tuple[str, str] | None = None
 
             if tid and cid:
-                key = (str(tid), str(cid))
+                proposed_key = (str(tid), str(cid))
+                if proposed_key in candidates:
+                    key = proposed_key
+                else:
+                    exact_candidate_matches = by_candidate_id.get(str(cid), [])
+                    if len(exact_candidate_matches) == 1:
+                        key = exact_candidate_matches[0]
+                    else:
+                        key = _unique_near_candidate_key(
+                            str(tid),
+                            str(cid),
+                            candidate_keys,
+                        )
+                    if key is not None:
+                        _logger.info(
+                            "Repaired Judge id transcription: task_id=%s candidate_id=%s -> %s/%s",
+                            tid,
+                            cid,
+                            key[0],
+                            key[1],
+                        )
             elif cid:
                 matches = by_candidate_id.get(str(cid), [])
                 if len(matches) == 1:
@@ -1426,9 +1497,6 @@ def map_judge_results_to_candidates(
                         )
                     except ValueError:
                         claim_role = EvidenceRole.CONTEXT_ONLY
-                    # Kept in the schema for backward compatibility, but the
-                    # Candidate Judge is not the owner of final sufficiency.
-                    claim_rationale_sufficient = False
                     if claim_mode == JudgmentMode.FACT_VERIFICATION:
                         if re.search(
                             r"无法直接(?:支持|确认|反驳|否定)|cannot directly (?:support|refute)",

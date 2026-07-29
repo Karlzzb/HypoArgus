@@ -28,6 +28,8 @@ claim_results 写入 results，必须且只能在 neutral_results 中写一次 t
 - 极性必须以 Claim 本身为基准：Claim“实践教学学时占比不低于60%”遇到引文“实践性教学学时原则上不少于总学时的60%”属于 SUPPORT，绝不能判为 REFUTE；只有引文明确表示低于60%、未达到60%或该要求不成立时才是 REFUTE。
 - “规范要求”与“实际完成”不得混淆：Claim“本校/本专业实验实训项目开出率100%”遇到政策“开出率应达到100%”，只能说明目标要求，不能证明本校已经达到；应判 NEUTRAL/BACKGROUND_ONLY。
 - “其他主体案例”不得外推当前主体：另一所学校、另一家公司或其他地区达到100%，不能 SUPPORT 当前文档主体已经达到100%；主体不一致时判 NEUTRAL/WRONG_ENTITY 或 WRONG_STATISTICAL_SCOPE。
+- “特定人群政策”不得外推一般人群：退役士兵、残疾学生、试点班或某个特定专业适用的免修、资助、认定政策，不能 SUPPORT “所有学生/本专业全体学生均适用”；人群范围不一致时必须判 NEUTRAL/WRONG_STATISTICAL_SCOPE。
+- verification_query 只用于找到候选；真正的裁决对象始终是 task.target 与 atomic_claims。候选回答了检索问题，不等于支持目标命题。尤其当目标含具体数值、主体、适用范围或肯否极性时，必须逐项对照 atomic_claim，不得对“问题得到了回答”判 SUPPORT。
 - RECOMMENDATION_RATIONALE 中，“未逐字出现最终建议”本身不是 NEUTRAL 理由；但必须有真实引文具体支撑建议的前提或合理性，否则仍为 NEUTRAL/CONTEXT_ONLY。
 - SUPPORT、REFUTE、SUPPLEMENT 的 quoted_spans 必须非空，且逐字存在于候选 content。
 - 每个 claim_results 必须返回 judgment_mode、evidence_role、rationale_sufficient；rationale_sufficient 是聚合器保留字段，在候选级固定返回 false。

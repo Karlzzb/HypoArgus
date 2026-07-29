@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
@@ -82,6 +83,57 @@ def _accepted_sources(sources: list[Source]) -> dict[str, Source]:
         for source in sources
         if source.admission_status == "ACCEPTED"
     }
+
+
+def _authoritative_source(source: Source) -> bool:
+    """Return whether a source may establish policy/configuration obligations."""
+
+    if source.kind.value in {"knowledge_base", "structured"}:
+        return True
+    host = (urlparse(source.locator or "").hostname or "").casefold()
+    origin = (source.origin or "").casefold()
+    return (
+        host.endswith(".gov.cn")
+        or host == "gov.cn"
+        or host.endswith(".edu.cn")
+        or host == "edu.cn"
+        or "moe.gov.cn" in host
+        or origin.endswith(".gov.cn")
+        or origin.endswith(".edu.cn")
+    )
+
+
+def _expand_semantic_rewrite_target(
+    target: str,
+    paragraph_text: str,
+    *,
+    policy: RewritePolicy,
+    verdict: EvidenceVerdict | None,
+) -> str:
+    """Use the full prose paragraph when the requested operation is structural.
+
+    Previously a long paragraph-level hypothesis was executed against one short
+    source sentence. A few synonym substitutions then passed the local action
+    gate while the API exposed the whole paragraph as a successful rewrite.
+    """
+
+    if verdict is not EvidenceVerdict.INCONCLUSIVE:
+        return target
+    if policy not in {
+        RewritePolicy.PRESERVE_AND_CLARIFY,
+        RewritePolicy.PRESERVE_NORMATIVE_STRENGTH,
+    }:
+        return target
+    paragraph = (paragraph_text or "").strip()
+    if (
+        len(re.sub(r"\s+", "", paragraph)) < 300
+        or len(paragraph) > 5000
+        or "|" in paragraph
+    ):
+        return target
+    if len(re.sub(r"\s+", "", target)) >= len(re.sub(r"\s+", "", paragraph)) * 0.7:
+        return target
+    return paragraph
 
 
 def _citation_groups(
@@ -440,6 +492,7 @@ def _hypothesis_row(
     admitted, positive, negative, conflict, related = _citation_groups(
         decision, sources
     )
+    admitted_source_by_id = _accepted_sources(sources)
     verdict = decision.effective_verdict if decision is not None else None
     target = (
         hypothesis.source_claim.strip()
@@ -464,6 +517,25 @@ def _hypothesis_row(
         verdict or EvidenceVerdict.INCONCLUSIVE,
         claim_type_decision.claim_type,
         internal_check,
+    )
+    if claim_type_decision.claim_type in {
+        ClaimType.NORMATIVE_REQUIREMENT,
+        ClaimType.METADATA_FACT,
+        ClaimType.PROGRAM_CONFIGURATION,
+    }:
+        authoritative_ids = {
+            source_id
+            for source_id, source in admitted_source_by_id.items()
+            if _authoritative_source(source)
+        }
+        positive = [value for value in positive if value in authoritative_ids]
+        negative = [value for value in negative if value in authoritative_ids]
+        conflict = list(dict.fromkeys([*positive, *negative]))
+    target = _expand_semantic_rewrite_target(
+        target,
+        paragraph_text,
+        policy=policy,
+        verdict=verdict,
     )
     execution_kind = policy_execution_kind(policy, internal_check)
     selected_action = _selected_hypothesis_action(hypothesis, verdict)
@@ -598,14 +670,81 @@ def _hypothesis_row(
                 )
             decision_actionable = bool(selected_action)
             eligible = decision_actionable and blocked is None
-            allowed = [selected_action] if eligible else []
+            # INCONCLUSIVE describes the whole hypothesis.  It does not mean
+            # that an admitted local fact is unusable.  CONTEXT_ONLY material,
+            # however, remains background and must not be promoted into a
+            # rewrite merely because it was returned by Search.
+            usable_related = bool(
+                related
+                and (
+                    decision.evidence_role
+                    in {
+                        EvidenceRole.DIRECT_SUPPORT,
+                        EvidenceRole.RATIONALE_SUPPORT,
+                    }
+                    or decision.rationale_sufficient
+                )
+            )
+            evidence_constrained = bool(positive or negative or usable_related)
+            if evidence_constrained and not internal:
+                # The overall hypothesis can remain INCONCLUSIVE while one or
+                # more atomic/local facts have admitted body citations.  Those
+                # citations may constrain a cautious rewrite; they do not turn
+                # the whole hypothesis into SUPPORTED.
+                execution_kind = RewriteExecutionKind.EVIDENCE_REWRITE
+                if (
+                    hypothesis.relation
+                    in {
+                        HypothesisRelation.ADVANCE,
+                        HypothesisRelation.EXPAND,
+                    }
+                    and decision.evidence_role is EvidenceRole.RATIONALE_SUPPORT
+                ):
+                    selected_action = (
+                        f"围绕原文中的“{target}”，仅采纳准入引文能够直接论证的"
+                        f"必要性、趋势、问题或改进价值，对建议“{hypothesis.text}”"
+                        "作局部、条件化表达，并将 Citation 紧邻证据增量句；"
+                        "不得宣称学校已经实施或完整建议已经被证明。"
+                    )
+                elif positive:
+                    selected_action = (
+                        f"{selected_action} 同时把准入引文直接支持、且原文尚未表达的"
+                        "一条局部事实或适用边界写入对应句并紧邻标注 Citation；"
+                        "不得只给原文已有内容挂引用。"
+                    )
+                elif negative:
+                    selected_action = (
+                        f"{selected_action} 依据准入反驳引文纠正对应局部命题并紧邻"
+                        "标注 Citation；不得改动无关事实。"
+                    )
+            elif not internal:
+                # CONTEXT_ONLY citations are retained for audit, but the
+                # executable rewrite remains source-closed.
+                execution_kind = RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
+            allowed = (
+                [
+                    selected_action,
+                    (
+                        "仅可写入准入引用直接支持的局部事实，并在对应句后标注该引用；"
+                        "不得据此宣称整个假说已经获得证明。"
+                    ),
+                ]
+                if eligible and evidence_constrained
+                else [selected_action]
+                if eligible
+                else []
+            )
             forbidden = (
-                [f"不得将以下原文主张原样保留为未经限定的确定性结论：{target}"]
+                [
+                    f"不得将以下原文主张原样保留为未经限定的确定性结论：{target}",
+                    "不得把局部证据外推为当前学校已经实施、已经达成或必须执行的结论。",
+                ]
                 if target
                 else []
             )
-            positive = []
-            negative = []
+            # Do not clear accepted SUPPORT/REFUTE citations here.  Doing so
+            # severed Search/Judge from Rewrite and made every INCONCLUSIVE
+            # edit appear citation-free even when atomic evidence was admitted.
             conflict = []
         elif verdict is EvidenceVerdict.REFUTED:
             # An OPPOSE/fact-check hypothesis being refuted means the original

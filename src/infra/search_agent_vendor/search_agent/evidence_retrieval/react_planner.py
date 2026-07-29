@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import dataclass, field
 from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -168,6 +168,10 @@ class ReActPlanner:
             "required_tools 是任务硬性要求，不是工具白名单；工具可用性只由已注册工具决定。"
             "如果 required_tools 包含 SQ，必须规划真实 SQ 场景。"
             "可以在同一轮并行调用多个工具；不要生成 SQL、表名、API 地址或未定义参数。"
+            "WEB 查询必须围绕裁决命题的核心实体、关系和数值生成短查询，"
+            "优先命中政府、高校、标准发布机构或原始报告；涉及政策、标准、专业代码等"
+            "权威事实时，应加入发布机构名称或准确的 site: 官方域名限定，"
+            "不得只复述整段命题，也不得优先检索文库、聚合站或个人博客。"
             f"本轮最多调用 {self.config.max_tool_calls_per_iteration} 个工具。"
             + (
                 "这是增量补查轮：只围绕 Observation 中的 evidence_gap 和 missing_slots "
@@ -195,12 +199,20 @@ class ReActPlanner:
         # have no explicit hard requirement.
         families: set[ToolFamily] = required or {"WEB", "KB"}
         if "WEB" in families:
+            web_query = str(
+                getattr(tasks[0], "retrieval_query", None)
+                or getattr(tasks[0], "neutral_retrieval_query", None)
+                or tasks[0].target_text
+            ).strip()
             decision.add_call(
                 PlannerToolCall(
                     tool_call_id=f"planner-fallback-{uuid.uuid4().hex}",
                     tool_name="react_web_search",
                     tool_family="WEB",
-                    arguments={"query": str(tasks[0].target_text), "target_task_ids": task_ids},
+                    arguments={
+                        "query": f"{web_query} 官方 原始来源",
+                        "target_task_ids": task_ids,
+                    },
                 )
             )
         if "KB" in families:

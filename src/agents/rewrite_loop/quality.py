@@ -145,6 +145,11 @@ _ACHIEVED_EFFECT_MARKERS = (
     "增强了",
     "达到了",
     "形成了",
+    "建立了",
+    "完成了",
+    "设置了",
+    "开设了",
+    "纳入了",
 )
 _NOVEL_ASSERTION_ACTION_MARKERS = (
     "新增",
@@ -269,9 +274,11 @@ _SOURCE_ACTUAL_MARKERS = (
 )
 _NORMATIVE_STRENGTH_MARKERS = (
     "应", "须", "必须", "要求", "执行", "达到", "引导", "遵守", "掌握", "具备",
+    "不得", "方可", "至少", "不低于", "不高于", "红线",
 )
 _NORMATIVE_WEAKENING_MARKERS = (
     "可能", "通常", "一般情况下", "努力", "预期", "个人差异", "待核验", "探索",
+    "计划为", "目标",
 )
 _CONFIGURATION_FORBIDDEN_ADDITIONS = (
     "通常", "一般情况下", "以招生简章为准", "招生简章", "计划为", "待核验",
@@ -943,10 +950,10 @@ def _substantive_change(
     if not original_core:
         return False
     if original_core == revised_core:
-        return _meaningful_structural_edit(
-            _strip_trivial_editorial_changes(original),
-            _strip_trivial_editorial_changes(revised),
-        )
+        # Punctuation, whitespace and line-break changes are presentation edits,
+        # not substantive paragraph rewrites. They must never inflate the
+        # product rewrite count.
+        return False
     if _known_short_form_rewrite(original, revised):
         return True
 
@@ -995,6 +1002,227 @@ def _substantive_change(
     return (changed >= 20 and ratio <= 0.98) or (
         sentence_delta >= 1 and changed >= 8
     )
+
+
+def _introduced_duplicate_content(original: str, candidate: str) -> bool:
+    """Detect newly duplicated clauses or list items hidden inside a rewrite."""
+
+    def unit_list(text: str) -> list[str]:
+        values: list[str] = []
+        for raw in re.split(r"[\n。！？；]+", text or ""):
+            normalized = normalize_for_comparison(
+                re.sub(r"^\s*(?:[-*]|\(?\d+[.)、）]?)\s*", "", raw)
+            )
+            if 18 <= len(normalized) <= 260:
+                values.append(normalized)
+        return values
+
+    before_values = unit_list(original)
+    after_values = unit_list(candidate)
+    before = Counter(before_values)
+    after = Counter(after_values)
+    if any(
+        count >= 2 and count > before.get(unit, 0)
+        for unit, count in after.items()
+    ):
+        return True
+
+    def near_duplicate_count(values: list[str]) -> int:
+        count = 0
+        for index, left in enumerate(values):
+            for right in values[index + 1 :]:
+                length_ratio = min(len(left), len(right)) / max(
+                    len(left), len(right)
+                )
+                if length_ratio < 0.72:
+                    continue
+                if (
+                    SequenceMatcher(
+                        None, left, right, autojunk=False
+                    ).ratio()
+                    >= 0.88
+                ):
+                    count += 1
+        return count
+
+    return near_duplicate_count(after_values) > near_duplicate_count(before_values)
+
+
+def _semantic_locked_action_has_value(
+    target: str,
+    replacement: str,
+    policy: RewritePolicy,
+) -> bool:
+    """Reject synonym shuffling while retaining real local restructuring."""
+
+    original_core = normalize_for_comparison(target)
+    revised_core = normalize_for_comparison(replacement)
+    if not original_core or not revised_core or original_core == revised_core:
+        return False
+    if _known_short_form_rewrite(target, replacement):
+        return True
+    if _introduced_duplicate_content(target, replacement):
+        return False
+
+    ratio = SequenceMatcher(
+        None,
+        original_core,
+        revised_core,
+        autojunk=False,
+    ).ratio()
+    changed = _changed_character_count(original_core, revised_core)
+    length = max(len(original_core), len(revised_core))
+    sentence_delta = abs(
+        len(re.findall(r"[。！？；]", target))
+        - len(re.findall(r"[。！？；]", replacement))
+    )
+    list_delta = abs(
+        len(re.findall(r"(?m)^\s*(?:[-*]|\d+[.)、])\s+", target))
+        - len(re.findall(r"(?m)^\s*(?:[-*]|\d+[.)、])\s+", replacement))
+    )
+    paragraph_delta = abs(
+        len(re.findall(r"\n\s*\n", target))
+        - len(re.findall(r"\n\s*\n", replacement))
+    )
+    compression = max(0.0, (len(original_core) - len(revised_core)) / len(original_core))
+    changed_ratio = changed / length if length else 0.0
+    structural = sentence_delta >= 1 or list_delta >= 1 or paragraph_delta >= 1
+    structural_change_floor = (
+        6
+        if length < 80
+        else 10
+        if length < 300
+        else max(20, int(length * 0.025))
+    )
+    meaningful_structural = bool(
+        structural
+        and changed >= structural_change_floor
+        and ratio <= (0.97 if length >= 300 else 0.96)
+    )
+    substantial_reordering = ratio <= 0.78 and changed_ratio >= 0.20
+
+    if policy is RewritePolicy.PRESERVE_AND_CLARIFY:
+        return (
+            meaningful_structural
+            or compression >= 0.06
+            or substantial_reordering
+        )
+    if policy is RewritePolicy.PRESERVE_NORMATIVE_STRENGTH:
+        return (
+            meaningful_structural
+            or compression >= 0.05
+            or (ratio <= 0.82 and changed_ratio >= 0.15)
+        )
+
+    if policy in {
+        RewritePolicy.PRESERVE_METADATA,
+        RewritePolicy.PRESERVE_CONFIGURATION,
+        RewritePolicy.PRESERVE_FORM_FIELD,
+    }:
+        return meaningful_structural or compression >= 0.04 or (
+            changed >= 8 and ratio <= 0.85
+        )
+    if length < 80:
+        return (changed >= 10 and ratio <= 0.86) or (
+            sentence_delta >= 1 and changed >= 6
+        )
+    if length < 300:
+        return (
+            changed >= max(14, int(length * 0.06)) and ratio <= 0.92
+        ) or (sentence_delta >= 1 and changed >= 6)
+    return (
+        changed >= max(28, int(length * 0.045))
+        and ratio <= 0.955
+    ) or (sentence_delta >= 2 and changed >= 16) or (
+        list_delta >= 2 and changed >= 20
+    )
+
+
+_STRONG_REQUIREMENT_MARKERS = (
+    "强制要求",
+    "硬性要求",
+    "必须",
+    "不得",
+    "方可",
+    "方能",
+    "须",
+    "至少",
+    "不低于",
+    "不高于",
+    "毕业要求",
+    "红线",
+)
+_OUTCOME_FACT_MARKERS = (
+    "已形成",
+    "已建立",
+    "已实现",
+    "已完成",
+    "已达到",
+    "取得了",
+    "显著提升",
+    "全面满足",
+    "实际完成",
+    "实际达到",
+)
+_OUTCOME_GOAL_MARKERS = (
+    "目标",
+    "计划",
+    "拟",
+    "力求",
+    "预期",
+    "逐步",
+    "待评价",
+)
+_COMPLIANCE_SCOPE_MARKERS = (
+    "部分符合",
+    "一定程度",
+    "在适用条件下",
+    "在适用范围内",
+    "具体以",
+    "需结合",
+    "需核实",
+    "根据实际",
+    "可作为参考",
+    "对照",
+)
+
+
+def _policy_action_violations(
+    target: str,
+    replacement: str,
+    policy: RewritePolicy,
+) -> list[str]:
+    """Validate that the policy's promised business action is actually visible."""
+
+    original = str(target or "")
+    revised = str(replacement or "")
+    violations: list[str] = []
+    if policy is RewritePolicy.CAUTIOUS_OUTCOME_REWRITE:
+        if any(marker in original for marker in _STRONG_REQUIREMENT_MARKERS):
+            violations.append("OUTCOME_POLICY_APPLIED_TO_NORMATIVE_REQUIREMENT")
+        original_outcomes = {
+            marker for marker in _OUTCOME_FACT_MARKERS if marker in original
+        }
+        removed_outcomes = {
+            marker for marker in original_outcomes if marker not in revised
+        }
+        introduced_goals = {
+            marker
+            for marker in _OUTCOME_GOAL_MARKERS
+            if marker in revised and marker not in original
+        }
+        if not original_outcomes or not removed_outcomes or not introduced_goals:
+            violations.append("OUTCOME_REWRITE_ACTION_NOT_VISIBLE")
+    elif policy is RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE:
+        if (
+            "对接" in original
+            and any(marker in revised for marker in ("符合", "满足", "匹配"))
+            and not any(marker in original for marker in ("符合", "满足", "匹配"))
+        ):
+            violations.append("COMPLIANCE_CLAIM_STRENGTHENED")
+        if not any(marker in revised for marker in _COMPLIANCE_SCOPE_MARKERS):
+            violations.append("COMPLIANCE_SCOPE_LIMITATION_NOT_VISIBLE")
+    return list(dict.fromkeys(violations))
 
 
 def _source_text(source: Source) -> str:
@@ -1464,6 +1692,11 @@ def _formal_style_violations(original: str, candidate: str) -> list[str]:
             violations.append(f"FORMAL_STYLE_VIOLATION:{marker}")
     if _BROKEN_CJK_SPACE_RE.search(candidate) and not _BROKEN_CJK_SPACE_RE.search(original):
         violations.append("BROKEN_CJK_TOKEN_SPACING")
+    if (
+        re.search(r"(?:这一体现了|这体现了了|该体现了了)", candidate)
+        and not re.search(r"(?:这一体现了|这体现了了|该体现了了)", original)
+    ):
+        violations.append("MALFORMED_DEMONSTRATIVE")
     return violations
 
 
@@ -1626,7 +1859,11 @@ def _certainty_escalated(original: str, candidate: str) -> bool:
         marker in candidate_plain and marker not in original_plain
         for marker in ("官方要求", "明确规定", "权威认证", "最新行业标准", "必须")
     )
-    return new_universal or new_authority
+    new_achieved_state = any(
+        marker in candidate_plain and marker not in original_plain
+        for marker in _ACHIEVED_EFFECT_MARKERS
+    )
+    return new_universal or new_authority or new_achieved_state
 
 
 def _claim_overlap(assertion: str, target: str) -> float:
@@ -1768,7 +2005,7 @@ def _citation_allowed_for_assertion(
             continue
         target = str(row.get("target_text") or "").strip()
         verdict = str(row.get("effective_verdict") or "").upper()
-        if verdict not in {"SUPPORTED", "REFUTED", "CONFLICT"}:
+        if verdict not in {"SUPPORTED", "REFUTED", "CONFLICT", "INCONCLUSIVE"}:
             continue
         judgment_mode = str(row.get("judgment_mode") or "").upper()
         evidence_role = str(row.get("evidence_role") or "").upper()
@@ -1780,7 +2017,13 @@ def _citation_allowed_for_assertion(
         if rationale_mode:
             if assertion_type == "IMPLEMENTED_STATE":
                 continue
-            if assertion_type != "RECOMMENDATION" or not rationale_sufficient:
+            if assertion_type != "RECOMMENDATION":
+                continue
+            # For a fully SUPPORTED recommendation the aggregate rationale flag
+            # remains mandatory.  An INCONCLUSIVE task may nevertheless use one
+            # admitted RATIONALE_SUPPORT quote to justify a scoped "可考虑/建议
+            # 评估" sentence; it must not be rewritten as an implemented state.
+            if verdict != "INCONCLUSIVE" and not rationale_sufficient:
                 continue
             if source is None or not _recommendation_evidence_compatible(
                 assertion, target, source
@@ -1875,13 +2118,20 @@ def quality_review(
         )
     effective_original = _strip_trivial_editorial_changes(original)
     effective_candidate = _strip_trivial_editorial_changes(candidate)
+    exact_semantic_action_has_value = bool(
+        str(epistemic_operation or "").upper() == "SEMANTIC_LOCKED_REWRITE"
+        and epistemic_target
+        and epistemic_replacement
+        and _semantic_locked_action_has_value(
+            epistemic_target,
+            epistemic_replacement,
+            rewrite_policy,
+        )
+    )
     if (
         normalize_for_comparison(effective_original)
         == normalize_for_comparison(effective_candidate)
-        and not _meaningful_structural_edit(effective_original, effective_candidate)
-        and not _deterministic_change_substantive(
-            original, candidate, deterministic_change_type
-        )
+        and not exact_semantic_action_has_value
     ):
         early_violations = [
             "NO_OP_REWRITE",
@@ -1937,6 +2187,8 @@ def quality_review(
         violations.append("PARAGRAPH_SEMANTIC_CONFLICT")
     if consistency.grammar_punctuation_errors:
         violations.append("GRAMMAR_PUNCTUATION_ERROR")
+    if _introduced_duplicate_content(original, candidate):
+        violations.append("REWRITE_DUPLICATED_CONTENT")
 
     if rewrite_policy is RewritePolicy.PRESERVE_NORMATIVE_STRENGTH:
         missing_normative = [
@@ -1951,6 +2203,17 @@ def quality_review(
         ]
         if missing_normative or introduced_weakening:
             violations.append("NORMATIVE_STRENGTH_WEAKENED")
+    if rewrite_policy is RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE:
+        strengthened_compliance = (
+            "对接" in original
+            and any(marker in candidate for marker in ("符合", "满足", "匹配"))
+            and not any(marker in original for marker in ("符合", "满足", "匹配"))
+        ) or any(
+            marker in candidate and marker not in original
+            for marker in ("完全符合", "严格符合", "全面满足", "逐项符合")
+        )
+        if strengthened_compliance:
+            violations.append("COMPLIANCE_CLAIM_STRENGTHENED")
     if rewrite_policy is RewritePolicy.PRESERVE_CONFIGURATION:
         forbidden_configuration = [
             marker
@@ -2100,6 +2363,14 @@ def quality_review(
         epistemic_operation,
     )
     operation_name = str(epistemic_operation or "").upper()
+    if epistemic_target and epistemic_replacement:
+        violations.extend(
+            _policy_action_violations(
+                epistemic_target,
+                epistemic_replacement,
+                rewrite_policy,
+            )
+        )
     force_epistemic_substantive = (
         source_closed_cautious
         and epistemic_shift.detected
@@ -2113,13 +2384,24 @@ def quality_review(
     force_semantic_action_substantive = (
         operation_name == "SEMANTIC_LOCKED_REWRITE"
         and epistemic_shift.detected
-        and _substantive_change(
+        and (
+            len(normalize_for_comparison(original)) < 120
+            or len(normalize_for_comparison(epistemic_target))
+            / max(1, len(normalize_for_comparison(original)))
+            >= 0.20
+        )
+        and _semantic_locked_action_has_value(
             epistemic_target,
             epistemic_replacement,
-            mode=mode,
-            validated_external_assertion=False,
+            rewrite_policy,
         )
     )
+    if (
+        operation_name == "SEMANTIC_LOCKED_REWRITE"
+        and epistemic_shift.detected
+        and not force_semantic_action_substantive
+    ):
+        violations.append("LOW_VALUE_SEMANTIC_LOCKED_REWRITE")
     if epistemic_shift.only_degree_word_change:
         violations.append("ONLY_DEGREE_WORD_CHANGE")
 

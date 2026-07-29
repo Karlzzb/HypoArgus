@@ -49,6 +49,29 @@ _NEGATED_THRESHOLD_RE = re.compile(
     r"(?:未达到|没有达到|(?<!不)低于|(?<!不)少于|不足|不符合|并非)"
 )
 
+# Population-scoped rules must not be generalized to all students/employees.
+# This guard is deliberately deterministic because a lexical Judge can easily
+# mistake a policy for retired soldiers, disabled students or a pilot cohort
+# as evidence for a programme-wide rule.
+_GENERAL_POPULATION_RE = re.compile(
+    r"(?:所有|全部|全体|任何)?(?:学生|学员|在校生|毕业生|学习者)"
+)
+_SPECIAL_POPULATION_GROUPS: dict[str, tuple[str, ...]] = {
+    "RETIRED_SERVICE": ("退役士兵", "退役军人", "自主就业退役士兵"),
+    "DISABILITY": ("残疾学生", "残障学生", "残疾人"),
+    "POVERTY_SUPPORT": ("家庭经济困难学生", "脱贫家庭学生", "低保学生"),
+    "PILOT_COHORT": ("试点学生", "试点班", "实验班", "首批学员"),
+    "SPECIFIC_MAJOR": ("本专业学生", "该专业学生"),
+}
+_LOCAL_PROGRAM_RULE_RE = re.compile(
+    r"(?:本校|我校|本专业|本方案|本项目).{0,40}"
+    r"(?:允许|接受|认可|免修|免考|学分认定|替代|规定|实行|设置|要求)"
+)
+_NATIONAL_NORMATIVE_SOURCE_RE = re.compile(
+    r"(?:教育部|国务院|全国人民代表大会|国家标准|法律|行政法规).{0,40}"
+    r"(?:规定|要求|办法|条例|标准|通知)"
+)
+
 
 def _norm_relation_text(text: str) -> str:
     value = str(text or "").casefold().replace("％", "%")
@@ -187,6 +210,46 @@ def check_scope_compatibility(target_text: str, evidence_text: str) -> ScopeComp
         if target[field_name] and evidence[field_name] and not set(target[field_name]) & set(evidence[field_name]):
             reasons.append(reason)
 
+    target_value = str(target_text or "")
+    evidence_value = str(evidence_text or "")
+    target_population_groups = {
+        name
+        for name, markers in _SPECIAL_POPULATION_GROUPS.items()
+        if any(marker in target_value for marker in markers)
+    }
+    evidence_population_groups = {
+        name
+        for name, markers in _SPECIAL_POPULATION_GROUPS.items()
+        if any(marker in evidence_value for marker in markers)
+    }
+    if (
+        _GENERAL_POPULATION_RE.search(target_value)
+        and evidence_population_groups
+        and not target_population_groups
+    ):
+        reasons.append("WRONG_STATISTICAL_SCOPE")
+    elif (
+        target_population_groups
+        and evidence_population_groups
+        and not target_population_groups.intersection(evidence_population_groups)
+    ):
+        reasons.append("WRONG_STATISTICAL_SCOPE")
+
+    # A rule published by another school can be useful background, but it
+    # cannot establish that the current programme already permits or requires
+    # the same action. National universally applicable normative text remains
+    # eligible and is checked by the ordinary subject/slot rules.
+    if (
+        _LOCAL_PROGRAM_RULE_RE.search(target_value)
+        and not _NATIONAL_NORMATIVE_SOURCE_RE.search(evidence_value)
+    ):
+        target_entities = _organization_entities(target_value)
+        evidence_entities = _organization_entities(evidence_value)
+        if evidence_entities and (
+            not target_entities or not target_entities.intersection(evidence_entities)
+        ):
+            reasons.append("WRONG_SUBJECT_SCOPE")
+
     # Education-plan claims often omit “本校/本专业” because the current
     # document supplies that subject implicitly. A policy target or another
     # institution's achieved rate cannot establish the current plan's actual
@@ -250,9 +313,19 @@ def apply_claim_scope_guard(
         or ""
     )
     evidence_span = " ".join(value for value in judgment.quoted_spans if value).strip()
+    evidence_context = " ".join(
+        value
+        for value in (
+            candidate.title,
+            evidence_span,
+            candidate.content,
+            candidate.source_ref.url or "",
+        )
+        if value
+    ).strip()
     judgment = _repair_obvious_polarity(
         claim_text,
-        evidence_span or candidate.content,
+        evidence_context,
         judgment,
     )
     if (
@@ -279,7 +352,7 @@ def apply_claim_scope_guard(
                 "numeric_override_allowed": True,
             }
         )
-    report = check_scope_compatibility(claim_text, evidence_span or candidate.content)
+    report = check_scope_compatibility(claim_text, evidence_context)
     explicit = {
         NeutralReason.WRONG_ENTITY: "WRONG_SUBJECT_SCOPE",
         NeutralReason.WRONG_YEAR: "WRONG_TIME_SCOPE",

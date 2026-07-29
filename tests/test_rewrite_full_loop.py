@@ -107,6 +107,26 @@ def test_clean_draft_no_violations_no_revise():
     assert llm.audit_count == 1  # citations 非空 → 调一次 audit
 
 
+def test_production_single_pass_skips_nested_audit_and_revise():
+    """Outer rewrite gate owns retry; one paragraph attempt is one generation."""
+
+    clean = RewriteDraftEnvelope(
+        rewritten_text="重写段含社会主义核心价值观与工匠精神。[[s1]]"
+    )
+    llm = FakeRewriteDraftClient([clean], [AuditEnvelope()])
+
+    out = run_rewrite_full_loop(
+        _inp(),
+        llm,
+        GUIDE,
+        enable_llm_repair=False,
+    )
+
+    assert out == clean.rewritten_text
+    assert llm.draft_count == 1
+    assert llm.audit_count == 0
+
+
 # --------------------------------------------------------------------------- #
 # slice 2：audit 违规 → 触发一次 revise、不再二次自审
 # --------------------------------------------------------------------------- #

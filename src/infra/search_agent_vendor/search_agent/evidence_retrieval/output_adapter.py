@@ -467,6 +467,11 @@ def _conclusion_summary(
         return f"现有有效引用反驳“{target}”。"
     if verdict == "CONFLICT":
         return f"关于“{target}”的有效引用相互冲突。"
+    if any(row.citation_ids for row in atomic):
+        return (
+            f"现有有效引用可用于修订“{target}”中的局部事实、理由或适用边界，"
+            "但尚不足以证明完整命题。"
+        )
     return f"关于“{target}”的有效引用不足，无法形成确定结论。"
 
 
@@ -696,6 +701,25 @@ def build_public_output(
             ),
             default=0.0,
         )
+        # ``VerificationResult.evidence_role`` describes the task-level
+        # conclusion.  For an overall INCONCLUSIVE task it used to collapse to
+        # CONTEXT_ONLY even when one atomic claim had an admitted body quote
+        # classified as DIRECT_SUPPORT/RATIONALE_SUPPORT.  That severed the
+        # Search -> Rewrite contract: the Citation survived, but downstream
+        # treated it as unusable background. Preserve the strongest role of
+        # accepted, non-neutral local evidence while keeping the overall
+        # verdict INCONCLUSIVE.
+        accepted_roles = {
+            row.judgment.evidence_role
+            for row in accepted_task_citations
+            if row.relation in {"SUPPORT", "REFUTE"}
+        }
+        effective_evidence_role = result.verification.evidence_role.value
+        if verdict == "INCONCLUSIVE":
+            if "RATIONALE_SUPPORT" in accepted_roles:
+                effective_evidence_role = "RATIONALE_SUPPORT"
+            elif "DIRECT_SUPPORT" in accepted_roles:
+                effective_evidence_role = "DIRECT_SUPPORT"
         decisions.append(
             TaskDecision(
                 task_id=result.task_id,
@@ -759,7 +783,7 @@ def build_public_output(
                 ],
                 termination_reason=result.termination_reason.value,
                 judgment_mode=result.verification.judgment_mode.value,
-                evidence_role=result.verification.evidence_role.value,
+                evidence_role=effective_evidence_role,
                 rationale_sufficient=result.verification.rationale_sufficient,
             )
         )

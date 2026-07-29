@@ -28,7 +28,12 @@ def redact(value: Any, config: EvidenceRetrievalConfig, key: str = "") -> Any:
         return [redact(v, config, key) for v in value[:50]]
     if isinstance(value, str):
         value = _BEARER.sub("Bearer [REDACTED]", value)
-        for secret in (config.volcano_api_key, config.bisheng_token, config.doris_password):
+        for secret in (
+            config.bocha_api_key,
+            config.volcano_api_key,
+            config.bisheng_token,
+            config.doris_password,
+        ):
             if secret is not None:
                 raw = secret.get_secret_value()
                 if raw:
@@ -179,7 +184,12 @@ class SafeTraceEmitter:
             parent_run_id = current[1]
         for callback in self.callbacks:
             try:
-                if callback.__class__.__module__.startswith("langfuse") and hasattr(callback, "on_chain_start"):
+                # Production wraps Langfuse in a failure-counting proxy whose
+                # module is ``api_layer.langfuse_wrap``.  Capability detection
+                # is therefore required; module-name detection silently routed
+                # every Search/Judge event through ``on_custom_event`` and made
+                # them appear as independent top-level traces.
+                if hasattr(callback, "on_chain_start"):
                     self._ensure_root(callback, request_id, run_id)
                     child_id = uuid.uuid4()
                     metadata = _build_metadata(safe, self.config, self.sanitizer)
@@ -250,7 +260,7 @@ class SafeTraceEmitter:
         }
         for callback in self.callbacks:
             try:
-                if callback.__class__.__module__.startswith("langfuse") and hasattr(callback, "on_chain_start"):
+                if hasattr(callback, "on_chain_start"):
                     self._ensure_root(callback, request_id, root_run_id)
                     value = callback.on_chain_start(
                         {"name": name}, safe, run_id=child_id,
@@ -339,7 +349,7 @@ class SafeTraceEmitter:
 
         for callback in self.callbacks:
             try:
-                if callback.__class__.__module__.startswith("langfuse") and hasattr(callback, "on_chain_start"):
+                if hasattr(callback, "on_chain_start"):
                     self._ensure_root(callback, request_id, run_id)
                     cb_started = callback.on_chain_start(
                         {"name": name}, safe, run_id=child_id,
@@ -380,7 +390,7 @@ class SafeTraceEmitter:
                     self._update_observation_metadata(callback, child_id, merged)
             for callback in self.callbacks:
                 try:
-                    if callback.__class__.__module__.startswith("langfuse") and hasattr(callback, "on_chain_end"):
+                    if hasattr(callback, "on_chain_end"):
                         if span_data.get("_error") and hasattr(callback, "on_chain_error"):
                             cb_error = callback.on_chain_error(
                                 caught or RuntimeError(span_data.get("_error_message", "operation failed")),
@@ -424,7 +434,7 @@ class SafeTraceEmitter:
 
         for callback in self.callbacks:
             try:
-                if callback.__class__.__module__.startswith("langfuse") and hasattr(callback, "on_chat_model_start"):
+                if hasattr(callback, "on_chat_model_start"):
                     self._ensure_root(callback, request_id, run_id)
                     invocation_params = {
                         "_type": "ChatOpenAI",
@@ -453,7 +463,7 @@ class SafeTraceEmitter:
                     # observation via the StatefulSpanClient. on_chat_model_start
                     # sometimes only sets model + input, not the full metadata.
                     self._update_observation_metadata(callback, child_id, observation_metadata)
-                elif callback.__class__.__module__.startswith("langfuse") and hasattr(callback, "on_llm_start"):
+                elif hasattr(callback, "on_llm_start"):
                     self._ensure_root(callback, request_id, run_id)
                     serialized = {"name": name, "id": [name], "model": model or {}}
                     cb_started = callback.on_llm_start(
@@ -533,7 +543,7 @@ class SafeTraceEmitter:
             # on_llm_end fires. This is the path Langfuse SDK persists.
             for callback in self.callbacks:
                 try:
-                    if callback.__class__.__module__.startswith("langfuse") and hasattr(callback, "on_llm_end"):
+                    if hasattr(callback, "on_llm_end"):
                         # StatefulSpanClient may be removed from callback._runs
                         # by on_llm_end, so persist final metadata first.
                         self._update_observation_metadata(callback, child_id, final_metadata)
@@ -576,7 +586,7 @@ class SafeTraceEmitter:
                                 )
                             if inspect.isawaitable(cb_end):
                                 await cb_end
-                    elif callback.__class__.__module__.startswith("langfuse") and hasattr(callback, "on_chain_end"):
+                    elif hasattr(callback, "on_chain_end"):
                         self._update_observation_metadata(callback, child_id, final_metadata)
                         cb_end = callback.on_chain_end(output, run_id=child_id, parent_run_id=parent_run_id)
                         if inspect.isawaitable(cb_end):

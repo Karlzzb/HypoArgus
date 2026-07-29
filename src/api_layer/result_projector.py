@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,6 +35,8 @@ from domain import (
     ParagraphRecord,
     ProgramContext,
     RewriteEligibility,
+    RewriteExecutionKind,
+    RewritePolicy,
 )
 from infra.retrieval import RetrievalKind, Source
 
@@ -160,6 +163,91 @@ def _hypothesis_owner_map(
 
 def _normalized_text(value: str) -> str:
     return re.sub(r"\s+", "", value or "")
+
+
+def _normalized_rewrite_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value or "")
+    return "".join(
+        char
+        for char in normalized
+        if not char.isspace()
+        and not unicodedata.category(char).startswith(("P", "S"))
+    ).casefold()
+
+
+_PUBLIC_REWRITE_REASONS: dict[RewritePolicy, str] = {
+    RewritePolicy.EVIDENCE_ENHANCEMENT: "根据已核验资料补充并明确相关表述。",
+    RewritePolicy.EVIDENCE_CORRECTION: "根据已核验资料修正原文中不准确的表述。",
+    RewritePolicy.BALANCED_REWRITE: "综合不同来源的结论，改为有条件、分情形的表述。",
+    RewritePolicy.CAUTIOUS_OUTCOME_REWRITE: "将尚未得到充分证明的成效表述调整为可验证的目标或预期。",
+    RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE: "对尚未核实的合规性表述限定适用范围，避免作出无依据的确定结论。",
+    RewritePolicy.WEAKEN_CAUSALITY: "删除或调整缺少充分依据的强因果表达，保留原文可确认的信息。",
+    RewritePolicy.CLARIFY_QUANTIFIED_SCOPE: "补充数字指标的统计范围和适用口径，避免过度概括。",
+    RewritePolicy.INTERNAL_CALCULATION_CORRECTION: "根据文内数据重新核算并修正相关数值。",
+    RewritePolicy.INTERNAL_CONSISTENCY_CORRECTION: "根据文内上下文修正前后不一致的表述。",
+    RewritePolicy.PRESERVE_NORMATIVE_STRENGTH: "保留原有规范强度，优化句式和逻辑层次。",
+    RewritePolicy.PRESERVE_CONFIGURATION: "保留原有配置值，优化其表达和说明方式。",
+    RewritePolicy.PRESERVE_METADATA: "保留原有元数据值，统一并规范字段表述。",
+    RewritePolicy.PRESERVE_FORM_FIELD: "保留原有表单字段和值，优化字段说明。",
+    RewritePolicy.PRESERVE_AND_CLARIFY: "在保持原意的前提下压缩重复内容，并明确句间逻辑。",
+    RewritePolicy.KEEP_OR_ENHANCE: "保留已得到支持的核心表述，并优化其清晰度。",
+}
+
+
+def _public_revision_reason(
+    metadata: RewriteMetadata | None,
+    rewrite_type: RewriteType,
+) -> str:
+    if rewrite_type is RewriteType.EVIDENCE_BACKED:
+        if (
+            metadata is not None
+            and metadata.rewrite_policy is RewritePolicy.EVIDENCE_CORRECTION
+        ):
+            return "根据已核验资料修正原文中不准确的表述。"
+        return "根据已核验资料对相关表述作局部补充、限定或澄清，并保留原文可确认的信息。"
+    if metadata is not None:
+        reason = _PUBLIC_REWRITE_REASONS.get(metadata.rewrite_policy)
+        if reason:
+            return reason
+    if rewrite_type is RewriteType.DOCUMENT_INTERNAL:
+        return "根据原文上下文调整结构并修正前后不一致之处。"
+    if rewrite_type is RewriteType.JUDGMENT_DRIVEN:
+        return "调整缺少充分依据的确定性表述，并保留原文可确认的信息。"
+    return "优化句式、结构和表达清晰度，不新增外部事实。"
+
+
+def _public_revision_basis(rewrite_type: RewriteType) -> str:
+    return {
+        RewriteType.EVIDENCE_BACKED: "已核验的外部资料",
+        RewriteType.DOCUMENT_INTERNAL: "原文内容与文内一致性检查",
+        RewriteType.JUDGMENT_DRIVEN: "原文内容与审慎性检查",
+        RewriteType.SAFE_EDITORIAL: "原文内容与表达质量检查",
+        RewriteType.USER_INSTRUCTION: "用户修改意见与原文内容",
+    }[rewrite_type]
+
+
+def _public_diagnosis_content(
+    decision: EvidenceDecision,
+    fallback: str,
+    target_text: str = "",
+) -> str:
+    if decision.effective_verdict is EvidenceVerdict.SUPPORTED:
+        return "检索资料与该表述一致，可在修订时保留或进一步明确。"
+    if decision.effective_verdict is EvidenceVerdict.REFUTED:
+        return "检索资料与该表述存在明确不一致，建议依据可核验资料修正。"
+    if decision.effective_verdict is EvidenceVerdict.CONFLICT:
+        return "不同来源对该表述存在分歧，建议限定适用范围或并列说明。"
+    if decision.effective_verdict is EvidenceVerdict.INCONCLUSIVE:
+        target = re.sub(r"\s+", " ", target_text or decision.target_text or "").strip()
+        if len(target) > 72:
+            target = f"{target[:72].rstrip('，。；：、 ')}……"
+        if target:
+            return (
+                f"“{target}”尚未获得可直接核验的外部依据；"
+                "修订仅优化其结构、适用边界或论证方式，不把未核实内容写成事实。"
+            )
+        return "该表述尚未获得可直接核验的外部依据，修订时不新增未经核实的事实。"
+    return fallback
 
 
 
@@ -659,9 +747,11 @@ class DiagnosisResultProjector:
                     and source_id not in set(source_ids)
                 )
             )
-            content = (decision.reason or title).strip()
-            if verdict is EvidenceVerdict.INCONCLUSIVE and "证据不足" not in content:
-                content = f"证据不足，建议人工复核。{content}"
+            content = _public_diagnosis_content(
+                decision,
+                (decision.reason or title).strip(),
+                argument.source_anchor,
+            )
             diagnosis_id = f"diag_{len(diagnoses) + 1:03d}"
             diagnoses.append(
                 DiagnosisItem(
@@ -699,6 +789,13 @@ class DiagnosisResultProjector:
             paragraph_id = paragraph.paragraph_id
             proposed_text = (proposed.get(paragraph_id) or "").strip()
             if not proposed_text:
+                continue
+            # Persisted jobs may contain proposals created before the current
+            # quality gate. Never expose unchanged or punctuation-only text as
+            # a user-visible revision, and never count it as successful.
+            if _normalized_rewrite_text(
+                paragraph.original_content
+            ) == _normalized_rewrite_text(proposed_text):
                 continue
             metadata = rewrite_metadata.get(paragraph_id)
             if metadata is not None:
@@ -777,24 +874,7 @@ class DiagnosisResultProjector:
                 raise ResultProjectionError(
                     f"修订段落 {paragraph_id} 的 Hypothesis {hypothesis_id} 归属错误"
                 )
-            reasons = [
-                decisions[row.hypothesis_id].reason
-                for row in eligible_rows
-                if row.hypothesis_id in decisions and decisions[row.hypothesis_id].reason
-            ]
-            basis = (
-                "文档内部裁决确认存在可审计的结构重组机会；全部实质信息均来自原段落。"
-                if rewrite_type is RewriteType.DOCUMENT_INTERNAL
-                else "Evidence Judge 未形成足以采用假说的新事实，仅授权执行预先声明的审慎动作。"
-                if rewrite_type is RewriteType.JUDGMENT_DRIVEN
-                else "基于原文执行轻量编辑，不引入外部事实。"
-                if rewrite_type is RewriteType.SAFE_EDITORIAL
-                else "；".join(
-                    (admitted_source_by_id[source_id].snippet or "").strip()
-                    for source_id in source_ids
-                    if admitted_source_by_id[source_id].snippet
-                )
-            )
+            basis = _public_revision_basis(rewrite_type)
             revision_id = f"rev_{len(revisions) + 1:03d}"
             revision_by_paragraph[paragraph_id] = revision_id
             revision_text_by_paragraph[paragraph_id] = proposed_text
@@ -809,12 +889,7 @@ class DiagnosisResultProjector:
                     target=f"完整段落 {paragraph_id}",
                     original_text=paragraph.original_content,
                     proposed_text=proposed_text,
-                    reason=(
-                        metadata.decision_reason
-                        if metadata is not None and metadata.decision_reason
-                        else "；".join(reasons)
-                        or "根据段落诊断生成完整段落修改建议。"
-                    ),
+                    reason=_public_revision_reason(metadata, rewrite_type),
                     basis=basis,
                     source_ids=source_ids,
                     related_source_ids=related_source_ids,
@@ -904,7 +979,11 @@ class DiagnosisResultProjector:
                         else "表达与结构优化"
                     ),
                     content=(
-                        (decision.reason or revision.reason)[:300]
+                        _public_diagnosis_content(
+                            decision,
+                            revision.reason,
+                            target_text,
+                        )[:300]
                         if decision is not None
                         else revision.reason[:300]
                     ),
@@ -997,6 +1076,29 @@ class DiagnosisResultProjector:
             row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
             for row in result_paragraphs
         )
+        accepted_paragraph_ids = {row.paragraph_id for row in revisions}
+        accepted_metadata = [
+            metadata
+            for paragraph_id, metadata in rewrite_metadata.items()
+            if paragraph_id in accepted_paragraph_ids
+        ]
+        actual_external_evidence_count = sum(
+            row.rewrite_type is RewriteType.EVIDENCE_BACKED and bool(row.source_ids)
+            for row in revisions
+        )
+        actual_document_constrained_count = sum(
+            row.rewrite_type is RewriteType.DOCUMENT_INTERNAL for row in revisions
+        )
+        actual_semantic_locked_count = sum(
+            row.rewrite_execution_kind
+            is RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
+            for row in accepted_metadata
+        )
+        actual_internal_calculation_count = sum(
+            row.rewrite_execution_kind
+            is RewriteExecutionKind.INTERNAL_VERIFIED_REWRITE
+            for row in accepted_metadata
+        )
         result = RevisionJobResult(
             job_id=job_id,
             status=RevisionJobStatus.RESULT_READY,
@@ -1028,8 +1130,12 @@ class DiagnosisResultProjector:
                 hypothesis_paragraph_coverage=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_paragraph_coverage", 0.0)),
                 hypothesis_content_coverage=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_content_coverage", 0.0)),
                 substantive_without_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("substantive_without_hypothesis_count", 0)),
-                substantive_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("substantive_rewrite_count", len(revisions))),
-                rewrite_coverage_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_coverage_rate", 0.0)),
+                substantive_rewrite_count=len(revisions),
+                rewrite_coverage_rate=(
+                    len(revisions) / len(result_paragraphs)
+                    if result_paragraphs
+                    else 0.0
+                ),
                 claim_type_counts=dict(dict(state.get("rewrite_diagnostics") or {}).get("claim_type_counts") or {}),
                 claim_type_classification_failure_count=int(dict(state.get("rewrite_diagnostics") or {}).get("claim_type_classification_failure_count", 0)),
                 policy_counts=dict(dict(state.get("rewrite_diagnostics") or {}).get("policy_counts") or {}),
@@ -1051,10 +1157,25 @@ class DiagnosisResultProjector:
                 safe_rewrite_attempt_count=int(dict(state.get("rewrite_diagnostics") or {}).get("safe_rewrite_attempt_count", 0)),
                 policy_preserve_count=int(dict(state.get("rewrite_diagnostics") or {}).get("policy_preserve_count", 0)),
                 preserve_exact_count=int(dict(state.get("rewrite_diagnostics") or {}).get("preserve_exact_count", 0)),
-                semantic_locked_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("semantic_locked_rewrite_count", 0)),
-                external_evidence_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("external_evidence_rewrite_count", 0)),
-                document_constrained_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("document_constrained_rewrite_count", 0)),
-                internal_calculation_rewrite_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internal_calculation_rewrite_count", 0)),
+                semantic_locked_rewrite_count=actual_semantic_locked_count,
+                external_evidence_rewrite_count=actual_external_evidence_count,
+                web_citation_grounded_hypothesis_count=int(
+                    dict(state.get("rewrite_diagnostics") or {}).get(
+                        "web_citation_grounded_hypothesis_count", 0
+                    )
+                ),
+                web_citation_grounded_rewrite_count=int(
+                    dict(state.get("rewrite_diagnostics") or {}).get(
+                        "web_citation_grounded_rewrite_count", 0
+                    )
+                ),
+                web_citation_to_rewrite_rate=float(
+                    dict(state.get("rewrite_diagnostics") or {}).get(
+                        "web_citation_to_rewrite_rate", 0.0
+                    )
+                ),
+                document_constrained_rewrite_count=actual_document_constrained_count,
+                internal_calculation_rewrite_count=actual_internal_calculation_count,
                 safe_rewrite_limit_reached=bool(dict(state.get("rewrite_diagnostics") or {}).get("safe_rewrite_limit_reached", False)),
                 target_not_reached_reason=str(dict(state.get("rewrite_diagnostics") or {}).get("target_not_reached_reason", "")),
             ),

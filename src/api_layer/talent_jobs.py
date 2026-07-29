@@ -236,9 +236,11 @@ class LangGraphBusinessEngine:
         orchestrator: Orchestrator,
         *,
         langfuse_handler: Any | None = None,
+        langfuse_handler_factory: Callable[[str], Any | None] | None = None,
     ) -> None:
         self._orchestrator = orchestrator
         self._langfuse_handler = langfuse_handler
+        self._langfuse_handler_factory = langfuse_handler_factory
 
     def _state_config(self, job_id: str) -> dict[str, Any]:
         """Minimal checkpoint config used by state reads and recovery."""
@@ -254,6 +256,7 @@ class LangGraphBusinessEngine:
         *,
         user_id: str,
         phase: str,
+        langfuse_handler: Any | None = None,
     ) -> dict[str, Any]:
         """Graph execution config with optional Langfuse observability.
 
@@ -265,8 +268,13 @@ class LangGraphBusinessEngine:
 
         config = self._state_config(job_id)
         config["run_name"] = f"talent-program-full-document-{phase}"
-        if self._langfuse_handler is not None:
-            config["callbacks"] = [self._langfuse_handler]
+        handler = (
+            langfuse_handler
+            if langfuse_handler is not None
+            else self._langfuse_handler
+        )
+        if handler is not None:
+            config["callbacks"] = [handler]
             config["metadata"] = {
                 "langfuse_session_id": job_id,
                 "langfuse_user_id": user_id or "anonymous",
@@ -307,6 +315,14 @@ class LangGraphBusinessEngine:
         """Drive the graph through rewrite_loop and stop at the HITL-2 pause."""
 
         state_config = self._state_config(job_id)
+        # A request-scoped handler with a deterministic trace id keeps the two
+        # graph invocations around HITL-1 in one Langfuse trace.  A process-wide
+        # stateful CallbackHandler cannot safely parent concurrent jobs.
+        handler = (
+            self._langfuse_handler_factory(job_id)
+            if self._langfuse_handler_factory is not None
+            else self._langfuse_handler
+        )
         await self._drive(
             {
                 "original_doc": markdown.encode("utf-8"),
@@ -317,6 +333,7 @@ class LangGraphBusinessEngine:
                 job_id,
                 user_id=session_context.user_id,
                 phase="document-structure",
+                langfuse_handler=handler,
             ),
             on_node_started,
         )
@@ -329,6 +346,7 @@ class LangGraphBusinessEngine:
                 job_id,
                 user_id=session_context.user_id,
                 phase="evidence-revision",
+                langfuse_handler=handler,
             ),
             on_node_started,
         )
@@ -349,12 +367,18 @@ class LangGraphBusinessEngine:
         before = await self._orchestrator.graph.aget_state(state_config)
         session_context = dict(before.values).get("session_context")
         user_id = str(getattr(session_context, "user_id", "") or "")
+        handler = (
+            self._langfuse_handler_factory(job_id)
+            if self._langfuse_handler_factory is not None
+            else self._langfuse_handler
+        )
         await self._orchestrator.graph.ainvoke(
             Command(resume=reply),
             config=self._drive_config(
                 job_id,
                 user_id=user_id,
                 phase="hitl2-resume",
+                langfuse_handler=handler,
             ),
         )
         state = await self._orchestrator.graph.aget_state(state_config)

@@ -50,6 +50,7 @@ from langgraph.graph import END, START, StateGraph
 from agents.assembly import MANIFEST, Agents, create_stub_agents
 from agents.hitl2 import assemble_final_document
 from domain import (
+    AISearchEvidenceBundle,
     DEFAULT_SESSION_CONTEXT,
     Argument,
     EvidenceDecision,
@@ -58,6 +59,7 @@ from domain import (
     ProgramContext,
     RewriteEligibility,
     RewriteEligibilitySummary,
+    SearchRewriteDecision,
     SessionContext,
     TimeRange,
 )
@@ -163,6 +165,8 @@ class PipelineState(TypedDict, total=False):
     hypotheses: Annotated[dict[str, list[Hypothesis]], _merge_dict]
     citations: Annotated[dict[str, list[Source]], _merge_dict]
     evidence_decisions: Annotated[dict[str, EvidenceDecision], _merge_dict]
+    ai_search_bundles: Annotated[dict[str, AISearchEvidenceBundle], _merge_dict]
+    search_rewrite_decisions: Annotated[dict[str, SearchRewriteDecision], _merge_dict]
     hypothesis_generation_diagnostics: Annotated[dict[str, Any], _merge_dict]
     retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]
     timings_ms: Annotated[dict[str, Any], _merge_dict]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from urllib.parse import urlsplit, urlunsplit
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
@@ -22,22 +23,20 @@ class EvidenceRetrievalConfig(BaseModel):
     # collapse when its account is temporarily unavailable or out of quota, so
     # an already configured Volcano client is used as the runtime fallback.
     web_search_fallback_enabled: bool = True
-    bocha_base_url: str = "https://api.bocha.cn"
+    bocha_base_url: str = "https://api.bochaai.com"
     bocha_search_path: str = "/v1/web-search"
     bocha_api_key: SecretStr | None = Field(default=None, repr=False)
     bocha_summary: bool = True
     bocha_freshness: str = "noLimit"
     bocha_summary_max_chars: int = Field(default=1000, ge=100, le=4000)
     # AI Search is a second semantic discovery channel.  Its generated answer
-    # is diagnostic/planning context only; citations still require Fetch from
-    # the returned webpage URL.
+    # and source bundle are the default input to the direct rewrite route.
+    ai_search_direct_rewrite_enabled: bool = True
     bocha_ai_search_enabled: bool = True
     bocha_ai_search_path: str = "/v1/ai-search"
     bocha_ai_search_count: int = Field(default=10, ge=1, le=50)
-    # The generated AI answer is not citation evidence and is intentionally
-    # ignored by the adapter. Request only the referenced source list so the
-    # semantic channel remains enabled without paying answer-generation time.
-    bocha_ai_search_answer: bool = False
+    # AI Search answer is part of the direct-rewrite evidence bundle.
+    bocha_ai_search_answer: bool = True
     bocha_ai_answer_diagnostic_chars: int = Field(default=600, ge=0, le=2000)
     bocha_dual_channel_rank_boost: float = Field(default=0.12, ge=0, le=0.5)
     # Web + AI Search share one provider quota.  Without a shared limiter the
@@ -117,9 +116,9 @@ class EvidenceRetrievalConfig(BaseModel):
     # One focused initial query per task.  The task-local ReAct continuation
     # may add a genuinely different query only when the aggregate Judge still
     # reports a concrete evidence gap.
-    # One proposition-focused query plus one authority-oriented variant. Bocha
-    # executes Web Search and AI Search for each query, so increasing this to
-    # three would create six provider requests per task before any gap round.
+    # One proposition-focused query plus one authority-oriented variant. AI
+    # Search is attempted first for each query; conventional Web Search is
+    # called only when AI Search fails or returns neither answer nor sources.
     initial_query_count: int = Field(default=2, ge=1, le=10)
     web_doc_count: int = Field(default=12, ge=1, le=50)
     web_max_snippet_length: int = Field(default=300, ge=50, le=2000)
@@ -313,6 +312,23 @@ class EvidenceRetrievalConfig(BaseModel):
         }
     )
 
+    @field_validator("bocha_base_url", mode="before")
+    @classmethod
+    def normalize_bocha_base_url(cls, value: Any) -> str:
+        """Normalize legacy Bocha hosts without overriding custom gateways."""
+
+        raw = str(value or "https://api.bochaai.com").strip().rstrip("/")
+        try:
+            parts = urlsplit(raw)
+        except ValueError:
+            return raw
+        host = (parts.hostname or "").casefold()
+        if host in {"api.bocha.cn", "api.bochaai.com"}:
+            # Accept legacy hosts and common full-endpoint values from old
+            # deployments, but keep paths separate in ``bocha_*_path``.
+            return urlunsplit(("https", "api.bochaai.com", "", "", ""))
+        return raw
+
     @field_validator(
         "public_knowledge_ids",
         "web_allowed_domains",
@@ -367,6 +383,7 @@ class EvidenceRetrievalConfig(BaseModel):
         except Exception:
             pass
         names = {
+            "ai_search_direct_rewrite_enabled": "AI_SEARCH_DIRECT_REWRITE_ENABLED",
             "web_search_provider": "WEB_SEARCH_PROVIDER",
             "web_search_fallback_enabled": "WEB_SEARCH_FALLBACK_ENABLED",
             "bocha_base_url": "BOCHA_SEARCH_BASE_URL",
@@ -403,9 +420,33 @@ class EvidenceRetrievalConfig(BaseModel):
             generic = f"EVIDENCE_RETRIEVAL_{field.upper()}"
             if os.environ.get(generic) is not None:
                 env_values[field] = os.environ[generic]
-        env_values.update(
-            {field: os.environ[name] for field, name in names.items() if os.environ.get(name)}
-        )
+        # Accept the historical SearchAgent names and the shorter aliases used
+        # by standalone Bocha smoke scripts.  The first configured alias wins;
+        # credentials are never logged or copied into diagnostics.
+        aliases: dict[str, tuple[str, ...]] = {
+            "bocha_base_url": (
+                "BOCHA_SEARCH_BASE_URL",
+                "BOCHA_AI_SEARCH_BASE_URL",
+                "BOCHA_BASE_URL",
+            ),
+            "bocha_api_key": (
+                "BOCHA_SEARCH_API_KEY",
+                "BOCHA_AI_SEARCH_API_KEY",
+                "BOCHA_API_KEY",
+            ),
+        }
+        for field, name in names.items():
+            if field in aliases:
+                continue
+            value = os.environ.get(name)
+            if value not in (None, ""):
+                env_values[field] = value
+        for field, candidates in aliases.items():
+            for name in candidates:
+                value = os.environ.get(name)
+                if value not in (None, ""):
+                    env_values[field] = value
+                    break
         if isinstance(env_values.get("quality_weights"), str):
             env_values["quality_weights"] = json.loads(env_values["quality_weights"])
         env_values.update(overrides)

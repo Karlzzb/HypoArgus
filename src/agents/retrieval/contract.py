@@ -35,6 +35,7 @@ from search_agent.evidence_retrieval.schemas import (
 )
 
 from domain import (
+    AISearchEvidenceBundle,
     Argument,
     ClaimDirection,
     ClaimProvenance,
@@ -46,6 +47,8 @@ from domain import (
     Hypothesis,
     HypothesisRelation,
     ParagraphRecord,
+    SearchRewriteDecision,
+    SearchRewriteType,
     SessionContext,
     TimeRange,
     VerificationRoute,
@@ -68,6 +71,8 @@ __all__ = [
     "build_search_agent_payload",
     "build_single_search_agent_payload",
     "SOURCE_TYPE_TO_KIND",
+    "SearchRewriteJudgmentLlmClient",
+    "FakeSearchRewriteJudgmentLlmClient",
 ]
 
 
@@ -99,12 +104,29 @@ class RetrievalDiagnostics(BaseModel):
 
     active_paragraph_count: int = 0
     task_count: int = 0
+    external_search_task_count: int = 0
     web_search_call_count: int = 0
+    ai_search_call_count: int = 0
+    ai_search_success_count: int = 0
+    ai_search_failure_count: int = 0
+    ai_search_answer_only_count: int = 0
+    ai_search_source_bundle_count: int = 0
+    ai_search_fallback_web_count: int = 0
+    ai_search_unbundled_success_count: int = 0
+    ai_search_provider_errors: list[dict[str, Any]] = Field(default_factory=list)
+    search_rewrite_bundle_count: int = 0
+    search_rewrite_judgment_attempt_count: int = 0
+    search_rewrite_judgment_failure_count: int = 0
+    search_rewrite_decision_missing_count: int = 0
+    search_rewrite_decision_count: int = 0
+    search_rewrite_keep_count: int = 0
+    search_rewrite_required_count: int = 0
     web_fetch_call_count: int = 0
     kb_call_count: int = 0
     structured_intent_call_count: int = 0
     structured_tool_call_count: int = 0
     judge_batch_count: int = 0
+    legacy_judge_call_count: int = 0
     gap_retrieval_count: int = 0
     gap_retrieval_reasons: list[str] = Field(default_factory=list)
     web_candidate_count: int = 0
@@ -147,7 +169,69 @@ class RetrievalOutcome(BaseModel):
 
     citations: dict[str, list[Source]] = Field(default_factory=dict)
     decisions: dict[str, EvidenceDecision] = Field(default_factory=dict)
+    ai_search_bundles: dict[str, AISearchEvidenceBundle] = Field(default_factory=dict)
+    search_rewrite_decisions: dict[str, SearchRewriteDecision] = Field(default_factory=dict)
     diagnostics: RetrievalDiagnostics = Field(default_factory=RetrievalDiagnostics)
+
+
+class SearchRewriteJudgmentLlmClient(Protocol):
+    """Independent AI Search direct-rewrite judgment seam."""
+
+    def judge(
+        self,
+        bundle: AISearchEvidenceBundle,
+        paragraph: ParagraphRecord,
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> SearchRewriteDecision: ...
+
+
+class FakeSearchRewriteJudgmentLlmClient:
+    """Deterministic offline search-rewrite judge."""
+
+    def __init__(
+        self,
+        *,
+        judge_factory: Any | None = None,
+    ) -> None:
+        self._judge_factory = judge_factory
+        self.calls: list[tuple[AISearchEvidenceBundle, str]] = []
+
+    def judge(
+        self,
+        bundle: AISearchEvidenceBundle,
+        paragraph: ParagraphRecord,
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> SearchRewriteDecision:
+        self.calls.append((bundle, paragraph.paragraph_id))
+        if self._judge_factory is not None:
+            return self._judge_factory(bundle, paragraph, session_context, query_time_range)
+        has_sources = bool(bundle.source_urls or bundle.sources)
+        decision = SearchRewriteDecision(
+            item_id=bundle.item_id,
+            paragraph_id=bundle.paragraph_id or paragraph.paragraph_id,
+            rewrite_required=bool(bundle.answer or has_sources),
+            eligible=bool(bundle.answer or has_sources),
+            search_rewrite_type=(
+                SearchRewriteType.EVIDENCE_AUGMENT if has_sources else SearchRewriteType.CAUTIOUS_REWRITE
+            ),
+            public_rewrite_type=(
+                "EVIDENCE_BACKED" if has_sources else "JUDGMENT_DRIVEN"
+            ),
+            reason="FAKE_SEARCH_REWRITE_JUDGMENT",
+            basis="fake",
+            source_ids=list(bundle.source_ids),
+            source_urls=list(bundle.source_urls),
+            answer=bundle.answer,
+            evidence_type=bundle.evidence_type,
+            source_confidence=bundle.source_confidence,
+            metadata={"fake": True},
+        )
+        if not decision.rewrite_required:
+            decision.search_rewrite_type = SearchRewriteType.KEEP
+            decision.public_rewrite_type = "SAFE_EDITORIAL"
+        return decision
 
 
 # --------------------------------------------------------------------------- #
@@ -452,6 +536,32 @@ def map_retrieval_diagnostics(
     return RetrievalDiagnostics(
         active_paragraph_count=active_paragraph_count,
         task_count=sum(len(output.results) for output in outputs),
+        external_search_task_count=int(
+            metrics.get("external_search_task_count", 0)
+        ),
+        ai_search_call_count=int(calls.get("ai_search", 0)),
+        ai_search_success_count=int(metrics.get("ai_search_success_count", 0)),
+        ai_search_failure_count=int(metrics.get("ai_search_failure_count", 0)),
+        ai_search_answer_only_count=int(
+            metrics.get("ai_search_answer_only_count", 0)
+        ),
+        ai_search_source_bundle_count=int(
+            metrics.get("ai_search_source_bundle_count", 0)
+        ),
+        ai_search_fallback_web_count=int(
+            metrics.get("ai_search_fallback_web_count", 0)
+        ),
+        ai_search_unbundled_success_count=int(
+            metrics.get("ai_search_unbundled_success_count", 0)
+        ),
+        ai_search_provider_errors=[
+            dict(row)
+            for row in list(metrics.get("ai_search_provider_errors") or [])[:50]
+            if isinstance(row, dict)
+        ],
+        search_rewrite_bundle_count=int(
+            metrics.get("search_rewrite_bundle_count", 0)
+        ),
         web_search_call_count=int(calls.get("web_search", 0)),
         web_fetch_call_count=int(calls.get("web_fetch", 0)),
         kb_call_count=int(calls.get("public_kb_retrieve", 0))
@@ -461,6 +571,8 @@ def map_retrieval_diagnostics(
         ),
         structured_tool_call_count=int(structured.get("tool_call_count", 0)),
         judge_batch_count=len(metrics.get("judge_batches", [])),
+        legacy_judge_call_count=int(calls.get("llm_batch_evidence_judge", 0))
+        + int(calls.get("deterministic_batch_evidence_judge", 0)),
         gap_retrieval_count=int(
             dict(metrics.get("gap_retrieval") or {}).get("triggered_count", 0)
         ),

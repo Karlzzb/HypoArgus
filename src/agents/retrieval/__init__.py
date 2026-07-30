@@ -22,9 +22,11 @@ from agents.retrieval.agent import (
 )
 from agents.retrieval.contract import (
     FakeSearchAgentRuntime,
+    FakeSearchRewriteJudgmentLlmClient,
     RetrievalDiagnostics,
     RetrievalOutcome,
     RetrievalRuntime,
+    SearchRewriteJudgmentLlmClient,
     build_search_agent_payload,
     build_single_search_agent_payload,
     map_citations,
@@ -34,10 +36,12 @@ from agents.retrieval.contract import (
 __all__ = [
     "RetrievalRuntime",
     "FakeSearchAgentRuntime",
+    "FakeSearchRewriteJudgmentLlmClient",
     "RetrievalDiagnostics",
     "RetrievalOutcome",
     "map_citations",
     "map_decisions",
+    "SearchRewriteJudgmentLlmClient",
     "build_search_agent_payload",
     "build_single_search_agent_payload",
     "real_retrieval",

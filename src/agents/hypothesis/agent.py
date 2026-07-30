@@ -245,7 +245,7 @@ def _coerce_proposal(
     # unrelated source sentence merely because both occur in one paragraph.
     if (
         len(_norm(original_content)) >= 30
-        and _claim_query_overlap(source_claim, f"{text} {query}") < 0.08
+        and _claim_query_overlap(source_claim, f"{text} {query}") < 0.05
     ):
         return None
 

@@ -1494,6 +1494,7 @@ def _metrics() -> dict[str, Any]:
         "llm_batch_evidence_judge",
         "deterministic_batch_evidence_judge",
         "llm_batch_judge_repair",
+        "ai_search",
         "web_search",
         "web_fetch",
         "selected_kb_retrieve",
@@ -1515,6 +1516,15 @@ def _metrics() -> dict[str, Any]:
             "structured_singleflight_hits": 0,
         },
         "web_task": {},
+        "external_search_task_count": 0,
+        "ai_search_success_count": 0,
+        "ai_search_failure_count": 0,
+        "ai_search_answer_only_count": 0,
+        "ai_search_source_bundle_count": 0,
+        "ai_search_fallback_web_count": 0,
+        "ai_search_unbundled_success_count": 0,
+        "ai_search_provider_errors": [],
+        "search_rewrite_bundle_count": 0,
         "web_request_funnel": {
             "web_search_task_count": 0,
             "tasks_with_web_search_results": 0,
@@ -1648,6 +1658,7 @@ class ParallelSourcesFlow:
         self.shared_cache = cache
         self.query_cache = cache.setdefault("query", {})
         self.query_inflight = cache.setdefault("query_inflight", {})
+        self.query_diagnostic_cache = cache.setdefault("query_diagnostic", {})
         self.content_cache = cache.setdefault("content", {})
         self.content_inflight = cache.setdefault("content_inflight", {})
         self.kb_cache = cache.setdefault("kb", {})
@@ -1694,7 +1705,197 @@ class ParallelSourcesFlow:
         self.seen_web_urls_by_task: dict[str, set[str]] = defaultdict(set)
         self.web_fetch_failure_counts: dict[str, int] = defaultdict(int)
         self.web_fetch_circuit_open: set[str] = set()
+        self.direct_task_ids: set[str] = set()
         self.observation_pool = ObservationPool()
+
+    @staticmethod
+    def _provider_query_diagnostic(
+        provider: Any,
+        key: tuple[str, str],
+    ) -> dict[str, Any]:
+        """Collect diagnostics through provider wrappers.
+
+        Production may wrap ``BochaHybridSearchClient`` in a Volcano fallback.
+        Reading only the outer object made a successful AI Search invisible when
+        a wrapper/cache did not copy every side-channel field.
+        """
+
+        visited: set[int] = set()
+
+        def visit(value: Any) -> dict[str, Any]:
+            if value is None or id(value) in visited:
+                return {}
+            visited.add(id(value))
+            merged: dict[str, Any] = {}
+            for attr in ("web", "ai", "primary", "fallback"):
+                merged.update(visit(getattr(value, attr, None)))
+            own = getattr(value, "diagnostics_by_query", {})
+            if isinstance(own, dict):
+                row = own.get(key)
+                if isinstance(row, dict):
+                    merged.update(row)
+            return merged
+
+        return visit(provider)
+
+    @staticmethod
+    def _candidate_is_ai_search(row: EvidenceCandidate) -> bool:
+        channels = {
+            str(value).upper()
+            for value in (row.metadata.get("provider_channels") or [])
+        }
+        channel = str(row.metadata.get("provider_channel") or "").upper()
+        return bool(
+            channel == "AI_SEARCH"
+            or "AI_SEARCH" in channels
+            or row.source_name == "bocha_ai_search"
+        ) and not bool(row.metadata.get("provider_fallback_used"))
+
+    def _build_ai_search_bundle(
+        self,
+        task: RetrievalTask,
+        query: QueryItem,
+        diagnostic: dict[str, Any],
+        candidates: list[EvidenceCandidate],
+    ) -> dict[str, Any] | None:
+        """Build a direct bundle from diagnostics with candidate recovery.
+
+        A successful provider response must not fall through to Fetch/Judge just
+        because wrapper diagnostics were incomplete.  Candidate metadata is a
+        bounded recovery seam, while a real Web fallback is never misclassified
+        as an AI result.
+        """
+
+        ai_candidates = [row for row in candidates if self._candidate_is_ai_search(row)]
+        answer = str(
+            diagnostic.get("ai_answer")
+            or diagnostic.get("ai_search_answer")
+            or next(
+                (row.metadata.get("ai_answer") for row in ai_candidates if row.metadata.get("ai_answer")),
+                "",
+            )
+            or ""
+        ).strip()
+        raw_sources = list(
+            diagnostic.get("ai_source_rows")
+            or diagnostic.get("ai_search_sources")
+            or []
+        )
+        sources: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        for raw in raw_sources:
+            if not isinstance(raw, dict):
+                continue
+            url = str(raw.get("url") or "").strip()
+            url_key = canonical_url(url) if url else str(raw.get("source_id") or "")
+            if not url_key or url_key in seen_urls:
+                continue
+            seen_urls.add(url_key)
+            sources.append(
+                {
+                    "source_id": str(raw.get("source_id") or f"bocha-ai-{stable_json_hash([task.item_id, url_key])[:20]}"),
+                    "url": url or None,
+                    "title": str(raw.get("title") or ""),
+                    "snippet": str(raw.get("snippet") or ""),
+                    "summary": str(raw.get("summary") or raw.get("snippet") or ""),
+                    "site_name": str(raw.get("site_name") or ""),
+                    "published_at": raw.get("published_at"),
+                    "metadata": {
+                        "crawled_at": raw.get("crawled_at"),
+                        "provider": "bocha_ai",
+                    },
+                }
+            )
+        for row in ai_candidates:
+            url = str(row.source_ref.url or "").strip()
+            url_key = canonical_url(url) if url else row.candidate_id
+            if not url_key or url_key in seen_urls:
+                continue
+            seen_urls.add(url_key)
+            sources.append(
+                {
+                    "source_id": f"bocha-ai-{stable_json_hash([task.item_id, url_key])[:20]}",
+                    "url": url or None,
+                    "title": row.title,
+                    "snippet": str(row.metadata.get("provider_snippet") or row.content),
+                    "summary": str(row.metadata.get("provider_summary") or row.content),
+                    "site_name": str(row.metadata.get("site_name") or ""),
+                    "published_at": row.metadata.get("published_at"),
+                    "metadata": {
+                        "crawled_at": row.metadata.get("crawled_at"),
+                        "provider": "bocha_ai",
+                    },
+                }
+            )
+        success = bool(
+            diagnostic.get("ai_search_success")
+            or answer
+            or ai_candidates
+            or sources
+        ) and not bool(
+            diagnostic.get("fallback_used")
+            and not diagnostic.get("ai_search_success")
+            and not ai_candidates
+        )
+        if not success or (not answer and not sources):
+            return None
+        source_ids = [str(row["source_id"]) for row in sources]
+        source_urls = [str(row["url"]) for row in sources if row.get("url")]
+        answer_only = bool(answer and not sources)
+        return {
+            "item_id": task.item_id,
+            "paragraph_id": task.paragraph_id,
+            "task_id": task.task_id,
+            "query_id": query.query_id,
+            "query": query.query,
+            "target_text": task.target_text,
+            "answer": answer,
+            "source_ids": list(dict.fromkeys(source_ids)),
+            "source_urls": list(dict.fromkeys(source_urls)),
+            "sources": sources,
+            "source_confidence": "ANSWER_ONLY" if answer_only else "MULTI_SOURCE",
+            "evidence_type": (
+                "AI_SYNTHESIS_ANSWER_ONLY"
+                if answer_only
+                else "MULTI_SOURCE_SYNTHESIS"
+            ),
+            "metadata": {
+                "provider": "bocha_ai",
+                "recognized_result_path": diagnostic.get("recognized_result_path"),
+                "direct_decision_source": "BOCHA_AI_SEARCH_UNIFIED_JUDGMENT",
+                "provider_http_status": diagnostic.get("http_status"),
+            },
+        }
+
+    def _attach_structured_context_to_bundle(
+        self,
+        task: RetrievalTask,
+        candidates: list[EvidenceCandidate],
+    ) -> None:
+        """Expose bounded Doris results to Unified Judgment without legacy Judge."""
+
+        if not candidates:
+            return
+        task_metrics = self.metrics.setdefault("web_task", {}).setdefault(
+            task.task_id, {}
+        )
+        bundles = list(task_metrics.get("ai_search_bundles") or [])
+        if not bundles:
+            return
+        context = [
+            {
+                "candidate_id": row.candidate_id,
+                "title": row.title,
+                "content": (row.content or "")[:1600],
+                "source_name": row.source_name,
+            }
+            for row in candidates[: self.config.structured_max_candidates_per_task]
+        ]
+        for bundle in bundles:
+            metadata = dict(bundle.get("metadata") or {})
+            metadata["structured_context"] = context
+            bundle["metadata"] = metadata
+        task_metrics["ai_search_bundles"] = bundles
 
     def _record_web_fetch_outcome(
         self,
@@ -2108,7 +2309,7 @@ class ParallelSourcesFlow:
         error = timeout = False
         try:
             return await awaitable
-        except BaseException as exc:
+        except Exception as exc:
             error = True
             timeout = is_timeout(exc)
             raise
@@ -2121,7 +2322,7 @@ class ParallelSourcesFlow:
         error = timed_out = False
         try:
             return await self._deadline_call(awaitable, timeout_seconds)
-        except BaseException as exc:
+        except Exception as exc:
             error = True
             timed_out = is_timeout(exc)
             raise
@@ -2149,35 +2350,418 @@ class ParallelSourcesFlow:
         task.add_done_callback(lambda value: value.exception() if not value.cancelled() else None)
         raise TimeoutError
 
+    @staticmethod
+    def _external_search_provider_parts(
+        provider: Any,
+    ) -> tuple[Any | None, Any | None, Any | None]:
+        """Return ``(bocha_ai, bocha_web, secondary_fallback)`` by capability.
+
+        The production graph may expose Bocha directly, through
+        ``BochaHybridSearchClient``, or through ``FallbackWebSearchClient``.
+        The direct route must call the real AI provider rather than wrapping the
+        whole provider stack in a misleading ``bocha.ai_search`` span.
+        """
+
+        primary = getattr(provider, "primary", None) or provider
+        secondary = getattr(provider, "fallback", None)
+        ai = getattr(primary, "ai", None)
+        web = getattr(primary, "web", None)
+        primary_name = str(getattr(primary, "provider_name", "")).casefold()
+        if ai is None and "bocha_ai" in primary_name:
+            ai = primary
+        if web is None and "bocha_web" in primary_name:
+            web = primary
+        return ai, web, secondary
+
+    @staticmethod
+    def _error_diagnostic(error: Exception | None) -> dict[str, Any]:
+        if error is None:
+            return {}
+        if isinstance(error, RetrievalError):
+            return {
+                "error_type": type(error).__name__,
+                "error_code": error.code.value,
+                "error_message": error.message,
+                "error_retryable": bool(error.retryable),
+                "error_details": dict(error.details or {}),
+            }
+        return {
+            "error_type": type(error).__name__,
+            "error_code": "UNEXPECTED_ERROR",
+            "error_message": str(error)[:240],
+            "error_retryable": False,
+            "error_details": {},
+        }
+
+    async def _call_search_provider(
+        self,
+        *,
+        span_name: str,
+        metric_name: str,
+        provider: Any,
+        provider_task_id: str,
+        task: RetrievalTask,
+        query: QueryItem,
+        route: str,
+    ) -> tuple[list[EvidenceCandidate], dict[str, Any], RetrievalError | None]:
+        metadata = {
+            "request_id": task.request_id,
+            "task_id": task.task_id,
+            "query_id": query.query_id,
+            "provider_name": getattr(
+                provider, "provider_name", type(provider).__name__
+            ),
+            "provider_route": route,
+        }
+        rows: list[EvidenceCandidate] = []
+        error: RetrievalError | None = None
+        diagnostic: dict[str, Any] = {}
+        async with self.trace.span(
+            span_name,
+            metadata,
+            parent_run_id=self.trace.task_span_id(task.task_id),
+        ) as span:
+            try:
+                rows = await self._measured_call(
+                    metric_name,
+                    provider.search(provider_task_id, query),
+                )
+            except RetrievalError as exc:
+                error = exc
+            except Exception as exc:  # pragma: no cover - defensive provider seam
+                error = RetrievalError(
+                    ErrorCode.WEB_PROVIDER_ERROR,
+                    f"{type(provider).__name__} failed: {type(exc).__name__}",
+                    span_name,
+                    str(getattr(provider, "provider_name", type(provider).__name__)),
+                    retryable=is_timeout(exc),
+                    details={
+                        "exception_type": type(exc).__name__,
+                        "exception_message": str(exc)[:240],
+                    },
+                )
+            diagnostic = dict(
+                getattr(provider, "diagnostics_by_query", {}).get(
+                    (provider_task_id, query.query_id),
+                    {},
+                )
+            )
+            if error is not None:
+                diagnostic = {
+                    **diagnostic,
+                    **self._error_diagnostic(error),
+                }
+            span["output"] = {
+                "result_count": len(rows),
+                "success": error is None,
+                "provider_route": route,
+                "http_status": diagnostic.get("http_status"),
+                "provider_code": diagnostic.get("provider_code"),
+                "provider_message": diagnostic.get("provider_message"),
+                "provider_log_id": diagnostic.get("provider_log_id"),
+                "ai_search_success": bool(diagnostic.get("ai_search_success")),
+                "answer_available": bool(
+                    diagnostic.get("ai_answer")
+                    or diagnostic.get("ai_search_answer")
+                ),
+                "source_count": len(
+                    diagnostic.get("ai_source_rows")
+                    or diagnostic.get("ai_search_sources")
+                    or []
+                ),
+                "error_code": diagnostic.get("error_code"),
+            }
+        return rows, diagnostic, error
+
+    async def _dispatch_external_search(
+        self,
+        *,
+        provider_task_id: str,
+        task: RetrievalTask,
+        query: QueryItem,
+    ) -> tuple[list[EvidenceCandidate], dict[str, Any]]:
+        """Execute AI Search first and stop the legacy route on real success.
+
+        A non-empty AI answer *or* source list is a successful Direct result.
+        Conventional Web Search and Volcano are strict fallbacks.  This method
+        also produces provider-specific spans and metrics so a successful
+        fallback can never masquerade as a successful Bocha AI call.
+        """
+
+        provider = self.deps.web_search
+        ai, bocha_web, secondary = self._external_search_provider_parts(provider)
+        direct_enabled = bool(
+            self.config.ai_search_direct_rewrite_enabled
+            and self.config.bocha_ai_search_enabled
+            and ai is not None
+        )
+        ai_rows: list[EvidenceCandidate] = []
+        ai_diag: dict[str, Any] = {}
+        ai_error: RetrievalError | None = None
+        web_diag: dict[str, Any] = {}
+        web_error: RetrievalError | None = None
+        secondary_diag: dict[str, Any] = {}
+        secondary_error: RetrievalError | None = None
+        web_call_count = 0
+
+        if direct_enabled:
+            ai_rows, ai_diag, ai_error = await self._call_search_provider(
+                span_name="bocha.ai_search",
+                metric_name="ai_search",
+                provider=ai,
+                provider_task_id=provider_task_id,
+                task=task,
+                query=query,
+                route="AI_SEARCH_DIRECT",
+            )
+            ai_sources = list(
+                ai_diag.get("ai_source_rows")
+                or ai_diag.get("ai_search_sources")
+                or []
+            )
+            ai_answer = str(
+                ai_diag.get("ai_answer")
+                or ai_diag.get("ai_search_answer")
+                or ""
+            ).strip()
+            ai_success = bool(
+                ai_rows
+                or ai_answer
+                or ai_sources
+                or ai_diag.get("ai_search_success")
+            )
+            if ai_success:
+                return ai_rows, {
+                    **ai_diag,
+                    "provider": "bocha_ai",
+                    "provider_route": "AI_SEARCH_DIRECT",
+                    "ai_search_attempted": True,
+                    "ai_search_success": True,
+                    "ai_search_failure": False,
+                    "ai_search_fallback_web": False,
+                    "fallback_used": False,
+                    "web_search_attempted": False,
+                    "web_search_call_count": 0,
+                    "ai_search_error": {},
+                }
+
+        if bocha_web is not None:
+            web_call_count += 1
+            rows, web_diag, web_error = await self._call_search_provider(
+                span_name="bocha.web_search.fallback",
+                metric_name="web_search",
+                provider=bocha_web,
+                provider_task_id=provider_task_id,
+                task=task,
+                query=query,
+                route="BOCHA_WEB_FALLBACK",
+            )
+            if rows:
+                return rows, {
+                    **web_diag,
+                    "provider": "bocha_web",
+                    "provider_route": "BOCHA_WEB_FALLBACK",
+                    "ai_search_attempted": direct_enabled,
+                    "ai_search_success": False,
+                    "ai_search_failure": direct_enabled,
+                    "ai_search_fallback_web": direct_enabled,
+                    "fallback_used": True,
+                    "web_search_attempted": True,
+                    "web_search_call_count": web_call_count,
+                    "ai_search_diagnostic": ai_diag,
+                    "ai_search_error": self._error_diagnostic(ai_error),
+                }
+
+        if secondary is not None:
+            web_call_count += 1
+            rows, secondary_diag, secondary_error = await self._call_search_provider(
+                span_name="volcano.web_search.fallback",
+                metric_name="web_search",
+                provider=secondary,
+                provider_task_id=provider_task_id,
+                task=task,
+                query=query,
+                route="VOLCANO_WEB_FALLBACK",
+            )
+            if rows or secondary_error is None:
+                for row in rows:
+                    row.metadata["provider_fallback_used"] = True
+                return rows, {
+                    **secondary_diag,
+                    "provider": "volcano",
+                    "provider_route": "VOLCANO_WEB_FALLBACK",
+                    "ai_search_attempted": direct_enabled,
+                    "ai_search_success": False,
+                    "ai_search_failure": direct_enabled,
+                    "ai_search_fallback_web": direct_enabled,
+                    "fallback_used": True,
+                    "web_search_attempted": True,
+                    "web_search_call_count": web_call_count,
+                    "ai_search_diagnostic": ai_diag,
+                    "bocha_web_diagnostic": web_diag,
+                    "ai_search_error": self._error_diagnostic(ai_error),
+                    "bocha_web_error": self._error_diagnostic(web_error),
+                }
+
+        if not direct_enabled and ai is None and bocha_web is None:
+            rows, diagnostic, error = await self._call_search_provider(
+                span_name="external.search.dispatch",
+                metric_name="web_search",
+                provider=provider,
+                provider_task_id=provider_task_id,
+                task=task,
+                query=query,
+                route="GENERIC_WEB_SEARCH",
+            )
+            if error is not None:
+                raise error
+            return rows, {
+                **diagnostic,
+                "provider_route": "GENERIC_WEB_SEARCH",
+                "web_search_attempted": True,
+                "web_search_call_count": 1,
+            }
+
+        errors = [
+            error
+            for error in (ai_error, web_error, secondary_error)
+            if error is not None
+        ]
+        aggregate = {
+            "provider": "external_search_dispatch",
+            "provider_route": "ALL_PROVIDERS_FAILED",
+            "ai_search_attempted": direct_enabled,
+            "ai_search_success": False,
+            "ai_search_failure": direct_enabled,
+            "ai_search_fallback_web": direct_enabled,
+            "fallback_used": bool(bocha_web is not None or secondary is not None),
+            "web_search_attempted": bool(web_call_count),
+            "web_search_call_count": web_call_count,
+            "ai_search_diagnostic": ai_diag,
+            "bocha_web_diagnostic": web_diag,
+            "secondary_diagnostic": secondary_diag,
+            "ai_search_error": self._error_diagnostic(ai_error),
+            "bocha_web_error": self._error_diagnostic(web_error),
+            "secondary_error": self._error_diagnostic(secondary_error),
+        }
+        first = errors[0] if errors else None
+        if first is not None:
+            details = dict(first.details or {})
+            details.update(aggregate)
+            first.details = details
+            raise first
+        return [], aggregate
+
     async def _cached_search(
         self, task: RetrievalTask, query: QueryItem
-    ) -> list[EvidenceCandidate]:
-        key = " ".join(query.query.lower().split())
+    ) -> tuple[list[EvidenceCandidate], dict[str, Any]]:
+        normalized_query = " ".join(query.query.lower().split())
+        key = "|".join(
+            [
+                type(self.deps.web_search).__name__,
+                str(int(self.config.ai_search_direct_rewrite_enabled)),
+                str(int(self.config.bocha_ai_search_enabled)),
+                str(int(self.config.bocha_ai_search_answer)),
+                normalized_query,
+            ]
+        )
+        provider_task_id = "parallel-shared"
+        created_call = False
         if key in self.query_cache:
             self.metrics["cache"]["query_cache_hits"] += 1
             rows = self.query_cache[key]
+            diagnostic = dict(self.query_diagnostic_cache.get(key) or {})
         else:
             future = self.query_inflight.get(key)
             if future is None:
+                created_call = True
 
                 async def _web_search_with_semaphore():
                     async with self.web_semaphore:
-                        return await self.deps.web_search.search("parallel-shared", query)
+                        return await self._dispatch_external_search(
+                            provider_task_id=provider_task_id,
+                            task=task,
+                            query=query,
+                        )
 
                 future = asyncio.create_task(
-                    self._measured_call("web_search", _web_search_with_semaphore())
+                    self._measured_call("search_dispatch", _web_search_with_semaphore())
                 )
                 self.query_inflight[key] = future
-                self.metrics["call_counts"]["web_search"] += 1
             else:
                 self.metrics["cache"]["query_cache_hits"] += 1
                 self.metrics["cache"]["query_singleflight_hits"] += 1
             try:
-                rows = await asyncio.wait_for(
+                packed = await asyncio.wait_for(
                     asyncio.shield(future),
                     self._remaining(self.config.parallel_web_search_timeout_ms, task.task_id),
                 )
+                if (
+                    isinstance(packed, tuple)
+                    and len(packed) == 2
+                    and isinstance(packed[1], dict)
+                ):
+                    rows, diagnostic = packed
+                else:
+                    rows = packed
+                    diagnostic = self._provider_query_diagnostic(
+                        self.deps.web_search,
+                        (provider_task_id, query.query_id),
+                    )
                 self.query_cache[key] = rows
+                self.query_diagnostic_cache[key] = dict(diagnostic)
+                if created_call:
+                    ai_attempted = bool(diagnostic.get("ai_search_attempted"))
+                    ai_success = bool(diagnostic.get("ai_search_success"))
+                    fallback_web = bool(
+                        diagnostic.get("ai_search_fallback_web")
+                        or diagnostic.get("fallback_used")
+                    )
+                    if ai_attempted:
+                        if ai_success:
+                            self.metrics["ai_search_success_count"] += 1
+                            self.metrics["ai_search_answer_only_count"] += int(
+                                bool(
+                                    diagnostic.get("ai_search_answer_only")
+                                    or (
+                                        diagnostic.get("ai_answer")
+                                        and not diagnostic.get("ai_source_rows")
+                                    )
+                                )
+                            )
+                        else:
+                            self.metrics["ai_search_failure_count"] += 1
+                            error_row = {
+                                "query_id": query.query_id,
+                                "task_id": task.task_id,
+                                "provider_route": diagnostic.get("provider_route"),
+                                "http_status": (
+                                    diagnostic.get("http_status")
+                                    or dict(diagnostic.get("ai_search_diagnostic") or {}).get("http_status")
+                                ),
+                                "provider_code": (
+                                    diagnostic.get("provider_code")
+                                    or dict(diagnostic.get("ai_search_diagnostic") or {}).get("provider_code")
+                                ),
+                                "provider_message": (
+                                    diagnostic.get("provider_message")
+                                    or dict(diagnostic.get("ai_search_diagnostic") or {}).get("provider_message")
+                                ),
+                                "provider_log_id": (
+                                    diagnostic.get("provider_log_id")
+                                    or dict(diagnostic.get("ai_search_diagnostic") or {}).get("provider_log_id")
+                                ),
+                                "reason": (
+                                    diagnostic.get("reason")
+                                    or dict(diagnostic.get("ai_search_diagnostic") or {}).get("reason")
+                                    or dict(diagnostic.get("ai_search_error") or {}).get("error_code")
+                                ),
+                            }
+                            self.metrics.setdefault("ai_search_provider_errors", []).append(
+                                error_row
+                            )
+                    if fallback_web:
+                        self.metrics["ai_search_fallback_web_count"] += 1
             finally:
                 if future.done():
                     self.query_inflight.pop(key, None)
@@ -2186,7 +2770,7 @@ class ParallelSourcesFlow:
                         value, cache, cache_key
                     )
                 )
-        return [
+        reassigned = [
             row.model_copy(
                 update={
                     "task_id": task.task_id,
@@ -2196,6 +2780,7 @@ class ParallelSourcesFlow:
             )
             for row in rows
         ]
+        return reassigned, diagnostic
 
     async def _cached_fetch(
         self, task: RetrievalTask, candidate: EvidenceCandidate
@@ -2295,9 +2880,15 @@ class ParallelSourcesFlow:
             invalid_url_count = 0
             seen_urls: set[str] = set()
             row_by_url: dict[str, EvidenceCandidate] = {}
+            diagnostics_by_variant: dict[str, dict[str, Any]] = {}
             # Fetching at least two distinct URLs is the default quality path;
             # continue fallback search while fewer than two are available.
             for variant in queries:
+                # Keep the post-try Direct bundle check deterministic even when
+                # a provider call raises before assigning a result.  The old
+                # code referenced ``found`` after the except block and could
+                # raise UnboundLocalError, hiding the real Bocha error.
+                found: list[EvidenceCandidate] = []
                 try:
                     async with self.trace.span(
                         "web.search",
@@ -2307,7 +2898,8 @@ class ParallelSourcesFlow:
                             "query_preview": variant.query[:120],
                         },
                     ) as span:
-                        found = await self._cached_search(task, variant)
+                        found, search_diagnostic = await self._cached_search(task, variant)
+                        diagnostics_by_variant[variant.query_id] = search_diagnostic
                         write_web_search_audit(task, variant, found)
                         diagnostic = dict(found[0].metadata) if found else {}
                         provider_raw_result_count += int(
@@ -2352,6 +2944,9 @@ class ParallelSourcesFlow:
                             "search_result_count": len(found),
                             "new_result_count": len(fresh),
                             "query_variant_id": variant.query_id,
+                            "ai_search_success": bool(
+                                search_diagnostic.get("ai_search_success")
+                            ),
                         }
                 except TimeoutError:
                     self.task_timeouts.add(task.task_id)
@@ -2442,17 +3037,30 @@ class ParallelSourcesFlow:
                             ),
                         )
                     )
-                # Exhaust the bounded A/B/C/D perspectives. A gap round has
-                # only one prevalidated query, so it naturally ends once that
-                # query has executed.
+                # Direct mode needs one successful AI Search bundle, not
+                # multiple semantically overlapping searches for the same
+                # item.  Empty/error AI results continue into the bounded
+                # legacy Web fallback path.
+                if self.config.ai_search_direct_rewrite_enabled and self._build_ai_search_bundle(
+                    task,
+                    variant,
+                    diagnostics_by_variant.get(variant.query_id, {}),
+                    found,
+                ) is not None:
+                    break
                 if len(query_rows) >= len(queries):
                     break
             self.metrics["stage_timings_ms"]["web_search"] += int(
                 (time.monotonic() - search_started) * 1000
             )
             round_metrics = {
-                "query_variant_count": len(queries),
-                "query_variant_list": [item.model_dump(mode="json") for item in queries],
+                "query_variant_count": len(diagnostics_by_variant) + len(query_errors),
+                "query_variant_list": [
+                    item.model_dump(mode="json")
+                    for item in queries
+                    if item.query_id in diagnostics_by_variant
+                    or item.query_id in query_errors
+                ],
                 "search_call_count": len(query_rows) + len(query_errors),
                 "search_result_count_by_query": query_rows,
                 "search_errors_by_query": query_errors,
@@ -2480,6 +3088,131 @@ class ParallelSourcesFlow:
                     int(web_task_metrics.get("merged_search_result_count", 0))
                     + round_metrics["merged_search_result_count"]
                 )
+            ai_search_bundles: list[dict[str, Any]] = []
+            for variant in queries:
+                bundle = self._build_ai_search_bundle(
+                    task,
+                    variant,
+                    diagnostics_by_variant.get(variant.query_id, {}),
+                    [
+                        row
+                        for row in rows
+                        if variant.query_id
+                        in (row.metadata.get("candidate_source_query_ids") or [])
+                        or row.metadata.get("query_variant_id") == variant.query_id
+                    ],
+                )
+                if bundle is not None:
+                    ai_search_bundles.append(bundle)
+                    # One successful answer/source bundle is sufficient for a
+                    # task-level Unified Judgment.  Do not create duplicate
+                    # decisions from authority variants.
+                    break
+            ai_success_variants = [
+                variant.query_id
+                for variant in queries
+                if bool(
+                    diagnostics_by_variant.get(variant.query_id, {}).get(
+                        "ai_search_success"
+                    )
+                )
+            ]
+            if (
+                self.config.ai_search_direct_rewrite_enabled
+                and ai_success_variants
+                and not ai_search_bundles
+            ):
+                self.metrics["ai_search_unbundled_success_count"] += 1
+                message = (
+                    "AI_SEARCH_RESULT_NOT_BUNDLED:"
+                    f"{task.task_id}:queries={','.join(ai_success_variants)}"
+                )
+                self.metrics.setdefault("errors", []).append(message)
+                self.metrics.setdefault("warnings", []).append(message)
+                errors.append(
+                    ErrorDetail(
+                        code="AI_SEARCH_RESULT_NOT_BUNDLED",
+                        node="ai_search.bundle.build",
+                        tool="bocha_ai_search",
+                        retryable=False,
+                        reason=message,
+                    )
+                )
+            if ai_search_bundles and self.config.ai_search_direct_rewrite_enabled:
+                web_task_metrics.setdefault("ai_search_bundles", []).extend(
+                    ai_search_bundles
+                )
+                web_task_metrics.update(
+                    {
+                        "direct_route": True,
+                        "fetch_planned_count": 0,
+                        "fetch_attempt_count": 0,
+                        "fetch_success_count": 0,
+                        "candidate_extracted_count": 0,
+                        "final_web_candidate_count": 0,
+                        "no_fetch_reason": "ai_search_direct",
+                    }
+                )
+                self.metrics["ai_search_source_bundle_count"] += len(
+                    ai_search_bundles
+                )
+                self.metrics["search_rewrite_bundle_count"] += len(
+                    ai_search_bundles
+                )
+                async with self.trace.span(
+                    "ai_search.bundle.build",
+                    {
+                        **metadata,
+                        "bundle_count": len(ai_search_bundles),
+                        "answer_only_count": sum(
+                            int(
+                                bundle.get("evidence_type")
+                                == "AI_SYNTHESIS_ANSWER_ONLY"
+                            )
+                            for bundle in ai_search_bundles
+                        ),
+                    },
+                ) as span:
+                    span["output"] = {
+                        "item_id": task.item_id,
+                        "bundle_count": len(ai_search_bundles),
+                        "source_count": sum(
+                            len(bundle.get("sources") or [])
+                            for bundle in ai_search_bundles
+                        ),
+                    }
+                return [], [
+                    error
+                    for error in errors
+                    if error.code != ErrorCode.WEB_NO_RESULT.value
+                ]
+            if self.config.ai_search_direct_rewrite_enabled:
+                if not errors:
+                    errors.append(
+                        ErrorDetail(
+                            code="AI_SEARCH_DIRECT_NO_BUNDLE",
+                            node="ai_search.bundle.build",
+                            tool="bocha_ai_search",
+                            retryable=False,
+                            reason=(
+                                "Bocha AI Search returned neither an answer nor "
+                                "source rows; legacy retrieval is disabled."
+                            ),
+                        )
+                    )
+                web_task_metrics.update(
+                    {
+                        "direct_route": True,
+                        "direct_route_failed": True,
+                        "fetch_planned_count": 0,
+                        "fetch_attempt_count": 0,
+                        "fetch_success_count": 0,
+                        "candidate_extracted_count": 0,
+                        "final_web_candidate_count": 0,
+                        "no_fetch_reason": "ai_search_direct_failed",
+                    }
+                )
+                return [], errors
             if not rows and not errors:
                 errors.append(
                     ErrorDetail(
@@ -2487,7 +3220,7 @@ class ParallelSourcesFlow:
                         node="parallel_web",
                         tool=web_tool,
                         retryable=True,
-                        reason="All Web query variants returned no results",
+                        reason="All AI/Web query variants returned no results",
                     )
                 )
             filter_started = time.monotonic()
@@ -2497,6 +3230,7 @@ class ParallelSourcesFlow:
                 article_rows = [
                     row
                     for row in rows
+                    if row.metadata.get("provider_channel") != "AI_SEARCH"
                     if not _NON_ARTICLE_PATH.search(
                         __import__("urllib.parse", fromlist=["urlparse"])
                         .urlparse(row.source_ref.url or "")
@@ -2610,6 +3344,7 @@ class ParallelSourcesFlow:
                     "lexical_filtered_count": lexical_filtered_count,
                     "circuit_skipped_count": circuit_skipped,
                     "duplicate_url_skipped_count": duplicate_url_skipped,
+                    "ai_search_bundle_count": len(ai_search_bundles),
                 }
             fetch_started = time.monotonic()
             async with self.trace.span(
@@ -2620,7 +3355,7 @@ class ParallelSourcesFlow:
                     try:
                         result = await self._cached_fetch(task, candidate)
                         return result, int((time.monotonic() - started) * 1000)
-                    except BaseException as exc:
+                    except Exception as exc:
                         return exc, int((time.monotonic() - started) * 1000)
 
                 fetched = await asyncio.gather(
@@ -2716,7 +3451,13 @@ class ParallelSourcesFlow:
                         "unique_url_count": len(
                             {canonical_url(row.source_ref.url or "") for row in selected}
                         ),
-                        "no_fetch_reason": "search_empty" if not selected else None,
+                        "no_fetch_reason": (
+                            "ai_search_direct"
+                            if ai_search_bundles and not selected
+                            else "search_empty"
+                            if not selected
+                            else None
+                        ),
                     },
                 }
                 span["_final_metadata"] = {
@@ -2752,7 +3493,13 @@ class ParallelSourcesFlow:
                     "candidate_extracted_count": len(candidates),
                     "final_web_candidate_count": len(candidates),
                     "candidate_reassigned_count": 0,
-                    "no_fetch_reason": "search_empty" if not selected else None,
+                    "no_fetch_reason": (
+                        "ai_search_direct"
+                        if ai_search_bundles and not selected
+                        else "search_empty"
+                        if not selected
+                        else None
+                    ),
                 }
                 if task_web.get("rounds"):
                     task_web["rounds"][-1].update(fetch_metrics)
@@ -3267,6 +4014,11 @@ class ParallelSourcesFlow:
                 task.task_id,
                 {"WEB", "KB", "SQ"},
             )
+            if self.config.ai_search_direct_rewrite_enabled:
+                # In Direct mode the Planner no longer chooses retrieval
+                # families. Every external verification task follows the one
+                # supported route: Bocha AI Search -> Unified Judgment.
+                planned_families = {"WEB"}
             attempted: list[str] = []
             if "WEB" in planned_families:
                 attempted.append("react_web_search")
@@ -3302,40 +4054,54 @@ class ParallelSourcesFlow:
                 return [], [], status
 
             planner_kb_query = self.planner_queries_by_task.get(task.task_id, {}).get("KB")
-            web, public, selected, structured = await asyncio.gather(
-                measured(
-                    "web",
-                    self._web(task, query) if "WEB" in planned_families else empty_source(),
-                ),
-                measured(
-                    "public_kb",
-                    self._kb(
-                        task,
-                        self.config.public_knowledge_ids,
-                        "configured_public",
-                        query_override=planner_kb_query,
-                    )
-                    if "KB" in planned_families
-                    else empty_source(),
-                ),
-                measured(
-                    "selected_kb",
-                    self._kb(
-                        task,
-                        task.selected_knowledge_ids,
-                        "upstream_selected",
-                        query_override=planner_kb_query,
-                    )
-                    if "KB" in planned_families
-                    else empty_source(),
-                ),
-                measured(
-                    "structured",
-                    self._structured(task, scenarios)
-                    if "SQ" in planned_families
-                    else empty_structured(),
-                ),
-            )
+            if (
+                self.config.ai_search_direct_rewrite_enabled
+                and "WEB" in planned_families
+            ):
+                # AI Search Direct owns the whole external route. Mark the
+                # task before provider execution so a failure cannot fall
+                # through to KB/Fetch/legacy Judge.
+                self.direct_task_ids.add(task.task_id)
+                web = await measured("web", self._web(task, query))
+                public, selected = await empty_source(), await empty_source()
+                structured = ([], [], "ai_search_direct")
+            else:
+                web, public, selected, structured = await asyncio.gather(
+                    measured(
+                        "web",
+                        self._web(task, query)
+                        if "WEB" in planned_families
+                        else empty_source(),
+                    ),
+                    measured(
+                        "public_kb",
+                        self._kb(
+                            task,
+                            self.config.public_knowledge_ids,
+                            "configured_public",
+                            query_override=planner_kb_query,
+                        )
+                        if "KB" in planned_families
+                        else empty_source(),
+                    ),
+                    measured(
+                        "selected_kb",
+                        self._kb(
+                            task,
+                            task.selected_knowledge_ids,
+                            "upstream_selected",
+                            query_override=planner_kb_query,
+                        )
+                        if "KB" in planned_families
+                        else empty_source(),
+                    ),
+                    measured(
+                        "structured",
+                        self._structured(task, scenarios)
+                        if "SQ" in planned_families
+                        else empty_structured(),
+                    ),
+                )
             usage.public_kb_calls = 1 if "KB" in planned_families and self.config.public_knowledge_ids else 0
             usage.selected_kb_calls = 1 if "KB" in planned_families and task.selected_knowledge_ids else 0
             usage.structured_calls = 1 if structured[2] == "matched" else 0
@@ -3371,7 +4137,10 @@ class ParallelSourcesFlow:
             # deterministic unit-flow budgets retain the historical exhausted
             # semantics so offline regression fixtures remain meaningful.
             source_errors = [*web[1], *public[1], *selected[1], *structured[1]]
-            if self.config.parallel_flow_timeout_ms >= 10_000:
+            if (
+                self.config.parallel_flow_timeout_ms is None
+                or self.config.parallel_flow_timeout_ms >= 10_000
+            ):
                 errors = source_errors
             else:
                 errors = [
@@ -3389,7 +4158,7 @@ class ParallelSourcesFlow:
                 task_metrics,
                 task_span,
             )
-        except BaseException as exc:
+        except Exception as exc:
             await self.trace.end_span(task_span, error=exc)
             raise
         finally:
@@ -3470,6 +4239,111 @@ class ParallelSourcesFlow:
                 for candidate in ranked:
                     self._increment_funnel(task.task_id, candidate, "judge_ready_count")
             return ranked
+
+    async def _direct_direction(self, retrieved):
+        """Finish AI Search Direct tasks without legacy candidates or Judge."""
+
+        results: list[RetrievalTaskResult] = []
+        for (
+            task,
+            _query,
+            _candidates,
+            errors,
+            usage,
+            _selected_ok,
+            _structured_status,
+            task_metrics,
+            task_span,
+        ) in retrieved:
+            elapsed_ms = task_metrics.finish()
+            task_snapshot = self.collector.tasks[task.task_id]
+            web_metrics = dict(
+                self.metrics.setdefault("web_task", {}).get(task.task_id) or {}
+            )
+            bundle_count = len(web_metrics.get("ai_search_bundles") or [])
+            direct_succeeded = bundle_count > 0
+            direct_errors = [
+                error
+                for error in errors
+                if error.code != ErrorCode.WEB_NO_RESULT.value
+            ]
+            result = RetrievalTaskResult(
+                task_id=task.task_id,
+                item_id=task.item_id,
+                line_type=task.line_type,
+                node_id=task.node_id,
+                hypothesis_id=task.hypothesis_id,
+                target_text=task.target_text,
+                execution_status=(
+                    ExecutionStatus.SUCCESS
+                    if direct_succeeded
+                    else ExecutionStatus.ERROR
+                ),
+                termination_reason=(
+                    TerminationReason.SUFFICIENT
+                    if direct_succeeded
+                    else TerminationReason.NO_AVAILABLE_ROUTE
+                ),
+                verification=VerificationResult(
+                    verdict=VerificationVerdict.INCONCLUSIVE,
+                    upstream_status="direct_search_handoff",
+                    confidence=0.0,
+                    reason=(
+                        "Bocha AI Search succeeded; Unified Judgment owns the "
+                        "rewrite decision and the legacy Evidence Judge is bypassed."
+                        if direct_succeeded
+                        else "Bocha AI Search Direct produced no evidence bundle; "
+                        "legacy retrieval is disabled."
+                    ),
+                    sufficiency_path="AI_SEARCH_DIRECT",
+                    claim_logic_operator=task.claim_logic_operator.value,
+                    judgment_mode=task.judgment_mode,
+                    atomic_claim_verdicts={},
+                    evidence_role=EvidenceRole.CONTEXT_ONLY,
+                ),
+                evidence_items=[],
+                evidence_quality=EvidenceQuality(
+                    missing_slots=[],
+                    only_snippets=False,
+                ),
+                tool_usage=usage,
+                evidence_gap=None,
+                errors=direct_errors,
+                elapsed_ms=elapsed_ms,
+                node_timings_ms=dict(task_snapshot["stage_timings_ms"]),
+                judge_batches=[],
+                judge_candidate_total=0,
+                judge_candidate_completed=0,
+                judge_candidate_failed=0,
+                judge_completeness_ratio=1.0,
+                retrieved_candidate_count=0,
+                missing_slots_before_gap_retrieval=[],
+                missing_slots_after_gap_retrieval=[],
+                gap_retrieval_triggered=False,
+                atomic_claim_count=len(task.atomic_claims),
+            )
+            results.append(result)
+            await self.trace.end_span(
+                task_span,
+                output={
+                    "route": (
+                        "AI_SEARCH_DIRECT"
+                        if direct_succeeded
+                        else "AI_SEARCH_DIRECT_FAILED"
+                    ),
+                    "item_id": task.item_id,
+                    "legacy_judge_bypassed": True,
+                    "web_fetch_bypassed": True,
+                    "bundle_count": bundle_count,
+                    "execution_status": result.execution_status.value,
+                },
+                final_metadata={
+                    "direct_route": True,
+                    "judge_disabled": True,
+                    "judge_candidate_total": 0,
+                },
+            )
+        return results
 
     async def _passthrough_direction(self, retrieved):
         """Return ranked Web/KB/Structured materials without any Judge call."""
@@ -3897,7 +4771,7 @@ class ParallelSourcesFlow:
                                 "repair_retry_count": repair_retry_count,
                                 "raw_response_preview_limit": 200,
                             }
-                        except BaseException as exc:
+                        except Exception as exc:
                             timed_out = is_timeout(exc)
                             layer = timeout_layer(exc) or "provider_timeout"
                             elapsed_ms = int((time.monotonic() - batch_started) * 1000)
@@ -5124,7 +5998,7 @@ class ParallelSourcesFlow:
                         judge_span["output_summary"] = (
                             f"returned={len(batch_values)} failed={failed}"
                         )
-                    except BaseException as exc:
+                    except Exception as exc:
                         timed_out = is_timeout(exc)
                         record.update(
                             {
@@ -5405,6 +6279,7 @@ class ParallelSourcesFlow:
             self.seen_web_urls_by_task.clear()
             self.web_fetch_failure_counts.clear()
             self.web_fetch_circuit_open.clear()
+            self.direct_task_ids.clear()
             self.structured_candidates_by_task.clear()
             self.structured_status_by_task.clear()
             self.structured_ready.clear()
@@ -5414,6 +6289,16 @@ class ParallelSourcesFlow:
                 structured_healthy=structured_healthy,
             )
             self.structured_ready.set()
+            self.metrics["external_search_task_count"] = sum(
+                int(
+                    "WEB"
+                    in self.planner_families_by_task.get(
+                        task.task_id,
+                        {"WEB", "KB", "SQ"},
+                    )
+                )
+                for task in tasks
+            )
 
             async def retrieve_with_limit(task: RetrievalTask):
                 async with self.worker_semaphore:
@@ -5422,10 +6307,18 @@ class ParallelSourcesFlow:
             retrieved = await asyncio.gather(
                 *(retrieve_with_limit(task) for task in tasks)
             )
+            direct_retrieved = [
+                row for row in retrieved if row[0].task_id in self.direct_task_ids
+            ]
+            legacy_retrieved = [
+                row for row in retrieved if row[0].task_id not in self.direct_task_ids
+            ]
+            direct_results = await self._direct_direction(direct_retrieved)
             if self.config.evidence_output_mode == "candidate_passthrough":
-                task_results = await self._passthrough_direction(retrieved)
+                legacy_results = await self._passthrough_direction(legacy_retrieved)
             else:
-                task_results = await self._judge_direction(retrieved)
+                legacy_results = await self._judge_direction(legacy_retrieved)
+            task_results = [*direct_results, *legacy_results]
             by_task = {row.task_id: row for row in task_results}
             results = [by_task[task.task_id] for task in tasks]
             continued_task_count = 0
@@ -5583,6 +6476,53 @@ class ParallelSourcesFlow:
             self.metrics["calls"] = request_metrics["calls"]
             for name, count in request_metrics["call_counts"].items():
                 self.metrics["call_counts"][name] = count
+            ai_provider, _bocha_web_provider, _secondary_provider = (
+                self._external_search_provider_parts(self.deps.web_search)
+            )
+            if (
+                self.config.ai_search_direct_rewrite_enabled
+                and self.config.bocha_ai_search_enabled
+                and ai_provider is not None
+                and int(self.metrics.get("external_search_task_count", 0)) > 0
+                and int(self.metrics["call_counts"].get("ai_search", 0)) == 0
+            ):
+                message = (
+                    "AI_SEARCH_DIRECT_PATH_NOT_EXECUTED: direct mode is enabled "
+                    "and external tasks exist, but ai_search_call_count is zero"
+                )
+                self.metrics.setdefault("errors", []).append(message)
+                self.metrics.setdefault("warnings", []).append(message)
+            task_metrics = dict(request_metrics.get("task_metrics") or {})
+            leak_stage_names = {
+                "public_kb",
+                "selected_kb",
+                "rank",
+                "batch_judge",
+                "judge_verification",
+                "web_fetch",
+            }
+            leak_tasks: list[str] = []
+            leak_details: dict[str, list[str]] = {}
+            for task_id in sorted(self.direct_task_ids):
+                stages = set(
+                    dict(task_metrics.get(task_id) or {})
+                    .get("stage_timings_ms", {})
+                    .keys()
+                )
+                leaked = sorted(stage for stage in stages if stage in leak_stage_names)
+                if leaked:
+                    leak_tasks.append(task_id)
+                    leak_details[task_id] = leaked
+            if leak_tasks:
+                message = (
+                    "AI_SEARCH_DIRECT_LEGACY_PATH_LEAK: "
+                    + "; ".join(
+                        f"{task_id}=>{','.join(leak_details[task_id])}"
+                        for task_id in leak_tasks
+                    )
+                )
+                self.metrics.setdefault("errors", []).append(message)
+                self.metrics.setdefault("warnings", []).append(message)
         trace_started = time.monotonic()
         queued = self.trace.emit_nowait(
             "parallel.finalize",

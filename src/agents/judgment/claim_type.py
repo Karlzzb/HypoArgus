@@ -51,6 +51,8 @@ _NORMATIVE = (
 _EXTERNAL_COMPLIANCE = (
     "符合国家", "符合行业", "符合专业", "满足行业", "满足产业", "满足岗位",
     "匹配行业", "匹配岗位", "对接标准", "达到相关规范", "职业技能等级对应",
+    "依据国家", "依据教育部", "根据国家", "根据教育部", "教育部发布",
+    "国家职业教育专业目录", "职业教育专业目录", "最新版教学标准",
 )
 _CAUSAL = (
     "确保", "必然导致", "直接提升", "直接促进", "从而提升", "决定了",
@@ -71,7 +73,8 @@ _EXTERNAL_RESOURCE_MARKERS = (
     "高层次人才", "成果", "获奖", "就业率", "满意度", "开出率", "双师比例",
 )
 _EXTERNAL_COMPLIANCE_RE = re.compile(
-    r"(?:符合|满足|匹配|对接|达到).{0,18}(?:政策|标准|规范|行业|产业|岗位|职业|能力要求)"
+    r"(?:符合|满足|匹配|对接|达到|依据|根据|遵循).{0,24}"
+    r"(?:国家|教育部|政策|标准|规范|目录|行业|产业|岗位|职业|能力要求)"
 )
 _INTERNAL_RELATION_RE = re.compile(
     r"(?:理论|实践|分项|各学期|课堂教学).{0,30}(?:合计|总计|等于|占比|之和)"
@@ -107,6 +110,7 @@ _METADATA_HEADINGS = (
     "版本信息",
 )
 _EXTERNAL_VERIFICATION_TYPES = {
+    ClaimType.METADATA_FACT,
     ClaimType.EMPIRICAL_OUTCOME,
     ClaimType.EXTERNAL_COMPLIANCE,
     ClaimType.CAUSAL_CLAIM,
@@ -123,17 +127,17 @@ def select_verification_route(
     *,
     relation: str = "",
 ) -> VerificationRoute:
-    """Route factual/recommendation evidence outside; keep document locks local."""
+    """Route only claims that genuinely require outside facts to AI Search.
 
-    relation_name = str(getattr(relation, "value", relation) or "").lower()
-    # Computable and document-consistency claims are determined by the current
-    # document.  ADVANCE/EXPAND describes the revision relation, not a reason
-    # to send those claims to Web/KB/SQ.
-    if claim_type in _DOCUMENT_INTERNAL_TYPES:
-        return VerificationRoute.DOCUMENT_INTERNAL
+    ``advance`` and ``expand`` describe how a proposed revision relates to the
+    source paragraph; they do *not* prove that an external fact is needed.  The
+    previous relation-based override sent ordinary descriptive, configuration
+    and normative editing tasks to AI Search, producing a 76:4 external/internal
+    split.  Verification is now determined by the claim itself.
+    """
+
+    del relation  # retained for protocol compatibility
     if claim_type in _EXTERNAL_VERIFICATION_TYPES:
-        return VerificationRoute.EXTERNAL_SEARCH
-    if relation_name in {"advance", "expand"}:
         return VerificationRoute.EXTERNAL_SEARCH
     return VerificationRoute.DOCUMENT_INTERNAL
 

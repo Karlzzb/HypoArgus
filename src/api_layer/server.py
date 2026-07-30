@@ -52,6 +52,7 @@ from infra.llm_adapters import (
     QwenHypothesisLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
+    QwenSearchRewriteJudgmentLlmClient,
 )
 from infra.llm_provider import build_node_chat_model
 from infra.observability import build_langfuse_callback
@@ -67,6 +68,7 @@ _logger = logging.getLogger(__name__)
 def _real_agents(
     retrieval_runtime: Any | None = None,
     rewrite_llm: Any | None = None,
+    search_rewrite_llm: Any | None = None,
 ) -> Any:
     """真实四 LLM seam + ``InterruptHitl*Gate`` + 真实检索后端（与
     :func:`runtime.run_real.arun_real_pipeline` 同源；retrieval runtime 进程级单例）。
@@ -76,11 +78,25 @@ def _real_agents(
     DashScope。spine 启动调一次、跨所有请求复用。
     """
 
+    rewrite_chat = None
+    if rewrite_llm is None or search_rewrite_llm is None:
+        rewrite_chat = build_node_chat_model("REWRITE")
+    resolved_rewrite_llm = rewrite_llm or QwenRewriteLlmClient(rewrite_chat)
+    resolved_search_rewrite_llm = (
+        search_rewrite_llm
+        or QwenSearchRewriteJudgmentLlmClient(rewrite_chat)
+    )
+    _logger.info(
+        "AI Search Direct judgment wiring: client=%s module=%s",
+        type(resolved_search_rewrite_llm).__name__,
+        type(resolved_search_rewrite_llm).__module__,
+    )
     return create_real_agents(
         llm=QwenParseLlmClient(build_node_chat_model("PARSE")),
         hitl1_gate=InterruptHitl1Gate(),
         hypothesis_llm=QwenHypothesisLlmClient(build_node_chat_model("HYPOTHESIS")),
-        rewrite_llm=rewrite_llm or QwenRewriteLlmClient(build_node_chat_model("REWRITE")),
+        rewrite_llm=resolved_rewrite_llm,
+        search_rewrite_llm=resolved_search_rewrite_llm,
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=(
             retrieval_runtime or lazy_search_agent_runtime()
@@ -130,11 +146,15 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     ):
         await saver.setup()
         retrieval_runtime = lazy_search_agent_runtime()
-        rewrite_llm = QwenRewriteLlmClient(
-            build_node_chat_model("REWRITE"),
-        )
+        rewrite_chat = build_node_chat_model("REWRITE")
+        rewrite_llm = QwenRewriteLlmClient(rewrite_chat)
+        search_rewrite_llm = QwenSearchRewriteJudgmentLlmClient(rewrite_chat)
         orch = Orchestrator(
-            agents=_real_agents(retrieval_runtime, rewrite_llm),
+            agents=_real_agents(
+                retrieval_runtime,
+                rewrite_llm,
+                search_rewrite_llm,
+            ),
             checkpointer=saver,
         )
         vis_path = default_visibility_path()

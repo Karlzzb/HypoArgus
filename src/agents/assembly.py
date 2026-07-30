@@ -61,6 +61,7 @@ from agents.rewrite_loop import (
     propose_rewrites as propose_rewrites_fn,
 )
 from domain import (
+    AISearchEvidenceBundle,
     DEFAULT_QUERY_TIME_RANGE,
     AlignmentStatus,
     Argument,
@@ -72,6 +73,7 @@ from domain import (
     Hypothesis,
     ParagraphRecord,
     RewriteEligibility,
+    SearchRewriteDecision,
     SessionContext,
     TimeRange,
     VerificationRoute,
@@ -236,6 +238,8 @@ class RewriteLoopFn(Protocol):
         argument_tree: list[Argument],
         citations: dict[str, list[Source]],
         evidence_decisions: dict[str, EvidenceDecision],
+        ai_search_bundles: dict[str, AISearchEvidenceBundle],
+        search_rewrite_decisions: dict[str, SearchRewriteDecision],
         paragraph_list: list[ParagraphRecord],
         session_context: SessionContext,
         query_time_range: TimeRange,
@@ -419,6 +423,8 @@ def _stub_rewrite_loop(
     argument_tree: list[Argument],
     citations: dict[str, list[Source]],
     evidence_decisions: dict[str, EvidenceDecision],
+    ai_search_bundles: dict[str, AISearchEvidenceBundle],
+    search_rewrite_decisions: dict[str, SearchRewriteDecision],
     paragraph_list: list[ParagraphRecord],
     session_context: SessionContext,
     query_time_range: TimeRange,
@@ -437,6 +443,8 @@ def _stub_rewrite_loop(
         argument_tree,
         citations,
         evidence_decisions,
+        ai_search_bundles,
+        search_rewrite_decisions,
         paragraph_list,
         session_context,
         query_time_range,
@@ -970,6 +978,8 @@ def _retrieval_outcome_patch(outcome: RetrievalOutcome) -> dict[str, object]:
     return {
         "citations": outcome.citations,
         "evidence_decisions": outcome.decisions,
+        "ai_search_bundles": outcome.ai_search_bundles,
+        "search_rewrite_decisions": outcome.search_rewrite_decisions,
         "retrieval_diagnostics": outcome.diagnostics.model_dump(mode="json"),
     }
 
@@ -1025,6 +1035,8 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
         argument_tree = state["argument_tree"]
         citations = state.get("citations", {})
         evidence_decisions = state.get("evidence_decisions", {})
+        ai_search_bundles = state.get("ai_search_bundles", {})
+        search_rewrite_decisions = state.get("search_rewrite_decisions", {})
         rewrite_eligibilities = state.get("rewrite_eligibilities", [])
         paragraph_list = state.get("paragraph_list", [])
         session_context = state["session_context"]
@@ -1035,6 +1047,8 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
                 argument_tree,
                 citations,
                 evidence_decisions,
+                ai_search_bundles,
+                search_rewrite_decisions,
                 paragraph_list,
                 session_context,
                 query_time_range,
@@ -1199,6 +1213,7 @@ class RealDeps:
     hitl1_gate: Hitl1Gate
     hypothesis_llm: HypothesisLlmClient | None = None
     rewrite_llm: RewriteLlmClient | None = None
+    search_rewrite_llm: Any | None = None
     hitl2_gate: Hitl2Gate | None = None
     retrieval_runtime: RetrievalRuntime | None = None
 
@@ -1218,7 +1233,10 @@ def _real_retrieval_factory(deps: RealDeps) -> Any:
         return None
     from agents.retrieval import build_real_retrieval
 
-    return build_real_retrieval(deps.retrieval_runtime)
+    return build_real_retrieval(
+        deps.retrieval_runtime,
+        search_rewrite_llm=deps.search_rewrite_llm,
+    )
 
 
 @dataclass(frozen=True)
@@ -1380,6 +1398,7 @@ def create_real_agents(
     hitl1_gate: Hitl1Gate,
     hypothesis_llm: HypothesisLlmClient | None = None,
     rewrite_llm: RewriteLlmClient | None = None,
+    search_rewrite_llm: Any | None = None,
     hitl2_gate: Hitl2Gate | None = None,
     retrieval_runtime: RetrievalRuntime | None = None,
 ) -> Agents:
@@ -1420,6 +1439,7 @@ def create_real_agents(
         hitl1_gate=hitl1_gate,
         hypothesis_llm=hypothesis_llm,
         rewrite_llm=rewrite_llm,
+        search_rewrite_llm=search_rewrite_llm,
         hitl2_gate=hitl2_gate,
         retrieval_runtime=retrieval_runtime,
     )

@@ -37,6 +37,7 @@ from agents.rewrite_loop.quality import (
     quality_review,
 )
 from domain import (
+    AISearchEvidenceBundle,
     Argument,
     ClaimDirection,
     ClaimType,
@@ -52,11 +53,13 @@ from domain import (
     RewriteExecutionKind,
     RewriteMode,
     RewritePolicy,
+    SearchRewriteDecision,
+    SearchRewriteType,
     SessionContext,
     TimeRange,
     VerificationRoute,
 )
-from infra.retrieval import Source
+from infra.retrieval import RetrievalKind, Source
 
 __all__ = ["RewriteAcceptanceError", "propose_rewrites", "propose_single_paragraph_rewrite"]
 
@@ -81,6 +84,318 @@ _ACTION_EXECUTOR_POLICIES = {
     RewritePolicy.WEAKEN_CAUSALITY,
     RewritePolicy.CLARIFY_QUANTIFIED_SCOPE,
 }
+_SEARCH_REWRITE_ACTIONS = {value.value for value in SearchRewriteType}
+
+
+def _sources_from_ai_search_bundle(bundle: AISearchEvidenceBundle) -> list[Source]:
+    sources: list[Source] = []
+    for row in bundle.sources:
+        snippet = row.summary or row.snippet or (bundle.answer or "")
+        if not snippet.strip():
+            continue
+        sources.append(
+            Source(
+                source_id=row.source_id,
+                kind=RetrievalKind.NETWORK,
+                origin="bocha_ai_search",
+                title=row.title or None,
+                snippet=snippet,
+                locator=row.url,
+                admission_status="ACCEPTED",
+            )
+        )
+    return sources
+
+
+def _eligibility_from_search_rewrite_decision(
+    decision: SearchRewriteDecision,
+) -> RewriteEligibility | None:
+    # Unified Judgment is authoritative for the direct route.  KEEP is the
+    # only non-action; every other fine-grained type is eligible by default.
+    if decision.search_rewrite_type is SearchRewriteType.KEEP:
+        return None
+    mode = {
+        SearchRewriteType.FACT_CORRECTION: RewriteMode.CORRECTION,
+        SearchRewriteType.FACT_UPDATE: RewriteMode.EVIDENCE_ENHANCEMENT,
+        SearchRewriteType.EVIDENCE_AUGMENT: RewriteMode.EVIDENCE_ENHANCEMENT,
+        SearchRewriteType.PARTIAL_SUPPORT_REWRITE: RewriteMode.BALANCED_REWRITE,
+        SearchRewriteType.CAUTIOUS_REWRITE: RewriteMode.CAUTIOUS_REWRITE,
+        SearchRewriteType.EDITORIAL_REWRITE: RewriteMode.EDITORIAL_REWRITE,
+    }.get(decision.search_rewrite_type, RewriteMode.EDITORIAL_REWRITE)
+    policy = {
+        SearchRewriteType.FACT_CORRECTION: RewritePolicy.EVIDENCE_CORRECTION,
+        SearchRewriteType.FACT_UPDATE: RewritePolicy.EVIDENCE_ENHANCEMENT,
+        SearchRewriteType.EVIDENCE_AUGMENT: RewritePolicy.EVIDENCE_ENHANCEMENT,
+        SearchRewriteType.PARTIAL_SUPPORT_REWRITE: RewritePolicy.BALANCED_REWRITE,
+        SearchRewriteType.CAUTIOUS_REWRITE: RewritePolicy.CAUTIOUS_OUTCOME_REWRITE,
+        SearchRewriteType.EDITORIAL_REWRITE: RewritePolicy.PRESERVE_AND_CLARIFY,
+    }.get(decision.search_rewrite_type, RewritePolicy.PRESERVE_AND_CLARIFY)
+    verdict = (
+        EvidenceVerdict.INCONCLUSIVE
+        if decision.search_rewrite_type is SearchRewriteType.CAUTIOUS_REWRITE
+        else EvidenceVerdict.SUPPORTED
+    )
+    is_internal_direct = (
+        str(decision.metadata.get("verification_route") or "")
+        == VerificationRoute.DOCUMENT_INTERNAL.value
+    )
+    return RewriteEligibility(
+        paragraph_id=decision.paragraph_id,
+        item_id=decision.item_id,
+        hypothesis_id=decision.item_id,
+        claim_direction=ClaimDirection.REVERSE_REVISION_HYPOTHESIS,
+        rewrite_mode=mode,
+        trigger_reason=(
+            decision.rewrite_instruction
+            or decision.reason
+            or decision.basis
+        ),
+        effective_verdict=verdict,
+        activated=True,
+        supporting_citation_ids=list(decision.source_ids),
+        admitted_citation_ids=list(decision.source_ids),
+        positive_citation_ids=list(decision.source_ids),
+        allowed_assertions=_unique(
+            [
+                value
+                for value in (decision.replacement_fact, decision.answer)
+                if value
+            ]
+        ),
+        certainty_level=RewriteCertainty.MEDIUM,
+        eligible=True,
+        evidence_role=(
+            EvidenceRole.CONTEXT_ONLY
+            if is_internal_direct
+            else EvidenceRole.DIRECT_SUPPORT
+        ),
+        rationale_sufficient=True,
+        verification_route=(
+            VerificationRoute.DOCUMENT_INTERNAL
+            if is_internal_direct
+            else VerificationRoute.EXTERNAL_SEARCH
+        ),
+        target_text=decision.target_text,
+        evidence_requirement=(
+            decision.rewrite_instruction
+            + (
+                f"；replacement_fact={decision.replacement_fact}"
+                if decision.replacement_fact
+                else ""
+            )
+        ).strip("；")
+        or decision.public_rewrite_type,
+        selected_action=decision.search_rewrite_type.value,
+        rewrite_instruction=decision.rewrite_instruction,
+        replacement_fact=decision.replacement_fact,
+        decision_actionable=True,
+        rewrite_policy=policy,
+        rewrite_execution_kind=(
+            RewriteExecutionKind.SEMANTIC_LOCKED_REWRITE
+            if is_internal_direct
+            else RewriteExecutionKind.EVIDENCE_REWRITE
+        ),
+    )
+
+
+def _is_direct_search_plan(plan: ParagraphRewritePlan) -> bool:
+    return bool(
+        any(
+            unit.selected_action in _SEARCH_REWRITE_ACTIONS
+            for unit in plan.action_units
+        )
+        or any(
+            action in _SEARCH_REWRITE_ACTIONS
+            for action in plan.selected_actions.values()
+        )
+    )
+
+
+_INTERNAL_SOURCE_MARKER_PATTERNS = (
+    # Remove only the internal identifier itself.  Do not consume the remainder
+    # of a sentence when a model emits an unclosed ``[[web-...`` marker.
+    re.compile(
+        r"\[\[\s*(?:webbody|web|bocha(?:-ai)?|source(?:_id)?|candidate(?:_id)?)"
+        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}\s*(?:]\])?",
+        re.I,
+    ),
+    re.compile(
+        r"\[(?:webbody|web|bocha(?:-ai)?|source(?:_id)?|candidate(?:_id)?)"
+        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}(?:]\]?|])?",
+        re.I,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:webbody|bocha-ai|web|source_id|candidate_id)"
+        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}(?![A-Za-z0-9])",
+        re.I,
+    ),
+)
+
+
+def _strip_internal_source_markers(text: str) -> str:
+    """Remove internal ``[[source_id]]`` tokens from user-visible prose.
+
+    Direct rewrites carry their source IDs in ``RewriteMetadata`` and the
+    result DTO.  Requiring or preserving inline internal IDs both leaks
+    implementation details and can produce malformed prose.  The public API
+    exposes sources structurally, so the paragraph itself must remain clean.
+    """
+
+    cleaned = text or ""
+    previous = None
+    while cleaned != previous:
+        previous = cleaned
+        for pattern in _INTERNAL_SOURCE_MARKER_PATTERNS:
+            cleaned = pattern.sub(" ", cleaned)
+    # Remove unmatched bracket debris left by malformed nested markers without
+    # touching ordinary Markdown links or Chinese brackets.
+    cleaned = re.sub(r"\[\[(?=\s*(?:，|。|；|：|！|？|$))", "", cleaned)
+    cleaned = re.sub(r"(?<=[，。；：！？])]]", "", cleaned)
+    cleaned = re.sub(
+        r"(?:(?<=\s)|^)\]+(?=(?:\s|[，。；：！？、,.!?;:]|$))",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"[ \t]+([，。；：！？、,.!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n[ \t]+", "\n", cleaned)
+    return cleaned.strip()
+
+
+def _review_direct_candidate(
+    original: str,
+    proposed: str,
+    *,
+    plan: ParagraphRewritePlan,
+) -> RewriteQualityResult:
+    """Bounded quality gate for AI Search Direct rewrites.
+
+    Direct mode deliberately skips the legacy evidence/policy gates, but it
+    still must preserve the source paragraph.  The previous minimal check
+    accepted a 69-character rewrite for a 262-character course description.
+    This gate blocks structural truncation and unrelated numeric loss without
+    rejecting useful one-word corrections or cautious edits.
+    """
+
+    text = _strip_internal_source_markers(proposed)
+    violations: list[str] = []
+    compact_original = re.sub(r"\s+", "", original or "")
+    compact_text = re.sub(r"\s+", "", text)
+    if not text:
+        violations.append("EMPTY_REWRITE")
+    elif compact_text == compact_original:
+        violations.append("NO_OP_REWRITE")
+
+    structural = _markdown_structure_violation(original, text)
+    if structural is not None:
+        violations.append(structural)
+
+    instructions = " ".join(
+        filter(
+            None,
+            [
+                unit.rewrite_instruction
+                or unit.selected_action
+                for unit in plan.action_units
+            ],
+        )
+    )
+    explicit_compression = bool(
+        re.search(r"(?:删除|删去|去除|压缩|精简|合并重复|缩减|裁剪)", instructions)
+    )
+    explicit_expansion = bool(
+        re.search(r"(?:扩写|扩展|补充|增补|增加|完善缺失)", instructions)
+    )
+    original_len = len(compact_original)
+    proposed_len = len(compact_text)
+    if original_len >= 120:
+        minimum_ratio = 0.60 if explicit_compression else 0.70
+        maximum_ratio = 1.80 if explicit_expansion else 1.50
+        if proposed_len < max(80, int(original_len * minimum_ratio)):
+            violations.append("EXCESSIVE_CONTENT_LOSS")
+        if proposed_len > max(original_len + 120, int(original_len * maximum_ratio)):
+            violations.append("EXCESSIVE_CONTENT_EXPANSION")
+
+    # Preserve Markdown/list item cardinality unless the decision explicitly
+    # orders deletion.  This catches collapsed course/task enumerations while
+    # allowing ordinary prose sentence restructuring.
+    original_list_items = len(
+        re.findall(r"(?m)^\s*(?:[-*+]\s+|\d+[.、)]\s*|（[一二三四五六七八九十\d]+）)", original or "")
+    )
+    proposed_list_items = len(
+        re.findall(r"(?m)^\s*(?:[-*+]\s+|\d+[.、)]\s*|（[一二三四五六七八九十\d]+）)", text)
+    )
+    if (
+        original_list_items >= 2
+        and proposed_list_items < original_list_items
+        and not explicit_compression
+    ):
+        violations.append("DIRECT_LIST_ITEM_LOSS")
+
+    # Numbers and units outside an explicitly targeted fact are immutable.
+    number_pattern = re.compile(
+        r"(?<![A-Za-z0-9])\d+(?:\.\d+)?(?:%|％|学分|学时|周|年|人|门|项|个|万元?|亿元?|GB|MB|KB)?"
+    )
+    targeted_replacements = " ".join(
+        unit.replacement_fact or "" for unit in plan.action_units
+    )
+    mutable_numeric_actions = {
+        SearchRewriteType.FACT_CORRECTION.value,
+        SearchRewriteType.FACT_UPDATE.value,
+    }
+    mutable_targets = [
+        unit.target_text
+        for unit in plan.action_units
+        if unit.selected_action in mutable_numeric_actions and unit.target_text
+    ]
+    for token in dict.fromkeys(number_pattern.findall(original or "")):
+        if token in text:
+            continue
+        authorized = any(token in target for target in mutable_targets)
+        replacement_mentions_numeric = bool(
+            authorized and number_pattern.search(targeted_replacements)
+        )
+        if not (authorized and replacement_mentions_numeric):
+            violations.append("DIRECT_ORIGINAL_NUMERIC_FACT_DROPPED")
+            break
+
+    # Preserve quoted names, policy titles and Latin technical identifiers.
+    protected_terms = set(re.findall(r"《[^》]{2,80}》|“[^”]{2,80}”", original or ""))
+    protected_terms.update(
+        term
+        for term in re.findall(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9_.+#/-]{1,30}", original or "")
+        if len(term) >= 2
+    )
+    missing_terms = [term for term in protected_terms if term not in text]
+    if protected_terms and len(missing_terms) > max(1, int(len(protected_terms) * 0.25)):
+        violations.append("DIRECT_PROTECTED_TERM_DROPPED")
+
+    for unit in plan.action_units:
+        if (
+            unit.selected_action
+            in {
+                SearchRewriteType.FACT_CORRECTION.value,
+                SearchRewriteType.FACT_UPDATE.value,
+            }
+            and unit.replacement_fact.strip()
+            and re.sub(r"\s+", "", unit.replacement_fact)
+            not in compact_text
+        ):
+            violations.append("DIRECT_REPLACEMENT_NOT_APPLIED")
+
+    if any(
+        pattern.search(text) for pattern in _INTERNAL_SOURCE_MARKER_PATTERNS
+    ) or re.search(r"\b(?:source_id|candidate_id|webbody-)\b", text, re.I):
+        violations.append("INTERNAL_SOURCE_MARKER_LEAK")
+
+    valid = not violations
+    return RewriteQualityResult(
+        valid=valid,
+        substantive=valid,
+        text=text,
+        violations=list(dict.fromkeys(violations)),
+        quality_grade="AI_SEARCH_DIRECT_PRESERVED" if valid else "REJECTED",
+    )
 
 
 def _has_structural_rewrite_opportunity(text: str) -> bool:
@@ -417,6 +732,10 @@ def _infer_epistemic_operation(
     return EpistemicOperation.NO_SAFE_OPERATION
 
 
+def _is_direct_action_unit(unit: RewriteActionUnit) -> bool:
+    return unit.selected_action in _SEARCH_REWRITE_ACTIONS
+
+
 def _apply_action_execution(
     original: str,
     unit: RewriteActionUnit,
@@ -447,13 +766,40 @@ def _apply_action_execution(
         return "", "TARGET_TEXT_MISMATCH"
     if not result.executed:
         return "", result.skip_reason.strip() or "ACTION_EXECUTOR_SKIPPED"
-    if result.assertions_added or result.used_citation_ids:
+    direct_action = _is_direct_action_unit(unit)
+    if direct_action:
+        allowed_ids = set(unit.supporting_citation_ids)
+        if not set(result.used_citation_ids).issubset(allowed_ids):
+            return "", "DIRECT_ACTION_USED_UNADMITTED_SOURCE"
+    elif result.assertions_added or result.used_citation_ids:
         return "", "INCONCLUSIVE_ACTION_NOT_SOURCE_CLOSED"
-    replacement = result.replacement_text.strip()
+    replacement = _strip_internal_source_markers(result.replacement_text.strip())
     if not replacement:
         return "", "ACTION_EXECUTOR_EMPTY_REPLACEMENT"
     if replacement == target:
         return "", RewriteBlockReason.NO_OP_REWRITE.value
+    if direct_action:
+        target_len = len(re.sub(r"\s+", "", target))
+        replacement_len = len(re.sub(r"\s+", "", replacement))
+        selected_action = unit.selected_action
+        max_ratio = (
+            2.0
+            if selected_action == SearchRewriteType.EVIDENCE_AUGMENT.value
+            else 1.65
+        )
+        max_length = max(
+            target_len + (180 if selected_action == SearchRewriteType.EVIDENCE_AUGMENT.value else 100),
+            int(target_len * max_ratio),
+        )
+        minimum_length = max(8, int(target_len * 0.60))
+        if replacement_len < minimum_length:
+            return "", "DIRECT_TARGET_CONTENT_LOSS"
+        if replacement_len > max_length:
+            return "", "DIRECT_TARGET_OVEREXPANSION"
+        # Unified Judgment already chose the fact/edit action.  Apply only the
+        # exact target and let the Direct paragraph quality gate verify length,
+        # structure, numbers and protected terms.
+        return original.replace(target, replacement, 1), None
     allowed_operations = _ALLOWED_OPERATIONS_BY_POLICY.get(unit.rewrite_policy)
     if allowed_operations is None:
         return "", "REWRITE_POLICY_NOT_EXECUTABLE"
@@ -571,6 +917,8 @@ def _build_plan(
                     row.rewrite_mode.value if row.rewrite_mode is not None else ""
                 ),
                 "selected_action": row.selected_action,
+                "rewrite_instruction": row.rewrite_instruction,
+                "replacement_fact": row.replacement_fact,
                 "evidence_requirement": row.evidence_requirement,
                 "verification_route": row.verification_route.value,
                 "allowed_citation_ids": _unique(
@@ -654,6 +1002,8 @@ def _build_plan(
                 effective_verdict=row.effective_verdict,
                 rewrite_mode=row.rewrite_mode,
                 selected_action=row.selected_action,
+                rewrite_instruction=row.rewrite_instruction,
+                replacement_fact=row.replacement_fact,
                 allowed_assertions=row.allowed_assertions,
                 forbidden_assertions=row.forbidden_assertions,
                 supporting_citation_ids=row.positive_citation_ids,
@@ -716,6 +1066,8 @@ def _build_plan(
                 bool(decision.rationale_sufficient) if decision is not None else False
             ),
             "selected_action": row.selected_action,
+            "rewrite_instruction": row.rewrite_instruction,
+            "replacement_fact": row.replacement_fact,
             "evidence_requirement": row.evidence_requirement,
             "verification_route": row.verification_route.value,
             "claim_type": row.claim_type.value,
@@ -967,12 +1319,11 @@ def propose_rewrites(
     argument_tree: list[Argument],
     citations: dict[str, list[Source]],
     evidence_decisions: dict[str, EvidenceDecision],
-    paragraph_list: list[ParagraphRecord],
-    session_context: SessionContext,
-    query_time_range: TimeRange,
-    llm: RewriteLlmClient,
-    *,
+    *positional: object,
+    llm: RewriteLlmClient | None = None,
     rewrite_eligibilities: list[RewriteEligibility],
+    ai_search_bundles: dict[str, AISearchEvidenceBundle] | None = None,
+    search_rewrite_decisions: dict[str, SearchRewriteDecision] | None = None,
 ) -> RewriteLoopOutcome:
     """Generate text only from judged, actionable hypotheses.
 
@@ -981,12 +1332,97 @@ def propose_rewrites(
     routes remain hypothesis-driven and pass the same quality gate.
     """
 
+    if (
+        len(positional) >= 5
+        and isinstance(positional[0], dict)
+        and isinstance(positional[1], dict)
+        and isinstance(positional[2], list)
+    ):
+        ai_search_bundles = dict(positional[0])  # type: ignore[arg-type]
+        search_rewrite_decisions = dict(positional[1])  # type: ignore[arg-type]
+        paragraph_list = positional[2]  # type: ignore[assignment]
+        session_context = positional[3]  # type: ignore[assignment]
+        query_time_range = positional[4]  # type: ignore[assignment]
+        if len(positional) >= 6:
+            llm = positional[5]  # type: ignore[assignment]
+    elif len(positional) >= 3:
+        paragraph_list = positional[0]  # type: ignore[assignment]
+        session_context = positional[1]  # type: ignore[assignment]
+        query_time_range = positional[2]  # type: ignore[assignment]
+        if len(positional) >= 4:
+            llm = positional[3]  # type: ignore[assignment]
+    else:
+        raise TypeError("propose_rewrites requires paragraph/session/time arguments")
+    if llm is None:
+        raise TypeError("propose_rewrites requires llm")
+    ai_search_bundles = ai_search_bundles or {}
+    search_rewrite_decisions = search_rewrite_decisions or {}
+    # Direct decisions may be keyed either by a revision hypothesis id or by a
+    # forward Argument node id.  Keep that distinction explicit: the rewrite
+    # engine can use one generic item key internally, but public metadata must
+    # never report an Argument id as a hypothesis id.
+    argument_by_id = {row.argument_id: row for row in argument_tree}
+
     started = perf_counter()
+    citations = {key: list(value) for key, value in citations.items()}
+    for item_id, bundle in ai_search_bundles.items():
+        direct_sources = _sources_from_ai_search_bundle(bundle)
+        if direct_sources:
+            citations.setdefault(item_id, []).extend(direct_sources)
+    legacy_row_by_item = {
+        (row.item_id or row.hypothesis_id): row
+        for row in rewrite_eligibilities
+        if row.item_id or row.hypothesis_id
+    }
+    direct_rows: list[RewriteEligibility] = []
+    for decision in search_rewrite_decisions.values():
+        row = _eligibility_from_search_rewrite_decision(decision)
+        if row is None:
+            continue
+        legacy = legacy_row_by_item.get(decision.item_id)
+        if legacy is not None:
+            row = row.model_copy(
+                update={
+                    "claim_type": legacy.claim_type,
+                    "claim_type_confidence": max(0.55, legacy.claim_type_confidence),
+                    "claim_type_rationale": legacy.claim_type_rationale,
+                    "claim_type_matched_signals": list(legacy.claim_type_matched_signals),
+                }
+            )
+        else:
+            # Direct routing succeeded even when the legacy eligibility row was
+            # absent.  This is not a classification failure; record an explicit
+            # conservative descriptive type with usable confidence.
+            row = row.model_copy(
+                update={
+                    "claim_type": ClaimType.DESCRIPTIVE_CONTENT,
+                    "claim_type_confidence": 0.55,
+                    "claim_type_rationale": "AI Search Direct 默认描述性分类",
+                }
+            )
+        if decision.item_id in argument_by_id:
+            row = row.model_copy(update={"argument_id": decision.item_id})
+        direct_rows.append(row)
     deduped: dict[tuple[str, str], RewriteEligibility] = {}
-    for row in rewrite_eligibilities:
+    for row in [*rewrite_eligibilities, *direct_rows]:
         identity = (row.paragraph_id, row.hypothesis_id or row.item_id)
         deduped[identity] = row
     rows = list(deduped.values())
+    direct_paragraph_ids = {
+        decision.paragraph_id
+        for decision in search_rewrite_decisions.values()
+        if decision.search_rewrite_type is not SearchRewriteType.KEEP
+        and decision.paragraph_id
+    }
+    # A paragraph with Direct decisions is owned entirely by that branch.
+    # Legacy eligibility rows remain available only for paragraphs where AI
+    # Search did not succeed.
+    rows = [
+        row
+        for row in rows
+        if row.paragraph_id not in direct_paragraph_ids
+        or row.item_id in search_rewrite_decisions
+    ]
 
     hypothesis_rows_for_gate = [row for row in rows if row.hypothesis_id]
     external_hypothesis_ids_for_gate = {
@@ -995,9 +1431,12 @@ def propose_rewrites(
     missing_search_decisions = sorted(
         hypothesis_id
         for hypothesis_id in external_hypothesis_ids_for_gate
-        if hypothesis_id not in evidence_decisions
-        or "MISSING_SEARCH_AGENT_DECISION"
-        in set(evidence_decisions[hypothesis_id].warnings)
+        if hypothesis_id not in search_rewrite_decisions
+        and (
+            hypothesis_id not in evidence_decisions
+            or "MISSING_SEARCH_AGENT_DECISION"
+            in set(evidence_decisions[hypothesis_id].warnings)
+        )
     )
     if missing_search_decisions:
         raise RuntimeError(
@@ -1006,7 +1445,6 @@ def propose_rewrites(
         )
 
     paragraph_by_id = {row.paragraph_id: row for row in paragraph_list}
-    argument_by_id = {row.argument_id: row for row in argument_tree}
     document_context = [row.original_content for row in paragraph_list]
 
     all_rows_by_paragraph: dict[str, list[RewriteEligibility]] = {}
@@ -1100,6 +1538,10 @@ def propose_rewrites(
             if row.item_id in evidence_decisions
             and evidence_decisions[row.item_id].reason
         }
+        for row in plan_rows:
+            direct = search_rewrite_decisions.get(row.item_id)
+            if direct is not None and (direct.reason or direct.basis):
+                reasons[row.item_id] = direct.reason or direct.basis
         return plan, sources, reasons
 
     def run_one(index: int, record: ParagraphRecord) -> _ParagraphRunResult:
@@ -1107,6 +1549,14 @@ def propose_rewrites(
             row
             for row in actionable_by_paragraph.get(record.paragraph_id, [])
         ]
+        direct_selected = [
+            row for row in selected if row.item_id in search_rewrite_decisions
+        ]
+        merged_direct_rows_by_lead: dict[str, list[RewriteEligibility]] = {}
+        if direct_selected:
+            direct_key = direct_selected[0].hypothesis_id or direct_selected[0].item_id
+            merged_direct_rows_by_lead[direct_key] = direct_selected
+            selected = [direct_selected[0]]
         arguments = [
             argument_by_id[value]
             for value in record.argument_tree_ids
@@ -1129,8 +1579,14 @@ def propose_rewrites(
         # paragraph is counted once and the first quality-passing hypothesis is
         # the sole applied hypothesis.  No direct/original-text fallback exists.
         for candidate_index, row in enumerate(selected):
-            attempted_hypothesis_ids.append(row.hypothesis_id)
-            plan, sources, reasons = prepare_plan(record, [row])
+            direct_key = row.hypothesis_id or row.item_id
+            candidate_rows = merged_direct_rows_by_lead.get(direct_key, [row])
+            applied_hypothesis_ids = _unique(
+                [value.hypothesis_id or value.item_id for value in candidate_rows]
+            )
+            attempted_hypothesis_ids.extend(applied_hypothesis_ids)
+            plan, sources, reasons = prepare_plan(record, candidate_rows)
+            is_direct_plan = _is_direct_search_plan(plan)
             last_candidate = ""
             last_violations: list[str] = []
             is_internal_calculation = (
@@ -1152,11 +1608,16 @@ def propose_rewrites(
                 plan.action_units[0].target_text if plan.action_units else ""
             ).strip()
             prefer_action_executor = bool(
-                is_inconclusive
-                and not evidence_constrained_inconclusive
-                and row.rewrite_policy in _ACTION_EXECUTOR_POLICIES
-                and action_target
-                and len(action_target) <= 600
+                action_target
+                and len(action_target) <= 2000
+                and (
+                    is_direct_plan
+                    or (
+                        is_inconclusive
+                        and not evidence_constrained_inconclusive
+                        and row.rewrite_policy in _ACTION_EXECUTOR_POLICIES
+                    )
+                )
             )
 
             if is_internal_calculation and plan.action_units:
@@ -1191,7 +1652,7 @@ def propose_rewrites(
                             assertion_citation_map={},
                             returned_text=returned_text,
                             quality_grade=review.quality_grade,
-                            applied_hypothesis_ids=[row.hypothesis_id],
+                            applied_hypothesis_ids=applied_hypothesis_ids,
                             applied_route=row.verification_route,
                             applied_mode=RewriteMode.CORRECTION,
                             quality_review_count=quality_review_count,
@@ -1216,9 +1677,11 @@ def propose_rewrites(
             action_executor = getattr(llm, "execute_judgment_action", None)
             if is_inconclusive:
                 attempted_inconclusive_ids.append(row.hypothesis_id)
-            # Citation-free INCONCLUSIVE tasks use the exact-target Action
-            # Executor.  When admitted body citations exist, use the full
-            # evidence-aware writer so each adopted local fact can carry its
+            # Direct actions and source-closed INCONCLUSIVE actions both prefer
+            # exact-target execution before any full-paragraph generation.
+            # Direct tasks use the exact-target Action Executor.  Legacy
+            # citation-constrained tasks may still use the full evidence-aware
+            # writer so each adopted local fact can carry its
             # own marker and pass assertion-to-Citation validation.
             if prefer_action_executor:
                 if not callable(action_executor) or not plan.action_units:
@@ -1277,18 +1740,26 @@ def propose_rewrites(
                                 action_executor_rejection_events.extend(last_violations)
                                 continue
                             quality_review_count += 1
-                            review = _review_candidate(
-                                record.original_content,
-                                candidate,
-                                plan=plan,
-                                sources=sources,
-                                action_execution=(
-                                    execution
-                                    if isinstance(
-                                        execution, JudgmentActionExecutionEnvelope
-                                    )
-                                    else None
-                                ),
+                            review = (
+                                _review_direct_candidate(
+                                    record.original_content,
+                                    candidate,
+                                    plan=plan,
+                                )
+                                if is_direct_plan
+                                else _review_candidate(
+                                    record.original_content,
+                                    candidate,
+                                    plan=plan,
+                                    sources=sources,
+                                    action_execution=(
+                                        execution
+                                        if isinstance(
+                                            execution, JudgmentActionExecutionEnvelope
+                                        )
+                                        else None
+                                    ),
+                                )
                             )
                             last_violations = list(review.violations)
                             if any(
@@ -1312,7 +1783,7 @@ def propose_rewrites(
                                     assertion_citation_map=review.assertion_citation_map,
                                     returned_text=returned_text,
                                     quality_grade=review.quality_grade,
-                                    applied_hypothesis_ids=[row.hypothesis_id],
+                                    applied_hypothesis_ids=applied_hypothesis_ids,
                                     applied_route=row.verification_route,
                                     applied_mode=plan.primary_mode,
                                     action_executor_calls=action_executor_calls,
@@ -1363,7 +1834,7 @@ def propose_rewrites(
                                 fallback_used=True,
                                 returned_text=True,
                                 quality_grade=review.quality_grade,
-                                applied_hypothesis_ids=[row.hypothesis_id],
+                                applied_hypothesis_ids=applied_hypothesis_ids,
                                 applied_route=row.verification_route,
                                 applied_mode=plan.primary_mode,
                                 action_executor_calls=action_executor_calls,
@@ -1376,6 +1847,18 @@ def propose_rewrites(
                                 attempted_hypothesis_ids=attempted_hypothesis_ids,
                             )
                 inconclusive_quality_rejections.extend(last_violations)
+                if (
+                    is_direct_plan
+                    and action_target
+                    and len(re.sub(r"\s+", "", record.original_content)) > 18000
+                ):
+                    final_violations = list(last_violations) or [
+                        "DIRECT_LONG_PARAGRAPH_LOCAL_ACTION_FAILED"
+                    ]
+                    failure_trail.append(
+                        f"{row.hypothesis_id}:" + "|".join(final_violations)
+                    )
+                    break
                 # A rejected exact-target action is not terminal.  Continue
                 # below with the paragraph writer under the same Judgment
                 # constraints so a coherent structural rewrite remains
@@ -1399,7 +1882,13 @@ def propose_rewrites(
                     RewriteMode.EVIDENCE_ENHANCEMENT,
                 }
             )
-            attempt_limit = max_attempts if high_value_retry else 1
+            attempt_limit = (
+                1
+                if is_direct_plan
+                else max_attempts
+                if high_value_retry
+                else 1
+            )
             for attempt in range(1, attempt_limit + 1):
                 calls += 1
                 if attempt == 1 and not (is_inconclusive and last_violations):
@@ -1443,11 +1932,19 @@ def propose_rewrites(
                     last_candidate = candidate
                     returned_text = returned_text or bool(candidate)
                     quality_review_count += 1
-                    review = _review_candidate(
-                        record.original_content,
-                        candidate,
-                        plan=plan,
-                        sources=sources,
+                    review = (
+                        _review_direct_candidate(
+                            record.original_content,
+                            candidate,
+                            plan=plan,
+                        )
+                        if is_direct_plan
+                        else _review_candidate(
+                            record.original_content,
+                            candidate,
+                            plan=plan,
+                            sources=sources,
+                        )
                     )
                     last_violations = list(review.violations)
                     if any(
@@ -1469,7 +1966,7 @@ def propose_rewrites(
                             assertion_citation_map=review.assertion_citation_map,
                             returned_text=returned_text,
                             quality_grade=review.quality_grade,
-                            applied_hypothesis_ids=[row.hypothesis_id],
+                            applied_hypothesis_ids=applied_hypothesis_ids,
                             applied_route=row.verification_route,
                             applied_mode=plan.primary_mode,
                             action_executor_calls=action_executor_calls,
@@ -1570,10 +2067,40 @@ def propose_rewrites(
                 if source_id in available_source_ids
             ]
         )
+        direct_decisions = [
+            search_rewrite_decisions[value]
+            for value in result.applied_hypothesis_ids
+            if value in search_rewrite_decisions
+        ]
+        direct_source_ids = _unique(
+            [
+                source_id
+                for decision in direct_decisions
+                for source_id in decision.source_ids
+            ]
+        )
+        direct_source_urls = _unique(
+            [
+                source_url
+                for decision in direct_decisions
+                for source_url in decision.source_urls
+            ]
+        )
+        primary_direct_decision = direct_decisions[0] if direct_decisions else None
+        applied_item_ids = list(dict.fromkeys(result.applied_hypothesis_ids))
+        applied_argument_ids = [
+            item_id for item_id in applied_item_ids if item_id in argument_by_id
+        ]
+        applied_hypothesis_ids = [
+            item_id for item_id in applied_item_ids if item_id not in argument_by_id
+        ]
         value = _metadata(result.paragraph_id, applied_rows, plan, reasons)
         value = value.model_copy(
             update={
                 "rewrite_type": (
+                    primary_direct_decision.public_rewrite_type
+                    if primary_direct_decision is not None
+                    else
                     "DOCUMENT_INTERNAL"
                     if result.applied_route
                     is VerificationRoute.DOCUMENT_INTERNAL
@@ -1583,9 +2110,12 @@ def propose_rewrites(
                     else "JUDGMENT_DRIVEN"
                 ),
                 "rewrite_mode": result.applied_mode or plan.primary_mode,
-                "hypothesis_ids": list(result.applied_hypothesis_ids),
-                "argument_ids": _unique([row.argument_id for row in applied_rows]),
-                "source_ids": actual_source_ids,
+                "hypothesis_ids": applied_hypothesis_ids,
+                "argument_ids": _unique(
+                    [row.argument_id for row in applied_rows if row.argument_id]
+                    + applied_argument_ids
+                ),
+                "source_ids": direct_source_ids or actual_source_ids,
                 "negative_source_ids": [
                     value
                     for value in plan.negative_citation_ids
@@ -1615,9 +2145,60 @@ def propose_rewrites(
                 "assertions_added": result.assertions_added,
                 "assertion_citation_map": result.assertion_citation_map,
                 "fallback_used": False,
+                "search_rewrite_type": (
+                    primary_direct_decision.search_rewrite_type.value
+                    if primary_direct_decision is not None
+                    else ""
+                ),
+                "source_urls": direct_source_urls,
+                "evidence_type": (
+                    primary_direct_decision.evidence_type.value
+                    if primary_direct_decision is not None
+                    and primary_direct_decision.evidence_type is not None
+                    else ""
+                ),
+                "source_confidence": (
+                    primary_direct_decision.source_confidence.value
+                    if primary_direct_decision is not None
+                    else ""
+                ),
+                "direct_decision_source": (
+                    str(
+                        primary_direct_decision.metadata.get(
+                            "direct_decision_source",
+                            "BOCHA_AI_SEARCH_UNIFIED_JUDGMENT",
+                        )
+                    )
+                    if primary_direct_decision is not None
+                    else ""
+                ),
             }
         )
         metadata[result.paragraph_id] = value
+
+    direct_attempted_paragraph_ids = {
+        result.paragraph_id
+        for result in completed.values()
+        if any(
+            hypothesis_id in search_rewrite_decisions
+            for hypothesis_id in {
+                *result.attempted_hypothesis_ids,
+                *result.applied_hypothesis_ids,
+            }
+        )
+    }
+    direct_rewrite_success_count = sum(
+        int(
+            result.paragraph_id in direct_attempted_paragraph_ids
+            and bool(result.text)
+            and not result.fallback_used
+        )
+        for result in completed.values()
+    )
+    direct_rewrite_attempt_count = len(direct_attempted_paragraph_ids)
+    direct_rewrite_failure_count = (
+        direct_rewrite_attempt_count - direct_rewrite_success_count
+    )
 
     quality_rejections = {
         result.paragraph_id: result.failure
@@ -1675,25 +2256,29 @@ def propose_rewrites(
         for row in hypothesis_rows
         if row.hypothesis_id in primary_external_ids
         and row.rewrite_execution_kind is RewriteExecutionKind.EVIDENCE_REWRITE
-        and bool(
-            {
-                *row.positive_citation_ids,
-                *row.negative_citation_ids,
-                *row.conflicting_citation_ids,
-                *row.related_citation_ids,
-            }
-        )
-        and any(
-            source.admission_status == "ACCEPTED"
-            and source.kind.value == "network"
-            and source.source_id
-            in {
-                *row.positive_citation_ids,
-                *row.negative_citation_ids,
-                *row.conflicting_citation_ids,
-                *row.related_citation_ids,
-            }
-            for source in citations.get(row.hypothesis_id, [])
+        and (
+            bool(search_rewrite_decisions.get(row.hypothesis_id).source_ids)
+            if row.hypothesis_id in search_rewrite_decisions
+            else bool(
+                {
+                    *row.positive_citation_ids,
+                    *row.negative_citation_ids,
+                    *row.conflicting_citation_ids,
+                    *row.related_citation_ids,
+                }
+            )
+            and any(
+                source.admission_status == "ACCEPTED"
+                and source.kind.value == "network"
+                and source.source_id
+                in {
+                    *row.positive_citation_ids,
+                    *row.negative_citation_ids,
+                    *row.conflicting_citation_ids,
+                    *row.related_citation_ids,
+                }
+                for source in citations.get(row.hypothesis_id, [])
+            )
         )
     }
     accepted_network_source_ids = {
@@ -1702,6 +2287,10 @@ def propose_rewrites(
         for source in values
         if source.admission_status == "ACCEPTED"
         and source.kind.value == "network"
+    } | {
+        source_id
+        for decision in search_rewrite_decisions.values()
+        for source_id in decision.source_ids
     }
     web_citation_grounded_rewrite_ids = {
         hypothesis_id
@@ -1709,14 +2298,22 @@ def propose_rewrites(
         for hypothesis_id in value.hypothesis_ids
         if set(value.source_ids) & accepted_network_source_ids
     }
+    direct_decision_ids = set(search_rewrite_decisions) & hypothesis_ids
+    direct_bundle_ids = set(ai_search_bundles) & hypothesis_ids
+    direct_internal_ids = {
+        item_id
+        for item_id, decision in search_rewrite_decisions.items()
+        if str(decision.metadata.get("verification_route") or "")
+        == VerificationRoute.DOCUMENT_INTERNAL.value
+    } & hypothesis_ids
     searched_ids = {
         hypothesis_id
         for hypothesis_id in external_ids & set(evidence_decisions)
         if "MISSING_SEARCH_AGENT_DECISION"
         not in set(evidence_decisions[hypothesis_id].warnings)
-    }
-    internally_verified_ids = internal_ids & set(evidence_decisions)
-    judged_ids = hypothesis_ids & set(evidence_decisions)
+    } | direct_bundle_ids
+    internally_verified_ids = (internal_ids & set(evidence_decisions)) | direct_internal_ids
+    judged_ids = (hypothesis_ids & set(evidence_decisions)) | direct_decision_ids
     searched_primary_ids = searched_ids & primary_external_ids
     judged_primary_ids = judged_ids & primary_ids
     inconclusive_primary_ids = {
@@ -2030,6 +2627,9 @@ def propose_rewrites(
         ),
         safe_editorial_rewrite_count=len(applied_internal),
         safe_generated_rewrite_count=len(applied_internal),
+        direct_rewrite_attempt_count=direct_rewrite_attempt_count,
+        direct_rewrite_success_count=direct_rewrite_success_count,
+        direct_rewrite_failure_count=direct_rewrite_failure_count,
         safe_candidate_paragraph_count=len(
             {
                 row.paragraph_id
@@ -2494,6 +3094,9 @@ def propose_single_paragraph_rewrite(
         original_content=original_content,
     )
     reasons = {row.item_id: row.reason for row in decision_rows if row.reason}
+    direct_rewrite_attempted = any(
+        row.item_id in search_rewrite_decisions for row in decision_rows
+    )
     max_attempts = max(
         1, int(os.environ.get("HYPOARGUS_MAX_REWRITE_ATTEMPTS_PER_PARAGRAPH", "2"))
     )
@@ -2578,6 +3181,9 @@ def propose_single_paragraph_rewrite(
                     "NO_OP_REWRITE" in fallback_review.violations
                 ),
                 failed_rewrite_count=1,
+                direct_rewrite_attempt_count=int(direct_rewrite_attempted),
+                direct_rewrite_success_count=0,
+                direct_rewrite_failure_count=int(direct_rewrite_attempted),
                 failed_paragraph_ids=[paragraph_id],
                 failure_reasons={
                     paragraph_id: ";".join(fallback_review.violations)
@@ -2663,6 +3269,13 @@ def propose_single_paragraph_rewrite(
         evidence_backed_rewrite_count=int(metadata.rewrite_type == "EVIDENCE_BACKED"),
         safe_editorial_rewrite_count=int(metadata.rewrite_type == "SAFE_EDITORIAL"),
         safe_generated_rewrite_count=int(metadata.rewrite_type == "SAFE_EDITORIAL"),
+        direct_rewrite_attempt_count=int(direct_rewrite_attempted),
+        direct_rewrite_success_count=int(
+            direct_rewrite_attempted and not fallback
+        ),
+        direct_rewrite_failure_count=int(
+            direct_rewrite_attempted and fallback
+        ),
         rewrite_mode_counts={
             mode.value: int(metadata.rewrite_mode is mode)
             for mode in RewriteMode

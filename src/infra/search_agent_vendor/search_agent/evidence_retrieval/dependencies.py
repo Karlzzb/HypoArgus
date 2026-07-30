@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +20,8 @@ from .providers.doris_query import DorisQueryClient
 from .providers.volcano_web import VolcanoWebSearchClient
 from .providers.web_content_fetcher import WebContentFetcher
 from .schemas import PreparedContext, RetrievalTask
+
+logger = logging.getLogger(__name__)
 
 
 def build_prepared_context(task: RetrievalTask) -> PreparedContext:
@@ -155,6 +158,19 @@ class EvidenceRetrievalDependencies:
             self.judge = DeterministicEvidenceJudge()
         if self.batch_judge is None:
             self.batch_judge = SingleJudgeBatchAdapter(self.judge)
+        logger.info(
+            "AI Search retrieval wiring: direct=%s ai_enabled=%s answer=%s "
+            "provider=%s provider_module=%s base_url=%s ai_path=%s "
+            "credential_configured=%s",
+            config.ai_search_direct_rewrite_enabled,
+            config.bocha_ai_search_enabled,
+            config.bocha_ai_search_answer,
+            type(self.web_search).__name__,
+            type(self.web_search).__module__,
+            config.bocha_base_url,
+            config.bocha_ai_search_path,
+            config.bocha_api_key is not None,
+        )
         return self
 
     async def aclose(self) -> None:

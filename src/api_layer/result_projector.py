@@ -27,6 +27,7 @@ from api_layer.talent_models import (
     StructuredSnapshotResult,
 )
 from domain import (
+    AISearchEvidenceBundle,
     Argument,
     EvidenceDecision,
     EvidenceVerdict,
@@ -37,6 +38,8 @@ from domain import (
     RewriteEligibility,
     RewriteExecutionKind,
     RewritePolicy,
+    SearchRewriteDecision,
+    SearchRewriteType,
 )
 from infra.retrieval import RetrievalKind, Source
 
@@ -49,6 +52,59 @@ _NUMBERED_HEADING_RE = re.compile(r"^\s*(\d+(?:\.\d+){0,5})[、.．]?\s+(.+?)\s*
 
 class ResultProjectionError(RuntimeError):
     """Pipeline state cannot be projected into a truthful business result."""
+
+
+_PUBLIC_INTERNAL_MARKER_PATTERNS = (
+    re.compile(
+        r"\[\[\s*(?:webbody|web|bocha(?:-ai)?|source(?:_id)?|candidate(?:_id)?)"
+        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}\s*(?:]\])?",
+        re.I,
+    ),
+    re.compile(
+        r"\[(?:webbody|web|bocha(?:-ai)?|source(?:_id)?|candidate(?:_id)?)"
+        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}(?:]\]?|])?",
+        re.I,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9])(?:webbody|bocha-ai|web|source_id|candidate_id)"
+        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}(?![A-Za-z0-9])",
+        re.I,
+    ),
+)
+
+
+def _sanitize_public_rewrite_text(text: str) -> str:
+    cleaned = text or ""
+    previous = None
+    while cleaned != previous:
+        previous = cleaned
+        for pattern in _PUBLIC_INTERNAL_MARKER_PATTERNS:
+            cleaned = pattern.sub(" ", cleaned)
+    cleaned = re.sub(
+        r"(?:(?<=\s)|^)\]+(?=(?:\s|[，。；：！？、,.!?;:]|$))",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"[ \t]+([，。；：！？、,.!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def _direct_diagnosis_verdict(
+    decision: SearchRewriteDecision | None,
+) -> tuple[EvidenceVerdict, float]:
+    if decision is None:
+        return EvidenceVerdict.INCONCLUSIVE, 0.5
+    if decision.search_rewrite_type in {
+        SearchRewriteType.FACT_CORRECTION,
+        SearchRewriteType.FACT_UPDATE,
+        SearchRewriteType.EVIDENCE_AUGMENT,
+        SearchRewriteType.PARTIAL_SUPPORT_REWRITE,
+    } and decision.source_ids:
+        return EvidenceVerdict.SUPPORTED, 0.85
+    if decision.search_rewrite_type is SearchRewriteType.KEEP:
+        return EvidenceVerdict.INCONCLUSIVE, 0.5
+    return EvidenceVerdict.INCONCLUSIVE, 0.7
 
 
 def align_revision_pairs(result: RevisionJobResult) -> RevisionJobResult:
@@ -209,6 +265,63 @@ def _hypothesis_owner_map(
                 )
             owners[hypothesis.hypothesis_id] = owner
     return owners
+
+
+def _normalize_revision_metadata_ownership(
+    metadata: RewriteMetadata,
+    *,
+    paragraph_id: str,
+    argument_by_id: dict[str, Argument],
+    hypothesis_owner: dict[str, tuple[str | None, str]],
+    is_direct_rewrite: bool,
+) -> RewriteMetadata:
+    """Validate and normalize public rewrite ownership metadata.
+
+    Direct forward-claim decisions are keyed by ``Argument.argument_id``.  The
+    rewrite engine historically reused its generic ``hypothesis_ids`` execution
+    slot for those keys.  Reclassify same-paragraph Argument ids here while
+    preserving strict rejection for genuinely cross-paragraph or unknown ids.
+    """
+
+    normalized_argument_ids: list[str] = []
+    normalized_hypothesis_ids: list[str] = []
+    for argument_id in metadata.argument_ids:
+        argument = argument_by_id.get(argument_id)
+        if argument is None or argument.paragraph_id != paragraph_id:
+            raise ResultProjectionError(
+                f"Revision metadata argument {argument_id} 不属于段落 {paragraph_id}"
+            )
+        normalized_argument_ids.append(argument_id)
+    for metadata_hypothesis_id in metadata.hypothesis_ids:
+        owner = hypothesis_owner.get(metadata_hypothesis_id)
+        if owner is not None and owner[1] == paragraph_id:
+            normalized_hypothesis_ids.append(metadata_hypothesis_id)
+            continue
+        direct_argument = argument_by_id.get(metadata_hypothesis_id)
+        if (
+            is_direct_rewrite
+            and direct_argument is not None
+            and direct_argument.paragraph_id == paragraph_id
+        ):
+            normalized_argument_ids.append(metadata_hypothesis_id)
+            continue
+        raise ResultProjectionError(
+            f"Revision metadata hypothesis {metadata_hypothesis_id} "
+            f"不属于段落 {paragraph_id}"
+        )
+    normalized_argument_ids = list(dict.fromkeys(normalized_argument_ids))
+    normalized_hypothesis_ids = list(dict.fromkeys(normalized_hypothesis_ids))
+    if (
+        normalized_argument_ids == metadata.argument_ids
+        and normalized_hypothesis_ids == metadata.hypothesis_ids
+    ):
+        return metadata
+    return metadata.model_copy(
+        update={
+            "argument_ids": normalized_argument_ids,
+            "hypothesis_ids": normalized_hypothesis_ids,
+        }
+    )
 
 
 def _normalized_text(value: str) -> str:
@@ -449,6 +562,56 @@ def _source_dto(source: Source) -> EvidenceSource:
             else None
         ),
     )
+
+
+def _direct_ai_search_sources(state: dict[str, Any]) -> dict[str, Source]:
+    """Project Bocha AI Search sources without re-entering Citation Gate.
+
+    AI Search Direct deliberately bypasses ``CitationRecord`` and admission
+    filtering.  Its sources live in ``ai_search_bundles`` rather than the
+    legacy ``citations`` channel.  Treating those sources as if they had to be
+    admitted by Citation Gate caused a valid Direct rewrite to fail during
+    result projection with ``缺少准入 Source``.
+
+    These rows are not invented evidence: they are the title/URL/summary rows
+    returned by Bocha and carried through the bundle.  ``ACCEPTED`` here means
+    "accepted by the Direct route", not "passed the legacy Citation Gate".
+    """
+
+    raw_bundles = dict(state.get("ai_search_bundles") or {})
+    sources: dict[str, Source] = {}
+    for raw in raw_bundles.values():
+        try:
+            bundle = (
+                raw
+                if isinstance(raw, AISearchEvidenceBundle)
+                else AISearchEvidenceBundle.model_validate(raw)
+            )
+        except Exception:
+            # Projection must remain truthful.  Invalid bundle rows are simply
+            # unavailable as public sources; the caller can still expose an
+            # answer-only Judgment-driven revision.
+            continue
+        for row in bundle.sources:
+            source_id = (row.source_id or "").strip()
+            if not source_id:
+                continue
+            snippet = (
+                row.summary
+                or row.snippet
+                or bundle.answer
+                or "Bocha AI Search returned this source for Unified Judgment."
+            ).strip()
+            sources[source_id] = Source(
+                source_id=source_id,
+                kind=RetrievalKind.NETWORK,
+                origin="bocha_ai_search_direct",
+                title=row.title or None,
+                snippet=snippet,
+                locator=row.url,
+                admission_status="ACCEPTED",
+            )
+    return sources
 
 
 def _warnings_from_state(state: dict[str, Any]) -> list[ResultWarning]:
@@ -693,6 +856,22 @@ class DiagnosisResultProjector:
         diagnosed_at: datetime | None = None,
     ) -> RevisionJobResult:
         decisions: dict[str, EvidenceDecision] = dict(state.get("evidence_decisions") or {})
+        direct_decisions = {
+            str(item_id): (
+                value
+                if isinstance(value, SearchRewriteDecision)
+                else SearchRewriteDecision.model_validate(value)
+            )
+            for item_id, value in dict(
+                state.get("search_rewrite_decisions") or {}
+            ).items()
+        }
+        direct_external_decision_count = sum(
+            1
+            for decision in direct_decisions.values()
+            if str(decision.metadata.get("verification_route") or "")
+            != "DOCUMENT_INTERNAL"
+        )
         citations: dict[str, list[Source]] = dict(state.get("citations") or {})
         proposed: dict[str, str] = dict(state.get("proposed_rewrites") or {})
         rewrite_metadata = {
@@ -747,7 +926,16 @@ class DiagnosisResultProjector:
                     f"expected={expected_paragraph_id!r}, actual={decision.paragraph_id!r}"
                 )
 
-        source_by_id = {source.source_id: source for rows in citations.values() for source in rows}
+        source_by_id = {
+            source.source_id: source
+            for rows in citations.values()
+            for source in rows
+        }
+        # Direct AI Search sources are intentionally not written to the legacy
+        # CitationRecord channel.  Merge them only for public projection and
+        # integrity validation; this does not reactivate Citation Gate.
+        direct_source_by_id = _direct_ai_search_sources(state)
+        source_by_id.update(direct_source_by_id)
         renderable_source_by_id = {
             source_id: source
             for source_id, source in source_by_id.items()
@@ -837,7 +1025,9 @@ class DiagnosisResultProjector:
         revision_text_by_paragraph: dict[str, str] = {}
         for paragraph in paragraphs:
             paragraph_id = paragraph.paragraph_id
-            proposed_text = (proposed.get(paragraph_id) or "").strip()
+            proposed_text = _sanitize_public_rewrite_text(
+                proposed.get(paragraph_id) or ""
+            )
             if not proposed_text:
                 continue
             # Persisted jobs may contain proposals created before the current
@@ -848,20 +1038,25 @@ class DiagnosisResultProjector:
             ) == _normalized_rewrite_text(proposed_text):
                 continue
             metadata = rewrite_metadata.get(paragraph_id)
+            is_direct_rewrite = bool(
+                metadata is not None
+                and (
+                    metadata.direct_decision_source
+                    in {
+                        "BOCHA_AI_SEARCH_UNIFIED_JUDGMENT",
+                        "DOCUMENT_INTERNAL_UNIFIED_JUDGMENT",
+                    }
+                    or metadata.search_rewrite_type
+                )
+            )
             if metadata is not None:
-                for argument_id in metadata.argument_ids:
-                    argument = argument_by_id.get(argument_id)
-                    if argument is None or argument.paragraph_id != paragraph_id:
-                        raise ResultProjectionError(
-                            f"Revision metadata argument {argument_id} 不属于段落 {paragraph_id}"
-                        )
-                for metadata_hypothesis_id in metadata.hypothesis_ids:
-                    owner = hypothesis_owner.get(metadata_hypothesis_id)
-                    if owner is None or owner[1] != paragraph_id:
-                        raise ResultProjectionError(
-                            f"Revision metadata hypothesis {metadata_hypothesis_id} "
-                            f"不属于段落 {paragraph_id}"
-                        )
+                metadata = _normalize_revision_metadata_ownership(
+                    metadata,
+                    paragraph_id=paragraph_id,
+                    argument_by_id=argument_by_id,
+                    hypothesis_owner=hypothesis_owner,
+                    is_direct_rewrite=is_direct_rewrite,
+                )
             rewrite_type = RewriteType(
                 metadata.rewrite_type if metadata is not None else "EVIDENCE_BACKED"
             )
@@ -877,7 +1072,17 @@ class DiagnosisResultProjector:
                     ]
                 )
             )
-            source_ids = [source_id for source_id in source_ids if source_id in admitted_source_by_id]
+            # Legacy evidence rewrites must still use Citation-Gate-admitted
+            # sources. Direct rewrites use Bocha bundle sources and therefore
+            # bypass that gate by design.
+            allowed_source_ids = (
+                set(direct_source_by_id)
+                if is_direct_rewrite
+                else set(admitted_source_by_id)
+            )
+            source_ids = [
+                source_id for source_id in source_ids if source_id in allowed_source_ids
+            ]
             related_source_ids = list(
                 dict.fromkeys(
                     metadata.related_source_ids
@@ -892,12 +1097,25 @@ class DiagnosisResultProjector:
             related_source_ids = [
                 source_id
                 for source_id in related_source_ids
-                if source_id in admitted_source_by_id and source_id not in set(source_ids)
+                if source_id
+                in (
+                    direct_source_by_id
+                    if is_direct_rewrite
+                    else admitted_source_by_id
+                )
+                and source_id not in set(source_ids)
             ]
             if rewrite_type is RewriteType.EVIDENCE_BACKED and not source_ids:
-                raise ResultProjectionError(
-                    f"证据型修订段落 {paragraph_id} 缺少准入 Source"
-                )
+                if is_direct_rewrite:
+                    # Answer-only Direct judgments are valid, but they are not
+                    # public evidence-backed revisions because no URL source is
+                    # available. Downgrade the public label instead of failing
+                    # an otherwise valid job.
+                    rewrite_type = RewriteType.JUDGMENT_DRIVEN
+                else:
+                    raise ResultProjectionError(
+                        f"证据型修订段落 {paragraph_id} 缺少准入 Source"
+                    )
             if rewrite_type in {
                 RewriteType.JUDGMENT_DRIVEN,
                 RewriteType.DOCUMENT_INTERNAL,
@@ -971,8 +1189,14 @@ class DiagnosisResultProjector:
             owner_argument_id, _ = owner
             argument = argument_by_id.get(owner_argument_id) if owner_argument_id else None
             paragraph = paragraph_by_id[paragraph_id]
+            direct_decision = direct_decisions.get(hypothesis_id)
             target_text = (
-                argument.source_anchor
+                direct_decision.target_text
+                if direct_decision is not None
+                and direct_decision.target_text
+                and _normalized_text(direct_decision.target_text)
+                in _normalized_text(paragraph.original_content)
+                else argument.source_anchor
                 if argument is not None
                 and argument.source_anchor
                 and _normalized_text(argument.source_anchor)
@@ -980,11 +1204,13 @@ class DiagnosisResultProjector:
                 else paragraph.original_content.strip()
             )
             decision = decisions.get(hypothesis_id)
-            verdict = (
-                decision.effective_verdict
-                if decision is not None
-                else EvidenceVerdict.INCONCLUSIVE
-            )
+            if decision is not None:
+                verdict = decision.effective_verdict
+                diagnosis_confidence = decision.confidence
+            else:
+                verdict, diagnosis_confidence = _direct_diagnosis_verdict(
+                    direct_decision
+                )
             diagnosis_id = f"diag_{len(diagnoses) + 1:03d}"
             source_ids = list(revision.source_ids)
             related_source_ids = list(revision.related_source_ids)
@@ -1038,7 +1264,7 @@ class DiagnosisResultProjector:
                         else revision.reason[:300]
                     ),
                     effective_verdict=verdict.value.upper(),
-                    confidence=(decision.confidence if decision is not None else 1.0),
+                    confidence=diagnosis_confidence,
                     source_ids=source_ids,
                     related_source_ids=related_source_ids,
                     revision_id=revision_id,
@@ -1164,7 +1390,14 @@ class DiagnosisResultProjector:
                 generated_internal_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_internal_hypothesis_count", 0)),
                 generated_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_hypothesis_count", 0)),
                 generated_hypothesis_paragraph_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_hypothesis_paragraph_count", 0)),
-                searched_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("searched_hypothesis_count", 0)),
+                searched_hypothesis_count=max(
+                    int(
+                        dict(state.get("rewrite_diagnostics") or {}).get(
+                            "searched_hypothesis_count", 0
+                        )
+                    ),
+                    direct_external_decision_count,
+                ),
                 internally_verified_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internally_verified_hypothesis_count", 0)),
                 judged_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("judged_hypothesis_count", 0)),
                 actionable_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("actionable_hypothesis_count", 0)),

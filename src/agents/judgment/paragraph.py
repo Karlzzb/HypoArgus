@@ -1,0 +1,296 @@
+"""Paragraph-level judgment for the simplified full-document route.
+
+This module deliberately does not generate prose.  It aggregates the original
+paragraph, document-internal claims, AI Search bundles, and Structured snapshot
+references into exactly one decision per paragraph.
+"""
+
+from __future__ import annotations
+
+import os
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from typing import Protocol
+
+from domain import (
+    AISearchEvidenceBundle,
+    AISearchEvidenceType,
+    AISearchSourceConfidence,
+    Hypothesis,
+    ParagraphJudgmentDecision,
+    ParagraphJudgmentRewriteType,
+    ParagraphRecord,
+    SessionContext,
+    TimeRange,
+)
+
+
+class ParagraphJudgmentLlmClient(Protocol):
+    """Independent, non-generative judgment seam for the full-document path."""
+
+    def judge_paragraph(
+        self,
+        paragraph: ParagraphRecord,
+        internal_claims: list[Hypothesis],
+        external_tasks: list[Hypothesis],
+        ai_search_bundles: list[AISearchEvidenceBundle],
+        structured_snapshots: list[dict[str, object]],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> ParagraphJudgmentDecision: ...
+
+
+class FakeParagraphJudgmentLlmClient:
+    """Deterministic offline fake used by unit tests."""
+
+    def __init__(self, factory=None) -> None:
+        self.factory = factory
+        self.calls: list[str] = []
+
+    def judge_paragraph(
+        self,
+        paragraph: ParagraphRecord,
+        internal_claims: list[Hypothesis],
+        external_tasks: list[Hypothesis],
+        ai_search_bundles: list[AISearchEvidenceBundle],
+        structured_snapshots: list[dict[str, object]],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> ParagraphJudgmentDecision:
+        self.calls.append(paragraph.paragraph_id)
+        if self.factory is not None:
+            return self.factory(
+                paragraph,
+                internal_claims,
+                external_tasks,
+                ai_search_bundles,
+                structured_snapshots,
+                session_context,
+                query_time_range,
+            )
+        has_web_evidence = any(bundle.sources for bundle in ai_search_bundles)
+        rewrite_type = (
+            ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
+            if has_web_evidence
+            else ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+            if internal_claims
+            else None
+        )
+        return ParagraphJudgmentDecision(
+            paragraph_id=paragraph.paragraph_id,
+            rewrite_required=rewrite_type is not None,
+            rewrite_type=rewrite_type,
+            reason="FAKE_PARAGRAPH_JUDGMENT",
+            basis="fake",
+        )
+
+
+def _by_paragraph(hypotheses: dict[str, list[Hypothesis]]) -> dict[str, list[Hypothesis]]:
+    grouped: dict[str, list[Hypothesis]] = defaultdict(list)
+    for rows in hypotheses.values():
+        for row in rows:
+            if row.paragraph_id:
+                grouped[row.paragraph_id].append(row)
+    return grouped
+
+
+def _bundle_sources(bundles: list[AISearchEvidenceBundle]) -> tuple[list[str], list[str]]:
+    source_ids: list[str] = []
+    source_urls: list[str] = []
+    for bundle in bundles:
+        source_ids.extend(bundle.source_ids)
+        source_ids.extend(source.source_id for source in bundle.sources if source.source_id)
+        source_urls.extend(bundle.source_urls)
+        source_urls.extend(source.url for source in bundle.sources if source.url)
+    return list(dict.fromkeys(source_ids))[:5], list(dict.fromkeys(source_urls))[:5]
+
+
+def _fallback_decision(
+    paragraph: ParagraphRecord,
+    internal_claims: list[Hypothesis],
+    external_tasks: list[Hypothesis],
+    bundles: list[AISearchEvidenceBundle],
+    snapshots: list[dict[str, object]],
+) -> ParagraphJudgmentDecision:
+    source_ids, source_urls = _bundle_sources(bundles)
+    has_answer = any((bundle.answer or "").strip() for bundle in bundles)
+    has_sources = bool(source_ids)
+    if has_sources or snapshots:
+        rewrite_type = ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
+    elif internal_claims:
+        rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+    else:
+        rewrite_type = None
+    return ParagraphJudgmentDecision(
+        paragraph_id=paragraph.paragraph_id,
+        rewrite_required=rewrite_type is not None,
+        rewrite_type=rewrite_type,
+        reason="DETERMINISTIC_PARAGRAPH_JUDGMENT",
+        basis="aggregated retrieval and internal claims",
+        rewrite_instruction=(
+            "Integrate the adopted evidence into a complete revised paragraph."
+            if rewrite_type is not None
+            else "Preserve the original paragraph."
+        ),
+        source_ids=source_ids,
+        source_urls=source_urls,
+        structured_result_ids=[
+            str(row["structured_result_id"])
+            for row in snapshots
+            if row.get("structured_result_id")
+        ],
+        evidence_type=(
+            AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
+            if has_sources
+            else AISearchEvidenceType.AI_SYNTHESIS_ANSWER_ONLY
+            if has_answer
+            else None
+        ),
+        source_confidence=(
+            AISearchSourceConfidence.MULTI_SOURCE
+            if has_sources
+            else AISearchSourceConfidence.ANSWER_ONLY
+            if has_answer
+            else AISearchSourceConfidence.UNKNOWN
+        ),
+    )
+
+
+def _max_workers() -> int:
+    raw = os.getenv("HYPOARGUS_JUDGMENT_CONCURRENCY", "8")
+    try:
+        return max(1, min(32, int(raw)))
+    except ValueError:
+        return 8
+
+
+def judge_paragraphs(
+    *,
+    paragraph_list: list[ParagraphRecord],
+    internal_claims: dict[str, list[Hypothesis]],
+    external_search_tasks: dict[str, list[Hypothesis]],
+    ai_search_bundles: dict[str, AISearchEvidenceBundle],
+    structured_snapshots: list[dict[str, object]],
+    session_context: SessionContext,
+    query_time_range: TimeRange,
+    llm: ParagraphJudgmentLlmClient | None,
+) -> dict[str, ParagraphJudgmentDecision]:
+    """Return exactly one decision per input paragraph, with no prose output."""
+
+    internal_by_paragraph = _by_paragraph(internal_claims)
+    external_by_paragraph = _by_paragraph(external_search_tasks)
+    bundles_by_paragraph: dict[str, list[AISearchEvidenceBundle]] = defaultdict(list)
+    for bundle in ai_search_bundles.values():
+        if bundle.paragraph_id:
+            bundles_by_paragraph[bundle.paragraph_id].append(bundle)
+    snapshots_by_paragraph: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for row in structured_snapshots:
+        paragraph_id = str(row.get("paragraph_id") or "")
+        if paragraph_id:
+            snapshots_by_paragraph[paragraph_id].append(row)
+
+    def judge_one(paragraph: ParagraphRecord) -> ParagraphJudgmentDecision:
+        paragraph_id = paragraph.paragraph_id
+        claims = internal_by_paragraph.get(paragraph_id, [])
+        tasks = external_by_paragraph.get(paragraph_id, [])
+        bundles = bundles_by_paragraph.get(paragraph_id, [])
+        snapshots = snapshots_by_paragraph.get(paragraph_id, [])
+        if llm is None or not (claims or tasks or bundles or snapshots):
+            decision = _fallback_decision(paragraph, claims, tasks, bundles, snapshots)
+        else:
+            decision = llm.judge_paragraph(
+                paragraph,
+                list(claims),
+                list(tasks),
+                list(bundles),
+                list(snapshots),
+                session_context,
+                query_time_range,
+            )
+        source_ids, source_urls = _bundle_sources(bundles)
+        valid_source_ids = set(source_ids)
+        valid_source_urls = set(source_urls)
+        normalized_source_ids = [
+            source_id for source_id in decision.source_ids if source_id in valid_source_ids
+        ][:5] or source_ids
+        normalized_source_urls = [
+            source_url for source_url in decision.source_urls if source_url in valid_source_urls
+        ][:5] or source_urls
+        snapshot_result_ids = [
+            str(row["structured_result_id"])
+            for row in snapshots
+            if row.get("structured_result_id")
+        ]
+        valid_structured_ids = set(snapshot_result_ids)
+        structured_result_ids = list(
+            dict.fromkeys(
+                [
+                    *[
+                        result_id
+                        for result_id in decision.structured_result_ids
+                        if result_id in valid_structured_ids
+                    ],
+                    *snapshot_result_ids,
+                ]
+            )
+        )
+        rewrite_type = decision.rewrite_type
+        rewrite_required = bool(decision.rewrite_required and rewrite_type is not None)
+        if (
+            rewrite_type
+            in {
+                ParagraphJudgmentRewriteType.FACT_CORRECTION,
+                ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
+            }
+            and not (normalized_source_ids or structured_result_ids)
+        ):
+            # AI Search answer-only is a successful retrieval signal, but it
+            # is not source-backed evidence for a factual rewrite.
+            if claims:
+                rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+                rewrite_required = True
+            else:
+                rewrite_type = None
+                rewrite_required = False
+            reason = " | ".join(
+                part for part in (decision.reason, "NO_EXTERNAL_EVIDENCE") if part
+            )
+        else:
+            reason = decision.reason
+        return decision.model_copy(
+            update={
+                "paragraph_id": paragraph_id,
+                "rewrite_required": rewrite_required,
+                "rewrite_type": rewrite_type if rewrite_required else None,
+                "reason": reason,
+                "internal_claim_ids": [row.hypothesis_id for row in claims],
+                "external_task_ids": [row.hypothesis_id for row in tasks],
+                "source_ids": normalized_source_ids,
+                "source_urls": normalized_source_urls,
+                "structured_result_ids": structured_result_ids,
+            }
+        )
+
+    if len(paragraph_list) <= 1 or _max_workers() == 1:
+        ordered = [judge_one(paragraph) for paragraph in paragraph_list]
+    else:
+        workers = min(_max_workers(), len(paragraph_list))
+        with ThreadPoolExecutor(
+            max_workers=workers,
+            thread_name_prefix="paragraph-judgment",
+        ) as executor:
+            futures = [
+                executor.submit(copy_context().run, judge_one, paragraph)
+                for paragraph in paragraph_list
+            ]
+            ordered = [future.result() for future in futures]
+    decisions = {decision.paragraph_id: decision for decision in ordered}
+    return decisions
+
+
+__all__ = [
+    "ParagraphJudgmentLlmClient",
+    "FakeParagraphJudgmentLlmClient",
+    "judge_paragraphs",
+]

@@ -46,6 +46,7 @@ from domain import (
     HypothesisStatus,
     MergeAction,
     ParagraphRecord,
+    ProgramContext,
     SessionContext,
 )
 from infra.retrieval import RetrievalKind, Source
@@ -538,6 +539,40 @@ def test_build_payload_forward_item_uses_paragraph_original_content() -> None:
     assert forward.target_text == "本段需要核验的事实陈述。"
     assert forward.required_slots == []
     assert payload.paragraph.reverse_items == []
+
+
+def test_build_payload_keeps_program_context_outside_organization_context() -> None:
+    """Program metadata stays in retrieval_policy, not the strict tenant context."""
+
+    program_context = ProgramContext(
+        scheme_name="2026 curriculum",
+        major_name="Computer Application Technology",
+        enrollment_year=2026,
+        employment_region="Shanghai",
+    )
+    session_context = SessionContext(
+        session_id="sess-1",
+        user_id="u-1",
+        current_time=_session().current_time,
+        program_context=program_context,
+    )
+    paragraph = ParagraphRecord(
+        paragraph_id="p0",
+        original_content="This paragraph needs fact checking.",
+        argument_tree_ids=["n0001"],
+    )
+    argument = Argument(
+        argument_id="n0001",
+        paragraph_id="p0",
+        source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.SUB_CLAIM,
+    )
+
+    [payload] = build_search_agent_payload([argument], {}, session_context, [paragraph])
+
+    assert payload.organization_context is not None
+    assert payload.organization_context.model_dump(exclude_none=True) == {"region": "Shanghai"}
+    assert payload.retrieval_policy["program_context"] == program_context.model_dump(mode="json")
 
 
 def test_build_payload_redacts_pii_in_target_text_and_paragraph_text() -> None:

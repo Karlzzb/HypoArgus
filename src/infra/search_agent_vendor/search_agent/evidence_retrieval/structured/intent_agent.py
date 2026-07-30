@@ -24,7 +24,7 @@ class StructuredIntentAgent:
         self.registry = registry
         self.by_name = {definition.tool.name: definition for definition in registry.values()}
         self.min_tool_calls = getattr(config, "structured_min_tool_calls", 1) if config else 1
-        self.max_tool_calls = getattr(config, "structured_max_tool_calls", 5) if config else 5
+        self.max_tool_calls = getattr(config, "structured_max_tool_calls", 3) if config else 3
         self.repair_count = getattr(config, "structured_repair_count", 1) if config else 1
 
     def _fallback(self, task_ids: list[str], reason: str) -> list[RequestedToolCall]:
@@ -40,6 +40,7 @@ class StructuredIntentAgent:
         tasks: list[Any],
         organization_context: dict[str, Any] | None,
         existing_tool_names: set[str] | None = None,
+        excluded_tool_names: set[str] | None = None,
     ) -> list[RequestedToolCall]:
         """Deterministically fill the configured minimum with parameter-safe tools.
 
@@ -65,6 +66,7 @@ class StructuredIntentAgent:
             ]
         )
         existing = existing_tool_names or set()
+        excluded = excluded_tool_names or set()
         scored = [
             (
                 sum(
@@ -78,6 +80,7 @@ class StructuredIntentAgent:
             if definition.scenario_key != "no_structured_query"
             and definition.fallback_safe
             and definition.tool.name not in existing
+            and definition.tool.name not in excluded
         ]
         # A mandatory Structured path is not permission to manufacture an
         # unrelated SQL result. Only parameter-safe scenarios with an explicit
@@ -107,9 +110,10 @@ class StructuredIntentAgent:
         for definition in eligible[:missing]:
             arguments: dict[str, Any] = {"target_task_ids": task_ids}
             fields = definition.args_schema.model_fields
-            if "school_id" in fields and organization.get("school_id"):
-                arguments["school_id"] = organization["school_id"]
-            if "my_school_id" in fields and organization.get("school_id"):
+            for name, value in organization.items():
+                if name in fields and value not in (None, "", [], {}, ()): 
+                    arguments[name] = value
+            if "my_school_id" in fields and not arguments.get("my_school_id") and organization.get("school_id"):
                 arguments["my_school_id"] = organization["school_id"]
             validated = definition.args_schema.model_validate(arguments).model_dump(exclude_none=True)
             calls.append(
@@ -150,8 +154,18 @@ class StructuredIntentAgent:
         *,
         feedback: str | None = None,
         organization_context: dict[str, Any] | None = None,
+        excluded_tool_names: set[str] | None = None,
     ) -> tuple[list[RequestedToolCall], list[str]]:
         task_ids = [task.task_id for task in tasks]
+        excluded = set(excluded_tool_names or set())
+        available_registry = {
+            key: definition
+            for key, definition in self.registry.items()
+            if definition.tool.name != "no_structured_query"
+            and definition.tool.name not in excluded
+        }
+        if not available_registry:
+            return [], ["STRUCTURED_NO_UNTRIED_TOOL"]
         haystack = " ".join(
             [paragraph_text]
             + [
@@ -173,7 +187,7 @@ class StructuredIntentAgent:
                 ),
                 definition,
             )
-            for definition in self.registry.values()
+            for definition in available_registry.values()
             if definition.scenario_key != "no_structured_query"
         ]
         top_score = max((score for score, _ in deterministic_scores), default=0)
@@ -194,13 +208,19 @@ class StructuredIntentAgent:
             ), ["STRUCTURED_NO_MATCH"]
         if len(top_matches) == 1 and top_matches[0].fallback_safe:
             forced = self._minimum_fallback(
-                paragraph_text, tasks, organization_context
+                paragraph_text,
+                tasks,
+                organization_context,
+                excluded_tool_names=excluded,
             )
             if forced and forced[0].tool_name == top_matches[0].tool.name:
                 return forced, ["STRUCTURED_DETERMINISTIC_ROUTE"]
         if self.model is None or not hasattr(self.model, "bind_tools"):
             forced = self._minimum_fallback(
-                paragraph_text, tasks, organization_context
+                paragraph_text,
+                tasks,
+                organization_context,
+                excluded_tool_names=excluded,
             )
             if forced:
                 return forced, [
@@ -211,7 +231,7 @@ class StructuredIntentAgent:
                 task_ids, "Structured Tool Calling model is unavailable"
             ), ["STRUCTURED_INTENT_MODEL_UNAVAILABLE"]
         bound = self.model.bind_tools(
-            tools_from_registry(self.registry),
+            tools_from_registry(available_registry),
             parallel_tool_calls=True,
             tool_choice="required",
         )
@@ -237,14 +257,15 @@ class StructuredIntentAgent:
                 arguments.pop("tool_call_id", None)
                 call_id = str(raw.get("id") or f"structured-call-{attempt}-{index}")
                 definition = self.by_name.get(name)
-                if definition is None:
+                if definition is None or name in excluded or name == "no_structured_query":
                     invalid.append(f"unknown tool {name}")
                     continue
                 try:
                     organization = organization_context or {}
                     fields = definition.args_schema.model_fields
-                    if "school_id" in fields and not arguments.get("school_id") and organization.get("school_id"):
-                        arguments["school_id"] = organization["school_id"]
+                    for field_name, value in organization.items():
+                        if field_name in fields and not arguments.get(field_name) and value not in (None, "", [], {}, ()):
+                            arguments[field_name] = value
                     if "my_school_id" in fields and not arguments.get("my_school_id") and organization.get("school_id"):
                         arguments["my_school_id"] = organization["school_id"]
                     validated = definition.args_schema.model_validate(arguments).model_dump(exclude_none=True)
@@ -264,15 +285,6 @@ class StructuredIntentAgent:
             if len(real_calls) > len(best_real_calls):
                 best_real_calls = real_calls
             if calls and not invalid:
-                no_match_calls = [
-                    call for call in calls if call.tool_name == "no_structured_query"
-                ]
-                if no_match_calls and self.min_tool_calls == 0:
-                    # Only accept no_structured_query when Structured is optional
-                    # (min_tool_calls == 0). When min_tool_calls > 0, Structured
-                    # is a mandatory core feature — no_structured_query does NOT
-                    # satisfy the minimum real query requirement.
-                    return no_match_calls[:1], warnings
                 if len(real_calls) >= self.min_tool_calls:
                     return real_calls, warnings
             if len(real_calls) < self.min_tool_calls:
@@ -292,12 +304,13 @@ class StructuredIntentAgent:
             tasks,
             organization_context,
             existing_tool_names=existing_names,
+            excluded_tool_names=excluded,
         )
         if best_real_calls or forced:
             warnings.extend(["STRUCTURED_INVALID_ARGUMENT", "STRUCTURED_MINIMUM_FALLBACK"])
             return [*best_real_calls, *forced], list(dict.fromkeys(warnings))
         warnings.append("STRUCTURED_INVALID_ARGUMENT")
-        return self._fallback(task_ids, "No valid structured tool call after repair"), warnings
+        return [], [*warnings, "STRUCTURED_NO_VALID_UNTRIED_TOOL"]
 
 
 __all__ = ["RequestedToolCall", "StructuredIntentAgent"]

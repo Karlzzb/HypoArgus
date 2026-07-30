@@ -50,6 +50,8 @@ from api_layer.ws import WSSenderService
 from infra.doc_parse import parse_file_to_markdown
 from infra.llm_adapters import (
     QwenHypothesisLlmClient,
+    QwenParagraphJudgmentLlmClient,
+    QwenParagraphRewriteLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
     QwenSearchRewriteJudgmentLlmClient,
@@ -79,23 +81,34 @@ def _real_agents(
     """
 
     rewrite_chat = None
-    if rewrite_llm is None or search_rewrite_llm is None:
+    if (
+        rewrite_llm is None
+        or search_rewrite_llm is None
+        or not hasattr(search_rewrite_llm, "judge")
+    ):
         rewrite_chat = build_node_chat_model("REWRITE")
-    resolved_rewrite_llm = rewrite_llm or QwenRewriteLlmClient(rewrite_chat)
+    resolved_rewrite_llm = rewrite_llm or QwenParagraphRewriteLlmClient(rewrite_chat)
+    resolved_paragraph_judgment_llm = (
+        search_rewrite_llm
+        if hasattr(search_rewrite_llm, "judge_paragraph")
+        else QwenParagraphJudgmentLlmClient(rewrite_chat)
+    )
     resolved_search_rewrite_llm = (
         search_rewrite_llm
-        or QwenSearchRewriteJudgmentLlmClient(rewrite_chat)
+        if hasattr(search_rewrite_llm, "judge")
+        else QwenSearchRewriteJudgmentLlmClient(rewrite_chat)
     )
     _logger.info(
-        "AI Search Direct judgment wiring: client=%s module=%s",
-        type(resolved_search_rewrite_llm).__name__,
-        type(resolved_search_rewrite_llm).__module__,
+            "Paragraph Judgment wiring: client=%s module=%s",
+        type(resolved_paragraph_judgment_llm).__name__,
+        type(resolved_paragraph_judgment_llm).__module__,
     )
     return create_real_agents(
         llm=QwenParseLlmClient(build_node_chat_model("PARSE")),
         hitl1_gate=InterruptHitl1Gate(),
         hypothesis_llm=QwenHypothesisLlmClient(build_node_chat_model("HYPOTHESIS")),
         rewrite_llm=resolved_rewrite_llm,
+        paragraph_judgment_llm=resolved_paragraph_judgment_llm,
         search_rewrite_llm=resolved_search_rewrite_llm,
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=(
@@ -148,11 +161,12 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
         retrieval_runtime = lazy_search_agent_runtime()
         rewrite_chat = build_node_chat_model("REWRITE")
         rewrite_llm = QwenRewriteLlmClient(rewrite_chat)
-        search_rewrite_llm = QwenSearchRewriteJudgmentLlmClient(rewrite_chat)
+        full_document_rewrite_llm = QwenParagraphRewriteLlmClient(rewrite_chat)
+        search_rewrite_llm = QwenParagraphJudgmentLlmClient(rewrite_chat)
         orch = Orchestrator(
             agents=_real_agents(
                 retrieval_runtime,
-                rewrite_llm,
+                full_document_rewrite_llm,
                 search_rewrite_llm,
             ),
             checkpointer=saver,

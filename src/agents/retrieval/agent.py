@@ -25,8 +25,6 @@ import atexit
 import os
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextvars import copy_context
 from functools import partial
 from time import perf_counter
 from typing import Any, cast
@@ -38,7 +36,6 @@ from agents.retrieval.contract import (
     FakeSearchAgentRuntime,
     RetrievalOutcome,
     RetrievalRuntime,
-    SearchRewriteJudgmentLlmClient,
     build_search_agent_payload,
     map_citations,
     map_decisions,
@@ -51,12 +48,9 @@ from domain import (
     Argument,
     Hypothesis,
     ParagraphRecord,
-    SearchRewriteDecision,
-    SearchRewriteType,
     SessionContext,
     TimeRange,
     VerificationRoute,
-    ClaimType,
 )
 from infra.retrieval import Source
 
@@ -679,7 +673,6 @@ def real_retrieval(
     paragraph_list: list[ParagraphRecord],
     *,
     runtime: RetrievalRuntime,
-    search_rewrite_llm: SearchRewriteJudgmentLlmClient | None = None,
 ) -> RetrievalOutcome:
     """真实检索 ``RetrievalFn``（5 输入、实现 :class:`agents.assembly.RetrievalFn`）。
 
@@ -692,9 +685,22 @@ def real_retrieval(
     闭包）；真实后端未配置 / 未触达任何段时无 citations → tracer-bullet 字节级承诺继续成立。
     """
 
+    # This adapter is the retrieval boundary for the full-document route.
+    # Filter again here even when the caller already partitioned the state: a
+    # document-internal claim must be structurally unable to reach WEB or
+    # Structured, not merely skipped by a planner prompt.
+    external_tasks = {
+        owner_id: [
+            row
+            for row in rows
+            if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
+        ]
+        for owner_id, rows in hypotheses.items()
+    }
+    external_tasks = {owner_id: rows for owner_id, rows in external_tasks.items() if rows}
     payloads = build_search_agent_payload(
         argument_tree,
-        hypotheses,
+        external_tasks,
         session_context,
         paragraph_list,
         query_time_range,
@@ -730,296 +736,34 @@ def real_retrieval(
             for bundle in list(task_metrics.get("ai_search_bundles") or [])
         ]
     )
-    paragraph_by_id = {paragraph.paragraph_id: paragraph for paragraph in paragraph_list}
     ai_search_bundles = {
-        item_id: _curate_ai_search_bundle(
-            bundle,
-            paragraph=paragraph_by_id[bundle.paragraph_id],
-            session_context=session_context,
-        )
+        item_id: bundle
         for item_id, bundle in ai_search_bundles.items()
-        if bundle.paragraph_id in paragraph_by_id
-        and ((bundle.answer or "").strip() or bundle.sources)
+        if (bundle.answer or "").strip() or bundle.sources
     }
-    # Document-internal descriptive/configuration/normative claims still need
-    # one Unified Judgment and one Action Rewrite, but they must not spend an
-    # AI Search call or fall back to the legacy Evidence Judge.  Build temporary
-    # source-free Judgment contracts for those items.  Arithmetic/consistency
-    # checks stay on their deterministic internal verifier.
-    internal_judgment_bundles: dict[str, AISearchEvidenceBundle] = {}
-    for rows in hypotheses.values():
-        for hypothesis in rows:
-            if (
-                not hypothesis.is_primary
-                or hypothesis.verification_route is not VerificationRoute.DOCUMENT_INTERNAL
-                or hypothesis.claim_type_hint
-                in {ClaimType.INTERNAL_ARITHMETIC, ClaimType.INTERNAL_CONSISTENCY}
-                or hypothesis.paragraph_id not in paragraph_by_id
-            ):
-                continue
-            paragraph = paragraph_by_id[hypothesis.paragraph_id]
-            source_claim = (hypothesis.source_claim or "").strip()
-            target_text = (
-                source_claim if source_claim and source_claim in paragraph.original_content else ""
-            )
-            internal_judgment_bundles[hypothesis.hypothesis_id] = AISearchEvidenceBundle(
-                item_id=hypothesis.hypothesis_id,
-                paragraph_id=hypothesis.paragraph_id,
-                task_id=f"internal:{hypothesis.hypothesis_id}",
-                query_id=f"internal:{hypothesis.hypothesis_id}",
-                query=(hypothesis.verification_query or hypothesis.text).strip(),
-                target_text=target_text,
-                answer=None,
-                sources=[],
-                source_ids=[],
-                source_urls=[],
-                source_confidence=AISearchSourceConfidence.UNKNOWN,
-                evidence_type=AISearchEvidenceType.AI_SYNTHESIS_ANSWER_ONLY,
-                metadata={
-                    "verification_route": VerificationRoute.DOCUMENT_INTERNAL.value,
-                    "hypothesis_text": hypothesis.text,
-                    "hypothesis_relation": hypothesis.relation.value,
-                    "claim_type_hint": hypothesis.claim_type_hint.value,
-                    "rewrite_risk": hypothesis.rewrite_risk,
-                    "expected_policy_if_inconclusive": (
-                        hypothesis.expected_policy_if_inconclusive.value
-                    ),
-                },
-            )
-
-    judgment_bundles = {**ai_search_bundles, **internal_judgment_bundles}
-    search_rewrite_decisions: dict[str, SearchRewriteDecision] = {}
-    diagnostics.search_rewrite_judgment_attempt_count = len(judgment_bundles)
-    if search_rewrite_llm is not None:
-        judgment_inputs = [
-            (bundle, paragraph_by_id.get(bundle.paragraph_id))
-            for bundle in judgment_bundles.values()
-        ]
-        judgment_inputs = [
-            (bundle, paragraph)
-            for bundle, paragraph in judgment_inputs
-            if paragraph is not None
-        ]
-
-        def judge_one(
-            bundle: AISearchEvidenceBundle,
-            paragraph: ParagraphRecord,
-        ) -> tuple[AISearchEvidenceBundle, ParagraphRecord, SearchRewriteDecision]:
-            return (
-                bundle,
-                paragraph,
-                search_rewrite_llm.judge(
-                    bundle,
-                    paragraph,
-                    session_context,
-                    query_time_range,
-                ),
-            )
-
-        configured = max(
-            1,
-            int(os.environ.get("HYPOARGUS_SEARCH_REWRITE_JUDGMENT_CONCURRENCY", "6")),
-        )
-        judged_rows: list[
-            tuple[AISearchEvidenceBundle, ParagraphRecord, SearchRewriteDecision]
-        ] = []
-        if judgment_inputs:
-            with ThreadPoolExecutor(
-                max_workers=min(configured, len(judgment_inputs)),
-                thread_name_prefix="search-rewrite-judgment",
-            ) as executor:
-                futures = {
-                    executor.submit(
-                        copy_context().run,
-                        judge_one,
-                        bundle,
-                        paragraph,
-                    ): bundle
-                    for bundle, paragraph in judgment_inputs
-                }
-                for future in as_completed(futures):
-                    bundle = futures[future]
-                    try:
-                        judged_rows.append(future.result())
-                    except Exception as exc:
-                        diagnostics.search_rewrite_judgment_failure_count += 1
-                        diagnostics.errors.append(
-                            "SEARCH_REWRITE_UNIFIED_JUDGMENT_FAILED:"
-                            f"{bundle.item_id}:{type(exc).__name__}"
-                        )
-
-        for bundle, paragraph, decision in judged_rows:
-            is_internal_direct = (
-                str(bundle.metadata.get("verification_route") or "")
-                == VerificationRoute.DOCUMENT_INTERNAL.value
-            )
-            evidence_actions = {
-                SearchRewriteType.FACT_CORRECTION,
-                SearchRewriteType.FACT_UPDATE,
-                SearchRewriteType.EVIDENCE_AUGMENT,
-                SearchRewriteType.PARTIAL_SUPPORT_REWRITE,
-            }
-            normalized_type = decision.search_rewrite_type
-            if is_internal_direct and normalized_type in evidence_actions:
-                normalized_type = SearchRewriteType.EDITORIAL_REWRITE
-            valid_source_ids = set(bundle.source_ids)
-            valid_source_urls = set(bundle.source_urls)
-            target_text = (decision.target_text or "").strip()
-            if target_text and target_text not in paragraph.original_content:
-                fallback_target = (bundle.target_text or "").strip()
-                target_text = (
-                    fallback_target
-                    if fallback_target and fallback_target in paragraph.original_content
-                    else ""
-                )
-            rewrite_instruction = (
-                decision.rewrite_instruction
-                or decision.reason
-                or decision.basis
-                or f"执行 {decision.search_rewrite_type.value}，只修改有明确改进价值的内容。"
-            ).strip()
-            selected_source_ids = list(
-                dict.fromkeys(
-                    value for value in decision.source_ids if value in valid_source_ids
-                )
-            )[:3]
-            # Evidence actions require real, curated sources.  If the model did
-            # not choose any, use the highest-ranked bundle sources.  Answer-only
-            # evidence is never promoted to FACT_* or EVIDENCE_AUGMENT.
-            if normalized_type in evidence_actions and not selected_source_ids:
-                selected_source_ids = list(bundle.source_ids)[:3]
-            if normalized_type in evidence_actions and not selected_source_ids:
-                normalized_type = (
-                    SearchRewriteType.CAUTIOUS_REWRITE
-                    if (bundle.answer or "").strip()
-                    else SearchRewriteType.EDITORIAL_REWRITE
-                )
-            source_url_by_id = {
-                source.source_id: str(source.url)
-                for source in bundle.sources
-                if source.url
-            }
-            selected_source_urls = list(
-                dict.fromkeys(
-                    source_url_by_id[source_id]
-                    for source_id in selected_source_ids
-                    if source_id in source_url_by_id
-                )
-            )[:3]
-            # Cautious/editorial decisions remain source-free unless the model
-            # explicitly selected a relevant source.
-            if normalized_type not in evidence_actions and not decision.source_ids:
-                selected_source_ids = []
-                selected_source_urls = []
-            keep = normalized_type is SearchRewriteType.KEEP
-            public_rewrite_type = (
-                "EVIDENCE_BACKED"
-                if selected_source_ids and normalized_type in evidence_actions
-                else "JUDGMENT_DRIVEN"
-                if normalized_type is SearchRewriteType.CAUTIOUS_REWRITE
-                else "DOCUMENT_INTERNAL"
-                if normalized_type is SearchRewriteType.EDITORIAL_REWRITE
-                else "SAFE_EDITORIAL"
-            )
-            normalized = decision.model_copy(
-                update={
-                    # Stable application-owned IDs always win over model text.
-                    "item_id": bundle.item_id,
-                    "paragraph_id": bundle.paragraph_id,
-                    "search_rewrite_type": normalized_type,
-                    "rewrite_required": not keep,
-                    "eligible": not keep,
-                    "public_rewrite_type": public_rewrite_type,
-                    "target_text": target_text,
-                    "rewrite_instruction": rewrite_instruction,
-                    "replacement_fact": (decision.replacement_fact or "").strip(),
-                    "source_ids": selected_source_ids,
-                    "source_urls": selected_source_urls,
-                    "answer": None if is_internal_direct else bundle.answer,
-                    "evidence_type": (
-                        None
-                        if is_internal_direct
-                        else AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
-                        if selected_source_ids
-                        else AISearchEvidenceType.AI_SYNTHESIS_ANSWER_ONLY
-                        if (bundle.answer or "").strip()
-                        else bundle.evidence_type
-                    ),
-                    "source_confidence": (
-                        AISearchSourceConfidence.UNKNOWN
-                        if is_internal_direct
-                        else AISearchSourceConfidence.MULTI_SOURCE
-                        if selected_source_ids
-                        else AISearchSourceConfidence.ANSWER_ONLY
-                        if (bundle.answer or "").strip()
-                        else AISearchSourceConfidence.UNKNOWN
-                    ),
-                    "metadata": {
-                        **bundle.metadata,
-                        **decision.metadata,
-                        "verification_route": (
-                            VerificationRoute.DOCUMENT_INTERNAL.value
-                            if is_internal_direct
-                            else VerificationRoute.EXTERNAL_SEARCH.value
-                        ),
-                        "direct_decision_source": (
-                            "DOCUMENT_INTERNAL_UNIFIED_JUDGMENT"
-                            if is_internal_direct
-                            else "BOCHA_AI_SEARCH_UNIFIED_JUDGMENT"
-                        ),
-                    },
-                }
-            )
-            search_rewrite_decisions[bundle.item_id] = normalized
-    elif judgment_bundles:
-        diagnostics.errors.append(
-            "SEARCH_REWRITE_JUDGMENT_CLIENT_NOT_CONFIGURED"
-        )
-
-    # Direct items are an independent route.  Never let the compatibility
-    # SearchAgent result re-enter Citation Gate / EvidenceDecision downstream.
-    for item_id in judgment_bundles:
-        citations.pop(item_id, None)
-        decisions.pop(item_id, None)
+    # The full-document graph consumes raw WEB bundles and Structured snapshots
+    # in its sole paragraph-level Judgment stage.  No retrieval-internal model
+    # judgment is permitted on this path.
+    citations = {}
+    decisions = {}
     diagnostics.search_rewrite_bundle_count = len(ai_search_bundles)
-    diagnostics.search_rewrite_decision_count = len(search_rewrite_decisions)
-    diagnostics.search_rewrite_decision_missing_count = max(
-        0,
-        len(judgment_bundles) - len(search_rewrite_decisions),
-    )
-    if diagnostics.search_rewrite_decision_missing_count:
-        diagnostics.errors.append(
-            "SEARCH_REWRITE_DECISION_MISSING:"
-            f"bundles={len(judgment_bundles)}:"
-            f"decisions={len(search_rewrite_decisions)}"
-        )
-    diagnostics.search_rewrite_keep_count = sum(
-        int(
-            decision.search_rewrite_type is SearchRewriteType.KEEP
-            or not decision.rewrite_required
-        )
-        for decision in search_rewrite_decisions.values()
-    )
-    diagnostics.search_rewrite_required_count = sum(
-        int(
-            decision.search_rewrite_type is not SearchRewriteType.KEEP
-            and decision.rewrite_required
-        )
-        for decision in search_rewrite_decisions.values()
-    )
+    diagnostics.retrieval_internal_judgment_call_count = 0
+    diagnostics.search_rewrite_judgment_attempt_count = 0
+    diagnostics.search_rewrite_decision_missing_count = 0
+    diagnostics.search_rewrite_judgment_failure_count = 0
+    diagnostics.search_rewrite_keep_count = 0
+    diagnostics.search_rewrite_required_count = 0
+    diagnostics.search_rewrite_decision_count = 0
     return RetrievalOutcome(
         citations=citations,
         decisions=decisions,
         ai_search_bundles=ai_search_bundles,
-        search_rewrite_decisions=search_rewrite_decisions,
         diagnostics=diagnostics,
     )
 
 
 def build_real_retrieval(
     runtime: RetrievalRuntime,
-    *,
-    search_rewrite_llm: SearchRewriteJudgmentLlmClient | None = None,
 ) -> Any:
     """返回绑定 runtime 的 ``RetrievalFn``（``partial(real_retrieval, runtime=...)`` 形）。
 
@@ -1030,7 +774,6 @@ def build_real_retrieval(
     return partial(
         real_retrieval,
         runtime=runtime,
-        search_rewrite_llm=search_rewrite_llm,
     )
 
 

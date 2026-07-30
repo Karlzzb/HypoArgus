@@ -50,11 +50,12 @@ from langgraph.graph import END, START, StateGraph
 from agents.assembly import MANIFEST, Agents, create_stub_agents
 from agents.hitl2 import assemble_final_document
 from domain import (
-    AISearchEvidenceBundle,
     DEFAULT_SESSION_CONTEXT,
+    AISearchEvidenceBundle,
     Argument,
     EvidenceDecision,
     Hypothesis,
+    ParagraphJudgmentDecision,
     ParagraphRecord,
     ProgramContext,
     RewriteEligibility,
@@ -163,10 +164,17 @@ class PipelineState(TypedDict, total=False):
     paragraph_list: Annotated[list[ParagraphRecord], merge_paragraph_list]
     argument_tree: Annotated[list[Argument], merge_argument_tree]
     hypotheses: Annotated[dict[str, list[Hypothesis]], _merge_dict]
+    # Full-document simplified route: internal claims never enter retrieval;
+    # external tasks are the sole WEB/Structured input.
+    internal_claims: Annotated[dict[str, list[Hypothesis]], _merge_dict]
+    external_search_tasks: Annotated[dict[str, list[Hypothesis]], _merge_dict]
+    task_validation_errors: list[str]
     citations: Annotated[dict[str, list[Source]], _merge_dict]
     evidence_decisions: Annotated[dict[str, EvidenceDecision], _merge_dict]
     ai_search_bundles: Annotated[dict[str, AISearchEvidenceBundle], _merge_dict]
     search_rewrite_decisions: Annotated[dict[str, SearchRewriteDecision], _merge_dict]
+    structured_snapshots: list[dict[str, object]]
+    judgment_decisions: Annotated[dict[str, ParagraphJudgmentDecision], _merge_dict]
     hypothesis_generation_diagnostics: Annotated[dict[str, Any], _merge_dict]
     retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]
     timings_ms: Annotated[dict[str, Any], _merge_dict]
@@ -347,8 +355,18 @@ class Orchestrator:
                         continue
                     graph.add_edge(dep, stage.name)
             if stage.route is not None:
+                # Declare the two HITL-1 route targets explicitly so
+                # ``get_graph()`` renders the real business spine instead of
+                # collapsing an untyped conditional edge to END.
+                path_map = {target: target for target in downstream[stage.name]}
+                if stage.name == "hitl1":
+                    path_map["parse+partition"] = "parse+partition"
+                if not path_map:
+                    path_map[END] = END
                 graph.add_conditional_edges(
-                    stage.name, self._make_router(stage.route, downstream[stage.name])
+                    stage.name,
+                    self._make_router(stage.route, downstream[stage.name]),
+                    path_map=path_map,
                 )
             elif stage.name not in depended:
                 graph.add_edge(stage.name, END)

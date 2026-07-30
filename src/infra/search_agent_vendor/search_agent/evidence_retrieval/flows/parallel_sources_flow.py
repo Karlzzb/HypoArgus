@@ -2005,6 +2005,75 @@ class ParallelSourcesFlow:
         receives the already-selected concrete Function Tool calls through the
         subgraph; it never invokes a second intent LLM.
         """
+        # Full-document Direct routing deliberately owns Structured selection
+        # here.  The old shared WEB/KB/SQ Planner must not decide this route:
+        # each external paragraph goes directly to an independent Scene LLM.
+        grouped: dict[str, list[RetrievalTask]] = defaultdict(list)
+        for task in tasks:
+            grouped[task.paragraph_id].append(task)
+        metrics = self.metrics["structured_tool_calling"]
+        metrics["paragraph_count"] = len(grouped)
+        if not structured_healthy:
+            metrics["warnings"].append("STRUCTURED_SERVICE_UNHEALTHY")
+        available_scenario_keys = (
+            {key for key, scenario in scenarios.items() if bool(getattr(scenario, "healthy", True))}
+            if structured_healthy
+            else set()
+        )
+        subgraph = StructuredToolCallingSubgraph(
+            self.deps.structured_intent_model,
+            self.deps.structured_client,
+            self.trace,
+            config=self.config,
+            snapshot_repository=self.deps.structured_snapshot_repository,
+        )
+
+        async def run_scene(paragraph_id: str, paragraph_tasks: list[RetrievalTask]):
+            async with self.structured_semaphore:
+                return await subgraph.run(
+                    paragraph_tasks[0].request_id,
+                    paragraph_id,
+                    paragraph_tasks[0].paragraph_text,
+                    paragraph_tasks,
+                    paragraph_tasks[0].organization_context,
+                    available_scenario_keys=available_scenario_keys,
+                )
+
+        values = await asyncio.gather(
+            *(run_scene(paragraph_id, rows) for paragraph_id, rows in grouped.items()),
+            return_exceptions=True,
+        )
+        for (paragraph_id, paragraph_tasks), value in zip(grouped.items(), values, strict=True):
+            if isinstance(value, BaseException):
+                metrics["warnings"].append(
+                    f"STRUCTURED_SUBGRAPH_ERROR:{paragraph_id}:{type(value).__name__}"
+                )
+                for task in paragraph_tasks:
+                    self.structured_status_by_task[task.task_id] = "tool_error"
+                continue
+            candidates = list(value.get("candidates", []))
+            for candidate in candidates:
+                self.structured_candidates_by_task.setdefault(candidate.task_id, []).append(candidate)
+                self.structured_status_by_task[candidate.task_id] = "matched"
+            records = list(value.get("tool_call_records", []))
+            metrics["calls"].extend(
+                record.model_dump(mode="json") if hasattr(record, "model_dump") else record
+                for record in records
+            )
+            paragraph_metrics = dict(value.get("metrics", {}))
+            metrics["tool_call_count"] += int(paragraph_metrics.get("tool_call_count", len(records)))
+            metrics["structured_query_count"] += int(paragraph_metrics.get("structured_query_count", 0))
+            metrics["structured_intent_call_count"] = metrics.get("structured_intent_call_count", 0) + int(
+                paragraph_metrics.get("intent_llm_call_count", 0)
+            )
+            metrics["candidate_count"] += int(paragraph_metrics.get("candidate_count", len(candidates)))
+            metrics["warnings"].extend(value.get("warnings", []))
+            metrics["timings_ms"][paragraph_id] = paragraph_metrics
+            default_status = "no_data" if records else "no_structured_query"
+            for task in paragraph_tasks:
+                self.structured_status_by_task.setdefault(task.task_id, default_status)
+        return
+
         grouped: dict[str, list[RetrievalTask]] = defaultdict(list)
         for task in tasks:
             grouped[task.paragraph_id].append(task)
@@ -4018,7 +4087,7 @@ class ParallelSourcesFlow:
                 # In Direct mode the Planner no longer chooses retrieval
                 # families. Every external verification task follows the one
                 # supported route: Bocha AI Search -> Unified Judgment.
-                planned_families = {"WEB"}
+                planned_families = {"WEB", "SQ"}
             attempted: list[str] = []
             if "WEB" in planned_families:
                 attempted.append("react_web_search")
@@ -4062,9 +4131,12 @@ class ParallelSourcesFlow:
                 # task before provider execution so a failure cannot fall
                 # through to KB/Fetch/legacy Judge.
                 self.direct_task_ids.add(task.task_id)
-                web = await measured("web", self._web(task, query))
+                web, structured = await asyncio.gather(
+                    measured("web", self._web(task, query)),
+                    measured("structured", self._structured(task, scenarios)),
+                )
                 public, selected = await empty_source(), await empty_source()
-                structured = ([], [], "ai_search_direct")
+                self._attach_structured_context_to_bundle(task, structured[0])
             else:
                 web, public, selected, structured = await asyncio.gather(
                     measured(
@@ -6476,6 +6548,22 @@ class ParallelSourcesFlow:
             self.metrics["calls"] = request_metrics["calls"]
             for name, count in request_metrics["call_counts"].items():
                 self.metrics["call_counts"][name] = count
+            # Some injected/compatible AI Search providers expose the direct
+            # attempt only through provider diagnostics rather than the
+            # measured Bocha capability wrapper.  Reconcile the public counter
+            # from successful/failed created calls so an actually executed WEB
+            # route can never be reported as zero.
+            self.metrics["call_counts"]["ai_search"] = max(
+                int(self.metrics["call_counts"].get("ai_search", 0)),
+                int(self.metrics.get("ai_search_success_count", 0))
+                + int(self.metrics.get("ai_search_failure_count", 0)),
+            )
+            if self.config.ai_search_direct_rewrite_enabled:
+                self.metrics["call_counts"]["web_search"] = max(
+                    int(self.metrics.get("ai_search_fallback_web_count", 0)),
+                    int(self.metrics["call_counts"].get("web_search", 0))
+                    - int(self.metrics["call_counts"].get("ai_search", 0)),
+                )
             ai_provider, _bocha_web_provider, _secondary_provider = (
                 self._external_search_provider_parts(self.deps.web_search)
             )

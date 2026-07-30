@@ -1,512 +1,1221 @@
-# HypoArgus V1 人才培养方案修订 API
+# HypoArgus V1 人才培养方案修订 API 对接文档
 
-| 字段 | 值                                                          |
-|---|------------------------------------------------------------|
-| 文档版本 | 1.1.0                                                      |
-| 作者 | lzx                                                        |
-| 创建日期 | 2026-07-20                                                 |
-| 最后更新 | 2026-07-21                                                 |
-| 文档状态 | 草稿                                                         |
-| 接口基地址 | `http://127.0.0.1:8000`                                    |
-| 依赖服务 | PostgreSQL、Redis、DashScope LLM、Volcano 搜索、Bisheng KB、Doris |
----
+> 文档版本：2.4.0  
+> 最后更新：2026-07-28  
+> 文档负责：Lzx  
+> 接口地址：`http://127.0.0.1:8000`
 
-本文面向 Java 后端。服务默认由 `python -m api_layer.server` 启动，示例地址为
-`http://127.0.0.1:8000`。旧 `/api/agent/*` 接口保持不变。
+本文档描述后端需要对接的三种修订入口：
 
-V8 修订（2026-07-21）：Result 接口轻量化，不再返回整篇原文；V1 业务自动穿透
-HITL-2，Java/前端不感知；删除 `/review` 与 `/final-document` V1 路由。
+- 全文修订；
+- 单段落证据修订；
+- 用户划词/批注意见重写。
+
+全文修订和单段落证据修订是异步任务，共用任务状态、WebSocket 和结果接口；用户划词或全文直接重写是无状态 SSE 接口，流式返回重写文本，不创建 `job_id`。
 
 ## 1. 通用约定
 
-- HTTP 前缀：`/api/v1/talent-program`
-- WebSocket 前缀：`/ws/v1/talent-program`
-- 所有接口均须传 `X-User-Id`。任务首次创建时绑定用户，跨用户读取返回 403。
-- `job_id` 同时作为内部 LangGraph `thread_id/session_id`，但新接口不暴露内部命名。
-- 时间字段为带时区 ISO-8601。
-- 统一错误：`{"error":"ERROR_CODE","message":"可读说明"}`。
-- 创建接口立即返回 202；后台自动通过 HITL-1 与 HITL-2，运行到 End 后进入 `COMPLETED`。
+### 1.1 接口前缀
 
-状态枚举与中文含义：
-
-| 状态 | 含义 |
-|---|---|
-| `CREATED` | 已创建 |
-| `RUNNING` | 分析中 |
-| `RESULT_READY` | （兼容值）结果已生成；V1 业务流程不再用作终态 |
-| `COMPLETED` | 三列结果已生成，可读取 `/result` |
-| `FAILED` | 任务失败 |
-
-V1 业务正常流转：`CREATED → RUNNING → COMPLETED`。`RESULT_READY` 作为 enum 值保留，
-仅供旧 `/api/agent/*` 兼容；新 V1 接口不返回该状态。
-
-## 2. 创建任务
-
-`POST /api/v1/talent-program/revision-jobs`
-
-请求为 `multipart/form-data`：
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|---:|---|
-| `file` | PDF | 是 | 非空，最大 50 MiB |
-| `scheme_name` | string | 是 | trim 后不可为空 |
-| `major_name` | string | 是 | trim 后不可为空 |
-| `enrollment_year` | integer | 是 | 1900～2200 |
-| `employment_region` | string | 是 | trim 后不可为空 |
-
-```bash
-curl -X POST http://127.0.0.1:8000/api/v1/talent-program/revision-jobs \
-  -H "X-User-Id: java-user-001" \
-  -F "file=@scheme.pdf;type=application/pdf" \
-  -F "scheme_name=2026版电气自动化技术专业人才培养方案" \
-  -F "major_name=物联网应用技术" \
-  -F "enrollment_year=2026" \
-  -F "employment_region=天津"
+```text
+HTTP      /api/v1/talent-program
+WebSocket /ws/v1/talent-program
 ```
 
-成功为 `202 Accepted`：
+### 1.2 用户身份
 
-```json
-{"job_id":"job_9f7d6f41c28a","status":"CREATED"}
+所有 HTTP 请求和 WebSocket 握手都必须携带：
+
+```http
+X-User-Id: <用户唯一 ID>
 ```
 
-### 2.1 PDF/ZIP 解析说明
+任务与创建用户绑定。创建任务、查询状态、读取结果和连接 WebSocket 时必须使用同一个 `X-User-Id`，否则返回 `403 FORBIDDEN`；WebSocket 鉴权失败时关闭码为 `4001`。
 
-外部解析服务 `POST /api/parse`（由 `DOC_PARSE_BASE_URL` 配置）会返回：
+### 1.3 异步任务模型
 
-- JSON（含 `markdown` / `content` / `text` / `data.markdown` 字段），或
-- ZIP 二进制（MinerU 等服务返回的打包 `.md` + images + `middle.json`），或
-- 纯文本 markdown。
+全文修订和单段落证据修订采用相同的异步调用方式：
 
-Python 侧硬化逻辑：
-
-1. 检测 `Content-Type` 为 JSON 时取顶层或嵌套 markdown 字段。
-2. 非 JSON 时检查 `PK\x03\x04` 头与 `zipfile.is_zipfile()`，是则解压。
-3. ZIP 内候选 `.md` 过滤 `__MACOSX/`、隐藏文件、`README`/`index` 等非正文。
-4. 优先 `hybrid_auto/` 路径，无则取文件大小最大的 `.md`。
-5. 提取后强校验：不得以 `PK` 开头、不得含 NUL 等异常二进制字符、不得为空。
-6. 解析失败抛 `PDF_PARSE_FAILED`，不流入主图。
-
-## 3. 查询任务状态
-
-`GET /api/v1/talent-program/revision-jobs/{job_id}`
-
-```bash
-curl http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx \
-  -H "X-User-Id: java-user-001"
+```text
+1. 调用创建接口
+2. 获得 job_id
+3. 使用 job_id 连接 WebSocket 或轮询任务状态
+4. 状态变为 RESULT_READY
+5. 调用统一结果接口读取完整结果
 ```
+
+两个创建接口只返回：
 
 ```json
 {
-  "job_id": "job_xxx",
-  "status": "RUNNING",
-  "current_stage": "COMPLIANCE_CHECK",
-  "progress": 60,
-  "warning_count": 0,
-  "error_count": 0,
-  "created_at": "2026-07-20T19:04:05+08:00",
-  "completed_at": null
+  "job_id": "job_9a5fb2cb7a6243e9871533f3f62167a2",
+  "status": "CREATED"
 }
 ```
 
-四阶段及进度范围：
+完整修订结果不会由创建接口直接返回。
 
-| code | 名称 | 范围 |
-|---|---|---:|
-| `DOCUMENT_PARSE` | 解析原文 | 0～20 |
-| `STRUCTURE_ANALYSIS` | 拆分章节结构 | 20～35 |
-| `COMPLIANCE_CHECK` | 合规性检测 | 35～90 |
-| `FULL_DIAGNOSIS` | 全文诊断 | 90～100 |
+### 1.4 任务状态
 
-状态、暂停点和重建数据来自 PostgreSQL side metadata、LangGraph Checkpoint 与 durable
-trace，不写 Redis。进程重启后可据这些数据恢复 `COMPLETED` 任务。
+- `CREATED`：任务已经创建，等待后台执行。
+- `RUNNING`：任务正在执行。
+- `RESULT_READY`：HypoArgus 已生成完整结果，可以调用结果接口。
+- `COMPLETED`：预留的业务完成状态。
+- `FAILED`：任务执行失败。
 
-## 4. WebSocket 业务事件
+当前服务正常完成后停留在 `RESULT_READY`，不会自动变为 `COMPLETED`。
 
-`WS /ws/v1/talent-program/revision-jobs/{job_id}`，握手头同样传 `X-User-Id`。
+正常流程：
 
-Java 建议在创建任务后立即连接；断线后以相同 URL 重连，服务会先回放 durable 事件，再接
-live 事件。`event_seq` 在任务业务 trace 内单调递增，可用于去重。
-
-```javascript
-const ws = new WebSocket("ws://127.0.0.1:8000/ws/v1/talent-program/revision-jobs/job_xxx");
-// 浏览器不能自定义 WS header，生产环境由 Java/Nginx 在握手时注入 X-User-Id。
-ws.onmessage = event => console.log(JSON.parse(event.data));
+```text
+CREATED → RUNNING → RESULT_READY
 ```
 
-Envelope：
+异常流程：
+
+```text
+CREATED/RUNNING → FAILED
+```
+
+### 1.5 任务类型与动态业务阶段
+
+两种异步任务共用 WebSocket 协议。调用方不得写死阶段数量，应以 `job_started.payload.workflow.stages` 为准动态渲染。
+
+任务类型：
+
+- `FULL_DOCUMENT_REVISION`：全文修订。
+- `SINGLE_PARAGRAPH_REVISION`：单段落证据修订。
+
+全文修订使用 10 个用户可理解阶段：
+
+1. `DOCUMENT_PARSE`：解析文档。
+2. `CHAPTER_RECOGNITION`：识别章节结构。
+3. `SOURCE_LOCATION_CHECK`：校对分析结果与原文位置。
+4. `CONTENT_SEGMENTATION`：拆分文档内容。
+5. `CONTENT_ALIGNMENT`：对齐章节、段落和论点结构。
+6. `STRUCTURE_VALIDATION`：检查结构质量，必要时内部重新拆分或对齐。
+7. `CLAIM_EXTRACTION`：提取待核验内容。
+8. `SOURCE_RETRIEVAL`：检索公开资料、知识库和结构化数据。
+9. `EVIDENCE_AND_REWRITE`：核验证据并生成修订建议。
+10. `RESULT_VALIDATION`：校验并整理结果。
+
+单段落修订不执行全文解析和切分，使用 6 个阶段：
+
+1. `PARAGRAPH_LOAD`：读取所选段落。
+2. `CLAIM_EXTRACTION`：提取待核验内容。
+3. `SOURCE_RETRIEVAL`：检索相关资料。
+4. `EVIDENCE_JUDGMENT`：核验证据。
+5. `PARAGRAPH_REWRITE`：生成修订建议。
+6. `RESULT_VALIDATION`：校验并整理结果。
+
+后端会保持阶段序号和整体进度单调递增。内部重试不会让用户阶段倒退，而会通过 `stage_progress` 活动消息说明“正在重新处理”。
+
+### 1.6 时间与空值
+
+- 时间使用 ISO 8601 格式，例如 `2026-07-26T08:30:00+00:00`。
+- 可空字段使用 JSON `null`。
+- 无数据的列表返回 `[]`，不返回 `null`。
+- `progress` 的取值范围为 `0`～`100`。
+
+### 1.7 统一错误响应
+
+所有 HTTP 错误统一返回：
 
 ```json
 {
-  "job_id": "job_xxx",
-  "event_seq": 8,
+  "error": "PARAM_ERROR",
+  "message": "请求参数不完整或格式错误"
+}
+```
+
+常见错误：
+
+- `400 PARAM_ERROR`：参数缺失、格式错误或互斥参数同时提交。
+- `400 UNSUPPORTED_FILE_TYPE`：文件类型不支持，或将二进制内容传入 `text`。
+- `403 FORBIDDEN`：缺少 `X-User-Id`，或无权访问该任务。
+- `404 JOB_NOT_FOUND`：任务不存在。
+- `409 RESULT_NOT_READY`：任务结果尚未生成。
+- `413 FILE_TOO_LARGE`：上传文件超过 50 MB。
+- `500 JOB_FAILED`：后台任务执行失败。
+- `500 INTERNAL_ERROR`：服务内部错误。
+
+后台运行失败不会重新改变创建接口已经返回的 HTTP `202`。调用方应通过状态接口或 WebSocket 的 `job_failed` 事件获知失败。
+
+## 2. WebSocket
+
+WebSocket 用于接收全文和单段落两种异步任务的实时状态。连接建立后会先回放该任务已经持久化的历史事件，再继续推送新事件。用户划词接口不使用 WebSocket。
+
+```text
+WS /ws/v1/talent-program/revision-jobs/{job_id}
+```
+
+### 请求
+
+请求头：
+
+```http
+X-User-Id: <创建任务时使用的用户 ID>
+```
+
+路径参数：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|:---:|---|
+| `job_id` | string | 是 | 任一创建接口返回的任务 ID |
+
+### 返回
+
+每条消息都使用以下结构：
+
+```json
+{
+  "job_id": "job_9a5fb2cb7a6243e9871533f3f62167a2",
+  "event_seq": 7,
   "event_type": "stage_progress",
-  "timestamp": "2026-07-20T19:04:35+08:00",
+  "timestamp": "2026-07-27T08:31:20.125000+00:00",
   "payload": {
     "stage": {
-      "code": "COMPLIANCE_CHECK",
-      "name": "合规性检测",
-      "index": 3,
-      "total": 4,
+      "code": "SOURCE_RETRIEVAL",
+      "name": "检索相关资料",
+      "index": 8,
+      "total": 10,
       "status": "RUNNING"
     },
-    "progress": 60,
-    "code": "COMPLIANCE_PROGRESS",
-    "message": "正在完成取证与证据裁决。"
+    "progress": 62,
+    "progress_mode": "DETERMINATE",
+    "code": "SOURCE_RETRIEVAL_STARTED",
+    "message": "正在检索公开资料、知识库和结构化数据。"
   }
 }
 ```
 
-允许的事件只有：`job_started`、`stage_started`、`stage_progress`、`stage_completed`、
-`log`、`job_warning`、`result_ready`、`job_completed`、`job_failed`、`heartbeat`。
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `job_id` | string | 任务 ID |
+| `event_seq` | integer | 任务事件序号，用于排序和去重；心跳事件固定为 `-1` |
+| `event_type` | string | 事件类型 |
+| `timestamp` | string(date-time) | 事件产生时间 |
+| `payload` | object | 当前事件的数据 |
 
-V8 时序：`job_completed` 在 `result_ready` 之前发出 —— Python 先将任务标记 `COMPLETED`，
-再发 `result_ready` 通知 Java 可以读取 `/result`。
-
-不会暴露 prompt、SQL、LLM 思考、完整 State、Python 堆栈或内部工具调用。
-
-WebSocket 鉴权失败以 4001 关闭。WS 只是 durable trace 的只读消费者，断开或慢客户端不会
-取消、阻塞后台任务。
-
-## 5. 获取诊断结果
-
-`GET /api/v1/talent-program/revision-jobs/{job_id}/result`
-
-仅 `COMPLETED` 可读，其他状态返回 `409 RESULT_NOT_READY`。响应包含页面所需三列数据：
-左侧 `outline`、中部 `content_fragments`、右侧 `diagnoses` / `revisions` / `sources`。
-
-### 5.1 响应示例
+`job_started` 会下发任务类型和该任务实际采用的动态阶段列表。全文示例：
 
 ```json
 {
-  "job_id": "job_xxx",
-  "status": "COMPLETED",
-  "scheme": {
-    "scheme_name": "2026版培养方案",
-    "major_name": "物联网应用技术",
-    "enrollment_year": 2026,
-    "employment_region": "天津"
-  },
-  "diagnosed_at": "2026-07-21T10:36:40+08:00",
-  "summary": {
-    "diagnosis_count": 2,
-    "pass_count": 1,
-    "optimize_count": 0,
-    "fix_count": 1,
-    "revision_count": 1,
-    "warning_count": 0
-  },
-  "outline": [
-    {
-      "section_id": "section_07_01",
-      "parent_id": "section_07",
-      "level": 2,
-      "title": "（一）师资队伍",
-      "order": 18,
-      "paragraph_ids": ["p0032", "p0033"],
-      "fragment_ids": ["fragment_001", "fragment_002"],
-      "status": "FIX",
-      "diagnosis_count": 2
+  "event_type": "job_started",
+  "payload": {
+    "progress": 0,
+    "job_type": "FULL_DOCUMENT_REVISION",
+    "workflow": {
+      "code": "FULL_DOCUMENT_REVISION_V2",
+      "version": "2.0",
+      "total": 10,
+      "stages": [
+        {
+          "code": "DOCUMENT_PARSE",
+          "name": "解析文档",
+          "index": 1,
+          "start_progress": 0,
+          "end_progress": 8
+        },
+        {
+          "code": "CHAPTER_RECOGNITION",
+          "name": "识别章节结构",
+          "index": 2,
+          "start_progress": 8,
+          "end_progress": 16
+        }
+      ]
     }
-  ],
-  "content_fragments": [
-    {
-      "fragment_id": "fragment_001",
-      "section_id": "section_07_01",
-      "paragraph_id": "p0032",
-      "order": 32,
-      "fragment_type": "PARAGRAPH",
-      "original_excerpt": "本专业现有专兼职教师共29人，其中专任教师15人，兼职教师12人……",
-      "proposed_text": "本专业现有专兼职教师共29人，其中专任教师15人、兼职教师12人，另有专业带头人2人……",
-      "diagnosis_ids": ["diag_001", "diag_002"],
-      "revision_id": "rev_001"
+  }
+}
+```
+
+`workflow.stages` 示例只截取前两项，实际全文任务返回 10 项，单段落任务返回 6 项。前端应使用该数组渲染步骤，不应根据任务类型自行写死步骤。
+
+当阶段内的 LLM、文档切分或 SearchAgent 长时间运行而暂时没有可计算进度时，后端仍复用 `stage_progress` 推送活动消息：
+
+```json
+{
+  "event_type": "stage_progress",
+  "payload": {
+    "stage": {
+      "code": "SOURCE_RETRIEVAL",
+      "name": "检索相关资料",
+      "index": 8,
+      "total": 10,
+      "status": "RUNNING"
     },
+    "progress": 62,
+    "progress_mode": "INDETERMINATE",
+    "activity": true,
+    "code": "STAGE_STILL_RUNNING",
+    "message": "多个资料源正在并行检索。",
+    "elapsed_seconds": 31
+  }
+}
+```
+
+活动消息不会虚构或提高进度值。默认在连续约 10 秒没有其他业务事件时发送一次；可通过环境变量 `HYPOARGUS_WS_ACTIVITY_INTERVAL_SECONDS` 调整，最小值为 5 秒。底层 `heartbeat` 仅维持连接，不应展示为业务日志。
+
+事件类型：
+
+- `job_started`：后台任务开始，并携带 `job_type` 与完整 `workflow` 阶段定义。
+- `stage_started`：业务阶段开始。
+- `stage_progress`：业务阶段进度或阶段内活动更新；`activity=true` 时不代表进度增加。
+- `stage_completed`：业务阶段完成。
+- `log`：普通业务日志。
+- `job_warning`：非致命警告。
+- `result_ready`：结果已经生成，可以调用结果接口。
+- `job_completed`：业务任务完全结束；当前版本一般不会产生。
+- `job_failed`：任务失败。
+- `heartbeat`：连接空闲期间的心跳，`payload` 为 `{}`。
+
+`result_ready` 的 `payload` 示例：
+
+```json
+{
+  "progress": 100,
+  "diagnosis_count": 8,
+  "revision_count": 12,
+  "paragraph_count": 40,
+  "affected_paragraph_count": 12
+}
+```
+
+`job_failed` 的 `payload` 示例：
+
+```json
+{
+  "error": "JOB_FAILED",
+  "message": "任务执行失败"
+}
+```
+
+调用方收到 `result_ready` 后应调用结果接口，并可以主动关闭 WebSocket。当前服务不会因为进入 `RESULT_READY` 而主动断开连接；连接保持期间仍可能收到 `heartbeat`。
+
+断线重连时，同一个 `job_id` 会回放历史业务事件。调用方应使用 `event_seq` 去重；`heartbeat` 不参与业务事件排序。
+
+### 2.1 各类页面如何复用同一套 WebSocket
+
+全文修订弹框和单段落右侧“AI 分析过程”复用同一个 WebSocket 地址、事件包结构和断线回放机制，但展示方式可以不同：
+
+- 全文弹框：使用 `job_started.payload.workflow.stages` 渲染 10 个动态步骤，并展示整体进度与最近业务日志。
+- 单段落面板：使用同一事件流中的当前 `stage`、`message` 和少量 `metrics` 展示当前活动；可以不渲染完整 6 步步骤条。
+- 各类页面都不得写死阶段数量或阶段名称。
+- `log` 与 `stage_progress.message` 是经过业务化转换的执行信息，不是模型私有推理过程。前端标题建议使用“AI 分析过程”或“AI 处理进度”。
+
+同一 `job_id` 如果被多个组件同时展示，建议前端按 `job_id` 只维护一个 WebSocket 连接，并通过统一状态仓库向多个组件分发，避免重复建立连接和重复回放事件。全文任务与单段落任务通常拥有不同的 `job_id`，应分别连接。
+
+### 2.2 前端推荐状态机
+
+前端应按以下规则处理事件：
+
+1. 收到 `job_started`：保存 `job_type`、`workflow.code` 和完整 `workflow.stages`。
+2. 收到 `stage_started`：将对应阶段标记为 `RUNNING`，并更新当前阶段。
+3. 收到 `stage_progress`：更新当前活动文案；只有 `progress_mode=DETERMINATE` 时才将其解释为可计算进度。
+4. 收到 `stage_completed`：将对应阶段标记为 `COMPLETED`。
+5. 收到 `job_warning`：展示非致命提示，但继续等待结果。
+6. 收到 `job_failed`：停止等待并展示失败状态。
+7. 收到 `result_ready`：调用结果接口，成功取得结果后主动关闭 WebSocket。
+8. 收到 `heartbeat`：只维持连接，不写入用户日志、不更新步骤和进度。
+
+每个客户端都应保存已处理的最大 `event_seq`。对 `event_seq <= last_event_seq` 的业务事件直接忽略；`heartbeat.event_seq=-1` 不参与去重。
+
+### 2.3 用户可见消息与内部调试信息
+
+业务 WebSocket 只保证以下字段稳定：
+
+- `stage`、`progress`、`progress_mode`；
+- `code`、`message`、`activity`、`elapsed_seconds`；
+- 与页面展示直接相关的少量汇总 `metrics`。
+
+内部 LangGraph 节点名、Prompt、工具调用参数、完整检索诊断和大体量调试指标不属于前端契约，可能只写入服务日志或 Langfuse。调用方不得依赖未在本文档中声明的内部指标字段。
+
+### 2.4 阶段重试与自动桥接
+
+全文结构分析可能在内部执行多轮“拆分—对齐—检查”。用户阶段不会倒退，后端会将内部循环聚合为活动消息，例如“检测到部分内容需要调整，正在优化拆分和关联结果”。
+
+部分 LangGraph 子图只能向外暴露外层节点。若后端已观察到更后面的阶段开始，说明中间步骤已经完成，服务可能补发带 `auto_bridged=true` 的紧凑 `stage_started`/`stage_completed` 事件，确保动态步骤列表不存在空洞。前端按普通阶段事件处理即可。
+
+## 3. 创建全文修订任务
+
+该接口用于提交完整培养方案。请求可以上传 PDF/DOCX 文件，也可以直接传入 Markdown/纯文本。正常调用时选择一种；如果调试工具在上传文件时仍附带了未勾选的旧 `text` 值，服务端以 `file` 为准并忽略 `text`。文件会调用 MinerU 转换，文本会直接进入切分流程。
+
+```http
+POST /api/v1/talent-program/revision-jobs
+Content-Type: multipart/form-data
+```
+
+### 入参
+
+请求头：
+
+```http
+X-User-Id: <用户唯一 ID>
+```
+
+表单字段：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|:---:|---|
+| `file` | file | 条件必填 | PDF 或 DOCX 文件，最大 50 MB；存在有效文件时优先使用 |
+| `text` | string | 条件必填 | Markdown 或纯文本；未上传文件时使用 |
+| `scheme_name` | string | 是 | 培养方案名称 |
+| `major_name` | string | 是 | 专业名称 |
+| `enrollment_year` | integer | 是 | 入学年份，范围 `1900`～`2200` |
+| `employment_region` | string | 是 | 就业目标区域 |
+
+约束：
+
+```text
+file 有值时：text 必须为空
+text 有值时：file 必须为空
+```
+
+文件方式示例：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs" \
+  -H "X-User-Id: user-001" \
+  -F "file=@培养方案.pdf" \
+  -F "scheme_name=2026版人才培养方案" \
+  -F "major_name=软件工程" \
+  -F "enrollment_year=2026" \
+  -F "employment_region=全国"
+```
+
+文本方式示例：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs" \
+  -H "X-User-Id: user-001" \
+  -F "text=# 软件工程专业人才培养方案" \
+  -F "scheme_name=2026版人才培养方案" \
+  -F "major_name=软件工程" \
+  -F "enrollment_year=2026" \
+  -F "employment_region=全国"
+```
+
+### 返回
+
+成功时返回 HTTP `202 Accepted`：
+
+```json
+{
+  "job_id": "job_9a5fb2cb7a6243e9871533f3f62167a2",
+  "status": "CREATED"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `job_id` | string | 后续连接 WebSocket、查询状态和读取结果时使用的任务 ID |
+| `status` | string | 创建时通常为 `CREATED` |
+
+使用 `file` 创建任务时，MinerU 返回的任务 ID 最终位于结果的 `scheme.task_id`；使用 `text` 创建任务时该字段为 `null`。
+
+## 4. 创建单段落修订任务
+
+该接口用于修订一个已经完成切分的段落。接口不会再次执行全文解析或切分，但会进入与全文任务共享的 ReAct SearchAgent、证据判断、重写和质量校验链路。
+
+```http
+POST /api/v1/talent-program/paragraph-revisions
+Content-Type: multipart/form-data
+```
+
+### 入参
+
+请求头：
+
+```http
+X-User-Id: <用户唯一 ID>
+```
+
+表单字段：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|:---:|---|
+| `paragraph_id` | string | 是 | 段落唯一 ID |
+| `paragraph_text` | string | 是 | 待修订的完整段落原文 |
+| `document_id` | string | 否 | 文档 ID，默认 `single-paragraph` |
+| `request_id` | string | 否 | 兼容保留字段；不作为任务主键，后续操作必须使用响应中的 `job_id` |
+| `original_items` | string(JSON) | 否 | 原文论据数组；不传时由服务自动提取 |
+| `scheme_name` | string | 条件必填 | 方案名称；方案字段必须全部传入或全部不传 |
+| `major_name` | string | 条件必填 | 专业名称；方案字段必须全部传入或全部不传 |
+| `enrollment_year` | integer | 条件必填 | 入学年份，范围 `1900`～`2200` |
+| `employment_region` | string | 条件必填 | 就业区域；方案字段必须全部传入或全部不传 |
+| `keep_original_if_no_issue` | boolean | 否 | 无问题时是否保留原文，默认 `false` |
+
+`original_items` 是 multipart 中的普通文本字段，其内容必须是 JSON 数组字符串。每个数组项：
+
+- 使用 `item_id` 或 `evidence_id` 表示论据 ID，至少提供一个；
+- `content` 为必填的论据文本；
+- `source_anchor` 为可选的原文定位文本。
+
+示例值：
+
+```json
+[
+  {
+    "evidence_id": "e-p-001-1",
+    "content": "实践教学学时占总学时的38%",
+    "source_anchor": "实践教学学时占比38%"
+  }
+]
+```
+
+完整请求示例：
+
+```bash
+curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/paragraph-revisions" \
+  -H "X-User-Id: user-001" \
+  -F "document_id=doc-001" \
+  -F "paragraph_id=p-001" \
+  -F "paragraph_text=实践教学学时占总学时的38%，重点培养学生的工程实践能力。" \
+  -F 'original_items=[{"evidence_id":"e-p-001-1","content":"实践教学学时占总学时的38%","source_anchor":"实践教学学时占比38%"}]' \
+  -F "scheme_name=2026版人才培养方案" \
+  -F "major_name=软件工程" \
+  -F "enrollment_year=2026" \
+  -F "employment_region=全国"
+```
+
+如果不传 `original_items`，服务先从 `paragraph_text` 中提取论据，再继续检索和重写。方案字段全部不传时，结果中的方案信息使用服务默认值；单段落不调用 MinerU，因此 `scheme.task_id` 始终为 `null`。
+
+### 返回
+
+成功时返回 HTTP `202 Accepted`，结构与全文创建接口完全一致：
+
+```json
+{
+  "job_id": "job_815082917bcb4dcfb0c79bd0b1806ccd",
+  "status": "CREATED"
+}
+```
+
+后续统一使用：
+
+```text
+状态      GET /api/v1/talent-program/revision-jobs/{job_id}
+结果      GET /api/v1/talent-program/revision-jobs/{job_id}/result
+WebSocket /ws/v1/talent-program/revision-jobs/{job_id}
+```
+
+## 5. 用户划词或全文直接重写
+
+该接口用于修改页面中尚未保存的内容，支持单段划词、多个段落以及全文直接重写。调用方在一次 POST 请求中提交原文和用户意见，服务端通过 SSE 持续返回运行阶段、心跳、文本增量、段落结果和最终汇总。
+
+该接口只进入重写节点的 `USER_INSTRUCTION` 分支，不进入 Hypothesis、ReAct SearchAgent、Evidence Judge 或普通 Rewrite Gate。它不创建任务、不返回 `job_id`、不连接任务 WebSocket，也不使用任务状态和结果接口。
+
+```http
+POST /api/v1/talent-program/selection-revisions
+Content-Type: application/json
+Accept: text/event-stream
+```
+
+### 请求
+
+请求头：
+
+```http
+X-User-Id: <用户唯一 ID>
+Content-Type: application/json
+Accept: text/event-stream
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|:---:|---|
+| `action` | string | 否 | 当前只支持 `revise`，省略时默认为 `revise` |
+| `comment` | string | 是 | 用户本轮改写意见，长度 1～2000 |
+| `feedback` | array | 是 | 至少包含一个待重写段落 |
+| `feedback[].paragraph_id` | string | 是 | 页面当前使用的段落 ID，用于关联 SSE 事件和最终结果 |
+| `feedback[].paragraph_text` | string | 是 | 页面中尚未保存的完整段落原文 |
+| `feedback[].quote` | string[] | 否 | 用户划选的原文片段；空数组或省略表示对完整段落提出意见 |
+
+单段划词示例：
+
+```json
+{
+  "action": "revise",
+  "comment": "整体口吻克制些，并压缩重复表达",
+  "feedback": [
     {
-      "fragment_id": "fragment_002",
-      "section_id": "section_07_01",
-      "paragraph_id": "p0033",
-      "order": 33,
-      "fragment_type": "TABLE_ROWS",
-      "original_excerpt": "| 类别 | 正高级 | 副高级 | 合计 |\n| 专任教师 | 1 | 4 | 15 |",
-      "proposed_text": "| 类别 | 正高级 | 副高级 | 合计 |\n| 专任教师 | 1 | 4 | 15 |",
-      "diagnosis_ids": ["diag_003"],
-      "revision_id": "rev_002"
-    }
-  ],
-  "diagnoses": [
-    {
-      "diagnosis_id": "diag_001",
-      "section_id": "section_07_01",
-      "paragraph_id": "p0032",
-      "fragment_id": "fragment_001",
-      "argument_id": "a_0032",
-      "finding_type": "PROBLEM",
-      "tag": {"code": "TEACHER_STRUCTURE", "name": "师资配置"},
-      "status": "FIX",
-      "status_name": "修改",
-      "title": "教师数量统计不一致",
-      "content": "正文中的专兼职教师人数与表格合计存在差异，需要统一统计口径。",
-      "effective_verdict": "REFUTED",
-      "confidence": 0.85,
-      "source_ids": ["source_001"],
-      "revision_id": "rev_001"
-    }
-  ],
-  "revisions": [
-    {
-      "revision_id": "rev_001",
-      "fragment_id": "fragment_001",
-      "section_id": "section_07_01",
-      "paragraph_id": "p0032",
-      "action": "REPLACE",
-      "target": "统一教师分类和数量统计口径。",
-      "original_text": "本专业现有专兼职教师共29人……",
-      "proposed_text": "本专业现有专兼职教师共29人，其中专任教师15人、兼职教师12人，另有专业带头人2人……",
-      "reason": "正文人数与表格合计不一致。",
-      "basis": "依据原表统计结果及相关专业教学标准进行修订。",
-      "source_ids": ["source_001"]
-    }
-  ],
-  "sources": [
-    {
-      "source_id": "source_001",
-      "source_type": "WEB",
-      "title": "职业教育专业教学标准",
-      "url": "https://example.edu.cn/standard",
-      "snippet": "专兼职教师比例应符合相关专业教学标准。",
-      "file_id": null,
-      "chunk_id": null,
-      "summary": null,
-      "structured_result": null
+      "paragraph_id": "p-001",
+      "paragraph_text": "本段当前尚未保存的完整原文……",
+      "quote": [
+        "产教融合的课程实施路径",
+        "校企双主体育人机制"
+      ]
     }
   ]
 }
 ```
 
-### 5.2 ContentFragment DTO
-
-```python
-class ContentFragment(BaseModel):
-    fragment_id: str
-    section_id: str | None
-    paragraph_id: str
-    order: int
-    fragment_type: FragmentType  # PARAGRAPH / TABLE_ROWS / LIST_ITEMS / HEADING / OTHER
-    original_excerpt: str        # 来自真实 ParagraphRecord.original_content，可裁剪
-    proposed_text: str | None    # 来自 rewrite_loop 的 proposed_rewrites[paragraph_id]
-    diagnosis_ids: list[str]
-    revision_id: str | None
-```
-
-`fragment_type` 枚举：
-
-| 枚举值 | 说明 |
-|---|---|
-| `PARAGRAPH` | 普通段落 |
-| `TABLE_ROWS` | Markdown 表格行 |
-| `LIST_ITEMS` | 列表项 |
-| `HEADING` | 章节标题 |
-| `OTHER` | 其他（代码块等） |
-
-### 5.3 原文片段规则
-
-- 只生成与诊断或修订相关的片段：存在 `Diagnosis` 或 `Revision` 的段落才产 `ContentFragment`。
-- `original_excerpt` 必须直接来自 `ParagraphRecord.original_content` 真实原文，可前后空白
-  清理、长度裁剪，但不得由 LLM 概括或改写。
-- 长度上限由 `HYPOARGUS_RESULT_FRAGMENT_MAX_CHARS` 配置（默认 2000）。
-- `proposed_text` 来自 `proposed_rewrites[paragraph_id]`；无修订则为 `null`。
-- `diagnosis_ids` 按段聚合所有指向该段的诊断 ID。
-- `revision_id` 指向该段的修订建议；无修订则为 `null`。
-
-### 5.4 Result 响应体大小限制
-
-```text
-HYPOARGUS_RESULT_MAX_BYTES=2097152   # 默认 2 MB
-```
-
-序列化完成后检查总字节数，超限抛 `ResultProjectionError`、任务进入 `FAILED`、不发
-`result_ready`。正常目标为几十 KB 至几百 KB。
-
-### 5.5 ID 关联一致性
-
-```text
-outline.fragment_ids       ⊆ content_fragments.fragment_id
-diagnosis.fragment_id      ∈ content_fragments.fragment_id
-revision.fragment_id      ∈ content_fragments.fragment_id
-fragment.revision_id       ∈ revisions.revision_id
-fragment.diagnosis_ids     ⊆ diagnoses.diagnosis_id
-diagnosis.source_ids       ⊆ sources.source_id
-revision.source_ids        ⊆ sources.source_id
-```
-
-数量恒等式：
-
-```text
-summary.diagnosis_count == diagnoses.length
-summary.revision_count  == revisions.length
-```
-
-### 5.6 投影约定
-
-- `SUPPORTED → PASS/STRENGTH`
-- `REFUTED → FIX/PROBLEM`
-- `CONFLICT → OPTIMIZE/OPTIMIZATION`
-- `INCONCLUSIVE → OPTIMIZE/OPTIMIZATION`，内容明确写"证据不足，建议人工复核"
-- 只使用 SearchAgent Evidence Judge 的 `effective_verdict` 与真实 `citation_ids`；不会再调用
-  HypoArgus 事实 Judgment LLM，也不会制造无来源修订建议。
-
-### 5.7 不再返回的内容
-
-V8 删除的字段与路由：
-
-- `document` 与 `document.blocks` 整字段删除；统一使用 `content_fragments`。
-- `POST /api/v1/talent-program/revision-jobs/{job_id}/review` 删除。
-- `GET /api/v1/talent-program/revision-jobs/{job_id}/final-document` 删除。
-- `ReviewRequest` / `ReviewResponse` / `FinalDocumentResponse` / `ReviewOperation` /
-  `ReviewAction` / `ReviewStatus` 等 DTO 删除。
-
-自动生成的 `final_document` 只作内部图终态产物，不通过 V1 API 返回、不视为用户确认、
-不覆盖业务原文。旧 `/api/agent/*` 的人工 HITL-2 行为不受影响。
-
-### 5.8 投影完整性校验
-
-投影完整性校验在任务发布结果前执行。原文、段落或裁决已存在但对应的 `content_fragments`
-/`outline`/`diagnoses` 缺失，或 `content_fragments[].original_excerpt` 为空、以 `PK` 开头、
-含 NUL 字符时，任务进入 `FAILED` 且不会发送 `result_ready`。Java 不会再收到状态正常的空壳
-结果。
-
-## 6. ~~提交 Review~~ （已删除）
-
-V8 起 V1 业务 API 不再提供 `/review` 与 `/final-document`。HITL-2 由 V1 Job Runner 自动
-穿透：
-
-```text
-rewrite_loop → result_project → hitl2 → 自动构造真实 ConfirmRewriteOp 并 Resume → End
-```
-
-- `result_project` 必须先完成并将三列结果写入 record。
-- 图到达 End 后再将任务状态设为 `COMPLETED` 并发送 `result_ready`。
-- 自动生成的 `final_document` 留在 LangGraph checkpoint 作为图终态产物，不对外返回。
-- 旧 `/api/agent/*` 的人工 HITL-2 行为保持不变。
-
-## 7. Structured Redis 快照
-
-Redis **只**保存 Structured Query 的完整 SCALAR/LIST/TABLE 快照；job、WS 事件、诊断、修订、
-终稿均不写 Redis。Java 不需要调用 Python 分页接口，直接按 ID 读取 Redis。
-
-环境变量定义见 [.env.example](../.env.example)：
-
-```text
-HYPOARGUS_REDIS_HOST
-HYPOARGUS_REDIS_PORT=6379
-HYPOARGUS_REDIS_PASSWORD
-HYPOARGUS_REDIS_DB=2
-HYPOARGUS_REDIS_TIMEOUT_MS=10000
-HYPOARGUS_REDIS_SSL=false
-HYPOARGUS_STRUCTURED_REDIS_PREFIX=hypoargus:structured
-HYPOARGUS_STRUCTURED_RESULT_TTL_SECONDS=604800
-HYPOARGUS_STRUCTURED_PAGE_SIZE=100
-```
-
-`TIMEOUT_MS` 会转换成 redis-py 所需的秒。Client 在 SearchAgent worker event loop 内懒创建并
-复用连接池，随 SearchAgent dependencies 关闭；不会跨 event loop 复用锁或连接。
-
-Key：
-
-```text
-hypoargus:structured:{structured_result_id}:meta
-hypoargus:structured:{structured_result_id}:page:{page}
-```
-
-meta 示例：
+全文重写示例：
 
 ```json
 {
-  "structured_result_id":"sr_xxx",
-  "data_type":"TABLE",
-  "row_count":201,
-  "column_count":3,
-  "columns":["major_name","employment_count","rate"],
-  "page_size":100,
-  "page_count":3,
-  "value":null,
-  "unit":null
+  "action": "revise",
+  "comment": "全文口吻更加克制，压缩重复表达并改善段落衔接",
+  "feedback": [
+    {
+      "paragraph_id": "p-001",
+      "paragraph_text": "第一段完整原文……",
+      "quote": []
+    },
+    {
+      "paragraph_id": "p-002",
+      "paragraph_text": "第二段完整原文……",
+      "quote": []
+    },
+    {
+      "paragraph_id": "p-003",
+      "paragraph_text": "第三段完整原文……",
+      "quote": []
+    }
+  ]
 }
 ```
 
-page 示例：
+全文必须按页面已有段落拆成多个 `feedback[]` 项。不要将整篇文档拼成一个超长
+`paragraph_text`，否则模型上下文、Markdown 结构保护和结果定位都无法稳定保证。
 
-```json
-{"page":1,"page_size":100,"total_rows":201,"rows":[{}]}
+请求规则：
+
+- 每条 `quote` 必须能在对应 `paragraph_text` 中找到；
+- `quote` 为空时按用户意见重写完整段落；
+- 同一 `paragraph_id` 重复出现时会合并划词，但其 `paragraph_text` 必须一致；
+- `quote` 只用于定位重点，不把修改范围限制在选中文字内部；
+- 每个 `paragraph_ready.revision.proposed_text` 都是可直接替换的完整段落；
+- 不检索外部证据，不新增外部事实、Citation、政策、机构或数字；
+- `comment` 同时包含文字修改和“是否正确、对不对、核实”等事实核验请求时，
+  接口只执行可安全完成的文字修改，原样保留相关数字、代码、专名和事实值；
+- 如需判断专业代码、政策、数据等事实是否正确，应改用单段落修订或全文修订接口，
+  由 ReAct SearchAgent 完成检索与裁决；
+- 模型空输出、原样返回或质量不合格时自动重试并尝试事实封闭兜底；
+- 如果模型和事实封闭兜底仍无法形成可安全采用的实质变化，接口保持 `200 SUCCESS`，
+  在 `proposed_text` 中返回可展示的原段落并标记 `fallback_used=true`，不会因
+  `NO_OP_REWRITE` 返回 500。
+
+### SSE 通用格式
+
+请求校验通过后返回 HTTP `200 OK`，响应类型为 `text/event-stream`。每个事件包含递增的 `id`、事件名称 `event` 和单行 JSON `data`：
+
+```text
+id: 1
+event: started
+data: {"request_id":"selection_xxx","status":"RUNNING","total_paragraphs":2}
+
+id: 2
+event: progress
+data: {"request_id":"selection_xxx","stage":"REWRITING","completed_paragraphs":0,"total_paragraphs":2}
 ```
 
-SCALAR 值写在 meta 的 `value`，无 page；LIST/TABLE 写分页。所有 key 使用同一 TTL。写入通过
-transaction pipeline 完成，部分失败会清理 key；快照失败时 Structured candidate 变为不可用，
-最终结果不会返回悬空 ID。
+`request_id` 只用于关联本次 SSE 连接中的事件，不是 `job_id`，不会落库，也不能用于任务状态、任务结果或 WebSocket 接口。
 
-Java Jedis 示例：
+### SSE 事件
 
-```java
-String prefix = "hypoargus:structured:" + structuredResultId;
-String metaJson = jedis.get(prefix + ":meta");
-String firstPageJson = jedis.get(prefix + ":page:1");
+事件顺序为：
+
+```text
+started
+→ progress(REWRITING)
+→ heartbeat（生成时间较长时，可重复）
+→ content_delta（每个段落可重复）
+→ paragraph_ready
+→ progress(QUALITY_VALIDATED)
+→ completed
 ```
 
-结果中的轻量引用：
+| 事件 | 说明 |
+|---|---|
+| `started` | 请求已接收，返回临时 `request_id` 和段落总数 |
+| `progress` | 可审计的处理阶段和已完成段落数，不包含模型内部隐式推理 |
+| `heartbeat` | 长时间生成期间每 10 秒发送一次，防止代理断开 |
+| `content_delta` | 已完成质量处理的段落文本增量，用于打字机展示 |
+| `paragraph_ready` | 单个段落的稳定完整结果，可直接更新页面 |
+| `completed` | 全部完成；其中的 `revision_count/revisions/warnings` 是最终结果 |
+
+`started`：
 
 ```json
 {
-  "source_type":"STRUCTURED",
-  "snippet":"记录1：专业=物联网应用技术；就业率=95%。",
-  "structured_result":{
-    "structured_result_id":"sr_xxx",
-    "data_type":"TABLE",
-    "row_count":201,
-    "column_count":3,
-    "page_size":100,
-    "page_count":3
+  "request_id": "selection_7cdd...",
+  "status": "RUNNING",
+  "total_paragraphs": 3,
+  "message": "已接收用户改写请求。"
+}
+```
+
+`progress`：
+
+```json
+{
+  "request_id": "selection_7cdd...",
+  "stage": "REWRITING",
+  "completed_paragraphs": 0,
+  "total_paragraphs": 3,
+  "message": "正在按用户意见重写并进行质量校验。"
+}
+```
+
+`stage` 当前取值：
+
+- `REWRITING`：正在执行用户指令重写和质量处理；
+- `QUALITY_VALIDATED`：一个段落已经形成稳定结果。
+
+`heartbeat`：
+
+```json
+{
+  "request_id": "selection_7cdd...",
+  "timestamp": "2026-07-28T07:06:56.225706+00:00",
+  "completed_paragraphs": 0,
+  "total_paragraphs": 3
+}
+```
+
+`content_delta`：
+
+```json
+{
+  "request_id": "selection_7cdd...",
+  "paragraph_id": "p-001",
+  "order": 0,
+  "delta_index": 1,
+  "delta": "本专业名称表述为“计算机应用技术”……"
+}
+```
+
+同一段落可能收到多条 `content_delta`。调用方应按 `paragraph_id` 分组，再按从 1 开始的 `delta_index` 顺序拼接 `delta`。`order` 从 0 开始，表示该段在本次请求中的原始顺序。
+
+`content_delta` 是质量处理后的文本分块，不是模型原始 Token，也不包含模型内部 Chain of Thought。稳定落库内容必须以 `paragraph_ready` 或 `completed` 为准。
+
+`paragraph_ready`：
+
+```json
+{
+  "request_id": "selection_7cdd...",
+  "order": 0,
+  "revision": {
+    "paragraph_id": "p-001",
+    "quote": ["产教融合的课程实施路径"],
+    "rewrite_type": "USER_INSTRUCTION",
+    "action": "REPLACE",
+    "original_text": "本段当前尚未保存的完整原文……",
+    "proposed_text": "按用户意见生成的完整替换段落……",
+    "reason": "用户指令：整体口吻克制些，并压缩重复表达",
+    "basis": "USER_INSTRUCTION_NO_EXTERNAL_FACT",
+    "source_ids": [],
+    "fallback_used": false
   }
 }
 ```
 
-## 8. 错误码
+`revision` 字段说明：
 
-| 错误码 | HTTP |
-|---|---:|
-| `PARAM_ERROR` / `UNSUPPORTED_FILE_TYPE` / `FILE_EMPTY` | 400 |
-| `FILE_TOO_LARGE` | 413 |
-| `FORBIDDEN` | 403 |
-| `JOB_NOT_FOUND` | 404 |
-| `PDF_PARSE_FAILED` | 422 |
-| `RESULT_NOT_READY` | 409 |
-| `STRUCTURED_SNAPSHOT_FAILED` / `JOB_FAILED` / `INTERNAL_ERROR` | 500 |
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `paragraph_id` | string | 与请求中的段落 ID 对应 |
+| `quote` | string[] | 请求中用于定位的划词片段 |
+| `rewrite_type` | string | 固定为 `USER_INSTRUCTION` |
+| `action` | string | 固定为 `REPLACE` |
+| `original_text` | string | 原始完整段落 |
+| `proposed_text` | string | 可直接替换的完整段落结果 |
+| `reason` | string | 本次用户改写指令或安全兜底原因 |
+| `basis` | string | 固定为 `USER_INSTRUCTION_NO_EXTERNAL_FACT` |
+| `source_ids` | string[] | 固定为空数组，因为本接口不执行 Search |
+| `fallback_used` | boolean | `false` 表示采用通过质量处理的模型结果；`true` 表示采用确定性编辑或原文显示兜底 |
 
-V8 删除的错误码：`REVIEW_NOT_READY` / `REVIEW_ALREADY_SUBMITTED` / `REVIEW_INCOMPLETE`。
+`completed`：
 
-## 9. 完整成功时序
+```text
+event: completed
+data: {
+  "request_id": "selection_xxx",
+  "status": "SUCCESS",
+  "revision_count": 1,
+  "revisions": [
+    {
+      "paragraph_id": "p-001",
+      "quote": ["产教融合的课程实施路径"],
+      "rewrite_type": "USER_INSTRUCTION",
+      "action": "REPLACE",
+      "original_text": "本段当前尚未保存的完整原文……",
+      "proposed_text": "按用户意见生成的完整替换段落……",
+      "reason": "用户指令：整体口吻克制些，并压缩重复表达",
+      "basis": "USER_INSTRUCTION_NO_EXTERNAL_FACT",
+      "source_ids": [],
+      "fallback_used": false
+    }
+  ],
+  "warnings": []
+}
+```
 
-1. Java multipart 创建 job，收到 202。
-2. Java 建立 WS；Python 解析 PDF（ZIP 自动解压取 markdown）、自动 ACCEPT HITL-1。
-3. Web、KB、Structured 与 SearchAgent Evidence Judge 执行；Structured 全量结果先写 Redis。
-4. Python 完成 Merge、Impact、Consistency、rewrite_loop，state 含 `proposed_rewrites`。
-5. Python 在 hitl2 pause 时**先投影 Result**（`result_project`），写入 `record.result`，
-   校验完整性、校验响应体大小；任何一项失败进入 `FAILED`。
-6. Python 自动构造 `Hitl2Reply(DECIDE, ops=[ConfirmRewriteOp(pid) for pid in proposed_rewrites])`，
-   resume 图到 End；`final_document` 留在 checkpoint、不对外返回。
-7. 任务状态变为 `COMPLETED`、发 `job_completed`。
-8. Python 发 `result_ready`（在 `job_completed` 之后）。
-9. Java GET `/result`，获取 `outline` + `content_fragments` + `diagnoses` + `revisions` +
-   `sources`，渲染三列页面。
+`completed.revisions` 按请求中的段落顺序排列，是本次调用的最终完整结果。收到
+`completed` 后服务端正常关闭 SSE 连接。
 
-## 10. Java 页面字段映射
+### 调用端处理规则
 
-| 页面区域 | Result 字段 |
-|---|---|
-| 左侧目录 | `outline`（含 `fragment_ids` 用于筛选中部片段） |
-| 中部原文片段与建议修改 | `content_fragments` |
-| 右侧诊断结论 | `diagnoses`（`fragment_id` 关联到中部片段） |
-| 右侧修订建议与依据 | `revisions`（`fragment_id` 关联到中部片段） |
-| 支撑来源 | `sources` |
+- 该接口是 POST SSE。浏览器原生 `EventSource` 不能发送 POST JSON，应使用
+  `fetch` 的流式读取能力；Java 服务端可使用 WebClient、OkHttp 或其他支持 SSE 的客户端；
+- Nginx 或网关必须关闭该路由的响应缓冲，否则事件可能在请求结束时一次性到达；
+- 收到 `content_delta` 可做实时展示，收到 `paragraph_ready` 后用完整
+  `proposed_text` 覆盖对应段落；
+- 收到 `completed` 后以其中的 `revisions` 作为最终结果；
+- 该接口不保存事件，断线后不能使用 `Last-Event-ID` 回放；如在 `completed` 前断线，
+  调用方应重新提交原请求；
+- 参数或鉴权错误发生在 SSE 建立前，按通用 JSON 错误结构返回；SSE 建立后的模型异常
+  会使用可展示文本兜底，不因单个段落失败中断全文结果。
 
-前端点击章节后按 `section_id` 或 `outline.fragment_ids` 筛选 `content_fragments`。章节无
-问题片段时中部显示"该章节暂未发现需要修订的内容"。
+## 6. 查询任务状态
+
+该接口只用于查询全文或单段落证据修订任务的运行状态、业务阶段和进度。用户划词接口不创建任务，不能使用该接口查询。
+
+```http
+GET /api/v1/talent-program/revision-jobs/{job_id}
+```
+
+### 入参
+
+请求头：
+
+```http
+X-User-Id: <创建任务时使用的用户 ID>
+```
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:---:|---|
+| `job_id` | path | string | 是 | 任一创建接口返回的任务 ID |
+
+请求示例：
+
+```bash
+curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx" \
+  -H "X-User-Id: user-001"
+```
+
+### 返回
+
+```json
+{
+  "job_id": "job_9a5fb2cb7a6243e9871533f3f62167a2",
+  "status": "RESULT_READY",
+  "job_type": "FULL_DOCUMENT_REVISION",
+  "workflow_code": "FULL_DOCUMENT_REVISION_V2",
+  "current_stage": "RESULT_VALIDATION",
+  "progress": 100,
+  "warning_count": 1,
+  "error_count": 0,
+  "created_at": "2026-07-27T08:30:00+00:00",
+  "completed_at": null
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `job_id` | string | 任务 ID |
+| `status` | string | `CREATED`、`RUNNING`、`RESULT_READY`、`COMPLETED` 或 `FAILED` |
+| `job_type` | string | `FULL_DOCUMENT_REVISION` 或 `SINGLE_PARAGRAPH_REVISION` |
+| `workflow_code` | string | 当前任务采用的工作流版本，例如 `FULL_DOCUMENT_REVISION_V2` |
+| `current_stage` | string/null | 当前动态业务阶段；任务刚创建时可能为 `null` |
+| `progress` | integer | 任务进度，范围 `0`～`100` |
+| `warning_count` | integer | 非致命警告数量 |
+| `error_count` | integer | 致命错误数量 |
+| `created_at` | string(date-time) | 任务创建时间 |
+| `completed_at` | string(date-time)/null | `COMPLETED` 时的完成时间；`RESULT_READY` 时通常为 `null` |
+
+当状态为：
+
+- `RESULT_READY` 或 `COMPLETED`：可以读取结果；
+- `CREATED` 或 `RUNNING`：继续等待；
+- `FAILED`：停止等待，不再请求结果。
+
+## 7. 查询任务结果
+
+该接口统一返回全文和单段落证据修订结果。只有任务状态为 `RESULT_READY` 或 `COMPLETED` 时允许读取；其他状态返回 `409 RESULT_NOT_READY`。用户划词接口已通过 SSE 返回文本，不使用该接口。
+
+```http
+GET /api/v1/talent-program/revision-jobs/{job_id}/result
+```
+
+### 入参
+
+请求头：
+
+```http
+X-User-Id: <创建任务时使用的用户 ID>
+```
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:---:|---|
+| `job_id` | path | string | 是 | 任一创建接口返回的任务 ID |
+
+请求示例：
+
+```bash
+curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" \
+  -H "X-User-Id: user-001"
+```
+
+### 返回
+
+结果根对象示例：
+
+```json
+{
+  "job_id": "job_9a5fb2cb7a6243e9871533f3f62167a2",
+  "status": "RESULT_READY",
+  "scheme": {
+    "scheme_name": "2026版人才培养方案",
+    "major_name": "软件工程",
+    "enrollment_year": 2026,
+    "employment_region": "全国",
+    "task_id": "mineru-task-123"
+  },
+  "diagnosed_at": "2026-07-26T08:35:00+00:00",
+  "summary": {
+    "paragraph_count": 40,
+    "diagnosis_count": 18,
+    "affected_paragraph_count": 24,
+    "revision_count": 24,
+    "warning_count": 1
+  },
+  "timings_ms": {
+    "pdf_parse_ms": 1200,
+    "structure_analysis_ms": 850,
+    "web_retrieval_ms": 28000,
+    "evidence_judge_ms": 9000,
+    "evidence_backed_rewrite_ms": 6000,
+    "safe_editorial_rewrite_ms": 8000,
+    "result_projection_ms": 120,
+    "total_ms": 65000
+  },
+  "outline": [
+    {
+      "section_id": "section-1",
+      "parent_id": null,
+      "level": 1,
+      "title": "培养目标",
+      "order": 0,
+      "paragraph_ids": ["p-001"],
+      "status": "OPTIMIZE",
+      "diagnosis_count": 1
+    }
+  ],
+  "paragraphs": [
+    {
+      "paragraph_id": "p-001",
+      "section_id": "section-1",
+      "order": 0,
+      "paragraph_type": "PARAGRAPH",
+      "original_content": "原始段落内容。",
+      "status": "OPTIMIZE",
+      "diagnosis_ids": ["diag-001"],
+      "revision_id": "rev-001",
+      "proposed_content": "修改后的完整段落内容。"
+    }
+  ],
+  "diagnoses": [
+    {
+      "diagnosis_id": "diag-001",
+      "section_id": "section-1",
+      "paragraph_id": "p-001",
+      "argument_id": "arg-001",
+      "target_text": "需要核验或优化的文本",
+      "finding_type": "OPTIMIZATION",
+      "tag": {
+        "code": "EVIDENCE_WEAK",
+        "name": "证据不足"
+      },
+      "status": "OPTIMIZE",
+      "status_name": "优化",
+      "title": "建议补强论证",
+      "content": "当前论证可进一步补充可靠依据。",
+      "effective_verdict": "INCONCLUSIVE",
+      "confidence": 0.62,
+      "source_ids": [],
+      "related_source_ids": ["source-001"],
+      "revision_id": "rev-001"
+    }
+  ],
+  "revisions": [
+    {
+      "revision_id": "rev-001",
+      "section_id": "section-1",
+      "paragraph_id": "p-001",
+      "hypothesis_id": "hypothesis-001",
+      "rewrite_type": "JUDGMENT_DRIVEN",
+      "action": "REPLACE",
+      "target": "完整段落 p-001",
+      "original_text": "原始段落内容。",
+      "proposed_text": "修改后的完整段落内容。",
+      "reason": "检索未形成直接结论，按裁决执行审慎措辞调整。",
+      "basis": "相关资料仅用于展示，不构成对新增事实的授权。",
+      "source_ids": [],
+      "related_source_ids": ["source-001"]
+    }
+  ],
+  "sources": [
+    {
+      "source_id": "source-001",
+      "source_type": "WEB",
+      "admission_status": "ACCEPTED",
+      "title": "教育部相关文件",
+      "url": "https://example.gov.cn/policy",
+      "snippet": "与当前修改直接相关的可定位引文。",
+      "file_id": null,
+      "chunk_id": null,
+      "structured_result_id": null
+    }
+  ],
+  "structured_snapshots": [],
+  "warnings": [
+    {
+      "code": "REWRITE_LLM_PARTIAL_FAILED",
+      "message": "部分段落首次生成失败，已执行重试或兜底。",
+      "stage": "FULL_DIAGNOSIS",
+      "paragraph_ids": ["p-008"],
+      "details": {
+        "retry_count": 1
+      }
+    }
+  ]
+}
+```
+
+### 字段说明
+
+以下使用点号表示嵌套字段，`[]` 表示数组元素。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `job_id` | string | 任务 ID |
+| `status` | string | 返回结果时为 `RESULT_READY` 或 `COMPLETED` |
+| `scheme` | object | 任务对应的培养方案信息 |
+| `scheme.scheme_name` | string | 培养方案名称 |
+| `scheme.major_name` | string | 专业名称 |
+| `scheme.enrollment_year` | integer | 入学年份 |
+| `scheme.employment_region` | string | 就业区域 |
+| `scheme.task_id` | string/null | MinerU 任务 ID；文本方式和单段落任务为 `null` |
+| `diagnosed_at` | string(date-time) | 结果生成时间 |
+| `summary` | object | 结果数量汇总 |
+| `summary.paragraph_count` | integer | `paragraphs` 数量 |
+| `summary.diagnosis_count` | integer | `diagnoses` 数量 |
+| `summary.affected_paragraph_count` | integer | 被诊断或修订影响的去重段落数 |
+| `summary.revision_count` | integer | `revisions` 数量 |
+| `summary.warning_count` | integer | `warnings` 数量 |
+| `timings_ms` | object | 各阶段耗时，键值单位均为毫秒；单段任务可能只返回 `total_ms` |
+| `outline` | array<object> | 章节目录；单段任务通常为空数组 |
+| `outline[].section_id` | string | 章节 ID |
+| `outline[].parent_id` | string/null | 父章节 ID |
+| `outline[].level` | integer | 标题层级，范围 `1`～`6` |
+| `outline[].title` | string | 章节标题 |
+| `outline[].order` | integer | 章节顺序 |
+| `outline[].paragraph_ids` | array<string> | 章节包含的段落 ID |
+| `outline[].status` | string | 章节状态 |
+| `outline[].diagnosis_count` | integer | 章节下的诊断数量 |
+| `paragraphs` | array<object> | 全文任务返回全部切分段落；单段任务固定返回一个段落 |
+| `paragraphs[].paragraph_id` | string | 段落 ID |
+| `paragraphs[].section_id` | string/null | 所属章节 ID |
+| `paragraphs[].order` | integer | 段落顺序 |
+| `paragraphs[].paragraph_type` | string | 段落类型 |
+| `paragraphs[].original_content` | string | 未修改的原始段落 |
+| `paragraphs[].status` | string | 段落诊断状态 |
+| `paragraphs[].diagnosis_ids` | array<string> | 关联的诊断 ID |
+| `paragraphs[].revision_id` | string/null | 关联的修订 ID |
+| `paragraphs[].proposed_content` | string/null | 通过质量校验的完整修改文本 |
+| `diagnoses` | array<object> | 诊断列表 |
+| `diagnoses[].diagnosis_id` | string | 诊断 ID |
+| `diagnoses[].section_id` | string/null | 所属章节 ID |
+| `diagnoses[].paragraph_id` | string | 所属段落 ID |
+| `diagnoses[].argument_id` | string | 论点或论据 ID；编辑型诊断可能使用合成追踪 ID |
+| `diagnoses[].target_text` | string | 当前诊断针对的原文或假说文本 |
+| `diagnoses[].finding_type` | string | 发现类型 |
+| `diagnoses[].tag` | object | 前端展示标签 |
+| `diagnoses[].tag.code` | string | 标签编码 |
+| `diagnoses[].tag.name` | string | 标签名称，最长 12 个字符 |
+| `diagnoses[].status` | string | 诊断状态 |
+| `diagnoses[].status_name` | string | 状态中文名称 |
+| `diagnoses[].title` | string | 诊断标题，最长 40 个字符 |
+| `diagnoses[].content` | string | 诊断说明，最长 300 个字符 |
+| `diagnoses[].effective_verdict` | string | 生效的证据判定 |
+| `diagnoses[].confidence` | number | 置信度，范围 `0`～`1` |
+| `diagnoses[].source_ids` | array<string> | 诊断引用的来源 ID |
+| `diagnoses[].related_source_ids` | array<string> | 仅与问题相关、但不构成直接支持或反驳的来源 ID |
+| `diagnoses[].revision_id` | string/null | 关联的修订 ID |
+| `revisions` | array<object> | 通过质量校验的段落修订建议 |
+| `revisions[].revision_id` | string | 修订 ID |
+| `revisions[].section_id` | string/null | 所属章节 ID |
+| `revisions[].paragraph_id` | string | 被修改的段落 ID |
+| `revisions[].hypothesis_id` | string/null | 关联假说 ID；纯编辑型修订为 `null` |
+| `revisions[].rewrite_type` | string | 修订类型 |
+| `revisions[].action` | string | 修订动作 |
+| `revisions[].target` | string | 可读的修改范围 |
+| `revisions[].original_text` | string | 修改前的完整段落 |
+| `revisions[].proposed_text` | string | 修改后的完整段落 |
+| `revisions[].reason` | string | 修改原因 |
+| `revisions[].basis` | string | 修改依据 |
+| `revisions[].source_ids` | array<string> | 修订引用的来源 ID |
+| `revisions[].related_source_ids` | array<string> | 可供展示的相关/待核验资料 ID；不授权正文新增外部事实 |
+| `sources` | array<object> | 被诊断或修订实际引用的证据来源 |
+| `sources[].source_id` | string | 来源 ID |
+| `sources[].source_type` | string | 来源类型 |
+| `sources[].admission_status` | string | 来源准入状态 |
+| `sources[].title` | string/null | 来源标题 |
+| `sources[].url` | string/null | Web 来源 URL |
+| `sources[].snippet` | string | 实际使用的可定位引文 |
+| `sources[].file_id` | string/null | 知识库文件 ID |
+| `sources[].chunk_id` | string/null | 知识库切片 ID |
+| `sources[].structured_result_id` | string/null | 结构化查询结果快照 ID |
+| `structured_snapshots` | array<object> | 成功执行的结构化查询结果快照元数据 |
+| `structured_snapshots[].structured_result_id` | string | 结构化结果快照 ID |
+| `structured_snapshots[].paragraph_id` | string | 关联段落 ID |
+| `structured_snapshots[].scenario_key` | string | 结构化查询场景标识 |
+| `structured_snapshots[].data_type` | string | `SCALAR`、`LIST` 或 `TABLE` |
+| `structured_snapshots[].row_count` | integer | 行数 |
+| `structured_snapshots[].column_count` | integer | 列数 |
+| `structured_snapshots[].page_size` | integer | Redis 分页大小 |
+| `structured_snapshots[].page_count` | integer | Redis 分页数量 |
+| `warnings` | array<object> | 非致命警告 |
+| `warnings[].code` | string | 警告编码 |
+| `warnings[].message` | string | 警告说明 |
+| `warnings[].stage` | string | 产生警告的业务阶段 |
+| `warnings[].paragraph_ids` | array<string> | 受影响的段落 ID |
+| `warnings[].details` | object | 重试次数、失败段落等扩展数据 |
+
+`timings_ms` 可能包含：
+
+```text
+pdf_parse_ms
+structure_analysis_ms
+hypothesis_generation_ms
+web_retrieval_ms
+kb_retrieval_ms
+structured_retrieval_ms
+evidence_judge_ms
+citation_projection_ms
+recovery_ms
+evidence_backed_rewrite_ms
+safe_editorial_rewrite_ms
+result_projection_ms
+total_ms
+```
+
+### 枚举说明
+
+内容状态 `outline[].status`、`paragraphs[].status`、`diagnoses[].status`：
+
+- `PASS`：无需修改。
+- `OPTIMIZE`：可以使用，但建议优化。
+- `FIX`：存在明确问题，需要修正。
+
+段落类型 `paragraphs[].paragraph_type`：
+
+- `PARAGRAPH`：普通正文。
+- `LIST`：列表。
+- `TABLE`：表格。
+- `IMAGE`：图片。
+- `HEADING`：标题。
+- `SECTION_BLOCK`：同时包含标题、正文、列表、表格等内容的章节块。
+- `OTHER`：其他类型。
+
+发现类型 `diagnoses[].finding_type`：
+
+- `STRENGTH`：得到支持的优势或有效内容。
+- `OPTIMIZATION`：建议优化。
+- `PROBLEM`：需要修正的问题。
+
+证据判定 `diagnoses[].effective_verdict`：
+
+- `SUPPORTED`：证据支持。
+- `REFUTED`：证据反驳。
+- `CONFLICT`：有效证据之间存在冲突。
+- `INCONCLUSIVE`：证据不足，无法确定。
+- `NO_EVIDENCE`：没有可用于外部判断的证据。
+
+修订类型 `revisions[].rewrite_type`：
+
+- `EVIDENCE_BACKED`：证据型修订，新增外部主张必须能通过 `source_ids` 定位到真实来源。
+- `JUDGMENT_DRIVEN`：由 SearchAgent 的证据裁决和 RewritePolicy 驱动的修订。
+- `DOCUMENT_INTERNAL`：由文内计算、段内一致性或语义锁驱动的修订。
+- `SAFE_EDITORIAL`：编辑型修订，只优化结构、措辞和逻辑，不新增外部事实。
+- `USER_INSTRUCTION`：用户划词或批注意见直接驱动的事实封闭重写，不进入 SearchAgent，`source_ids` 必须为空。
+
+修订动作 `revisions[].action`：
+
+- `REPLACE`：使用 `proposed_text` 替换原段落。
+- `INSERT`：插入内容。
+- `DELETE`：删除内容。
+
+来源类型 `sources[].source_type`：
+
+- `WEB`：网页来源。
+- `KNOWLEDGE_BASE`：知识库来源。
+- `STRUCTURED`：结构化查询来源。
+
+来源准入状态 `sources[].admission_status`：
+
+- `ACCEPTED`：已准入，可作为诊断或证据型重写依据。
+- `DEGRADED`：已降级，仅用于展示或审计，不能单独解锁证据型重写。
+- `SELF_SOURCE`：来自当前待修订文档，用于原文定位，不作为独立外部证据。
+
+### 对象关联
+
+- `outline[].paragraph_ids` 指向 `paragraphs[].paragraph_id`。
+- `paragraphs[].section_id` 指向 `outline[].section_id`。
+- `paragraphs[].diagnosis_ids` 指向 `diagnoses[].diagnosis_id`。
+- `paragraphs[].revision_id` 指向 `revisions[].revision_id`。
+- `diagnoses[].revision_id` 指向 `revisions[].revision_id`。
+- `diagnoses[].source_ids`、`diagnoses[].related_source_ids`、`revisions[].source_ids`
+  和 `revisions[].related_source_ids` 均指向 `sources[].source_id`。其中
+  `related_source_ids` 只表示相关资料，不能解释为直接证据。
+- `sources[].structured_result_id` 指向 `structured_snapshots[].structured_result_id`，并可用于读取 Redis 中的结构化明细。
+
+关键一致性规则：
+
+```text
+summary.paragraph_count == paragraphs.length
+summary.diagnosis_count == diagnoses.length
+summary.revision_count == revisions.length
+summary.warning_count == warnings.length
+
+revision.original_text == paragraph.original_content
+revision.proposed_text == paragraph.proposed_content
+```
+
+`paragraphs[].proposed_content` 和 `revisions[].proposed_text` 只表示已经生成并通过质量校验的有效重写；没有有效重写时返回 `null`，不会使用原文冒充修订结果。
+
+## 8. Langfuse 后端可观测性
+
+本节供后端开发与运维使用，前端无需处理。人才培养方案接口与 CLI 使用同一套 Langfuse callback，但 API 入口必须显式注入 callback。配置以下环境变量后，全文、单段落和用户划词重写产生的 LLM/LangGraph 运行会写入 Langfuse：
+
+```text
+LANGFUSE_PUBLIC_KEY
+LANGFUSE_SECRET_KEY
+LANGFUSE_BASE_URL
+```
+
+追踪关联规则：
+
+- `langfuse_session_id = job_id`：同一个异步任务的多个执行片段在 Langfuse Session 中聚合。
+- `langfuse_user_id = X-User-Id`：按业务用户检索。
+- 全文标签包含 `talent-program`、`full-document-revision` 和执行阶段。
+- 单段落标签包含 `talent-program`、`single-paragraph-revision` 和执行阶段。
+- Trace metadata 同时记录 `job_id`、`job_type`、`workflow_code` 和 `phase`。
+
+全文任务因 LangGraph interrupt/resume 可能产生两个根 Trace：
+
+```text
+document-structure：文档解析与结构分析，运行至 HITL-1 暂停
+evidence-revision：继续执行核验项生成、检索、证据裁决和重写
+```
+
+两条 Trace 使用相同 `langfuse_session_id=job_id`，应在 Langfuse 的 Session 维度联合查看。单段落任务可能按 `evidence-extraction`、`source-retrieval`、`paragraph-rewrite` 形成多个执行片段，同样通过 `job_id` 聚合。
+
+若 CLI 可以看到 Trace、接口任务看不到，优先检查：
+
+1. 服务是否已重启并加载最新代码；
+2. `server.py` 是否把 `langfuse_handler` 同时传入 `LangGraphBusinessEngine` 和 `create_app`；
+3. 服务进程的工作目录下 `.env` 是否可读，或三个环境变量是否已直接导出；
+4. 新建任务后是否按响应中的 `job_id` 在 Langfuse Session 中查询；旧任务不会补生成 Trace。

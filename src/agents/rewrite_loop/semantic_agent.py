@@ -671,6 +671,10 @@ class _ParagraphRunResult:
     quality_review_count: int = 0
     paragraph_consistency_failure_count: int = 0
     attempted_hypothesis_ids: list[str] = field(default_factory=list)
+    unified_rewrite_candidate_count: int = 0
+    unified_rewrite_first_pass_success_count: int = 0
+    unified_rewrite_repair_call_count: int = 0
+    unified_rewrite_repair_success_count: int = 0
 
 
 def _unique(values: list[str]) -> list[str]:
@@ -734,6 +738,98 @@ def _infer_epistemic_operation(
 
 def _is_direct_action_unit(unit: RewriteActionUnit) -> bool:
     return unit.selected_action in _SEARCH_REWRITE_ACTIONS
+
+
+def _direct_replacement_error(
+    decision: SearchRewriteDecision,
+    target: str,
+    replacement: str,
+) -> str | None:
+    """Validate one sentence-level replacement returned by Unified Judgment."""
+
+    if not target:
+        return "UNIFIED_REWRITE_TARGET_EMPTY"
+    if not replacement:
+        return "UNIFIED_REWRITE_REPLACEMENT_EMPTY"
+    if replacement == target:
+        return RewriteBlockReason.NO_OP_REWRITE.value
+    target_len = len(re.sub(r"\s+", "", target))
+    replacement_len = len(re.sub(r"\s+", "", replacement))
+    max_ratio = (
+        2.0
+        if decision.search_rewrite_type is SearchRewriteType.EVIDENCE_AUGMENT
+        else 1.65
+    )
+    max_length = max(
+        target_len
+        + (
+            180
+            if decision.search_rewrite_type is SearchRewriteType.EVIDENCE_AUGMENT
+            else 100
+        ),
+        int(target_len * max_ratio),
+    )
+    minimum_length = max(8, int(target_len * 0.60))
+    if replacement_len < minimum_length:
+        return "DIRECT_TARGET_CONTENT_LOSS"
+    if replacement_len > max_length:
+        return "DIRECT_TARGET_OVEREXPANSION"
+    return None
+
+
+def _apply_unified_decision_rewrites(
+    original: str,
+    decisions: list[SearchRewriteDecision],
+) -> tuple[str, list[str]]:
+    """Apply all non-overlapping Unified Judgment replacements in code.
+
+    Every decision already contains the final sentence-level rewrite.  Spans
+    are resolved against the immutable original paragraph and applied from
+    right to left, so one replacement cannot invalidate the location of
+    another.  No rewrite model is called on the normal path.
+    """
+
+    edits: list[tuple[int, int, str, str]] = []
+    errors: list[str] = []
+    for decision in decisions:
+        if decision.search_rewrite_type is SearchRewriteType.KEEP:
+            continue
+        target = decision.target_text
+        replacement = _strip_internal_source_markers(decision.replacement_text)
+        error = _direct_replacement_error(decision, target, replacement)
+        if error:
+            errors.append(f"{decision.item_id}:{error}")
+            continue
+        occurrences = original.count(target)
+        if occurrences == 0:
+            errors.append(
+                f"{decision.item_id}:{RewriteBlockReason.TARGET_NOT_FOUND.value}"
+            )
+            continue
+        if occurrences != 1:
+            errors.append(
+                f"{decision.item_id}:{RewriteBlockReason.TARGET_NOT_UNIQUE.value}"
+            )
+            continue
+        start = original.find(target)
+        edits.append((start, start + len(target), replacement, decision.item_id))
+
+    if errors:
+        return "", errors
+    if not edits:
+        return "", ["UNIFIED_REWRITE_NO_APPLICABLE_EDIT"]
+
+    edits.sort(key=lambda row: row[0])
+    for previous, current in zip(edits, edits[1:], strict=False):
+        if current[0] < previous[1]:
+            return "", [
+                f"{previous[3]}+{current[3]}:UNIFIED_REWRITE_TARGET_OVERLAP"
+            ]
+
+    candidate = original
+    for start, end, replacement, _item_id in reversed(edits):
+        candidate = candidate[:start] + replacement + candidate[end:]
+    return candidate, []
 
 
 def _apply_action_execution(
@@ -1574,6 +1670,10 @@ def propose_rewrites(
         quality_review_count = 0
         paragraph_consistency_failure_count = 0
         attempted_hypothesis_ids: list[str] = []
+        unified_rewrite_candidate_count = 0
+        unified_rewrite_first_pass_success_count = 0
+        unified_rewrite_repair_call_count = 0
+        unified_rewrite_repair_success_count = 0
 
         # Try ranked, independently searched/judged hypotheses one by one.  A
         # paragraph is counted once and the first quality-passing hypothesis is
@@ -1604,6 +1704,165 @@ def propose_rewrites(
                 and row.rewrite_execution_kind
                 is RewriteExecutionKind.EVIDENCE_REWRITE
             )
+
+            # Direct V5 path: Unified Judgment already returned the final local
+            # replacement.  Apply all non-overlapping paragraph decisions in
+            # code, review once, and call the rewrite model only for one
+            # targeted repair when the first result is not usable.  Direct
+            # paragraphs never fall through to the legacy full-paragraph draft.
+            if is_direct_plan:
+                unified_rewrite_candidate_count += 1
+                direct_decisions = [
+                    search_rewrite_decisions[value.item_id]
+                    for value in candidate_rows
+                    if value.item_id in search_rewrite_decisions
+                    and search_rewrite_decisions[value.item_id].search_rewrite_type
+                    is not SearchRewriteType.KEEP
+                ]
+                candidate, direct_errors = _apply_unified_decision_rewrites(
+                    record.original_content,
+                    direct_decisions,
+                )
+                last_candidate = candidate
+                returned_text = returned_text or bool(candidate)
+                last_violations = list(direct_errors)
+                if candidate and not direct_errors:
+                    quality_review_count += 1
+                    review = _review_direct_candidate(
+                        record.original_content,
+                        candidate,
+                        plan=plan,
+                    )
+                    last_violations = list(review.violations)
+                    final_violations = list(last_violations)
+                    if review.valid and review.substantive:
+                        unified_rewrite_first_pass_success_count += 1
+                        return _ParagraphRunResult(
+                            index=index,
+                            paragraph_id=record.paragraph_id,
+                            text=review.text,
+                            calls=calls,
+                            failure=None,
+                            quality_violations=[],
+                            assertions_added=review.assertions_added,
+                            assertion_citation_map=review.assertion_citation_map,
+                            returned_text=True,
+                            quality_grade=review.quality_grade,
+                            applied_hypothesis_ids=applied_hypothesis_ids,
+                            applied_route=row.verification_route,
+                            applied_mode=plan.primary_mode,
+                            attempted_inconclusive_ids=(
+                                [row.hypothesis_id] if is_inconclusive else []
+                            ),
+                            quality_review_count=quality_review_count,
+                            attempted_hypothesis_ids=attempted_hypothesis_ids,
+                            unified_rewrite_candidate_count=(
+                                unified_rewrite_candidate_count
+                            ),
+                            unified_rewrite_first_pass_success_count=(
+                                unified_rewrite_first_pass_success_count
+                            ),
+                        )
+
+                repair_executor = getattr(llm, "execute_judgment_action", None)
+                if (
+                    callable(repair_executor)
+                    and len(direct_decisions) == 1
+                    and len(plan.action_units) == 1
+                ):
+                    unified_rewrite_repair_call_count += 1
+                    calls += 1
+                    decision = direct_decisions[0]
+                    repair_plan = plan.model_copy(
+                        update={
+                            "prompt_variant": "UNIFIED_REWRITE_REPAIR",
+                            "retry_candidate": decision.replacement_text,
+                            "retry_violations": list(last_violations),
+                        }
+                    )
+                    try:
+                        execution = repair_executor(
+                            record.paragraph_id,
+                            record.summary,
+                            record.original_content,
+                            arguments,
+                            sources,
+                            session_context,
+                            query_time_range,
+                            (
+                                paragraph_list[index - 1].original_content
+                                if index > 0
+                                else None
+                            ),
+                            reasons,
+                            repair_plan,
+                        )
+                        repaired, repair_error = _apply_action_execution(
+                            record.original_content,
+                            plan.action_units[0],
+                            execution,
+                        )
+                        returned_text = returned_text or bool(repaired)
+                        if repair_error:
+                            last_violations = [repair_error]
+                        elif repaired:
+                            quality_review_count += 1
+                            review = _review_direct_candidate(
+                                record.original_content,
+                                repaired,
+                                plan=plan,
+                            )
+                            last_violations = list(review.violations)
+                            if review.valid and review.substantive:
+                                unified_rewrite_repair_success_count += 1
+                                return _ParagraphRunResult(
+                                    index=index,
+                                    paragraph_id=record.paragraph_id,
+                                    text=review.text,
+                                    calls=calls,
+                                    failure=None,
+                                    quality_violations=[],
+                                    assertions_added=review.assertions_added,
+                                    assertion_citation_map=(
+                                        review.assertion_citation_map
+                                    ),
+                                    returned_text=True,
+                                    quality_grade=review.quality_grade,
+                                    applied_hypothesis_ids=(
+                                        applied_hypothesis_ids
+                                    ),
+                                    applied_route=row.verification_route,
+                                    applied_mode=plan.primary_mode,
+                                    attempted_inconclusive_ids=(
+                                        [row.hypothesis_id]
+                                        if is_inconclusive
+                                        else []
+                                    ),
+                                    quality_review_count=quality_review_count,
+                                    attempted_hypothesis_ids=(
+                                        attempted_hypothesis_ids
+                                    ),
+                                    unified_rewrite_candidate_count=(
+                                        unified_rewrite_candidate_count
+                                    ),
+                                    unified_rewrite_repair_call_count=(
+                                        unified_rewrite_repair_call_count
+                                    ),
+                                    unified_rewrite_repair_success_count=(
+                                        unified_rewrite_repair_success_count
+                                    ),
+                                )
+                    except Exception as exc:  # noqa: BLE001
+                        last_violations = [f"{type(exc).__name__}: {exc}"]
+
+                final_violations = list(last_violations) or [
+                    "UNIFIED_REWRITE_QUALITY_REJECTED"
+                ]
+                failure_trail.append(
+                    f"{row.hypothesis_id}:" + "|".join(final_violations)
+                )
+                break
+
             action_target = (
                 plan.action_units[0].target_text if plan.action_units else ""
             ).strip()
@@ -2012,6 +2271,14 @@ def propose_rewrites(
                 paragraph_consistency_failure_count
             ),
             attempted_hypothesis_ids=attempted_hypothesis_ids,
+            unified_rewrite_candidate_count=unified_rewrite_candidate_count,
+            unified_rewrite_first_pass_success_count=(
+                unified_rewrite_first_pass_success_count
+            ),
+            unified_rewrite_repair_call_count=unified_rewrite_repair_call_count,
+            unified_rewrite_repair_success_count=(
+                unified_rewrite_repair_success_count
+            ),
         )
 
     completed: dict[int, _ParagraphRunResult] = {}
@@ -2630,6 +2897,22 @@ def propose_rewrites(
         direct_rewrite_attempt_count=direct_rewrite_attempt_count,
         direct_rewrite_success_count=direct_rewrite_success_count,
         direct_rewrite_failure_count=direct_rewrite_failure_count,
+        unified_rewrite_candidate_count=sum(
+            result.unified_rewrite_candidate_count
+            for result in completed.values()
+        ),
+        unified_rewrite_first_pass_success_count=sum(
+            result.unified_rewrite_first_pass_success_count
+            for result in completed.values()
+        ),
+        unified_rewrite_repair_call_count=sum(
+            result.unified_rewrite_repair_call_count
+            for result in completed.values()
+        ),
+        unified_rewrite_repair_success_count=sum(
+            result.unified_rewrite_repair_success_count
+            for result in completed.values()
+        ),
         safe_candidate_paragraph_count=len(
             {
                 row.paragraph_id
@@ -3094,6 +3377,7 @@ def propose_single_paragraph_rewrite(
         original_content=original_content,
     )
     reasons = {row.item_id: row.reason for row in decision_rows if row.reason}
+    search_rewrite_decisions: dict[str, SearchRewriteDecision] = {}
     direct_rewrite_attempted = any(
         row.item_id in search_rewrite_decisions for row in decision_rows
     )

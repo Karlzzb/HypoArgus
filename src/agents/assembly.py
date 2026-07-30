@@ -23,6 +23,7 @@ stage 拓扑（deps + 落图闭包含降级兜底）收口为**单一 manifest**
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -35,7 +36,6 @@ from langgraph.errors import GraphBubbleUp
 from agents.hitl1 import Hitl1Gate
 from agents.hitl1 import confirm_partition as hitl1_confirm_partition
 from agents.hitl1.contract import (
-    DEFAULT_MAX_PARTITION_RETRIES,
     Hitl1Outcome,
     Hitl1Route,
 )
@@ -47,10 +47,17 @@ from agents.hypothesis import (
     HypothesisLlmClient,
 )
 from agents.hypothesis import propose_hypotheses as propose_hypotheses_fn
-from agents.judgment import JudgmentOutcome, apply_evidence_decisions
+from agents.judgment import (
+    FakeParagraphJudgmentLlmClient,
+    JudgmentOutcome,
+    ParagraphJudgmentLlmClient,
+    apply_evidence_decisions,
+    judge_paragraphs,
+)
 from agents.parser import ArgumentLocationError, LlmClient
 from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
+from agents.rewrite import rewrite_paragraphs
 from agents.rewrite_loop import (
     FakeRewriteLlmClient,
     RewriteAcceptanceError,
@@ -61,8 +68,8 @@ from agents.rewrite_loop import (
     propose_rewrites as propose_rewrites_fn,
 )
 from domain import (
-    AISearchEvidenceBundle,
     DEFAULT_QUERY_TIME_RANGE,
+    AISearchEvidenceBundle,
     AlignmentStatus,
     Argument,
     ArgumentStatus,
@@ -71,6 +78,7 @@ from domain import (
     EvidenceDecision,
     EvidenceVerdict,
     Hypothesis,
+    ParagraphJudgmentDecision,
     ParagraphRecord,
     RewriteEligibility,
     SearchRewriteDecision,
@@ -84,6 +92,11 @@ from status_machine import mark_argument_error
 from tree_invariants import TreeInvariantError
 
 _logger = logging.getLogger(__name__)
+
+
+class RetrievalFlowError(RuntimeError):
+    """Full-document retrieval failed and must not be reported as RESULT_READY."""
+
 
 if TYPE_CHECKING:
     # 仅类型：build 闭包返回 ``NodeFn``、``state: PipelineState`` 注解在
@@ -101,6 +114,8 @@ __all__ = [
     "RetrievalFn",
     "JudgmentFn",
     "RewriteLoopFn",
+    "ParagraphJudgmentFn",
+    "ParagraphRewriteFn",
     "Hitl2Fn",
     "Agents",
     "AgentEntry",
@@ -248,6 +263,36 @@ class RewriteLoopFn(Protocol):
     ) -> RewriteLoopOutcome: ...
 
 
+class ParagraphJudgmentFn(Protocol):
+    """Full-document paragraph aggregation and non-generative judgment."""
+
+    def __call__(
+        self,
+        *,
+        paragraph_list: list[ParagraphRecord],
+        internal_claims: dict[str, list[Hypothesis]],
+        external_search_tasks: dict[str, list[Hypothesis]],
+        ai_search_bundles: dict[str, AISearchEvidenceBundle],
+        structured_snapshots: list[dict[str, object]],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> dict[str, ParagraphJudgmentDecision]: ...
+
+
+class ParagraphRewriteFn(Protocol):
+    """The single prose-generating full-document stage."""
+
+    def __call__(
+        *,
+        decisions: dict[str, ParagraphJudgmentDecision],
+        paragraph_list: list[ParagraphRecord],
+        argument_tree: list[Argument],
+        ai_search_bundles: dict[str, AISearchEvidenceBundle],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> Any: ...
+
+
 class Hitl2Fn(Protocol):
     """HITL-2 终稿文本确认闸门（#9 接入，不可跳过硬闸门·重定位）。
 
@@ -280,6 +325,11 @@ class Agents:
     rewrite_loop: RewriteLoopFn
     hitl2: Hitl2Fn
     rewrite_recovery: RewriteRecoveryFn | None = None
+    # These three seams are used only by the simplified full-document graph.
+    # Legacy seams above remain injectable for the two non-document APIs.
+    parallel_retrieval: RetrievalFn | None = None
+    paragraph_judgment: ParagraphJudgmentFn | None = None
+    rewrite: ParagraphRewriteFn | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -453,6 +503,48 @@ def _stub_rewrite_loop(
     )
 
 
+def _stub_paragraph_judgment(
+    *,
+    paragraph_list: list[ParagraphRecord],
+    internal_claims: dict[str, list[Hypothesis]],
+    external_search_tasks: dict[str, list[Hypothesis]],
+    ai_search_bundles: dict[str, AISearchEvidenceBundle],
+    structured_snapshots: list[dict[str, object]],
+    session_context: SessionContext,
+    query_time_range: TimeRange,
+) -> dict[str, ParagraphJudgmentDecision]:
+    return judge_paragraphs(
+        paragraph_list=paragraph_list,
+        internal_claims=internal_claims,
+        external_search_tasks=external_search_tasks,
+        ai_search_bundles=ai_search_bundles,
+        structured_snapshots=structured_snapshots,
+        session_context=session_context,
+        query_time_range=query_time_range,
+        llm=FakeParagraphJudgmentLlmClient(),
+    )
+
+
+def _stub_paragraph_rewrite(
+    *,
+    decisions: dict[str, ParagraphJudgmentDecision],
+    paragraph_list: list[ParagraphRecord],
+    argument_tree: list[Argument],
+    ai_search_bundles: dict[str, AISearchEvidenceBundle],
+    session_context: SessionContext,
+    query_time_range: TimeRange,
+) -> Any:
+    return rewrite_paragraphs(
+        decisions=decisions,
+        paragraph_list=paragraph_list,
+        argument_tree=argument_tree,
+        ai_search_bundles=ai_search_bundles,
+        session_context=session_context,
+        query_time_range=query_time_range,
+        llm=FakeRewriteLlmClient(),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # stage 降级兜底（issue #11 · PRD §13；随 build 闭包落于本 wiring 模块）
 # --------------------------------------------------------------------------- #
@@ -517,6 +609,7 @@ def _guarded(
         TreeInvariantError,
         HypothesisCoverageError,
         RewriteAcceptanceError,
+        RetrievalFlowError,
         Hitl2GateError,
         GraphBubbleUp,
     ):
@@ -535,15 +628,7 @@ def _guarded(
 
 def _parse_partition_node(agents: Agents) -> NodeFn:
     def parse_partition_node(state: PipelineState) -> dict[str, object]:
-        """parse+partition 合并节点（PRD §1 / ADR-0017 / ）。
-
-        partition 纯代码切分 + 字节级自检（立即中止，不降级），parse 建树 + 顺产
-        query_time_range（真实 LLM 识别、失败回落默认值）/ paragraph_list（异常 → 记日志 +
-        空树向前，PRD §13）。
-        partition 不变式自检失败即正确性 bug、应立即中止（与原 ``_partition_node`` 一致）；
-        parse 部分经 ``_guarded`` 降级处理，异常时仍写回 ``original_paragraphs``、
-        产空 argument_tree + 默认 query_time_range + 空 paragraph_list 向前推进。
-        """
+        """Create and verify the immutable source-paragraph table only."""
 
         started = perf_counter()
         original_doc: bytes = state["original_doc"]
@@ -554,18 +639,84 @@ def _parse_partition_node(agents: Agents) -> NodeFn:
         )
         assert rebuilt == original_doc, "分区不变式自检失败：拼接 ≠ 原始输入"
 
-        out = _guarded(
-            "parse+partition",
-            lambda: _parse_output_patch(agents.parse(original_paragraphs)),
-            lambda: _parse_output_patch(ParseOutput()),
-        )
         return {
-            **out,
             "original_paragraphs": original_paragraphs,
-            "timings_ms": {"structure_analysis_ms": int((perf_counter() - started) * 1000)},
+            "timings_ms": {"partition_ms": int((perf_counter() - started) * 1000)},
         }
 
     return parse_partition_node
+
+
+def _parse_tree_node(agents: Agents) -> NodeFn:
+    """Build the argument tree after source partitioning has completed."""
+
+    def parse_tree_node(state: PipelineState) -> dict[str, object]:
+        started = perf_counter()
+        patch = _guarded(
+            "parse_tree",
+            lambda: _parse_output_patch(agents.parse(state["original_paragraphs"])),
+            lambda: _parse_output_patch(ParseOutput()),
+        )
+        timings = dict(state.get("timings_ms", {}))
+        timings["parse_tree_ms"] = int((perf_counter() - started) * 1000)
+        return {**patch, "timings_ms": timings}
+
+    return parse_tree_node
+
+
+def _repair_anchors_node(_agents: Agents) -> NodeFn:
+    """Keep only canonical paragraph bindings before human review.
+
+    The parser already repairs its detailed anchors internally.  This top-level
+    stage verifies the public state contract and repairs a missing paragraph id
+    only when its source anchor maps to exactly one immutable paragraph.
+    """
+
+    def repair_anchors_node(state: PipelineState) -> dict[str, object]:
+        paragraphs = {row.paragraph_id: row for row in state.get("paragraph_list", [])}
+        repaired: list[Argument] = []
+        errors: list[str] = []
+        for argument in state.get("argument_tree", []):
+            if argument.paragraph_id in paragraphs:
+                paragraph = paragraphs[argument.paragraph_id]
+                anchor = re.sub(r"\s+", "", argument.source_anchor or argument.content or "")
+                if anchor and anchor in re.sub(r"\s+", "", paragraph.original_content):
+                    repaired.append(
+                        argument.model_copy(
+                            update={
+                                "alignment_status": AlignmentStatus.EXACT_ANCHOR,
+                                "alignment_confidence": 1.0,
+                                "claim_provenance": ClaimProvenance.VERBATIM,
+                            }
+                        )
+                    )
+                else:
+                    repaired.append(argument)
+                continue
+            anchor = re.sub(r"\s+", "", argument.source_anchor or argument.content or "")
+            matches = [
+                paragraph_id
+                for paragraph_id, paragraph in paragraphs.items()
+                if anchor and anchor in re.sub(r"\s+", "", paragraph.original_content)
+            ]
+            if len(matches) == 1:
+                repaired.append(argument.model_copy(update={"paragraph_id": matches[0]}))
+            else:
+                repaired.append(argument)
+                errors.append(f"ANCHOR_UNRESOLVED:{argument.argument_id}")
+        patch: dict[str, object] = {"argument_tree": repaired}
+        if errors:
+            patch["errors"] = errors
+        return patch
+
+    return repair_anchors_node
+
+
+def _configured_concurrency(environment_variable: str) -> int:
+    try:
+        return max(1, min(32, int(os.getenv(environment_variable, "8"))))
+    except ValueError:
+        return 8
 
 
 def _parse_output_patch(out: ParseOutput) -> dict[str, object]:
@@ -984,6 +1135,425 @@ def _retrieval_outcome_patch(outcome: RetrievalOutcome) -> dict[str, object]:
     }
 
 
+def _split_full_document_tasks(
+    hypotheses: dict[str, list[Hypothesis]],
+) -> tuple[dict[str, list[Hypothesis]], dict[str, list[Hypothesis]]]:
+    """Keep internal claims in state and expose only external tasks to retrieval."""
+
+    internal_claims: dict[str, list[Hypothesis]] = {}
+    external_tasks: dict[str, list[Hypothesis]] = {}
+    for owner_id, rows in hypotheses.items():
+        internal = [
+            row for row in rows if row.verification_route is not VerificationRoute.EXTERNAL_SEARCH
+        ]
+        external = [
+            row for row in rows if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
+        ]
+        if internal:
+            internal_claims[owner_id] = internal
+        if external:
+            external_tasks[owner_id] = external
+    return internal_claims, external_tasks
+
+
+def _batch_prepare_node(_agents: Agents) -> NodeFn:
+    """Materialize the two full-document task families before retrieval."""
+
+    def batch_prepare_node(state: PipelineState) -> dict[str, object]:
+        internal_claims, external_tasks = _split_full_document_tasks(
+            state.get("hypotheses", {})
+        )
+        diagnostics = dict(state.get("retrieval_diagnostics", {}))
+        diagnostics.update(
+            {
+                "internal_claim_count": sum(len(rows) for rows in internal_claims.values()),
+                "external_search_task_count": sum(len(rows) for rows in external_tasks.values()),
+            }
+        )
+        return {
+            "internal_claims": internal_claims,
+            "external_search_tasks": external_tasks,
+            "task_validation_errors": [],
+            "retrieval_diagnostics": diagnostics,
+        }
+
+    return batch_prepare_node
+
+
+def _batch_validate_node(_agents: Agents) -> NodeFn:
+    """Record invalid external task bindings before anchor repair.
+
+    This stage does not silently discard a task: ``repair_task_anchors`` gets a
+    chance to recover an unambiguous stale identifier and records any final
+    rejection.  Internal claims are intentionally outside this validation
+    boundary because they never enter a retrieval provider.
+    """
+
+    def batch_validate_node(state: PipelineState) -> dict[str, object]:
+        arguments = {row.argument_id: row for row in state.get("argument_tree", [])}
+        paragraphs = {row.paragraph_id for row in state.get("paragraph_list", [])}
+        errors: list[str] = []
+        for rows in state.get("external_search_tasks", {}).values():
+            for task in rows:
+                argument = arguments.get(task.argument_id)
+                if argument is None:
+                    errors.append(f"UNKNOWN_ARGUMENT_ID:{task.hypothesis_id}:{task.argument_id}")
+                elif argument.paragraph_id != task.paragraph_id:
+                    errors.append(
+                        f"CROSS_PARAGRAPH_ARGUMENT:{task.hypothesis_id}:{task.argument_id}"
+                    )
+                elif task.paragraph_id not in paragraphs:
+                    errors.append(f"UNKNOWN_PARAGRAPH_ID:{task.hypothesis_id}:{task.paragraph_id}")
+        diagnostics = dict(state.get("retrieval_diagnostics", {}))
+        diagnostics["task_validation_error_count"] = len(errors)
+        return {
+            "task_validation_errors": errors,
+            "retrieval_diagnostics": diagnostics,
+        }
+
+    return batch_validate_node
+
+
+def _repair_task_anchors_node(_agents: Agents) -> NodeFn:
+    """Repair only unambiguous external task bindings and reject the rest."""
+
+    def repair_task_anchors_node(state: PipelineState) -> dict[str, object]:
+        arguments = {row.argument_id: row for row in state.get("argument_tree", [])}
+        paragraph_argument_ids = {
+            row.paragraph_id: list(row.argument_tree_ids)
+            for row in state.get("paragraph_list", [])
+        }
+        repaired_tasks: dict[str, list[Hypothesis]] = {}
+        errors = list(state.get("task_validation_errors", []))
+        repaired_count = 0
+        rejected_count = 0
+        for owner_id, rows in state.get("external_search_tasks", {}).items():
+            for task in rows:
+                argument = arguments.get(task.argument_id)
+                if argument is not None and argument.paragraph_id == task.paragraph_id:
+                    repaired_tasks.setdefault(owner_id, []).append(task)
+                    continue
+                candidate_ids = [
+                    argument_id
+                    for argument_id in paragraph_argument_ids.get(task.paragraph_id, [])
+                    if argument_id in arguments
+                ]
+                task_anchor = re.sub(r"\s+", "", task.source_claim or task.text)
+                exact_candidates = [
+                    argument_id
+                    for argument_id in candidate_ids
+                    if task_anchor
+                    and task_anchor
+                    in re.sub(
+                        r"\s+",
+                        "",
+                        arguments[argument_id].source_anchor
+                        or arguments[argument_id].content
+                        or "",
+                    )
+                ]
+                candidate_ids = exact_candidates or candidate_ids
+                if len(candidate_ids) == 1:
+                    repaired = task.model_copy(update={"argument_id": candidate_ids[0]})
+                    repaired_tasks.setdefault(candidate_ids[0], []).append(repaired)
+                    repaired_count += 1
+                else:
+                    errors.append(
+                        f"UNREPAIRED_TASK_ANCHOR:{task.hypothesis_id}:{task.argument_id}"
+                    )
+                    rejected_count += 1
+        diagnostics = dict(state.get("retrieval_diagnostics", {}))
+        diagnostics.update(
+            {
+                "task_anchor_repaired_count": repaired_count,
+                "task_anchor_rejected_count": rejected_count,
+                "task_validation_error_count": len(errors),
+            }
+        )
+        return {
+            "external_search_tasks": repaired_tasks,
+            "task_validation_errors": errors,
+            "retrieval_diagnostics": diagnostics,
+        }
+
+    return repair_task_anchors_node
+
+
+def _parallel_retrieval_outcome_patch(
+    outcome: RetrievalOutcome,
+    *,
+    internal_claims: dict[str, list[Hypothesis]],
+    external_search_tasks: dict[str, list[Hypothesis]],
+) -> dict[str, object]:
+    diagnostics = outcome.diagnostics.model_dump(mode="json")
+    diagnostics["web_search_success_count"] = int(
+        diagnostics.get("web_search_success_count", diagnostics.get("ai_search_success_count", 0))
+    )
+    return {
+        "internal_claims": internal_claims,
+        "external_search_tasks": external_search_tasks,
+        "ai_search_bundles": outcome.ai_search_bundles,
+        # Retain legacy report channels only as raw retrieval compatibility
+        # data.  No retrieval-internal judgment output enters this graph.
+        "citations": outcome.citations,
+        "evidence_decisions": outcome.decisions,
+        "structured_snapshots": list(outcome.diagnostics.structured_snapshots),
+        "retrieval_diagnostics": diagnostics,
+    }
+
+
+def _parallel_retrieval_node(agents: Agents) -> NodeFn:
+    """Retrieve WEB + Structured for external tasks only, in one graph node."""
+
+    def parallel_retrieval_node(state: PipelineState) -> dict[str, object]:
+        started = perf_counter()
+        if "internal_claims" in state or "external_search_tasks" in state:
+            internal_claims = state.get("internal_claims", {})
+            external_tasks = state.get("external_search_tasks", {})
+        else:
+            # Direct unit callers retain the pre-refactor input shape.  The
+            # formal graph always arrives through batch_prepare/validate/repair.
+            internal_claims, external_tasks = _split_full_document_tasks(
+                state.get("hypotheses", {})
+            )
+        retrieval = agents.parallel_retrieval or agents.retrieval
+        query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
+        session_context = state["session_context"]
+        paragraph_list = state.get("paragraph_list", [])
+        if not external_tasks:
+            return {
+                "internal_claims": internal_claims,
+                "external_search_tasks": {},
+                "ai_search_bundles": {},
+                "citations": {},
+                "evidence_decisions": {},
+                "structured_snapshots": [],
+                "retrieval_diagnostics": {
+                    "external_search_task_count": 0,
+                    "web_search_call_count": 0,
+                    "structured_scene_llm_call_count": 0,
+                    "structured_tool_call_count": 0,
+                    "structured_snapshot_count": 0,
+                    "structured_no_data_count": 0,
+                    "parallel_retrieval_ms": 0,
+                },
+                "timings_ms": {"parallel_retrieval_ms": 0},
+            }
+        def body() -> dict[str, object]:
+            try:
+                outcome = retrieval(
+                    state.get("argument_tree", []),
+                    external_tasks,
+                    query_time_range,
+                    session_context,
+                    paragraph_list,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise RetrievalFlowError(
+                    f"parallel_retrieval failed: {type(exc).__name__}: {exc}"
+                ) from exc
+            has_retrieval_signal = bool(
+                outcome.ai_search_bundles
+                or outcome.citations
+                or outcome.diagnostics.structured_snapshots
+            )
+            if external_tasks and not has_retrieval_signal:
+                raise RetrievalFlowError(
+                    "parallel_retrieval produced no WEB/Structured evidence "
+                    "for external_search_tasks"
+                )
+            patch = _parallel_retrieval_outcome_patch(
+                outcome,
+                internal_claims=internal_claims,
+                external_search_tasks=external_tasks,
+            )
+            elapsed_ms = int((perf_counter() - started) * 1000)
+            diagnostics = dict(patch["retrieval_diagnostics"])
+            diagnostics["parallel_retrieval_ms"] = elapsed_ms
+            patch["retrieval_diagnostics"] = diagnostics
+            patch["timings_ms"] = {
+                **dict(state.get("timings_ms", {})),
+                "parallel_retrieval_ms": elapsed_ms,
+            }
+            return patch
+
+        # Retrieval failure is a job-level failure.  Swallowing it here would
+        # incorrectly let a normal external-evidence workflow reach RESULT_READY.
+        return body()
+
+    return parallel_retrieval_node
+
+
+def _paragraph_judgment_node(agents: Agents) -> NodeFn:
+    """Aggregate once per paragraph; this node never produces prose."""
+
+    def paragraph_judgment_node(state: PipelineState) -> dict[str, object]:
+        judge = agents.paragraph_judgment or _stub_paragraph_judgment
+        def body() -> dict[str, object]:
+            started = perf_counter()
+            decisions = judge(
+                paragraph_list=state.get("paragraph_list", []),
+                internal_claims=state.get("internal_claims", {}),
+                external_search_tasks=state.get("external_search_tasks", {}),
+                ai_search_bundles=state.get("ai_search_bundles", {}),
+                structured_snapshots=state.get("structured_snapshots", []),
+                session_context=state["session_context"],
+                query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+            )
+            elapsed_ms = int((perf_counter() - started) * 1000)
+            retrieval_diagnostics = dict(state.get("retrieval_diagnostics", {}))
+            retrieval_diagnostics.update(
+                {
+                    "internal_claim_count": sum(
+                        len(rows) for rows in state.get("internal_claims", {}).values()
+                    ),
+                    "external_search_task_count": sum(
+                        len(rows)
+                        for rows in state.get("external_search_tasks", {}).values()
+                    ),
+                    "judgment_decision_count": len(decisions),
+                    "judgment_call_count": len(decisions),
+                    "judgment_keep_count": sum(
+                        not decision.rewrite_required for decision in decisions.values()
+                    ),
+                    "judgment_rewrite_count": sum(
+                        decision.rewrite_required for decision in decisions.values()
+                    ),
+                    "judgment_max_concurrency": _configured_concurrency(
+                        "HYPOARGUS_JUDGMENT_CONCURRENCY"
+                    ),
+                    "judgment_ms": elapsed_ms,
+                }
+            )
+            timings = dict(state.get("timings_ms", {}))
+            timings["judgment_ms"] = elapsed_ms
+            return {
+                "judgment_decisions": decisions,
+                "retrieval_diagnostics": retrieval_diagnostics,
+                "timings_ms": timings,
+            }
+        return _guarded(
+            "judgment",
+            body,
+            lambda: {"judgment_decisions": {}},
+        )
+
+    return paragraph_judgment_node
+
+
+def _rewrite_node(agents: Agents) -> NodeFn:
+    """The only full-document prose generation node (one call per paragraph)."""
+
+    def rewrite_node(state: PipelineState) -> dict[str, object]:
+        rewrite = agents.rewrite or _stub_paragraph_rewrite
+
+        def body() -> dict[str, object]:
+            started = perf_counter()
+            decisions = state.get("judgment_decisions", {})
+            outcome = rewrite(
+                decisions=decisions,
+                paragraph_list=state.get("paragraph_list", []),
+                argument_tree=state.get("argument_tree", []),
+                ai_search_bundles=state.get("ai_search_bundles", {}),
+                session_context=state["session_context"],
+                query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+            )
+            elapsed_ms = int((perf_counter() - started) * 1000)
+            diagnostics = dict(state.get("retrieval_diagnostics", {}))
+            diagnostics.update(outcome.diagnostics)
+            diagnostics.update(
+                {
+                    "judgment_decision_count": len(decisions),
+                    "rewrite_required_paragraph_count": sum(
+                        int(value.rewrite_required) for value in decisions.values()
+                    ),
+                    "external_evidence_rewrite_count": sum(
+                        value.rewrite_required
+                        and bool(value.source_ids or value.structured_result_ids)
+                        for value in decisions.values()
+                    ),
+                    "internal_claim_rewrite_count": sum(
+                        value.rewrite_required
+                        and bool(value.internal_claim_ids)
+                        and not bool(value.source_ids or value.structured_result_ids)
+                        for value in decisions.values()
+                    ),
+                    "external_search_task_count": sum(
+                        len(rows) for rows in state.get("external_search_tasks", {}).values()
+                    ),
+                    "internal_claim_count": sum(
+                        len(rows) for rows in state.get("internal_claims", {}).values()
+                    ),
+                    "repair_call_count": 0,
+                    "legacy_draft_call_count": 0,
+                    "action_executor_call_count": 0,
+                    "safe_editorial_call_count": 0,
+                    "unified_first_apply_count": 0,
+                    "rewrite_ms": elapsed_ms,
+                }
+            )
+            timings = dict(state.get("timings_ms", {}))
+            timings["rewrite_ms"] = elapsed_ms
+            patch: dict[str, object] = {
+                "proposed_rewrites": outcome.proposed_rewrites,
+                "rewrite_metadata": {
+                    key: value.model_dump(mode="json")
+                    for key, value in outcome.rewrite_metadata.items()
+                },
+                "rewrite_diagnostics": diagnostics,
+                "timings_ms": timings,
+            }
+            if outcome.errors:
+                patch["errors"] = list(outcome.errors)
+            return patch
+
+        return _guarded(
+            "rewrite",
+            body,
+            lambda: {
+                "proposed_rewrites": {},
+                "rewrite_metadata": {},
+                "rewrite_diagnostics": {
+                    "rewrite_llm_call_count": 0,
+                    "rewrite_call_count": 0,
+                    "rewrite_success_count": 0,
+                    "rewrite_validation_rejection_count": 0,
+                    "repair_call_count": 0,
+                    "legacy_draft_call_count": 0,
+                    "action_executor_call_count": 0,
+                    "safe_editorial_call_count": 0,
+                },
+            },
+        )
+
+    return rewrite_node
+
+
+def _post_process_node(_agents: Agents) -> NodeFn:
+    """Finalize new-flow metrics after HITL-2 has produced the document."""
+
+    def post_process_node(state: PipelineState) -> dict[str, object]:
+        diagnostics = dict(state.get("retrieval_diagnostics", {}))
+        timings = dict(state.get("timings_ms", {}))
+        diagnostics.setdefault("parallel_retrieval_ms", timings.get("parallel_retrieval_ms", 0))
+        diagnostics.setdefault("judgment_ms", timings.get("judgment_ms", 0))
+        diagnostics.setdefault("rewrite_ms", timings.get("rewrite_ms", 0))
+        diagnostics["total_ms"] = sum(
+            int(value)
+            for key, value in timings.items()
+            if key.endswith("_ms") and isinstance(value, (int, float))
+        )
+        return {
+            "retrieval_diagnostics": diagnostics,
+            "rewrite_diagnostics": {
+                **dict(state.get("rewrite_diagnostics", {})),
+                **diagnostics,
+            },
+        }
+
+    return post_process_node
+
+
 def _hitl2_node(agents: Agents) -> NodeFn:
     def hitl2_node(state: PipelineState) -> dict[str, object]:
         """HITL-2 终稿文本确认闸门（#9·重定位·不可跳过硬闸门）。
@@ -1213,6 +1783,7 @@ class RealDeps:
     hitl1_gate: Hitl1Gate
     hypothesis_llm: HypothesisLlmClient | None = None
     rewrite_llm: RewriteLlmClient | None = None
+    paragraph_judgment_llm: ParagraphJudgmentLlmClient | None = None
     search_rewrite_llm: Any | None = None
     hitl2_gate: Hitl2Gate | None = None
     retrieval_runtime: RetrievalRuntime | None = None
@@ -1233,10 +1804,19 @@ def _real_retrieval_factory(deps: RealDeps) -> Any:
         return None
     from agents.retrieval import build_real_retrieval
 
-    return build_real_retrieval(
-        deps.retrieval_runtime,
-        search_rewrite_llm=deps.search_rewrite_llm,
-    )
+    return build_real_retrieval(deps.retrieval_runtime)
+
+
+def _real_paragraph_judgment_factory(deps: RealDeps) -> Any:
+    if deps.paragraph_judgment_llm is None:
+        return None
+    return partial(judge_paragraphs, llm=deps.paragraph_judgment_llm)
+
+
+def _real_paragraph_rewrite_factory(deps: RealDeps) -> Any:
+    if deps.rewrite_llm is None:
+        return None
+    return partial(rewrite_paragraphs, llm=deps.rewrite_llm)
 
 
 @dataclass(frozen=True)
@@ -1289,21 +1869,43 @@ MANIFEST: tuple[AgentEntry, ...] = (
         label="解析+切分",
         node_type="parse",
         color="#4A90D9",
-        desc="原文切分为只读段落表 + LLM 建初始论证树（顺产 query_time_range / paragraph_list）",
+        desc="原文切分为只读段落表，并执行字节级还原校验。",
+    ),
+    AgentEntry(
+        name="parse_tree",
+        field=None,
+        stub=None,
+        real=None,
+        deps=("parse+partition",),
+        build=_parse_tree_node,
+        label="解析论证树",
+        node_type="parse_tree",
+        color="#4A90D9",
+        desc="在已确认的原文段落表上构建论证树、段落映射和检索时间范围。",
+    ),
+    AgentEntry(
+        name="repair_anchors",
+        field=None,
+        stub=None,
+        real=None,
+        deps=("parse_tree",),
+        build=_repair_anchors_node,
+        label="修复锚点",
+        node_type="anchor_repair",
+        color="#4A90D9",
+        desc="验证并仅在唯一匹配时修复论证节点的段落锚点。",
     ),
     AgentEntry(
         name="hitl1",
         field="hitl1",
         stub=_stub_hitl1,
         real=lambda d: partial(hitl1_confirm_partition, gate=d.hitl1_gate),
-        deps=("parse+partition",),
+        deps=("repair_anchors",),
         build=_hitl1_node,
-        route=_hitl1_route,
-        max_replays=DEFAULT_MAX_PARTITION_RETRIES,
         label="HITL-1 切分确认",
         node_type="hitl1",
         color="#D97706",
-        desc="人确认段落切分；不合理则按 prompt 有界打回重跑 parse+partition（max 3）",
+        desc="人确认段落切分后进入唯一的后续业务链。",
         interrupt=True,
     ),
     AgentEntry(
@@ -1323,58 +1925,101 @@ MANIFEST: tuple[AgentEntry, ...] = (
         desc="逐节点在原文边界内仅 propose pending 候选修订假说（取证与事实裁决交给 SearchAgent）",
     ),
     AgentEntry(
-        name="retrieval",
-        field="retrieval",
+        name="batch_prepare",
+        field=None,
+        stub=None,
+        real=None,
+        deps=("hypothesis_propose",),
+        build=_batch_prepare_node,
+        label="准备任务批次",
+        node_type="task_batch_prepare",
+        color="#16A085",
+        desc="将内部主张和外部检索任务分为独立的状态通道。",
+    ),
+    AgentEntry(
+        name="batch_validate",
+        field=None,
+        stub=None,
+        real=None,
+        deps=("batch_prepare",),
+        build=_batch_validate_node,
+        label="校验任务批次",
+        node_type="task_batch_validate",
+        color="#16A085",
+        desc="在检索前记录未知、跨段和失效的外部任务引用。",
+    ),
+    AgentEntry(
+        name="repair_task_anchors",
+        field=None,
+        stub=None,
+        real=None,
+        deps=("batch_validate",),
+        build=_repair_task_anchors_node,
+        label="修复任务锚点",
+        node_type="task_anchor_repair",
+        color="#16A085",
+        desc="仅修复无歧义的外部任务锚点，并拦截无法修复的任务。",
+    ),
+    AgentEntry(
+        name="parallel_retrieval",
+        field="parallel_retrieval",
         stub=_stub_retrieval,
         real=_real_retrieval_factory,
-        deps=("hypothesis_propose",),
-        build=_retrieval_node,
-        # Keep the stable stage id/field name for checkpoint compatibility,
-        # while exposing the actual production responsibility in graph/API
-        # metadata: retrieval + Evidence Judge are one ReAct agent node.
-        label="ReAct SearchAgent",
-        node_type="react_search_agent",
+        deps=("repair_task_anchors",),
+        build=_parallel_retrieval_node,
+        label="Parallel Retrieval",
+        node_type="parallel_retrieval",
         color="#16A085",
-        desc="一次报告级批量执行 Web/KB/Structured、候选治理与 Evidence Judge，输出 citations + decisions",
+        desc="对外部检索任务并行执行 WEB 与 Structured，并汇总真实证据。",
     ),
     AgentEntry(
-        name="decision_apply",
-        field="judgment",
-        stub=_stub_judgment,
-        real=None,
-        deps=("retrieval",),
-        build=_decision_apply_node,
-        label="Decision Apply",
-        node_type="decision_apply",
+        name="judgment",
+        field="paragraph_judgment",
+        stub=_stub_paragraph_judgment,
+        real=_real_paragraph_judgment_factory,
+        deps=("parallel_retrieval",),
+        build=_paragraph_judgment_node,
+        label="Judgment",
+        node_type="paragraph_judgment",
         color="#C0392B",
-        desc="纯代码映射 SearchAgent EvidenceDecision，并串联 merge/impact/consistency 与 Rewrite Eligibility",
+        desc="每段只生成一个非生成式裁决，汇总内部主张与外部证据。",
     ),
     AgentEntry(
-        name="rewrite_loop",
-        field="rewrite_loop",
-        stub=_stub_rewrite_loop,
-        real=lambda d: (
-            partial(propose_rewrites_fn, llm=d.rewrite_llm) if d.rewrite_llm is not None else None
-        ),
-        deps=("decision_apply",),
-        build=_rewrite_loop_node,
-        label="重写循环",
+        name="rewrite",
+        field="rewrite",
+        stub=_stub_paragraph_rewrite,
+        real=_real_paragraph_rewrite_factory,
+        deps=("judgment",),
+        build=_rewrite_node,
+        label="重写",
         node_type="rewrite",
         color="#8E44AD",
-        desc="对被触达段逐段提议重写文本、产 proposed_rewrites；未触达段省略",
+        desc="每个需要改写的段落最多进行一次生成，随后执行确定性校验。",
     ),
     AgentEntry(
         name="hitl2",
         field="hitl2",
         stub=_stub_hitl2,
         real=lambda d: partial(hitl2_confirm, gate=d.hitl2_gate or ConservativeHitl2Gate()),
-        deps=("rewrite_loop",),
+        deps=("rewrite",),
         build=_hitl2_node,
         label="HITL-2 终稿确认",
         node_type="hitl2",
         color="#D97706",
         desc="逐段确认 / 编辑 / 驳回 proposed_rewrites 后拼装终稿 final_document（不可跳过）",
         interrupt=True,
+    ),
+    AgentEntry(
+        name="post_process",
+        field=None,
+        stub=None,
+        real=None,
+        deps=("hitl2",),
+        build=_post_process_node,
+        label="后处理",
+        node_type="post_process",
+        color="#4A90D9",
+        desc="在 HITL-2 后汇总新流程指标并完成任务。",
     ),
 )
 
@@ -1389,7 +2034,17 @@ def create_stub_agents() -> Agents:
     dict registry 问题是访问无类型，本方案保访问 typed）。
     """
 
-    return Agents(**{e.field: e.stub for e in MANIFEST if e.field is not None})
+    values = {e.field: e.stub for e in MANIFEST if e.field is not None}
+    # Legacy seams remain injectable by the single-paragraph and selection
+    # APIs, but no longer appear in the full-document graph.
+    values.update(
+        {
+            "retrieval": _stub_retrieval,
+            "judgment": _stub_judgment,
+            "rewrite_loop": _stub_rewrite_loop,
+        }
+    )
+    return Agents(**values)
 
 
 def create_real_agents(
@@ -1398,6 +2053,7 @@ def create_real_agents(
     hitl1_gate: Hitl1Gate,
     hypothesis_llm: HypothesisLlmClient | None = None,
     rewrite_llm: RewriteLlmClient | None = None,
+    paragraph_judgment_llm: ParagraphJudgmentLlmClient | None = None,
     search_rewrite_llm: Any | None = None,
     hitl2_gate: Hitl2Gate | None = None,
     retrieval_runtime: RetrievalRuntime | None = None,
@@ -1439,6 +2095,7 @@ def create_real_agents(
         hitl1_gate=hitl1_gate,
         hypothesis_llm=hypothesis_llm,
         rewrite_llm=rewrite_llm,
+        paragraph_judgment_llm=paragraph_judgment_llm,
         search_rewrite_llm=search_rewrite_llm,
         hitl2_gate=hitl2_gate,
         retrieval_runtime=retrieval_runtime,
@@ -1451,8 +2108,4 @@ def create_real_agents(
         fn = entry.real(deps)
         if fn is not None:
             patches[entry.field] = fn
-    if retrieval_runtime is not None:
-        from agents.retrieval import build_real_rewrite_recovery
-
-        patches["rewrite_recovery"] = build_real_rewrite_recovery(retrieval_runtime)
     return replace(agents, **patches)

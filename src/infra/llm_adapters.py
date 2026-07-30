@@ -60,6 +60,8 @@ from domain import (
     ArgumentType,
     Hypothesis,
     ParagraphRecord,
+    ParagraphJudgmentDecision,
+    ParagraphJudgmentRewriteType,
     SearchRewriteDecision,
     SearchRewriteType,
     SessionContext,
@@ -113,7 +115,9 @@ __all__ = [
     "QwenHypothesisLlmClient",
     "QwenJudgmentLlmClient",
     "QwenRewriteLlmClient",
+    "QwenParagraphRewriteLlmClient",
     "QwenSearchRewriteJudgmentLlmClient",
+    "QwenParagraphJudgmentLlmClient",
 ]
 
 
@@ -1380,6 +1384,14 @@ def _build_direct_judgment_action_prompt(
         for source in citations[:3]
     ) or "（无合格来源）"
     allowed_ids = unit.supporting_citation_ids[:3]
+    repair_block = ""
+    if rewrite_plan.retry_candidate or rewrite_plan.retry_violations:
+        repair_block = (
+            "\n这是首次 Unified Rewrite 的唯一一次定向修复。"
+            f"\nprevious_replacement={rewrite_plan.retry_candidate[:1800]}"
+            f"\nquality_violations={json.dumps(rewrite_plan.retry_violations, ensure_ascii=False)}"
+            "\n只修复这些明确问题，不得扩大修改范围。"
+        )
     return (
         "你是 AI Search Direct 的精确 Action Rewrite 执行器。Unified Judgment 已经完成。"
         "只替换 target_before，不得重写整段，不得选择新动作。\n"
@@ -1404,6 +1416,7 @@ def _build_direct_judgment_action_prompt(
         f"allowed_source_ids={json.dumps(allowed_ids, ensure_ascii=False)}\n"
         f"allowed_assertions={json.dumps(unit.allowed_assertions, ensure_ascii=False)}\n"
         f"forbidden_assertions={json.dumps(unit.forbidden_assertions, ensure_ascii=False)}\n"
+        f"{repair_block}\n"
         f"admitted_sources=\n{source_rows}\n\n"
         f"目标附近上下文（只用于理解和定位）：\n{local_context}"
     )
@@ -2130,9 +2143,14 @@ class QwenRewriteLlmClient:
         )
         chain = self._get_action_chain()
         result: JudgmentActionExecutionEnvelope | None = None
+        operation = (
+            "unified-rewrite-repair"
+            if rewrite_plan.prompt_variant == "UNIFIED_REWRITE_REPAIR"
+            else "judgment-action"
+        )
         try:
             value = chain.invoke(
-                prompt, config=self._invoke_config("judgment-action")
+                prompt, config=self._invoke_config(operation)
             )
             if isinstance(value, JudgmentActionExecutionEnvelope):
                 result = value
@@ -2151,7 +2169,7 @@ class QwenRewriteLlmClient:
                     self._chat,
                     prompt,
                     JudgmentActionExecutionEnvelope,
-                    config=self._invoke_config("judgment-action-fallback"),
+                    config=self._invoke_config(f"{operation}-fallback"),
                 )
                 assert isinstance(fallback, JudgmentActionExecutionEnvelope)
                 result = fallback
@@ -2297,97 +2315,91 @@ def _build_search_rewrite_prompt(
     session_context: SessionContext,
     query_time_range: TimeRange,
 ) -> str:
-    # Upstream curation already keeps at most three authoritative/relevant
-    # sources.  Bound each excerpt again so Judgment stays well below the model
-    # context limit even for a long curriculum paragraph.
+    """Build one compact Judgment+Rewrite prompt.
+
+    Search and source admission have already finished.  This prompt therefore
+    contains only the exact claim, a bounded local paragraph window, the AI
+    Search synthesis and at most three admitted source excerpts.  The same
+    model call must return both the KEEP/REWRITE decision and the final local
+    replacement text, eliminating the normal second rewrite-model call.
+    """
+
     source_rows: list[str] = []
     for source in bundle.sources[:3]:
-        summary = re.sub(r"\s+", " ", source.summary or source.snippet or "").strip()[:700]
+        summary = re.sub(r"\s+", " ", source.summary or source.snippet or "").strip()[:520]
         source_rows.append(
-            "\n".join(
+            " | ".join(
                 [
-                    f"- source_id={source.source_id}",
-                    f"  title={source.title}",
-                    f"  url={source.url or ''}",
-                    f"  site={source.site_name}",
-                    f"  published_at={source.published_at or ''}",
-                    f"  summary={summary}",
+                    f"source_id={source.source_id}",
+                    f"title={source.title}",
+                    f"url={source.url or ''}",
+                    f"site={source.site_name}",
+                    f"summary={summary}",
                 ]
             )
         )
-    sources = "\n".join(source_rows) or "(no admitted sources)"
-    structured_context = list(bundle.metadata.get("structured_context") or [])[:2]
-    structured_block = (
-        json.dumps(structured_context, ensure_ascii=False, indent=2)[:2200]
-        if structured_context
-        else "(none)"
-    )
+    sources = "\n".join(f"- {row}" for row in source_rows) or "(none)"
+
     paragraph_context = _bounded_paragraph_context(
         paragraph.original_content,
         bundle.target_text,
-        max_chars=9000,
+        max_chars=5200,
     )
-    answer = re.sub(r"\s+", " ", bundle.answer or "").strip()[:5000]
+    answer = re.sub(r"\s+", " ", bundle.answer or "").strip()[:2600]
+    structured_context = list(bundle.metadata.get("structured_context") or [])[:1]
+    structured_block = (
+        json.dumps(structured_context, ensure_ascii=False)[:1200]
+        if structured_context
+        else "(none)"
+    )
     is_document_internal = (
         str(bundle.metadata.get("verification_route") or "")
         == "DOCUMENT_INTERNAL"
     )
-    route_preamble = (
-        "这是文档内部修订任务，没有外部证据。只允许 CAUTIOUS_REWRITE、"
-        "EDITORIAL_REWRITE 或 KEEP；不得新增外部事实、不得修改配置值、"
-        "不得削弱规范性要求。"
+    route_rule = (
+        "文内任务：只能 KEEP、CAUTIOUS_REWRITE 或 EDITORIAL_REWRITE；"
+        "不得新增外部事实或改变方案配置。"
         if is_document_internal
-        else "检索已经完成；你只负责决定一次可执行动作。"
+        else
+        "外部任务：事实型动作只能使用 admitted_sources 中直接相关的来源；"
+        "没有合格来源时改为谨慎表达或 KEEP。"
     )
-    evidence_type_label = (
-        "DOCUMENT_INTERNAL" if is_document_internal else bundle.evidence_type.value
+    program_context = session_context.program_context
+    business_context = (
+        f"major={program_context.major_name}; region={program_context.employment_region}; "
+        f"enrollment_year={program_context.enrollment_year}"
+        if program_context is not None
+        else ""
     )
-    source_confidence_label = (
-        "NOT_APPLICABLE"
-        if is_document_internal
-        else bundle.source_confidence.value
-    )
+
     return (
-        "你是 Direct Rewrite 的统一裁决器。" + route_preamble +
-        "不得重新搜索、不得发明来源、不得把关键词相似当成事实支持。\n"
-        "来源准入规则：\n"
-        "1. 只有下方 admitted sources 可作为事实依据，最多选择3个 source_id。\n"
-        "2. 政府/教育主管部门正式文件、同层次同专业教学标准优先。其他专业、其他教育层次、"
-        "其他地区的培养方案只能作为背景，不能直接改写本专业的事实或制度。\n"
-        "3. 彩票、下载站、聚合站、营销软文、培训广告及主体不明页面不得使用。\n"
-        "4. AI answer 是综合线索；若没有合格 source，不得输出 FACT_CORRECTION、FACT_UPDATE、"
-        "EVIDENCE_AUGMENT 或 PARTIAL_SUPPORT_REWRITE。可选择 CAUTIOUS_REWRITE、"
-        "EDITORIAL_REWRITE 或 KEEP。\n"
-        "动作规则：\n"
-        "- FACT_CORRECTION：合格来源直接证明原文事实错误。\n"
-        "- FACT_UPDATE：合格来源直接证明事实已更新或过时。\n"
-        "- EVIDENCE_AUGMENT：只补充与原文同主体、同专业、同层次且确有必要的1项信息；"
-        "不得把搜索摘要扩写成教材或案例汇编。\n"
-        "- PARTIAL_SUPPORT_REWRITE：仅改支持或冲突的局部句，未触及内容原样保留。\n"
-        "- CAUTIOUS_REWRITE：处理绝对化、强因果、把计划写成既成事实等问题，不新增外部事实。\n"
-        "- EDITORIAL_REWRITE：仅改善原文结构与表达，不使用外部事实。\n"
-        "- KEEP：没有可靠且有价值的动作时必须 KEEP。来源不相关时不要为了提高覆盖率强行改写。\n"
-        "输出契约：\n"
-        "- target_text：除 KEEP 外必须逐字复制 paragraph_text 中最小完整目标句。"
-        "段落超过500字或事实型动作时禁止留空。\n"
-        "- rewrite_instruction：明确说明只改哪一句、保留哪些内容，并规定普通重写长度保持在"
-        "原段70%～150%；明确扩写最多180%，明确压缩不得低于60%。\n"
-        "- replacement_fact：只在事实纠错/更新时填写字符串；没有则返回空字符串，禁止 null。\n"
-        "- source_ids/source_urls：最多3个，只能从 admitted sources 选择；编辑/审慎动作通常为空。\n"
-        "- 不得要求在正文输出 [[source_id]]、URL 或任何内部标识。"
-        f"\n\nparagraph_id: {paragraph.paragraph_id}"
-        f"\nparagraph_text: {paragraph_context}"
-        f"\nquery_id: {bundle.query_id}"
-        f"\nquery: {bundle.query}"
-        f"\nsearch_target_text: {bundle.target_text}"
-        f"\nanswer: {answer}"
-        f"\nsource_confidence: {source_confidence_label}"
-        f"\nevidence_type: {evidence_type_label}"
-        f"\nadmitted_sources:\n{sources}"
-        f"\nstructured_context:\n{structured_block}"
-        f"\nsession_id: {session_context.session_id}"
-        f"\nquery_time_range: {query_time_range.start}~{query_time_range.end}"
-        "\n\n请返回 SearchRewriteDecision 对应的结构化结果。"
+        "你是人才培养方案的 Unified Judgment + First Rewrite 模型。"
+        "检索已经结束，不得再次搜索。一次调用完成是否修改、修改类型和最终局部改写。\n"
+        f"路由规则：{route_rule}\n"
+        "动作：FACT_CORRECTION、FACT_UPDATE、EVIDENCE_AUGMENT、"
+        "PARTIAL_SUPPORT_REWRITE、CAUTIOUS_REWRITE、EDITORIAL_REWRITE、KEEP。\n"
+        "输出要求：\n"
+        "1. KEEP：target_text、replacement_text、source_ids 均为空。\n"
+        "2. REWRITE：target_text 必须逐字复制 paragraph_text 中最小完整句；"
+        "replacement_text 必须是可直接替换该句的最终文本，不得输出整段。\n"
+        "3. replacement_text 必须保留目标句中的课程名、技术名、数字、单位、"
+        "制度强度和主体；除非 FACT_CORRECTION/FACT_UPDATE 有来源直接授权。\n"
+        "4. EVIDENCE_AUGMENT 最多补充一项必要信息；CAUTIOUS_REWRITE 只处理"
+        "绝对化、强因果或把目标写成既成结果；EDITORIAL_REWRITE 不新增事实。\n"
+        "5. source_ids 最多3个且只能来自 admitted_sources；正文不得出现URL或内部source标识。\n"
+        "6. reason 用一句话说明问题与修改目标；replacement_fact 仅事实纠错/更新时填写。\n"
+        "只返回以下必要字段：item_id、paragraph_id、search_rewrite_type、reason、"
+        "target_text、replacement_text、replacement_fact、source_ids。\n\n"
+        f"item_id={bundle.item_id}\n"
+        f"paragraph_id={paragraph.paragraph_id}\n"
+        f"business_context={business_context}\n"
+        f"query_time_range={query_time_range.start}~{query_time_range.end}\n"
+        f"query={bundle.query}\n"
+        f"search_target_text={bundle.target_text}\n"
+        f"paragraph_text=\n{paragraph_context}\n\n"
+        f"ai_search_answer={answer or '(none)'}\n"
+        f"admitted_sources=\n{sources}\n"
+        f"structured_context={structured_block}\n"
     )
 
 
@@ -2414,6 +2426,7 @@ class _SearchRewriteDecisionStructured(BaseModel):
     target_text: Any = None
     rewrite_instruction: Any = None
     replacement_fact: Any = None
+    replacement_text: Any = None
     source_ids: Any = None
     source_urls: Any = None
     answer: Any = None
@@ -2666,11 +2679,21 @@ def _normalize_search_rewrite_structured(
         row.get("eligible"),
         default=action is not SearchRewriteType.KEEP,
     )
+    replacement_text = _wire_text(
+        row.get("replacement_text")
+        or row.get("rewritten_text")
+        or row.get("replacement")
+    )
     if action is SearchRewriteType.KEEP:
         rewrite_required = False
         eligible = False
         source_ids = []
         source_urls = []
+        replacement_text = ""
+
+    rewrite_instruction = _wire_text(row.get("rewrite_instruction"))
+    if not rewrite_instruction and action is not SearchRewriteType.KEEP:
+        rewrite_instruction = _wire_text(row.get("reason")) or action.value
 
     public_rewrite_type = _wire_text(row.get("public_rewrite_type"))
     if not public_rewrite_type:
@@ -2704,8 +2727,9 @@ def _normalize_search_rewrite_structured(
         reason=_wire_text(row.get("reason")),
         basis=_wire_text(row.get("basis")),
         target_text=_wire_text(row.get("target_text")),
-        rewrite_instruction=_wire_text(row.get("rewrite_instruction")),
+        rewrite_instruction=rewrite_instruction,
         replacement_fact=_wire_text(row.get("replacement_fact")),
+        replacement_text=replacement_text,
         source_ids=source_ids,
         source_urls=source_urls,
         answer=(
@@ -2715,7 +2739,12 @@ def _normalize_search_rewrite_structured(
         ),
         evidence_type=evidence_type,
         source_confidence=source_confidence,
-        metadata={**dict(bundle.metadata), **metadata},
+        metadata={
+            **dict(bundle.metadata),
+            **metadata,
+            "unified_rewrite_generated": bool(replacement_text),
+            "direct_decision_source": "UNIFIED_JUDGMENT_WITH_FIRST_REWRITE",
+        },
         source_ids_by_paragraph=source_ids_by_paragraph,
     )
 
@@ -2846,3 +2875,236 @@ class QwenSearchRewriteJudgmentLlmClient:
             bundle=bundle,
             paragraph=paragraph,
         )
+
+
+class _ParagraphJudgmentStructured(BaseModel):
+    """Wire schema for the non-generative full-document Judgment seam."""
+
+    model_config = ConfigDict(extra="allow")
+
+    rewrite_required: Any = False
+    rewrite_type: Any = None
+    reason: Any = None
+    basis: Any = None
+    rewrite_instruction: Any = None
+    protected_constraints: Any = None
+    source_ids: Any = None
+    source_urls: Any = None
+
+
+class QwenParagraphJudgmentLlmClient:
+    """Paragraph-level decision adapter; it deliberately cannot emit prose."""
+
+    def __init__(
+        self,
+        chat_model: BaseChatModel,
+        *,
+        callbacks: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_name: str = "paragraph_judgment",
+    ) -> None:
+        self._chat = chat_model
+        self._callbacks = list(callbacks) if callbacks else []
+        self._metadata = dict(metadata) if metadata else {}
+        self._run_name = run_name.strip() or "paragraph_judgment"
+
+    def _config(self) -> dict[str, Any]:
+        config: dict[str, Any] = {"run_name": self._run_name}
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
+        if self._metadata:
+            config["metadata"] = self._metadata
+        return config
+
+    def judge_paragraph(
+        self,
+        paragraph: ParagraphRecord,
+        internal_claims: list[Hypothesis],
+        external_tasks: list[Hypothesis],
+        ai_search_bundles: list[AISearchEvidenceBundle],
+        structured_snapshots: list[dict[str, object]],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> ParagraphJudgmentDecision:
+        available_ids = list(
+            dict.fromkeys(
+                source_id for bundle in ai_search_bundles for source_id in bundle.source_ids
+            )
+        )
+        available_urls = list(
+            dict.fromkeys(
+                source_url for bundle in ai_search_bundles for source_url in bundle.source_urls
+            )
+        )
+        payload = {
+            "paragraph_id": paragraph.paragraph_id,
+            "paragraph": paragraph.original_content,
+            "internal_claims": [
+                {"id": item.hypothesis_id, "claim": item.text} for item in internal_claims
+            ],
+            "external_search_tasks": [
+                {"id": item.hypothesis_id, "claim": item.text, "query": item.verification_query}
+                for item in external_tasks
+            ],
+            "ai_search": [
+                {
+                    "answer": bundle.answer,
+                    "sources": [
+                        {
+                            "source_id": source.source_id,
+                            "url": source.url,
+                            "title": source.title,
+                            "summary": source.summary or source.snippet,
+                        }
+                        for source in bundle.sources[:5]
+                    ],
+                }
+                for bundle in ai_search_bundles
+            ],
+            "structured_snapshots": structured_snapshots,
+            "session_context": session_context.model_dump(mode="json"),
+            "query_time_range": query_time_range.model_dump(mode="json"),
+        }
+        prompt = (
+            "You are a paragraph Judgment node. Decide whether this one paragraph needs a "
+            "substantive rewrite. You MUST NOT write or return any replacement, target text, "
+            "or final paragraph. Return only JSON fields rewrite_required, rewrite_type, reason, "
+            "basis, rewrite_instruction, protected_constraints, source_ids, source_urls. "
+            "rewrite_type may only be FACT_CORRECTION, EVIDENCE_ENHANCEMENT, EDITORIAL_REWRITE, "
+            "or KEEP. Cautious wording is an instruction strategy, never a rewrite_type. "
+            "Choose source ids/urls only from provided sources.\n\n"
+            + json.dumps(payload, ensure_ascii=False)
+        )
+        parsed = _invoke_json_fallback(
+            self._chat,
+            prompt,
+            _ParagraphJudgmentStructured,
+            config=self._config(),
+        )
+        assert isinstance(parsed, _ParagraphJudgmentStructured)
+        row = parsed.model_dump()
+        raw_type = str(row.get("rewrite_type") or "KEEP").strip().upper()
+        aliases = {
+            "FACT_UPDATE": "FACT_CORRECTION",
+            "EVIDENCE_AUGMENT": "EVIDENCE_ENHANCEMENT",
+            "PARTIAL_SUPPORT_REWRITE": "EVIDENCE_ENHANCEMENT",
+            "CAUTIOUS_REWRITE": "EDITORIAL_REWRITE",
+        }
+        raw_type = aliases.get(raw_type, raw_type)
+        rewrite_type = (
+            ParagraphJudgmentRewriteType(raw_type)
+            if raw_type in {item.value for item in ParagraphJudgmentRewriteType}
+            else None
+        )
+        rewrite_required = str(row.get("rewrite_required") or "").lower() in {
+            "true",
+            "1",
+            "yes",
+        }
+        if raw_type == "KEEP" or rewrite_type is None:
+            rewrite_required = False
+            rewrite_type = None
+
+        def values(value: Any) -> list[str]:
+            items = value if isinstance(value, (list, tuple, set)) else [value]
+            return list(
+                dict.fromkeys(str(item).strip() for item in items if item and str(item).strip())
+            )
+
+        selected_ids = [item for item in values(row.get("source_ids")) if item in available_ids][:5]
+        selected_urls = [item for item in values(row.get("source_urls")) if item in available_urls][:5]
+        if selected_ids and not selected_urls:
+            source_url_by_id = {
+                source.source_id: source.url
+                for bundle in ai_search_bundles
+                for source in bundle.sources
+                if source.url
+            }
+            selected_urls = [source_url_by_id[item] for item in selected_ids if item in source_url_by_id]
+        has_sources = bool(available_ids)
+        has_answer = any((bundle.answer or "").strip() for bundle in ai_search_bundles)
+        return ParagraphJudgmentDecision(
+            paragraph_id=paragraph.paragraph_id,
+            rewrite_required=rewrite_required,
+            rewrite_type=rewrite_type,
+            reason=str(row.get("reason") or "").strip(),
+            basis=str(row.get("basis") or "").strip(),
+            rewrite_instruction=str(row.get("rewrite_instruction") or "").strip(),
+            protected_constraints=values(row.get("protected_constraints")),
+            source_ids=selected_ids,
+            source_urls=selected_urls,
+            evidence_type=(
+                AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
+                if has_sources
+                else AISearchEvidenceType.AI_SYNTHESIS_ANSWER_ONLY
+                if has_answer
+                else None
+            ),
+            source_confidence=(
+                AISearchSourceConfidence.MULTI_SOURCE
+                if has_sources
+                else AISearchSourceConfidence.ANSWER_ONLY
+                if has_answer
+                else AISearchSourceConfidence.UNKNOWN
+            ),
+            metadata={"judgment_provider": "qwen_openai_compatible"},
+        )
+
+
+class QwenParagraphRewriteLlmClient:
+    """Single-call prose adapter for the simplified full-document Rewrite node."""
+
+    def __init__(
+        self,
+        chat_model: BaseChatModel,
+        *,
+        callbacks: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_name: str = "paragraph_rewrite",
+    ) -> None:
+        self._chat = chat_model
+        self._callbacks = list(callbacks) if callbacks else []
+        self._metadata = dict(metadata) if metadata else {}
+        self._run_name = run_name.strip() or "paragraph_rewrite"
+
+    def rewrite_paragraph(
+        self,
+        *,
+        paragraph: ParagraphRecord,
+        decision: ParagraphJudgmentDecision,
+        sources: list[Source],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> str:
+        prompt = (
+            "You are the sole final Rewrite node. Produce one complete revised paragraph, "
+            "not commentary, JSON, citations, URLs, or analysis. The edit must be substantive "
+            "and follow the judgment instruction. Preserve every protected constraint. Do not "
+            "invent facts not present in the provided evidence.\n\n"
+            + json.dumps(
+                {
+                    "paragraph": paragraph.original_content,
+                    "rewrite_type": decision.rewrite_type.value if decision.rewrite_type else "KEEP",
+                    "instruction": decision.rewrite_instruction,
+                    "basis": decision.basis,
+                    "protected_constraints": decision.protected_constraints,
+                    "sources": [
+                        {"title": source.title, "content": source.snippet, "url": source.locator}
+                        for source in sources
+                    ],
+                    "session_context": session_context.model_dump(mode="json"),
+                    "query_time_range": query_time_range.model_dump(mode="json"),
+                },
+                ensure_ascii=False,
+            )
+        )
+        config: dict[str, Any] = {"run_name": self._run_name}
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
+        if self._metadata:
+            config["metadata"] = self._metadata
+        try:
+            result = self._chat.invoke(prompt, config=config)
+        except TypeError:
+            result = self._chat.invoke(prompt)
+        return _message_text(result).strip()

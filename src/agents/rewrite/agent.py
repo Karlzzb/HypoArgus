@@ -32,6 +32,37 @@ from domain import (
 )
 from infra.retrieval import RetrievalKind, Source
 
+_VALIDATION_REJECTION_COUNTERS = {
+    "EVIDENCE_REWRITE_WITHOUT_EVIDENCE": "rewrite_validation_rejection_count",
+    "TITLE_REMOVED": "title_removed_rejection_count",
+    "EXCESSIVE_DELETION": "excessive_deletion_rejection_count",
+    "CORE_CONTENT_DROPPED": "core_content_dropped_rejection_count",
+    "PROTECTED_VALUE_CHANGED": "protected_value_changed_rejection_count",
+    "UNSUPPORTED_EXTERNAL_FACT": "unsupported_external_fact_rejection_count",
+    "NORMATIVE_STRENGTH_CHANGED": "normative_strength_changed_rejection_count",
+    "INSUBSTANTIVE_OR_NO_OP": "insubstantive_rewrite_rejection_count",
+    "MALFORMED_STRUCTURE": "malformed_structure_rejection_count",
+}
+_SUPERFICIAL_CANONICAL_FORMS = (
+    ("in order to ensure", "ensure"),
+    ("remain unchanged", "keep unchanged"),
+    ("shall", "must"),
+    ("为了确保", "确保"),
+    ("保持不变", "维持不变"),
+)
+_STRONG_NORMATIVE_MARKERS = (
+    "严格禁止", "严禁", "不得", "禁止", "必须", "应当", "负责",
+    "mandatory", "must not", "must", "shall", "required", "responsible for",
+)
+_WEAK_NORMATIVE_MARKERS = (
+    "建议", "鼓励", "宜", "可", "recommended", "encouraged", "should", "participate in",
+)
+_UNSUPPORTED_ADDITION_MARKERS = (
+    "postgresql", "postgre sql", "人工智能", "大数据", "区块链", "云计算",
+    "business analysis", "product management", "institutional policy", "新增课程",
+    "开设课程", "公文模板", "政策依据",
+)
+
 
 @dataclass
 class ParagraphRewriteOutcome:
@@ -108,6 +139,8 @@ def _is_substantive(
     proposal_compact = "".join((proposal or "").split())
     if not proposal_compact or proposal_compact == original_compact:
         return False
+    if _canonical_superficial_text(original) == _canonical_superficial_text(proposal):
+        return False
     # A fact correction may legitimately replace a single number or name.  The
     # other two types must change more than a punctuation/single-character edit.
     if rewrite_type is ParagraphJudgmentRewriteType.FACT_CORRECTION:
@@ -119,6 +152,110 @@ def _is_substantive(
         if tag != "equal"
     )
     return changed >= 2
+
+
+def _canonical_superficial_text(value: str) -> str:
+    normalized = (value or "").casefold()
+    for replacement, canonical in _SUPERFICIAL_CANONICAL_FORMS:
+        normalized = normalized.replace(replacement, canonical)
+    return re.sub(r"[\W_]+", "", normalized)
+
+
+def _protected_values(original: str, decision: ParagraphJudgmentDecision) -> set[str]:
+    values = {
+        match.group(0).strip()
+        for match in re.finditer(
+            r"\b\d+(?:\.\d+)?\s*(?:%|credits?|class\s*hours?|hours?|weeks?|months?|years?|times?)\b|"
+            r"\d+(?:\.\d+)?\s*(?:%|学分|课时|学时|小时|周|个月|月|年|人|次)",
+            original or "",
+            re.I,
+        )
+    }
+    values.update(
+        match.group(0).strip()
+        for match in re.finditer(
+            r"(?:不低于|不少于|不得超过|至少|每隔|每)[^。；，,]{0,12}(?:一次|次|年|月|周|学时|小时|人|%)",
+            original or "",
+        )
+    )
+    values.update(
+        constraint
+        for constraint in decision.protected_constraints
+        if constraint and constraint in (original or "")
+    )
+    return values
+
+
+def _semantic_unit_tokens(value: str) -> set[str]:
+    tokens: set[str] = set()
+    for word in re.findall(r"[A-Za-z][A-Za-z0-9+#.-]{2,}|[\u4e00-\u9fff]{2,}", value or ""):
+        if re.fullmatch(r"[\u4e00-\u9fff]+", word):
+            tokens.update(word[index : index + 2] for index in range(len(word) - 1))
+        else:
+            tokens.add(word.casefold())
+    return {
+        token
+        for token in tokens
+        if token not in {
+            "本专业", "专业", "课程", "教学", "学生", "要求", "相关", "进行", "通过", "能力",
+            "培养", "可以", "应当", "the", "and", "for", "with", "that",
+        }
+    }
+
+
+def _drops_core_content(original: str, proposal: str) -> bool:
+    """Detect loss of several independent clauses without relying on length."""
+
+    units = [
+        _semantic_unit_tokens(unit)
+        for unit in re.split(r"[。！？；;.!?\n]+", original or "")
+        if len(re.sub(r"\s+", "", unit)) >= 10
+    ]
+    units = [unit for unit in units if unit]
+    if len(units) < 3:
+        return False
+    proposal_tokens = _semantic_unit_tokens(proposal)
+    covered = sum(bool(unit.intersection(proposal_tokens)) for unit in units)
+    return covered < max(2, (len(units) * 3 + 4) // 5)
+
+
+def _weakens_normative_strength(original: str, proposal: str) -> bool:
+    original_text = (original or "").casefold()
+    proposal_text = (proposal or "").casefold()
+    original_strong = any(marker.casefold() in original_text for marker in _STRONG_NORMATIVE_MARKERS)
+    proposal_strong = any(marker.casefold() in proposal_text for marker in _STRONG_NORMATIVE_MARKERS)
+    proposal_weak = any(marker.casefold() in proposal_text for marker in _WEAK_NORMATIVE_MARKERS)
+    return original_strong and (not proposal_strong or proposal_weak)
+
+
+def _explicitly_authorizes_normative_change(
+    decision: ParagraphJudgmentDecision,
+    has_external_evidence: bool,
+) -> bool:
+    return bool(
+        has_external_evidence
+        and re.search(
+            r"(?:weaken|downgrade|normative|mandatory|must|shall|弱化|降低|规范性|强制)",
+            decision.rewrite_instruction or "",
+            re.I,
+        )
+    )
+
+
+def _unsupported_internal_addition(original: str, proposal: str) -> bool:
+    original_text = (original or "").casefold()
+    proposal_text = (proposal or "").casefold()
+    if set(re.findall(r"(?<!\w)\d+(?:\.\d+)?%?(?!\w)", proposal_text)) - set(
+        re.findall(r"(?<!\w)\d+(?:\.\d+)?%?(?!\w)", original_text)
+    ):
+        return True
+    if any(marker in proposal_text and marker not in original_text for marker in _UNSUPPORTED_ADDITION_MARKERS):
+        return True
+    external_markers = ("policy", "regulation", "standard", "guideline", "official data", "政策", "法规", "标准", "指南")
+    return any(
+        marker in proposal_text and marker not in original_text
+        for marker in external_markers
+    )
 
 
 def _max_workers() -> int:
@@ -161,6 +298,20 @@ def _deterministic_quality_error(
     if original_lines and original_lines[0].startswith("#"):
         if original_lines[0] not in (proposal or ""):
             return "TITLE_REMOVED"
+
+    if _drops_core_content(original, proposal):
+        return "CORE_CONTENT_DROPPED"
+    if not has_external_evidence:
+        protected = _protected_values(original, decision)
+        if any(value not in proposal for value in protected):
+            return "PROTECTED_VALUE_CHANGED"
+        if _unsupported_internal_addition(original, proposal):
+            return "UNSUPPORTED_EXTERNAL_FACT"
+    if _weakens_normative_strength(original, proposal) and not _explicitly_authorizes_normative_change(
+        decision,
+        has_external_evidence,
+    ):
+        return "NORMATIVE_STRENGTH_CHANGED"
 
     if not has_external_evidence:
         protected = [
@@ -209,10 +360,12 @@ def rewrite_paragraphs(
             "rewrite_validation_rejection_count": 0,
             "title_removed_rejection_count": 0,
             "excessive_deletion_rejection_count": 0,
+            "core_content_dropped_rejection_count": 0,
             "protected_value_changed_rejection_count": 0,
             "unsupported_external_fact_rejection_count": 0,
             "normative_strength_changed_rejection_count": 0,
             "insubstantive_rewrite_rejection_count": 0,
+            "malformed_structure_rejection_count": 0,
             "rewrite_success_count": 0,
             "rewrite_max_concurrency": _max_workers(),
             "repair_call_count": 0,
@@ -398,15 +551,7 @@ def rewrite_paragraphs(
                 int(outcome.diagnostics["rewrite_call_count"]) + 1
             )
         if error is not None:
-            outcome.errors.append(f"[rewrite] {paragraph_id}: {error}")
-            rejection_counter = {
-                "TITLE_REMOVED": "title_removed_rejection_count",
-                "EXCESSIVE_DELETION": "excessive_deletion_rejection_count",
-                "PROTECTED_VALUE_CHANGED": "protected_value_changed_rejection_count",
-                "UNSUPPORTED_EXTERNAL_FACT": "unsupported_external_fact_rejection_count",
-                "NORMATIVE_STRENGTH_CHANGED": "normative_strength_changed_rejection_count",
-                "INSUBSTANTIVE_OR_NO_OP": "insubstantive_rewrite_rejection_count",
-            }.get(error)
+            rejection_counter = _VALIDATION_REJECTION_COUNTERS.get(error)
             if rejection_counter is not None:
                 outcome.diagnostics["deterministic_validation_failure_count"] = (
                     int(outcome.diagnostics["deterministic_validation_failure_count"]) + 1
@@ -414,9 +559,12 @@ def rewrite_paragraphs(
                 outcome.diagnostics["rewrite_validation_rejection_count"] = (
                     int(outcome.diagnostics["rewrite_validation_rejection_count"]) + 1
                 )
-                outcome.diagnostics[rejection_counter] = (
-                    int(outcome.diagnostics[rejection_counter]) + 1
-                )
+                if rejection_counter != "rewrite_validation_rejection_count":
+                    outcome.diagnostics[rejection_counter] = (
+                        int(outcome.diagnostics[rejection_counter]) + 1
+                    )
+            else:
+                outcome.errors.append(f"[rewrite] {paragraph_id}: {error}")
             continue
         assert proposal is not None and metadata is not None
         outcome.proposed_rewrites[paragraph_id] = proposal

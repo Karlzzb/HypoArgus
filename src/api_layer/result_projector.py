@@ -7,6 +7,7 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
+from agents.retrieval.source_quality import web_source_blacklist_reason
 from agents.rewrite_loop.contract import RewriteMetadata
 from api_layer.talent_models import (
     DiagnosisItem,
@@ -594,7 +595,7 @@ def _direct_ai_search_sources(state: dict[str, Any]) -> dict[str, Source]:
             continue
         for row in bundle.sources:
             source_id = (row.source_id or "").strip()
-            if not source_id:
+            if not source_id or web_source_blacklist_reason(row) is not None:
                 continue
             snippet = (
                 row.summary
@@ -936,6 +937,8 @@ class DiagnosisResultProjector:
             source.source_id: source
             for rows in citations.values()
             for source in rows
+            if source.kind is not RetrievalKind.NETWORK
+            or web_source_blacklist_reason(source) is None
         }
         # Direct AI Search sources are intentionally not written to the legacy
         # CitationRecord channel.  Merge them only for public projection and
@@ -1443,11 +1446,29 @@ class DiagnosisResultProjector:
                 rewrite_validation_rejection_count=int(
                     flow_metrics.get("rewrite_validation_rejection_count", 0)
                 ),
+                title_removed_rejection_count=int(flow_metrics.get("title_removed_rejection_count", 0)),
+                excessive_deletion_rejection_count=int(flow_metrics.get("excessive_deletion_rejection_count", 0)),
+                core_content_dropped_rejection_count=int(flow_metrics.get("core_content_dropped_rejection_count", 0)),
+                protected_value_changed_rejection_count=int(flow_metrics.get("protected_value_changed_rejection_count", 0)),
+                unsupported_external_fact_rejection_count=int(flow_metrics.get("unsupported_external_fact_rejection_count", 0)),
+                normative_strength_changed_rejection_count=int(flow_metrics.get("normative_strength_changed_rejection_count", 0)),
+                insubstantive_rewrite_rejection_count=int(flow_metrics.get("insubstantive_rewrite_rejection_count", 0)),
+                web_source_count_before_blacklist=int(flow_metrics.get("web_source_count_before_blacklist", 0)),
+                web_source_count_after_blacklist=int(flow_metrics.get("web_source_count_after_blacklist", 0)),
+                web_source_blacklist_rejection_count=int(flow_metrics.get("web_source_blacklist_rejection_count", 0)),
+                web_source_blacklist_rejection_by_reason=dict(flow_metrics.get("web_source_blacklist_rejection_by_reason") or {}),
+                blacklisted_source_rejection_count=int(flow_metrics.get("blacklisted_source_rejection_count", 0)),
+                source_applicability_rejection_count=int(flow_metrics.get("source_applicability_rejection_count", 0)),
+                source_applicability_rejection_by_reason=dict(flow_metrics.get("source_applicability_rejection_by_reason") or {}),
                 internal_claim_rewrite_count=int(flow_metrics.get("internal_claim_rewrite_count", 0)),
                 judgment_ms=int(flow_metrics.get("judgment_ms", 0)),
                 rewrite_ms=int(flow_metrics.get("rewrite_ms", 0)),
                 parallel_retrieval_ms=int(flow_metrics.get("parallel_retrieval_ms", 0)),
-                total_ms=int(flow_metrics.get("total_ms", 0)),
+                total_ms=int(
+                    dict(state.get("timings_ms") or {}).get(
+                        "total_ms", flow_metrics.get("total_ms", 0)
+                    )
+                ),
                 generated_external_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_external_hypothesis_count", 0)),
                 generated_internal_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_internal_hypothesis_count", 0)),
                 generated_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_hypothesis_count", 0)),

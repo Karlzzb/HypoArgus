@@ -129,6 +129,13 @@ class RetrievalDiagnostics(BaseModel):
     structured_tool_call_count: int = 0
     structured_snapshot_count: int = 0
     structured_no_data_count: int = 0
+    web_source_count_before_blacklist: int = 0
+    web_source_count_after_blacklist: int = 0
+    web_source_blacklist_rejection_count: int = 0
+    web_source_blacklist_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
+    blacklisted_source_rejection_count: int = 0
+    source_applicability_rejection_count: int = 0
+    source_applicability_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
     judge_batch_count: int = 0
     legacy_judge_call_count: int = 0
     gap_retrieval_count: int = 0
@@ -572,12 +579,18 @@ def map_retrieval_diagnostics(
         search_rewrite_bundle_count=int(
             metrics.get("search_rewrite_bundle_count", 0)
         ),
-        web_search_call_count=int(calls.get("web_search", 0)),
+        web_search_call_count=max(
+            int(calls.get("web_search", 0)),
+            int(metrics.get("web_search_call_count", 0)),
+            int(metrics.get("ai_search_success_count", 0)),
+        ),
         web_fetch_call_count=int(calls.get("web_fetch", 0)),
         kb_call_count=int(calls.get("public_kb_retrieve", 0))
         + int(calls.get("selected_kb_retrieve", 0)),
-        structured_scene_llm_call_count=int(
-            structured.get("intent_llm_call_count", structured.get("structured_scene_llm_call_count", 0))
+        structured_scene_llm_call_count=max(
+            int(structured.get("intent_llm_call_count", 0)),
+            int(structured.get("structured_scene_llm_call_count", 0)),
+            int(structured.get("structured_intent_call_count", 0)),
         ),
         structured_intent_call_count=int(
             structured.get(

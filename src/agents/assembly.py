@@ -1289,6 +1289,10 @@ def _parallel_retrieval_outcome_patch(
     diagnostics["web_search_success_count"] = int(
         diagnostics.get("web_search_success_count", diagnostics.get("ai_search_success_count", 0))
     )
+    diagnostics["web_search_call_count"] = max(
+        int(diagnostics.get("web_search_call_count", 0)),
+        int(diagnostics["web_search_success_count"]),
+    )
     return {
         "internal_claims": internal_claims,
         "external_search_tasks": external_search_tasks,
@@ -1538,17 +1542,22 @@ def _post_process_node(_agents: Agents) -> NodeFn:
         diagnostics.setdefault("parallel_retrieval_ms", timings.get("parallel_retrieval_ms", 0))
         diagnostics.setdefault("judgment_ms", timings.get("judgment_ms", 0))
         diagnostics.setdefault("rewrite_ms", timings.get("rewrite_ms", 0))
-        diagnostics["total_ms"] = sum(
+        total_ms = sum(
             int(value)
             for key, value in timings.items()
-            if key.endswith("_ms") and isinstance(value, (int, float))
+            if key.endswith("_ms")
+            and key != "total_ms"
+            and isinstance(value, (int, float))
         )
+        timings["total_ms"] = total_ms
+        diagnostics["total_ms"] = total_ms
         return {
             "retrieval_diagnostics": diagnostics,
             "rewrite_diagnostics": {
                 **dict(state.get("rewrite_diagnostics", {})),
                 **diagnostics,
             },
+            "timings_ms": timings,
         }
 
     return post_process_node

@@ -225,6 +225,20 @@ class ResultSummary(BaseModel):
     rewrite_call_count: int = 0
     rewrite_success_count: int = 0
     rewrite_validation_rejection_count: int = 0
+    title_removed_rejection_count: int = 0
+    excessive_deletion_rejection_count: int = 0
+    core_content_dropped_rejection_count: int = 0
+    protected_value_changed_rejection_count: int = 0
+    unsupported_external_fact_rejection_count: int = 0
+    normative_strength_changed_rejection_count: int = 0
+    insubstantive_rewrite_rejection_count: int = 0
+    web_source_count_before_blacklist: int = 0
+    web_source_count_after_blacklist: int = 0
+    web_source_blacklist_rejection_count: int = 0
+    web_source_blacklist_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
+    blacklisted_source_rejection_count: int = 0
+    source_applicability_rejection_count: int = 0
+    source_applicability_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
     internal_claim_rewrite_count: int = 0
     judgment_ms: int = 0
     rewrite_ms: int = 0

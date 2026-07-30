@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Protocol
 
+from agents.retrieval.source_quality import filter_web_bundle_sources
 from domain import (
     AISearchEvidenceBundle,
     AISearchEvidenceType,
@@ -194,7 +195,14 @@ def judge_paragraphs(
         paragraph_id = paragraph.paragraph_id
         claims = internal_by_paragraph.get(paragraph_id, [])
         tasks = external_by_paragraph.get(paragraph_id, [])
-        bundles = bundles_by_paragraph.get(paragraph_id, [])
+        bundles = [
+            filter_web_bundle_sources(
+                bundle,
+                paragraph=paragraph,
+                session_context=session_context,
+            )[0]
+            for bundle in bundles_by_paragraph.get(paragraph_id, [])
+        ]
         snapshots = snapshots_by_paragraph.get(paragraph_id, [])
         if llm is None or not (claims or tasks or bundles or snapshots):
             decision = _fallback_decision(paragraph, claims, tasks, bundles, snapshots)

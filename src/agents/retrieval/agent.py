@@ -41,6 +41,7 @@ from agents.retrieval.contract import (
     map_decisions,
     map_retrieval_diagnostics,
 )
+from agents.retrieval.source_quality import SourceFilterMetrics, filter_web_bundle_sources
 from domain import (
     AISearchEvidenceBundle,
     AISearchEvidenceType,
@@ -736,6 +737,27 @@ def real_retrieval(
             for bundle in list(task_metrics.get("ai_search_bundles") or [])
         ]
     )
+    paragraph_by_id = {paragraph.paragraph_id: paragraph for paragraph in paragraph_list}
+    source_filter_metrics = SourceFilterMetrics()
+    curated_bundles: dict[str, AISearchEvidenceBundle] = {}
+    for item_id, bundle in ai_search_bundles.items():
+        filtered, bundle_metrics = filter_web_bundle_sources(
+            bundle,
+            paragraph=paragraph_by_id.get(bundle.paragraph_id),
+            session_context=session_context,
+        )
+        source_filter_metrics.add(bundle_metrics)
+        paragraph = paragraph_by_id.get(filtered.paragraph_id)
+        curated_bundles[item_id] = (
+            _curate_ai_search_bundle(
+                filtered,
+                paragraph=paragraph,
+                session_context=session_context,
+            )
+            if paragraph is not None
+            else filtered
+        )
+    ai_search_bundles = curated_bundles
     ai_search_bundles = {
         item_id: bundle
         for item_id, bundle in ai_search_bundles.items()
@@ -754,6 +776,27 @@ def real_retrieval(
     diagnostics.search_rewrite_keep_count = 0
     diagnostics.search_rewrite_required_count = 0
     diagnostics.search_rewrite_decision_count = 0
+    diagnostics.web_source_count_before_blacklist = (
+        source_filter_metrics.web_source_count_before_blacklist
+    )
+    diagnostics.web_source_count_after_blacklist = (
+        source_filter_metrics.web_source_count_after_blacklist
+    )
+    diagnostics.web_source_blacklist_rejection_count = (
+        source_filter_metrics.web_source_blacklist_rejection_count
+    )
+    diagnostics.web_source_blacklist_rejection_by_reason = (
+        source_filter_metrics.web_source_blacklist_rejection_by_reason
+    )
+    diagnostics.blacklisted_source_rejection_count = (
+        source_filter_metrics.web_source_blacklist_rejection_count
+    )
+    diagnostics.source_applicability_rejection_count = (
+        source_filter_metrics.source_applicability_rejection_count
+    )
+    diagnostics.source_applicability_rejection_by_reason = (
+        source_filter_metrics.source_applicability_rejection_by_reason
+    )
     return RetrievalOutcome(
         citations=citations,
         decisions=decisions,

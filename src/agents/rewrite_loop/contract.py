@@ -82,6 +82,8 @@ class RewriteActionUnit(BaseModel):
     effective_verdict: EvidenceVerdict
     rewrite_mode: RewriteMode
     selected_action: str
+    rewrite_instruction: str = ""
+    replacement_fact: str = ""
     allowed_assertions: list[str] = Field(default_factory=list)
     forbidden_assertions: list[str] = Field(default_factory=list)
     supporting_citation_ids: list[str] = Field(default_factory=list)
@@ -180,6 +182,11 @@ class RewriteMetadata(BaseModel):
     claim_type: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
     rewrite_policy: RewritePolicy = RewritePolicy.NO_OP
     rewrite_execution_kind: RewriteExecutionKind = RewriteExecutionKind.PRESERVE_EXACT
+    search_rewrite_type: str = ""
+    source_urls: list[str] = Field(default_factory=list)
+    evidence_type: str = ""
+    source_confidence: str = ""
+    direct_decision_source: str = ""
 
 
 class RewriteLoopOutcome(BaseModel):
@@ -233,6 +240,9 @@ class RewriteLoopOutcome(BaseModel):
     safe_editorial_rewrite_count: int = 0
     safe_rewrite_llm_call_count: int = 0
     safe_generated_rewrite_count: int = 0
+    direct_rewrite_attempt_count: int = 0
+    direct_rewrite_success_count: int = 0
+    direct_rewrite_failure_count: int = 0
     safe_candidate_paragraph_count: int = 0
     skipped_paragraph_count: int = 0
     blocked_reason_counts: dict[str, int] = Field(default_factory=dict)

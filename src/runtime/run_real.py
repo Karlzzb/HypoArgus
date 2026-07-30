@@ -41,6 +41,7 @@ from infra.llm_adapters import (
     QwenHypothesisLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
+    QwenSearchRewriteJudgmentLlmClient,
 )
 from infra.llm_provider import build_node_chat_model, build_qwen_chat_model
 from infra.observability import build_langfuse_callback
@@ -134,6 +135,7 @@ def run_real_pipeline(
         hitl1_gate=hitl1_gate or CliHitl1Gate(),  # type: ignore[arg-type]
         hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
         rewrite_llm=QwenRewriteLlmClient(rewrite_chat),
+        search_rewrite_llm=QwenSearchRewriteJudgmentLlmClient(rewrite_chat),
         hitl2_gate=hitl2_gate or CliHitl2Gate(),  # type: ignore[arg-type]
         retrieval_runtime=lazy_search_agent_runtime(),  # Structured Intent + Evidence Judge 均启用；进程级单例。
     )
@@ -363,6 +365,7 @@ async def arun_real_pipeline(
         hitl1_gate=InterruptHitl1Gate(),
         hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
         rewrite_llm=QwenRewriteLlmClient(rewrite_chat),
+        search_rewrite_llm=QwenSearchRewriteJudgmentLlmClient(rewrite_chat),
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=lazy_search_agent_runtime(),  # CLI 一次性路径同样可用真实检索（PRD story 14）。
     )

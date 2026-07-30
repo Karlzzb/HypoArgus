@@ -41,7 +41,7 @@ BISHENG_MODEL_ID = os.environ.get("BISHENG_MODEL_ID", "12")
 PARSE_LLM_TEMPERATURE = float(os.environ.get("PARSE_LLM_TEMPERATURE", "0.3"))
 PARSE_LLM_TIMEOUT = int(os.environ.get("PARSE_LLM_TIMEOUT", "180"))
 PARSE_LLM_MAX_RETRIES = int(os.environ.get("PARSE_LLM_MAX_RETRIES", "2"))
-PARSE_LLM_MAX_TOKENS = int(os.environ.get("PARSE_LLM_MAX_TOKENS", "8192"))  # 单次最大输出 token；默认 4096 会截断大树的 JSON
+PARSE_LLM_MAX_TOKENS = int(os.environ.get("PARSE_LLM_MAX_TOKENS", "16384"))  # 单次最大输出 token；默认值调高，减少大树 JSON 被截断
 
 # ---------- 解构 Agent loop 规则（ADR-0014）----------
 LOOP_MAX_ITERS = int(os.environ.get("LOOP_MAX_ITERS", "3"))

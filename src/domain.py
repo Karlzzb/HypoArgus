@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from enum import StrEnum
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class ArgumentType(StrEnum):
@@ -171,6 +172,27 @@ class RewriteMode(StrEnum):
     CAUTIOUS_REWRITE = "CAUTIOUS_REWRITE"
     EDITORIAL_REWRITE = "EDITORIAL_REWRITE"
     REJECTED_HYPOTHESIS_CONSTRAINT = "REJECTED_HYPOTHESIS_CONSTRAINT"
+
+
+class SearchRewriteType(StrEnum):
+    FACT_CORRECTION = "FACT_CORRECTION"
+    FACT_UPDATE = "FACT_UPDATE"
+    EVIDENCE_AUGMENT = "EVIDENCE_AUGMENT"
+    PARTIAL_SUPPORT_REWRITE = "PARTIAL_SUPPORT_REWRITE"
+    CAUTIOUS_REWRITE = "CAUTIOUS_REWRITE"
+    EDITORIAL_REWRITE = "EDITORIAL_REWRITE"
+    KEEP = "KEEP"
+
+
+class AISearchEvidenceType(StrEnum):
+    MULTI_SOURCE_SYNTHESIS = "MULTI_SOURCE_SYNTHESIS"
+    AI_SYNTHESIS_ANSWER_ONLY = "AI_SYNTHESIS_ANSWER_ONLY"
+
+
+class AISearchSourceConfidence(StrEnum):
+    ANSWER_ONLY = "ANSWER_ONLY"
+    MULTI_SOURCE = "MULTI_SOURCE"
+    UNKNOWN = "UNKNOWN"
 
 
 class ClaimType(StrEnum):
@@ -372,6 +394,8 @@ class RewriteEligibility(BaseModel):
     target_text: str = ""
     evidence_requirement: str = ""
     selected_action: str = ""
+    rewrite_instruction: str = ""
+    replacement_fact: str = ""
     decision_actionable: bool = False
     claim_type: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
     rewrite_policy: RewritePolicy = RewritePolicy.NO_OP
@@ -399,6 +423,93 @@ class RewriteEligibilitySummary(BaseModel):
     blocked_reason_counts: dict[str, int] = Field(default_factory=dict)
     rewrite_mode_counts: dict[str, int] = Field(default_factory=dict)
     claim_direction_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class AISearchSource(BaseModel):
+    source_id: str
+    url: str | None = None
+    title: str = ""
+    snippet: str = ""
+    summary: str = ""
+    site_name: str = ""
+    published_at: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AISearchEvidenceBundle(BaseModel):
+    item_id: str
+    paragraph_id: str = ""
+    task_id: str = ""
+    query_id: str = ""
+    query: str = ""
+    target_text: str = ""
+    answer: str | None = None
+    sources: list[AISearchSource] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
+    source_urls: list[str] = Field(default_factory=list)
+    source_confidence: AISearchSourceConfidence = AISearchSourceConfidence.UNKNOWN
+    evidence_type: AISearchEvidenceType = AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SearchRewriteDecision(BaseModel):
+    item_id: str
+    paragraph_id: str = ""
+    rewrite_required: bool = True
+    eligible: bool = True
+    search_rewrite_type: SearchRewriteType = SearchRewriteType.KEEP
+    public_rewrite_type: str = "SAFE_EDITORIAL"
+    reason: str = ""
+    basis: str = ""
+    # Exact paragraph-local execution contract produced by Unified Judgment.
+    # ``target_text`` should be copied from the paragraph when a local edit is
+    # intended; an empty target authorises a paragraph-level rewrite.
+    target_text: str = ""
+    rewrite_instruction: str = ""
+    replacement_fact: str = ""
+    source_ids: list[str] = Field(default_factory=list)
+    source_urls: list[str] = Field(default_factory=list)
+    answer: str | None = None
+    evidence_type: AISearchEvidenceType | None = None
+    source_confidence: AISearchSourceConfidence = AISearchSourceConfidence.UNKNOWN
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    source_ids_by_paragraph: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator(
+        "item_id",
+        "paragraph_id",
+        "public_rewrite_type",
+        "reason",
+        "basis",
+        "target_text",
+        "rewrite_instruction",
+        "replacement_fact",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_nullable_text(cls, value: Any) -> str:
+        """Normalize provider ``null`` fields without spending a repair call.
+
+        Qwen structured output occasionally emits ``replacement_fact: null`` or
+        another optional-looking text field as ``null``.  These fields are
+        semantically empty strings in the Direct contract; rejecting the whole
+        object and invoking a second LLM call only adds latency and cost.
+        """
+
+        return "" if value is None else str(value)
+
+    @field_validator("source_ids", "source_urls", mode="before")
+    @classmethod
+    def _coerce_nullable_lists(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, set)):
+            return [
+                str(item).strip()
+                for item in value
+                if item is not None and str(item).strip()
+            ]
+        return [str(value).strip()] if value is not None and str(value).strip() else []
 
 
 class MergeDecision(BaseModel):

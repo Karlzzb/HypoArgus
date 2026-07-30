@@ -160,6 +160,30 @@ def _hypothesis_id(paragraph_id: str, query: str) -> str:
     return f"peh-{digest}"
 
 
+def _rule_relation(claim_type: ClaimType, anchor: str) -> HypothesisRelation:
+    """Choose a conservative revision relation instead of defaulting to OPPOSE."""
+
+    if claim_type in {
+        ClaimType.EMPIRICAL_OUTCOME,
+        ClaimType.EXTERNAL_COMPLIANCE,
+        ClaimType.CAUSAL_CLAIM,
+        ClaimType.EXTERNAL_QUANTIFIED_CLAIM,
+    }:
+        return HypothesisRelation.OPPOSE
+    if claim_type in {
+        ClaimType.NORMATIVE_REQUIREMENT,
+        ClaimType.PROGRAM_CONFIGURATION,
+        ClaimType.METADATA_FACT,
+        ClaimType.FORM_FIELD,
+        ClaimType.INTERNAL_ARITHMETIC,
+        ClaimType.INTERNAL_CONSISTENCY,
+    }:
+        return HypothesisRelation.ADVANCE
+    if re.search(r"(?:缺少|未说明|未明确|范围|口径|条件|适用)", anchor or ""):
+        return HypothesisRelation.EXPAND
+    return HypothesisRelation.ADVANCE
+
+
 def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
     query = anchor or record.summary or record.original_content[:300]
     # ``Hypothesis.text`` is the proposition decided by Evidence Judge, never
@@ -172,9 +196,10 @@ def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
         hypothesis_text=preliminary_text,
         paragraph_id=record.paragraph_id,
     )
+    relation = _rule_relation(claim_type_decision.claim_type, anchor)
     route = select_verification_route(
         claim_type_decision.claim_type,
-        relation=HypothesisRelation.OPPOSE,
+        relation=relation,
     )
     internal_hypotheses = {
         ClaimType.INTERNAL_ARITHMETIC: (
@@ -205,12 +230,19 @@ def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
         EvidenceVerdict.INCONCLUSIVE,
         claim_type_decision.claim_type,
     )
+    supported_action = (
+        f"定位原文主张‘{anchor}’，在不改变主体、数字和制度强度的前提下优化结构与限定口径。"
+        if relation is HypothesisRelation.ADVANCE
+        else f"定位原文主张‘{anchor}’，仅补充检索证据能够直接证明的缺失背景或适用边界，并绑定真实Citation。"
+        if relation is HypothesisRelation.EXPAND
+        else f"定位原文主张‘{anchor}’并完成证据增强：保留证据能够直接支持的事实，在对应句紧贴真实准入Citation；证据给出时间、范围或统计口径时同步补充限定。不得只原样返回原文。"
+    )
     return Hypothesis(
         hypothesis_id=_hypothesis_id(record.paragraph_id, query),
         argument_id="",
         paragraph_id=record.paragraph_id,
         text=text,
-        relation=HypothesisRelation.OPPOSE,
+        relation=relation,
         status=HypothesisStatus.PENDING,
         confidence=0.65,
         hypothesis_type=HypothesisType.PARAGRAPH_EVIDENCE_REVISION,
@@ -222,11 +254,7 @@ def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
             "能够直接对应原文主体、对象、数值、时间或制度口径的官方文件、专业标准、"
             "学校公开材料、合作主体公开信息或其他可追溯一手来源。"
         ),
-        supported_action=(
-            f"定位原文主张“{anchor}”并完成证据增强：保留证据能够直接支持的事实，"
-            "在对应句紧贴真实准入Citation；证据给出时间、范围或统计口径时同步补充限定。"
-            "不得只原样返回原文。"
-        ),
+        supported_action=supported_action,
         refuted_action=(
             f"定位并纠正原文主张“{anchor}”：仅采用反驳证据能够直接证明的主体、对象、"
             "关系、范围和口径，删除被证据否定的内容并紧贴真实Citation。"

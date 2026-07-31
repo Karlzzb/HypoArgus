@@ -136,6 +136,10 @@ CREATED/RUNNING → FAILED
 - `404 JOB_NOT_FOUND`：任务不存在。
 - `409 RESULT_NOT_READY`：任务结果尚未生成。
 - `413 FILE_TOO_LARGE`：上传文件超过 50 MB。
+- `503 BOCHA_INSUFFICIENT_BALANCE`：Bocha 账户余额不足、已停用或欠费，未创建任务。
+- `503 BOCHA_BALANCE_CHECK_FAILED`：Bocha 余额预检无法完成，服务按失败关闭处理，未创建任务。
+- `503 BOCHA_BALANCE_RESPONSE_INVALID`：Bocha 余额响应不符合契约，未创建任务。
+- `503 BOCHA_AUTHENTICATION_FAILED`：Bocha 鉴权失败，未创建任务。
 - `500 JOB_FAILED`：后台任务执行失败。
 - `500 INTERNAL_ERROR`：服务内部错误。
 
@@ -339,7 +343,9 @@ X-User-Id: <创建任务时使用的用户 ID>
 
 ## 3. 创建全文修订任务
 
-该接口用于提交完整培养方案。请求可以上传 PDF/DOCX 文件，也可以直接传入 Markdown/纯文本。正常调用时选择一种；如果调试工具在上传文件时仍附带了未勾选的旧 `text` 值，服务端以 `file` 为准并忽略 `text`。文件会调用 MinerU 转换，文本会直接进入切分流程。
+该接口用于提交完整培养方案。请求必须上传 **恰好一种** 输入：PDF/DOCX 文件，或 Markdown/纯文本。文件会调用 MinerU 转换，文本会直接进入切分流程。
+
+服务启动时会实际检查一次 Bocha 余额；每次创建全文或单段落任务前也会执行带短期缓存的余额预检。余额不足、账户停用/欠费、鉴权失败、响应异常或检查失败时，任务不会创建。状态查询、结果查询和 WebSocket 订阅不会触发余额检查。
 
 ```http
 POST /api/v1/talent-program/revision-jobs
@@ -358,18 +364,20 @@ X-User-Id: <用户唯一 ID>
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|:---:|---|
-| `file` | file | 条件必填 | PDF 或 DOCX 文件，最大 50 MB；存在有效文件时优先使用 |
-| `text` | string | 条件必填 | Markdown 或纯文本；未上传文件时使用 |
-| `scheme_name` | string | 是 | 培养方案名称 |
-| `major_name` | string | 是 | 专业名称 |
-| `enrollment_year` | integer | 是 | 入学年份，范围 `1900`～`2200` |
-| `employment_region` | string | 是 | 就业目标区域 |
+| `file` | file | 条件必填 | PDF 或 DOCX 文件，最大 50 MB；与 `text` 恰好传一个 |
+| `text` | string | 条件必填 | Markdown 或纯文本；与 `file` 恰好传一个 |
+| `scheme_name` | string | 文件方式必填 | 培养方案名称；文本方式可省略 |
+| `major_name` | string | 文件方式必填 | 专业名称；文本方式可省略 |
+| `enrollment_year` | integer | 文件方式必填 | 入学年份，范围 `1900`～`2200`；文本方式可省略 |
+| `employment_region` | string | 文件方式必填 | 就业目标区域；文本方式可省略 |
+| `user_prompt` | string | 否 | 用户目标或约束，去除首尾空白后最长 4000 字符；仅影响编辑优先级，不作为证据 |
 
 约束：
 
 ```text
-file 有值时：text 必须为空
-text 有值时：file 必须为空
+file 与 text：恰好传一个；同时传或同时不传均为 400 PARAM_ERROR
+file 方式：scheme_name、major_name、enrollment_year、employment_region 必须同时完整传入
+text 方式：上述方案字段可省略；省略的结果字段返回 null，服务不会伪造默认元数据
 ```
 
 文件方式示例：
@@ -381,7 +389,8 @@ curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs" \
   -F "scheme_name=2026版人才培养方案" \
   -F "major_name=软件工程" \
   -F "enrollment_year=2026" \
-  -F "employment_region=全国"
+  -F "employment_region=全国" \
+  -F "user_prompt=保留所有已验证的数值和本地约束"
 ```
 
 文本方式示例：
@@ -390,10 +399,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs" \
 curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs" \
   -H "X-User-Id: user-001" \
   -F "text=# 软件工程专业人才培养方案" \
-  -F "scheme_name=2026版人才培养方案" \
-  -F "major_name=软件工程" \
-  -F "enrollment_year=2026" \
-  -F "employment_region=全国"
+  -F "user_prompt=只优化表述清晰度，不新增外部事实"
 ```
 
 ### 返回
@@ -445,6 +451,7 @@ X-User-Id: <用户唯一 ID>
 | `enrollment_year` | integer | 条件必填 | 入学年份，范围 `1900`～`2200` |
 | `employment_region` | string | 条件必填 | 就业区域；方案字段必须全部传入或全部不传 |
 | `keep_original_if_no_issue` | boolean | 否 | 无问题时是否保留原文，默认 `false` |
+| `user_prompt` | string | 否 | 用户目标或约束，去除首尾空白后最长 4000 字符；仅影响编辑优先级，不作为证据 |
 
 `original_items` 是 multipart 中的普通文本字段，其内容必须是 JSON 数组字符串。每个数组项：
 
@@ -476,10 +483,11 @@ curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/paragraph-revisions" \
   -F "scheme_name=2026版人才培养方案" \
   -F "major_name=软件工程" \
   -F "enrollment_year=2026" \
-  -F "employment_region=全国"
+  -F "employment_region=全国" \
+  -F "user_prompt=保留既有学时、比例和措辞强度"
 ```
 
-如果不传 `original_items`，服务先从 `paragraph_text` 中提取论据，再继续检索和重写。方案字段全部不传时，结果中的方案信息使用服务默认值；单段落不调用 MinerU，因此 `scheme.task_id` 始终为 `null`。
+如果不传 `original_items`，服务先从 `paragraph_text` 中提取论据，再继续检索和重写。方案字段全部不传时，结果中的对应方案字段为 `null`；服务不会伪造默认值。单段落不调用 MinerU，因此 `scheme.task_id` 始终为 `null`。
 
 ### 返回
 
@@ -993,10 +1001,10 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
 | `job_id` | string | 任务 ID |
 | `status` | string | 返回结果时为 `RESULT_READY` 或 `COMPLETED` |
 | `scheme` | object | 任务对应的培养方案信息 |
-| `scheme.scheme_name` | string | 培养方案名称 |
-| `scheme.major_name` | string | 专业名称 |
-| `scheme.enrollment_year` | integer | 入学年份 |
-| `scheme.employment_region` | string | 就业区域 |
+| `scheme.scheme_name` | string/null | 培养方案名称；文本方式或未提供单段落元数据时为 `null` |
+| `scheme.major_name` | string/null | 专业名称；文本方式或未提供单段落元数据时为 `null` |
+| `scheme.enrollment_year` | integer/null | 入学年份；文本方式或未提供单段落元数据时为 `null` |
+| `scheme.employment_region` | string/null | 就业区域；文本方式或未提供单段落元数据时为 `null` |
 | `scheme.task_id` | string/null | MinerU 任务 ID；文本方式和单段落任务为 `null` |
 | `diagnosed_at` | string(date-time) | 结果生成时间 |
 | `summary` | object | 结果数量汇总 |
@@ -1005,6 +1013,9 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
 | `summary.affected_paragraph_count` | integer | 被诊断或修订影响的去重段落数 |
 | `summary.revision_count` | integer | `revisions` 数量 |
 | `summary.warning_count` | integer | `warnings` 数量 |
+| `summary.user_prompt_present_count` | integer | 本任务是否接收非空用户指令（0 或 1）；不返回指令正文 |
+| `summary.text_mode_job_count` | integer | 本任务是否为全文 text 方式（0 或 1） |
+| `summary.text_mode_missing_scheme_metadata_count` | integer | text 方式是否缺少至少一个方案元数据字段（0 或 1） |
 | `timings_ms` | object | 各阶段耗时，键值单位均为毫秒；单段任务可能只返回 `total_ms` |
 | `outline` | array<object> | 章节目录；单段任务通常为空数组 |
 | `outline[].section_id` | string | 章节 ID |

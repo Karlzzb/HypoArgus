@@ -113,6 +113,48 @@ class OpsMetrics:
             "单请求图执行墙钟时长（最近观测值，秒）",
         )
     )
+    bocha_balance_check_count: Counter = field(
+        default_factory=lambda: Counter(
+            "bocha_balance_check_count", "Bocha balance endpoint request count"
+        )
+    )
+    bocha_balance_check_success_count: Counter = field(
+        default_factory=lambda: Counter(
+            "bocha_balance_check_success_count", "Successful Bocha balance checks"
+        )
+    )
+    bocha_balance_check_failure_count: Counter = field(
+        default_factory=lambda: Counter(
+            "bocha_balance_check_failure_count", "Failed Bocha balance checks"
+        )
+    )
+    bocha_insufficient_balance_block_count: Counter = field(
+        default_factory=lambda: Counter(
+            "bocha_insufficient_balance_block_count",
+            "Revision jobs blocked by insufficient Bocha balance",
+        )
+    )
+    bocha_balance_cache_hit_count: Counter = field(
+        default_factory=lambda: Counter(
+            "bocha_balance_cache_hit_count", "Bocha balance preflight cache hits"
+        )
+    )
+    text_mode_job_count: Counter = field(
+        default_factory=lambda: Counter(
+            "text_mode_job_count", "Full-document jobs created in direct text mode"
+        )
+    )
+    text_mode_missing_scheme_metadata_count: Counter = field(
+        default_factory=lambda: Counter(
+            "text_mode_missing_scheme_metadata_count",
+            "Text-mode jobs with one or more missing scheme metadata values",
+        )
+    )
+    user_prompt_present_count: Counter = field(
+        default_factory=lambda: Counter(
+            "user_prompt_present_count", "Revision jobs carrying a user instruction"
+        )
+    )
 
     def samples(self) -> list[MetricSample]:
         """本指标集合的样本（供 :func:`render_prometheus`）。"""
@@ -136,4 +178,17 @@ class OpsMetrics:
                 self.graph_execution_duration_seconds.help,
                 self.graph_execution_duration_seconds.value,
             ),
+            *[
+                MetricSample(metric.name, "counter", metric.help, metric.value)
+                for metric in (
+                    self.bocha_balance_check_count,
+                    self.bocha_balance_check_success_count,
+                    self.bocha_balance_check_failure_count,
+                    self.bocha_insufficient_balance_block_count,
+                    self.bocha_balance_cache_hit_count,
+                    self.text_mode_job_count,
+                    self.text_mode_missing_scheme_metadata_count,
+                    self.user_prompt_present_count,
+                )
+            ],
         ]

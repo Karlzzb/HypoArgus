@@ -38,7 +38,12 @@ _VALIDATION_REJECTION_COUNTERS = {
     "EXCESSIVE_DELETION": "excessive_deletion_rejection_count",
     "CORE_CONTENT_DROPPED": "core_content_dropped_rejection_count",
     "PROTECTED_VALUE_CHANGED": "protected_value_changed_rejection_count",
+    "STRICTER_LOCAL_REQUIREMENT_WEAKENED": (
+        "stricter_local_requirement_weakened_rejection_count"
+    ),
+    "UNSUPPORTED_NUMERIC_ADDITION": "unsupported_numeric_addition_rejection_count",
     "UNSUPPORTED_EXTERNAL_FACT": "unsupported_external_fact_rejection_count",
+    "UNSUPPORTED_COURSE_CONTENT": "unsupported_course_content_rejection_count",
     "NORMATIVE_STRENGTH_CHANGED": "normative_strength_changed_rejection_count",
     "INSUBSTANTIVE_OR_NO_OP": "insubstantive_rewrite_rejection_count",
     "MALFORMED_STRUCTURE": "malformed_structure_rejection_count",
@@ -61,6 +66,44 @@ _UNSUPPORTED_ADDITION_MARKERS = (
     "postgresql", "postgre sql", "人工智能", "大数据", "区块链", "云计算",
     "business analysis", "product management", "institutional policy", "新增课程",
     "开设课程", "公文模板", "政策依据",
+)
+_NUMBER_WITH_UNIT_RE = re.compile(
+    r"(?<![\w.])\d+(?:\.\d+)?(?:\s*[–—~-]\s*\d+(?:\.\d+)?)?"
+    r"\s*(?:%|credits?|class\s*hours?|hours?|weeks?|months?|years?|times?|"
+    r"学分|课时|学时|小时|周|个月|月|年|人|次)?(?![\w.])",
+    re.I,
+)
+_LOWER_BOUND_RE = re.compile(
+    r"(?:不低于|不少于|至少|最低|minimum(?:\s+of)?|at\s+least|not\s+less\s+than)"
+    r"\s*(\d+(?:\.\d+)?)\s*(%|学分|课时|学时|小时|周|个月|月|年|人|次|"
+    r"credits?|hours?|weeks?|months?|years?)",
+    re.I,
+)
+_UPPER_BOUND_RE = re.compile(
+    r"(?:不高于|不超过|至多|最高|maximum(?:\s+of)?|at\s+most|not\s+more\s+than)"
+    r"\s*(\d+(?:\.\d+)?)\s*(%|学分|课时|学时|小时|周|个月|月|年|人|次|"
+    r"credits?|hours?|weeks?|months?|years?)",
+    re.I,
+)
+_COURSE_ADDITION_RE = re.compile(
+    r"(?:新增|增设|增加|开设|纳入|引入|add|introduce|offer|include)"
+    r"[^。！？；;.!?\n]{0,50}"
+    r"(?:课程|模块|实训|技术|平台|course|module|training|technology)",
+    re.I,
+)
+_EXTERNAL_FACT_MARKERS = (
+    "政策要求",
+    "法规规定",
+    "标准要求",
+    "官方数据显示",
+    "行业数据显示",
+    "已经实施",
+    "已经建立",
+    "policy requires",
+    "regulation requires",
+    "official data",
+    "industry data",
+    "has implemented",
 )
 
 
@@ -103,6 +146,11 @@ def _sources(
     bundles: dict[str, AISearchEvidenceBundle],
 ) -> list[Source]:
     wanted = set(decision.source_ids)
+    # An empty selection must not silently turn the paragraph's complete source
+    # pool into evidence.  Source-to-change alignment starts with the Judgment
+    # node explicitly selecting the sources that support its allowed change.
+    if not wanted:
+        return []
     rows: list[Source] = []
     for bundle in bundles.values():
         if bundle.paragraph_id != decision.paragraph_id:
@@ -151,7 +199,19 @@ def _is_substantive(
         for tag, i1, i2, j1, j2 in matcher.get_opcodes()
         if tag != "equal"
     )
-    return changed >= 2
+    if changed < 2:
+        return False
+    if rewrite_type is ParagraphJudgmentRewriteType.EDITORIAL_REWRITE:
+        # A short synonym swap can look substantial to a character diff while
+        # preserving the same claim entirely.  Require a small semantic-unit
+        # delta for editorial work; evidence-backed corrections are exempt
+        # above because a single verified value may be the whole change.
+        semantic_delta = _semantic_unit_tokens(original).symmetric_difference(
+            _semantic_unit_tokens(proposal)
+        )
+        if len(semantic_delta) <= 2 and matcher.ratio() >= 0.75:
+            return False
+    return True
 
 
 def _canonical_superficial_text(value: str) -> str:
@@ -234,11 +294,109 @@ def _explicitly_authorizes_normative_change(
 ) -> bool:
     return bool(
         has_external_evidence
+        and decision.rewrite_type is ParagraphJudgmentRewriteType.FACT_CORRECTION
         and re.search(
-            r"(?:weaken|downgrade|normative|mandatory|must|shall|弱化|降低|规范性|强制)",
-            decision.rewrite_instruction or "",
+            r"(?:原要求无效|原要求不适用|invalid local requirement|no longer applicable)",
+            f"{decision.basis} {decision.rewrite_instruction}",
             re.I,
         )
+    )
+
+
+def _numeric_tokens(value: str) -> set[str]:
+    return {
+        re.sub(r"\s+", "", match.group(0)).casefold()
+        for match in _NUMBER_WITH_UNIT_RE.finditer(value or "")
+        if match.group(0).strip()
+    }
+
+
+def _evidence_text(
+    decision: ParagraphJudgmentDecision,
+    sources: list[Source],
+) -> str:
+    return " ".join(
+        [
+            decision.basis or "",
+            decision.rewrite_instruction or "",
+            *(source.snippet for source in sources),
+        ]
+    )
+
+
+def _unsupported_numeric_addition(
+    original: str,
+    proposal: str,
+    evidence_text: str,
+) -> bool:
+    added = _numeric_tokens(proposal) - _numeric_tokens(original)
+    if not added:
+        return False
+    compact_evidence = re.sub(r"\s+", "", evidence_text or "").casefold()
+    return any(value not in compact_evidence for value in added)
+
+
+def _requirement_bounds(
+    value: str,
+    pattern: re.Pattern[str],
+) -> dict[str, float]:
+    result: dict[str, float] = {}
+    for match in pattern.finditer(value or ""):
+        unit = match.group(2).casefold()
+        result[unit] = float(match.group(1))
+    return result
+
+
+def _weakens_stricter_local_requirement(original: str, proposal: str) -> bool:
+    original_lower = _requirement_bounds(original, _LOWER_BOUND_RE)
+    proposal_lower = _requirement_bounds(proposal, _LOWER_BOUND_RE)
+    if any(
+        unit in proposal_lower and proposal_lower[unit] < number
+        for unit, number in original_lower.items()
+    ):
+        return True
+    original_upper = _requirement_bounds(original, _UPPER_BOUND_RE)
+    proposal_upper = _requirement_bounds(proposal, _UPPER_BOUND_RE)
+    return any(
+        unit in proposal_upper and proposal_upper[unit] > number
+        for unit, number in original_upper.items()
+    )
+
+
+def _unsupported_course_content(
+    original: str,
+    proposal: str,
+    evidence_text: str,
+) -> bool:
+    original_folded = (original or "").casefold()
+    evidence_folded = (evidence_text or "").casefold()
+    added_markers = [
+        marker
+        for marker in _UNSUPPORTED_ADDITION_MARKERS
+        if marker in (proposal or "").casefold() and marker not in original_folded
+    ]
+    if any(marker not in evidence_folded for marker in added_markers):
+        return True
+    return any(
+        match.group(0).casefold() not in evidence_folded
+        for match in _COURSE_ADDITION_RE.finditer(proposal or "")
+        if match.group(0).casefold() not in original_folded
+    )
+
+
+def _unsupported_external_addition(
+    original: str,
+    proposal: str,
+    evidence_text: str,
+) -> bool:
+    original_folded = (original or "").casefold()
+    proposal_folded = (proposal or "").casefold()
+    evidence_folded = (evidence_text or "").casefold()
+    return any(
+        marker in proposal_folded
+        and marker not in original_folded
+        and marker not in evidence_folded
+        for marker in _EXTERNAL_FACT_MARKERS
     )
 
 
@@ -270,13 +428,19 @@ def _deterministic_quality_error(
     original: str,
     proposal: str,
     decision: ParagraphJudgmentDecision,
+    sources: list[Source] | None = None,
 ) -> str | None:
     """Validate the single Rewrite result without another model call."""
 
     rewrite_type = decision.rewrite_type
     if rewrite_type is None:
         return "MISSING_REWRITE_TYPE"
-    has_external_evidence = bool(decision.source_ids or decision.structured_result_ids)
+    # Structured snapshot metadata is intentionally not treated as source text.
+    # A fact/evidence rewrite requires an explicitly selected, materialized WEB
+    # source; otherwise the source-to-change map would be based on the LLM's
+    # ``basis`` rather than evidence.
+    has_external_evidence = bool(sources)
+    evidence_text = _evidence_text(decision, list(sources or []))
     if (
         rewrite_type
         in {
@@ -301,10 +465,33 @@ def _deterministic_quality_error(
 
     if _drops_core_content(original, proposal):
         return "CORE_CONTENT_DROPPED"
-    if not has_external_evidence:
-        protected = _protected_values(original, decision)
-        if any(value not in proposal for value in protected):
+    if _weakens_stricter_local_requirement(original, proposal):
+        return "STRICTER_LOCAL_REQUIREMENT_WEAKENED"
+    if _unsupported_numeric_addition(original, proposal, evidence_text):
+        return "UNSUPPORTED_NUMERIC_ADDITION"
+    if _unsupported_course_content(original, proposal, evidence_text):
+        return "UNSUPPORTED_COURSE_CONTENT"
+    if _unsupported_external_addition(original, proposal, evidence_text):
+        return "UNSUPPORTED_EXTERNAL_FACT"
+
+    explicit_protected = [
+        constraint
+        for constraint in decision.protected_constraints
+        if constraint and constraint in original
+    ]
+    if any(constraint not in proposal for constraint in explicit_protected):
+        return "PROTECTED_VALUE_CHANGED"
+    protected = _protected_values(original, decision)
+    if any(value not in proposal for value in protected):
+        correction_supported = bool(
+            rewrite_type is ParagraphJudgmentRewriteType.FACT_CORRECTION
+            and has_external_evidence
+            and (_numeric_tokens(proposal) - _numeric_tokens(original))
+            and not _unsupported_numeric_addition(original, proposal, evidence_text)
+        )
+        if not correction_supported:
             return "PROTECTED_VALUE_CHANGED"
+    if not has_external_evidence:
         if _unsupported_internal_addition(original, proposal):
             return "UNSUPPORTED_EXTERNAL_FACT"
     if _weakens_normative_strength(original, proposal) and not _explicitly_authorizes_normative_change(
@@ -314,11 +501,6 @@ def _deterministic_quality_error(
         return "NORMATIVE_STRENGTH_CHANGED"
 
     if not has_external_evidence:
-        protected = [
-            constraint for constraint in decision.protected_constraints if constraint in original
-        ]
-        if any(constraint not in proposal for constraint in protected):
-            return "PROTECTED_VALUE_CHANGED"
         normative = re.compile(r"(?:必须|不得|严禁|不低于|不少于|mandatory|must not)")
         if any(marker not in proposal for marker in normative.findall(original)):
             return "NORMATIVE_STRENGTH_CHANGED"
@@ -362,7 +544,10 @@ def rewrite_paragraphs(
             "excessive_deletion_rejection_count": 0,
             "core_content_dropped_rejection_count": 0,
             "protected_value_changed_rejection_count": 0,
+            "stricter_local_requirement_weakened_rejection_count": 0,
+            "unsupported_numeric_addition_rejection_count": 0,
             "unsupported_external_fact_rejection_count": 0,
+            "unsupported_course_content_rejection_count": 0,
             "normative_strength_changed_rejection_count": 0,
             "insubstantive_rewrite_rejection_count": 0,
             "malformed_structure_rejection_count": 0,
@@ -401,7 +586,7 @@ def rewrite_paragraphs(
                 ParagraphJudgmentRewriteType.FACT_CORRECTION,
                 ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
             }
-            and not (decision.source_ids or decision.structured_result_ids)
+            and not decision.source_ids
         ):
             return (
                 paragraph.paragraph_id,
@@ -419,9 +604,24 @@ def rewrite_paragraphs(
                 False,
             )
         sources = _sources(decision, ai_search_bundles)
+        if (
+            rewrite_type
+            in {
+                ParagraphJudgmentRewriteType.FACT_CORRECTION,
+                ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
+            }
+            and not sources
+        ):
+            return (
+                paragraph.paragraph_id,
+                None,
+                None,
+                "EVIDENCE_REWRITE_WITHOUT_EVIDENCE",
+                False,
+            )
         mode = _mode(rewrite_type)
         policy = _policy(rewrite_type)
-        has_external_evidence = bool(decision.source_ids or decision.structured_result_ids)
+        has_external_evidence = bool(sources)
         action = RewriteActionUnit(
             item_id=(decision.external_task_ids or decision.internal_claim_ids or [paragraph.paragraph_id])[0],
             hypothesis_id=(decision.external_task_ids or decision.internal_claim_ids or [paragraph.paragraph_id])[0],
@@ -498,6 +698,7 @@ def rewrite_paragraphs(
             paragraph.original_content,
             proposal_text,
             decision,
+            sources,
         )
         if validation_error is not None:
             return (

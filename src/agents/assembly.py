@@ -28,6 +28,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
+from inspect import Parameter, signature
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -190,6 +191,8 @@ class HypothesisProposeFn(Protocol):
         self,
         argument_tree: list[Argument],
         paragraph_list: list[ParagraphRecord],
+        *,
+        session_context: SessionContext | None = None,
     ) -> HypothesisGenerationOutcome: ...
 
 
@@ -406,7 +409,10 @@ def _stub_hitl1(
 
 
 def _stub_hypothesis_propose(
-    argument_tree: list[Argument], paragraph_list: list[ParagraphRecord]
+    argument_tree: list[Argument],
+    paragraph_list: list[ParagraphRecord],
+    *,
+    session_context: SessionContext | None = None,
 ) -> HypothesisGenerationOutcome:
     """开药桩：不生成假设。"""
 
@@ -1057,8 +1063,42 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
         argument_tree = state["argument_tree"]
         paragraph_list = state.get("paragraph_list", [])
         started = perf_counter()
+
         def body() -> dict[str, object]:
-            outcome = agents.hypothesis_propose(argument_tree, paragraph_list)
+            propose = agents.hypothesis_propose
+            try:
+                parameters = signature(propose).parameters.values()
+                accepts_session_context = any(
+                    parameter.kind is Parameter.VAR_KEYWORD
+                    or parameter.name == "session_context"
+                    for parameter in parameters
+                )
+            except (TypeError, ValueError):
+                # Built-in/third-party callables rarely expose a signature;
+                # treat them as current-contract implementations.
+                accepts_session_context = True
+            kwargs = (
+                {"session_context": state.get("session_context")}
+                if accepts_session_context
+                else {}
+            )
+            outcome = propose(argument_tree, paragraph_list, **kwargs)
+            if isinstance(outcome, dict):
+                # Keep legacy test/integration adapters usable while the
+                # built-in adapter exposes the richer outcome contract.
+                return {
+                    "hypotheses": outcome,
+                    "hypothesis_generation_diagnostics": {
+                        "generated_external_hypothesis_count": sum(
+                            len(rows) for rows in outcome.values()
+                        ),
+                        "user_prompt_present": bool(
+                            getattr(
+                                state.get("session_context"), "user_prompt", ""
+                            )
+                        ),
+                    },
+                }
             return {
                 "hypotheses": outcome.hypotheses,
                 "hypothesis_generation_diagnostics": outcome.diagnostics,
@@ -1467,6 +1507,15 @@ def _rewrite_node(agents: Agents) -> NodeFn:
             diagnostics.update(outcome.diagnostics)
             diagnostics.update(
                 {
+                    "user_prompt_present": bool(
+                        state["session_context"].user_prompt
+                    ),
+                    "user_prompt_length": len(
+                        state["session_context"].user_prompt
+                    ),
+                    "user_prompt_present_count": int(
+                        bool(state["session_context"].user_prompt)
+                    ),
                     "judgment_decision_count": len(decisions),
                     "rewrite_required_paragraph_count": sum(
                         int(value.rewrite_required) for value in decisions.values()

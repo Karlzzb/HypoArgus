@@ -14,6 +14,7 @@ document-internal constraints are authoritative.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +53,7 @@ from domain import (
     HypothesisStatus,
     HypothesisType,
     ParagraphRecord,
+    SessionContext,
     VerificationRoute,
 )
 
@@ -170,6 +172,25 @@ def _hypothesis_id(owner_id: str, relation: HypothesisRelation, text: str) -> st
         f"{owner_id}|{relation.value}|{text}".encode(), digest_size=6
     ).hexdigest()
     return f"h-{digest}"
+
+
+def _invoke_with_user_prompt(
+    method: object,
+    *args: object,
+    user_prompt: str,
+) -> object:
+    """Use the extended seam while retaining third-party/test adapter support."""
+
+    assert callable(method)
+    parameters = inspect.signature(method).parameters.values()
+    accepts_prompt = any(
+        parameter.name == "user_prompt"
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+    if accepts_prompt:
+        return method(*args, user_prompt=user_prompt)
+    return method(*args)
 
 
 def _default_requirement() -> str:
@@ -362,6 +383,7 @@ def propose_hypotheses(
     llm: HypothesisLlmClient,
     *,
     max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
+    session_context: SessionContext | None = None,
 ) -> HypothesisGenerationOutcome:
     """Plan a complete external Search -> Judgment -> Rewrite candidate set.
 
@@ -373,6 +395,7 @@ def propose_hypotheses(
     """
 
     content_rows = content_records(paragraph_list)
+    user_prompt = (session_context.user_prompt if session_context is not None else "").strip()
     content_ids = {row.paragraph_id for row in content_rows}
     paragraph_by_id = {row.paragraph_id: row for row in paragraph_list}
     paragraph_by_argument_id = {
@@ -425,6 +448,9 @@ def propose_hypotheses(
         "generated_internal_hypothesis_count": 0,
         "generated_internal_hypothesis_paragraph_count": 0,
         "proposal_rejection_reason_counts": {},
+        "user_prompt_present": bool(user_prompt),
+        "user_prompt_length": len(user_prompt),
+        "user_prompt_present_count": int(bool(user_prompt)),
         "errors": [],
     }
     rejection_reasons: Counter[str] = Counter()
@@ -439,10 +465,12 @@ def propose_hypotheses(
             return argument, None, "ARGUMENT_OWNER_NOT_FOUND", 0, Counter()
         try:
             if raw is None and preset_error is None:
-                raw = llm.propose(
+                raw = _invoke_with_user_prompt(
+                    llm.propose,
                     argument,
                     record.summary,
                     record.original_content,
+                    user_prompt=user_prompt,
                 )
             raw = list(raw or [])
             hypothesis, reasons = _best_proposal(
@@ -493,6 +521,7 @@ def propose_hypotheses(
                                 or ""
                             ),
                             "original_content": record.original_content,
+                            "user_prompt": user_prompt,
                         }
                     )
                 try:
@@ -656,10 +685,12 @@ def propose_hypotheses(
             )
         elif callable(paragraph_method):
             try:
-                raw = paragraph_method(
+                raw = _invoke_with_user_prompt(
+                    paragraph_method,
                     record.paragraph_id,
                     record.summary,
                     record.original_content,
+                    user_prompt=user_prompt,
                 )
                 hypothesis, reasons = _best_proposal(
                     raw,
@@ -719,6 +750,7 @@ def propose_hypotheses(
                         "paragraph_summary": record.summary,
                         "source_anchor": "",
                         "original_content": record.original_content,
+                        "user_prompt": user_prompt,
                     }
                     for record in chunk
                 ]

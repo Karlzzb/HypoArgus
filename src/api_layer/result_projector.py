@@ -1450,9 +1450,23 @@ class DiagnosisResultProjector:
                 excessive_deletion_rejection_count=int(flow_metrics.get("excessive_deletion_rejection_count", 0)),
                 core_content_dropped_rejection_count=int(flow_metrics.get("core_content_dropped_rejection_count", 0)),
                 protected_value_changed_rejection_count=int(flow_metrics.get("protected_value_changed_rejection_count", 0)),
+                stricter_local_requirement_weakened_rejection_count=int(
+                    flow_metrics.get(
+                        "stricter_local_requirement_weakened_rejection_count", 0
+                    )
+                ),
+                unsupported_numeric_addition_rejection_count=int(
+                    flow_metrics.get("unsupported_numeric_addition_rejection_count", 0)
+                ),
                 unsupported_external_fact_rejection_count=int(flow_metrics.get("unsupported_external_fact_rejection_count", 0)),
+                unsupported_course_content_rejection_count=int(
+                    flow_metrics.get("unsupported_course_content_rejection_count", 0)
+                ),
                 normative_strength_changed_rejection_count=int(flow_metrics.get("normative_strength_changed_rejection_count", 0)),
                 insubstantive_rewrite_rejection_count=int(flow_metrics.get("insubstantive_rewrite_rejection_count", 0)),
+                user_prompt_present_count=int(
+                    flow_metrics.get("user_prompt_present_count", 0)
+                ),
                 web_source_count_before_blacklist=int(flow_metrics.get("web_source_count_before_blacklist", 0)),
                 web_source_count_after_blacklist=int(flow_metrics.get("web_source_count_after_blacklist", 0)),
                 web_source_blacklist_rejection_count=int(flow_metrics.get("web_source_blacklist_rejection_count", 0)),

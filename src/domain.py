@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -739,10 +739,12 @@ class TimeRange(BaseModel):
 class ProgramContext(BaseModel):
     """人才培养方案业务上下文；由 V1 Job API 注入并随会话贯穿全链。"""
 
-    scheme_name: str
-    major_name: str
-    enrollment_year: int = Field(ge=1900, le=2200)
-    employment_region: str
+    # File-mode callers still supply all four values.  Text-mode callers may
+    # be editing an unsaved report and must not receive fabricated metadata.
+    scheme_name: str | None = None
+    major_name: str | None = None
+    enrollment_year: int | None = Field(default=None, ge=1900, le=2200)
+    employment_region: str | None = None
     task_id: str | None = Field(
         default=None,
         description="MinerU 解析任务 ID；text 直传及单段落修订不经过 MinerU 时为 null",

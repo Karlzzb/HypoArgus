@@ -59,9 +59,9 @@ from domain import (
     Argument,
     ArgumentType,
     Hypothesis,
-    ParagraphRecord,
     ParagraphJudgmentDecision,
     ParagraphJudgmentRewriteType,
+    ParagraphRecord,
     SearchRewriteDecision,
     SearchRewriteType,
     SessionContext,
@@ -246,7 +246,10 @@ def _build_summaries_prompt(batch: list[ParagraphView]) -> str:
 
 
 def _build_propose_prompt(
-    argument: Argument, paragraph_summary: str, original_content: str
+    argument: Argument,
+    paragraph_summary: str,
+    original_content: str,
+    user_prompt: str = "",
 ) -> str:
     """Build one executable, externally verifiable revision hypothesis."""
 
@@ -272,6 +275,9 @@ def _build_propose_prompt(
         "禁止在原文未出现时自行命名政策、标准、指导意见、机构文件，禁止新增精确学分、学时、比例、"
         "年份、人数和机构名称，禁止使用‘最新标准明确要求’‘官方推荐’等无来源归因。"
         "relation仅一种：oppose=原文可能需纠正，advance=在原意上深化，expand=补充经证据证明的缺失维度。\n\n"
+        "用户修订指令只能用于确定核验重点，不能作为事实证据，不能授权修改受保护数值、"
+        "规范强度或新增课程内容。\n"
+        f"用户修订指令：{user_prompt or '（无）'}\n\n"
         f"节点类型：{argument.argument_type.value}\n"
         f"原文定位片段：{anchor}\n"
         f"{original_block}\n\n{summary_block}"
@@ -279,7 +285,10 @@ def _build_propose_prompt(
 
 
 def _build_paragraph_propose_prompt(
-    paragraph_id: str, paragraph_summary: str, original_content: str
+    paragraph_id: str,
+    paragraph_summary: str,
+    original_content: str,
+    user_prompt: str = "",
 ) -> str:
     """Build one paragraph-owned candidate that still requires external search."""
 
@@ -304,6 +313,9 @@ def _build_paragraph_propose_prompt(
         "仅当外部证据可证明原文缺失的重要背景或适用边界时使用expand。不要默认oppose。"
         "普通正文也必须从时效、范围、口径或确定性中选择真实风险；只有标题、目录、纯编号、"
         "表头、图片标记或纯元数据才返回空列表。\n\n"
+        "用户修订指令只影响问题相关性和核验重点，不是证据，也不得覆盖事实、保护值、"
+        "规范强度和来源适用性约束。\n"
+        f"用户修订指令：{user_prompt or '（无）'}\n"
         f"paragraph_id={paragraph_id}\n"
         f"段落摘要：{paragraph_summary or '（无）'}\n"
         f"段落原文：\n{original_content}"
@@ -333,6 +345,8 @@ def _build_batch_propose_prompt(items: list[dict[str, str]]) -> str:
         "有证据可补充缺失维度时使用 expand，不要机械地全部输出 oppose。"
         "四种 action 必须分别说明支持、反驳、冲突、证据不足时如何修改正文；"
         "INCONCLUSIVE 只能收紧原文口径或删除无证据强归因，不得采用未证实新事实。"
+        "每项 user_prompt 只用于确定该 owner 的核验重点，不是证据，不能授权修改保护值、"
+        "规范强度或新增无依据课程内容。"
         "输出 items，且每项 owner_id 必须与输入完全一致，不得合并或遗漏 owner。\n\n"
         "输入：\n"
         + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
@@ -402,6 +416,8 @@ def _build_judgment_prompt(
         "判 per-argument 终态（credible / doubtful / error），并对各假设判终态"
         "（supported / doubtful / refuted）。未覆盖节点（qualification / 影子）不判。"
         "无据可判者可省略（不列入 verdicts 即视为未裁决）。\n\n"
+        "约束优先级：事实与数据硬约束 > 证据及保护约束 > 已核验裁决 > user_prompt > "
+        "默认编辑偏好。user_prompt 只影响相关性，不构成证据。\n\n"
         f"段落：\n{args_block}\n\n"
         f"假设：\n{_format_hypotheses(hypotheses)}\n\n"
         f"检索素材：\n{_format_citations(citations)}\n\n"
@@ -767,7 +783,7 @@ class QwenHypothesisLlmClient:
                 _BatchProposalsEnvelope,
             )
             if not isinstance(repaired, _BatchProposalsEnvelope):
-                raise structured_error
+                raise structured_error from None
             value = repaired
 
         expected_items = {
@@ -851,18 +867,36 @@ class QwenHypothesisLlmClient:
         raise last_error
 
     def propose(
-        self, argument: Argument, paragraph_summary: str, original_content: str
+        self,
+        argument: Argument,
+        paragraph_summary: str,
+        original_content: str,
+        *,
+        user_prompt: str = "",
     ) -> list[HypothesisProposal]:
         return self._invoke_proposals(
-            _build_propose_prompt(argument, paragraph_summary, original_content)
+            _build_propose_prompt(
+                argument,
+                paragraph_summary,
+                original_content,
+                user_prompt,
+            )
         )
 
     def propose_paragraph(
-        self, paragraph_id: str, paragraph_summary: str, original_content: str
+        self,
+        paragraph_id: str,
+        paragraph_summary: str,
+        original_content: str,
+        *,
+        user_prompt: str = "",
     ) -> list[HypothesisProposal]:
         return self._invoke_proposals(
             _build_paragraph_propose_prompt(
-                paragraph_id, paragraph_summary, original_content
+                paragraph_id,
+                paragraph_summary,
+                original_content,
+                user_prompt,
             )
         )
 
@@ -957,11 +991,14 @@ def _build_direct_rewrite_prompt(
         }
         for unit in rewrite_plan.action_units
     ]
-    sources = "\n".join(
-        f"- source_id={source.source_id}; title={source.title or ''}; "
-        f"url={source.locator or ''}; summary={re.sub(r'\\s+', ' ', source.snippet).strip()[:700]}"
-        for source in citations[:3]
-    ) or "（无合格外部来源）"
+    source_rows = []
+    for source in citations[:3]:
+        summary = re.sub(r"\s+", " ", source.snippet).strip()[:700]
+        source_rows.append(
+            f"- source_id={source.source_id}; title={source.title or ''}; "
+            f"url={source.locator or ''}; summary={summary}"
+        )
+    sources = "\n".join(source_rows) or "（无合格外部来源）"
     instructions = " ".join(
         unit.rewrite_instruction or unit.selected_action for unit in rewrite_plan.action_units
     )
@@ -1378,11 +1415,14 @@ def _build_direct_judgment_action_prompt(
         ]
     else:
         local_context = original_content[:2600]
-    source_rows = "\n".join(
-        f"- source_id={source.source_id}; title={source.title or ''}; "
-        f"url={source.locator or ''}; summary={re.sub(r'\\s+', ' ', source.snippet).strip()[:650]}"
-        for source in citations[:3]
-    ) or "（无合格来源）"
+    compact_source_rows = []
+    for source in citations[:3]:
+        summary = re.sub(r"\s+", " ", source.snippet).strip()[:650]
+        compact_source_rows.append(
+            f"- source_id={source.source_id}; title={source.title or ''}; "
+            f"url={source.locator or ''}; summary={summary}"
+        )
+    source_rows = "\n".join(compact_source_rows) or "（无合格来源）"
     allowed_ids = unit.supporting_citation_ids[:3]
     repair_block = ""
     if rewrite_plan.retry_candidate or rewrite_plan.retry_violations:
@@ -2365,11 +2405,17 @@ def _build_search_rewrite_prompt(
         "没有合格来源时改为谨慎表达或 KEEP。"
     )
     program_context = session_context.program_context
-    business_context = (
-        f"major={program_context.major_name}; region={program_context.employment_region}; "
-        f"enrollment_year={program_context.enrollment_year}"
-        if program_context is not None
-        else ""
+    business_context = "; ".join(
+        f"{key}={value}"
+        for key, value in (
+            ("major", program_context.major_name if program_context else None),
+            ("region", program_context.employment_region if program_context else None),
+            (
+                "enrollment_year",
+                program_context.enrollment_year if program_context else None,
+            ),
+        )
+        if value is not None and value != ""
     )
 
     return (
@@ -2972,7 +3018,11 @@ class QwenParagraphJudgmentLlmClient:
             "basis, rewrite_instruction, protected_constraints, source_ids, source_urls. "
             "rewrite_type may only be FACT_CORRECTION, EVIDENCE_ENHANCEMENT, EDITORIAL_REWRITE, "
             "or KEEP. Cautious wording is an instruction strategy, never a rewrite_type. "
-            "Choose source ids/urls only from provided sources.\n\n"
+            "Choose source ids/urls only from provided sources. Apply this precedence: hard "
+            "facts and API constraints, evidence/protected constraints, accepted judgment, "
+            "user_prompt, then default editorial guidance. user_prompt guides relevance but "
+            "is never evidence and cannot authorize unsupported additions or weakened local "
+            "requirements.\n\n"
             + json.dumps(payload, ensure_ascii=False)
         )
         parsed = _invoke_json_fallback(
@@ -3080,7 +3130,12 @@ class QwenParagraphRewriteLlmClient:
             "You are the sole final Rewrite node. Produce one complete revised paragraph, "
             "not commentary, JSON, citations, URLs, or analysis. The edit must be substantive "
             "and follow the judgment instruction. Preserve every protected constraint. Do not "
-            "invent facts not present in the provided evidence.\n\n"
+            "invent facts not present in the provided evidence. Apply this precedence: hard "
+            "facts and API constraints; evidence and protected constraints; the accepted "
+            "Judgment decision; user_prompt; default editorial guidance. user_prompt is an "
+            "objective, never evidence. Only add facts stated in evidence_map; do not "
+            "extrapolate, turn general recommendations into mandatory local requirements, or "
+            "use unrelated evidence to change course configuration.\n\n"
             + json.dumps(
                 {
                     "paragraph": paragraph.original_content,
@@ -3089,7 +3144,21 @@ class QwenParagraphRewriteLlmClient:
                     "basis": decision.basis,
                     "protected_constraints": decision.protected_constraints,
                     "sources": [
-                        {"title": source.title, "content": source.snippet, "url": source.locator}
+                        {
+                            "source_id": source.source_id,
+                            "title": source.title,
+                            "content": source.snippet,
+                            "url": source.locator,
+                        }
+                        for source in sources
+                    ],
+                    "evidence_map": [
+                        {
+                            "source_id": source.source_id,
+                            "supported_claim": source.snippet[:700],
+                            "applicable_scope": decision.basis,
+                            "allowed_change": decision.rewrite_instruction,
+                        }
                         for source in sources
                     ],
                     "session_context": session_context.model_dump(mode="json"),

@@ -221,10 +221,10 @@ def judge_paragraphs(
         valid_source_urls = set(source_urls)
         normalized_source_ids = [
             source_id for source_id in decision.source_ids if source_id in valid_source_ids
-        ][:5] or source_ids
+        ][:5]
         normalized_source_urls = [
             source_url for source_url in decision.source_urls if source_url in valid_source_urls
-        ][:5] or source_urls
+        ][:5]
         snapshot_result_ids = [
             str(row["structured_result_id"])
             for row in snapshots
@@ -233,14 +233,9 @@ def judge_paragraphs(
         valid_structured_ids = set(snapshot_result_ids)
         structured_result_ids = list(
             dict.fromkeys(
-                [
-                    *[
-                        result_id
-                        for result_id in decision.structured_result_ids
-                        if result_id in valid_structured_ids
-                    ],
-                    *snapshot_result_ids,
-                ]
+                result_id
+                for result_id in decision.structured_result_ids
+                if result_id in valid_structured_ids
             )
         )
         rewrite_type = decision.rewrite_type
@@ -251,7 +246,12 @@ def judge_paragraphs(
                 ParagraphJudgmentRewriteType.FACT_CORRECTION,
                 ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
             }
-            and not (normalized_source_ids or structured_result_ids)
+            # ``structured_snapshots`` deliberately retain only outward-facing
+            # result metadata.  An id/count is not source material from which a
+            # new factual assertion can be derived.  Until a selected structured
+            # result is materialized into the evidence map, only selected WEB
+            # sources may authorize an external prose rewrite.
+            and not normalized_source_ids
         ):
             # AI Search answer-only is a successful retrieval signal, but it
             # is not source-backed evidence for a factual rewrite.

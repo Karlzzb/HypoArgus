@@ -21,13 +21,18 @@ from agents.rewrite_loop import propose_single_paragraph_rewrite
 from api_layer.errors import ApiError, ErrorCode
 from api_layer.evidence_api import _get_chat
 from api_layer.result_projector import (
-    align_revision_pairs,
     _normalized_rewrite_text,
     _public_diagnosis_content,
     _public_revision_basis,
     _public_revision_reason,
+    align_revision_pairs,
 )
-from api_layer.talent_jobs import JobProgressReporter, TalentProgramJobService
+from api_layer.talent_jobs import (
+    MAX_USER_PROMPT_CHARS,
+    JobProgressReporter,
+    TalentProgramJobService,
+    normalize_user_prompt,
+)
 from api_layer.talent_models import (
     BusinessStageCode,
     CreateRevisionJobResponse,
@@ -47,6 +52,7 @@ from api_layer.talent_models import (
     RewriteType,
 )
 from domain import DEFAULT_QUERY_TIME_RANGE, ProgramContext, SessionContext
+from infra.bocha_balance import BochaBalanceService
 from infra.retrieval import Source
 
 _SINGLE_PARAGRAPH_MULTIPART_SCHEMA = {
@@ -77,6 +83,11 @@ _SINGLE_PARAGRAPH_MULTIPART_SCHEMA = {
                             "maximum": 2200,
                         },
                         "employment_region": {"type": "string"},
+                        "user_prompt": {
+                            "type": "string",
+                            "maxLength": MAX_USER_PROMPT_CHARS,
+                            "description": "Optional high-level revision instruction",
+                        },
                         "keep_original_if_no_issue": {
                             "type": "boolean",
                             "default": False,
@@ -97,6 +108,7 @@ class SingleParagraphRevisionRequest(BaseModel):
     # When omitted, the colleague's extraction prompt is called first.
     original_items: list[dict[str, Any]] = Field(default_factory=list)
     scheme: ProgramContext | None = None
+    user_prompt: str = ""
     # Explicit opt-out for callers that only want diagnosis.  The default API
     # contract is revision-oriented and therefore returns one revised version.
     keep_original_if_no_issue: bool = False
@@ -361,7 +373,7 @@ async def run_single_paragraph_revision(
                 session_id=request_id,
                 user_id=user_id,
                 current_time=datetime.now(),
-                user_prompt="",
+                user_prompt=req.user_prompt,
                 program_context=req.scheme,
             ),
             query_time_range=DEFAULT_QUERY_TIME_RANGE,
@@ -454,12 +466,7 @@ async def run_single_paragraph_revision(
         )
         for warning in (output.warnings if output is not None else [])
     ]
-    scheme = req.scheme or ProgramContext(
-        scheme_name="unknown",
-        major_name="unknown",
-        enrollment_year=2000,
-        employment_region="unknown",
-    )
+    scheme = req.scheme or ProgramContext()
     result = RevisionJobResult(
         job_id=request_id,
         status=RevisionJobStatus.RESULT_READY,
@@ -499,6 +506,7 @@ def register_paragraph_revision_routes(
     retrieval_runtime: Any | None,
     rewrite_llm: Any | None,
     langfuse_handler: Any | None = None,
+    bocha_balance_service: BochaBalanceService | None = None,
 ) -> None:
     @app.post(
         "/api/v1/talent-program/paragraph-revisions",
@@ -559,6 +567,7 @@ def register_paragraph_revision_routes(
         document_id = form_text("document_id") or "single-paragraph"
         request_id = form_text("request_id")
         original_items = form_text("original_items")
+        user_prompt = normalize_user_prompt(form_text("user_prompt"))
         scheme_name = form_text("scheme_name")
         major_name = form_text("major_name")
         employment_region = form_text("employment_region")
@@ -655,12 +664,7 @@ def register_paragraph_revision_routes(
                 employment_region=employment_region.strip(),
             )
         else:
-            scheme = ProgramContext(
-                scheme_name="unknown",
-                major_name="unknown",
-                enrollment_year=2000,
-                employment_region="unknown",
-            )
+            scheme = ProgramContext()
 
         req = SingleParagraphRevisionRequest(
             request_id=request_id,
@@ -669,6 +673,7 @@ def register_paragraph_revision_routes(
             paragraph_text=paragraph_text,
             original_items=item_rows,
             scheme=scheme,
+            user_prompt=user_prompt,
             keep_original_if_no_issue=keep_original_if_no_issue,
         )
 
@@ -689,11 +694,15 @@ def register_paragraph_revision_routes(
                 langfuse_handler=langfuse_handler,
             )
 
+        if bocha_balance_service is not None:
+            await bocha_balance_service.preflight()
+
         return await talent_service.create_result_job(
             user_id=x_user_id,
             program_context=scheme,
             runner=runner,
             filename=f"paragraph:{req.document_id}:{req.paragraph_id}",
+            user_prompt=user_prompt,
         )
 
 

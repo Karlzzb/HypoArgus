@@ -229,9 +229,15 @@ class ResultSummary(BaseModel):
     excessive_deletion_rejection_count: int = 0
     core_content_dropped_rejection_count: int = 0
     protected_value_changed_rejection_count: int = 0
+    stricter_local_requirement_weakened_rejection_count: int = 0
+    unsupported_numeric_addition_rejection_count: int = 0
     unsupported_external_fact_rejection_count: int = 0
+    unsupported_course_content_rejection_count: int = 0
     normative_strength_changed_rejection_count: int = 0
     insubstantive_rewrite_rejection_count: int = 0
+    text_mode_job_count: int = 0
+    text_mode_missing_scheme_metadata_count: int = 0
+    user_prompt_present_count: int = 0
     web_source_count_before_blacklist: int = 0
     web_source_count_after_blacklist: int = 0
     web_source_blacklist_rejection_count: int = 0

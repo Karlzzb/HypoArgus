@@ -36,6 +36,7 @@ from agents.assembly import MANIFEST, create_real_agents
 from agents.retrieval import lazy_search_agent_runtime
 from api_layer.app import create_app, default_visibility_path
 from api_layer.business_events import BusinessWSSenderService
+from api_layer.errors import ApiError
 from api_layer.graph_view import load_visibility
 from api_layer.langfuse_wrap import wrap_langfuse_handler
 from api_layer.logging_setup import configure_logging
@@ -47,6 +48,7 @@ from api_layer.session_cache import PostgresSessionCache
 from api_layer.talent_jobs import LangGraphBusinessEngine, TalentProgramJobService
 from api_layer.trace_store import PostgresTraceEventStore
 from api_layer.ws import WSSenderService
+from infra.bocha_balance import BochaBalanceService
 from infra.doc_parse import parse_file_to_markdown
 from infra.llm_adapters import (
     QwenHypothesisLlmClient,
@@ -143,6 +145,10 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
 
     configure_logging()  # T-08：结构化 JSON 日志（默认脱敏关，PRD §3.3）
     metrics = OpsMetrics()
+    bocha_balance_service = BochaBalanceService.from_env(metrics=metrics)
+    # ``create_app`` owns the single forced startup preflight in its lifespan.
+    # This keeps direct app construction and production ``serve`` aligned
+    # without issuing two balance requests during startup.
     redactor = Redactor(default_redaction_config())
     langfuse_handler = wrap_langfuse_handler(build_langfuse_callback(), metrics)
 
@@ -198,6 +204,7 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
             trace_store,
             file_parser=parse_file_to_markdown,
             session_cache=session_cache,
+            metrics=metrics,
         )
         talent_ws_service = BusinessWSSenderService(
             trace_store,
@@ -222,6 +229,7 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
                 retrieval_runtime=retrieval_runtime,
                 rewrite_llm=rewrite_llm,
                 langfuse_handler=langfuse_handler,
+                bocha_balance_service=bocha_balance_service,
             )
             server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, loop="asyncio"))
             await server.serve()
@@ -271,7 +279,13 @@ def main() -> None:
 
     host = os.environ.get("HYPOARGUS_BACKEND_HOST") or "127.0.0.1"
     port = int(os.environ.get("HYPOARGUS_BACKEND_PORT") or "8000")
-    asyncio.run(serve(host=host, port=port))
+    try:
+        asyncio.run(serve(host=host, port=port))
+    except ApiError as exc:
+        logging.getLogger(__name__).error(
+            "Server startup aborted by Bocha preflight: %s", exc.code.value
+        )
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":

@@ -977,10 +977,15 @@ def build_search_agent_payload(
                         **(
                             {"region": program_context.employment_region}
                             if program_context is not None
+                            and program_context.employment_region
                             else {}
                         ),
                     }
-                    if organization_name or program_context is not None
+                    if organization_name
+                    or (
+                        program_context is not None
+                        and program_context.employment_region
+                    )
                     else None
                 ),
                 retrieval_policy={
@@ -994,7 +999,7 @@ def build_search_agent_payload(
                         "document_fingerprint": document_id,
                     },
                     "program_context": (
-                        program_context.model_dump(mode="json")
+                        program_context.model_dump(mode="json", exclude_none=True)
                         if program_context is not None
                         else None
                     ),

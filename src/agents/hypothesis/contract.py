@@ -143,6 +143,8 @@ class HypothesisLlmClient(Protocol):
         argument: Argument,
         paragraph_summary: str,
         original_content: str,
+        *,
+        user_prompt: str = "",
     ) -> list[HypothesisProposal]: ...
 
     def propose_paragraph(
@@ -150,6 +152,8 @@ class HypothesisLlmClient(Protocol):
         paragraph_id: str,
         paragraph_summary: str,
         original_content: str,
+        *,
+        user_prompt: str = "",
     ) -> list[HypothesisProposal]: ...
 
 
@@ -174,14 +178,24 @@ class FakeHypothesisLlmClient:
         self._paragraph_propose_factory = paragraph_propose_factory
 
     def propose(
-        self, argument: Argument, paragraph_summary: str, original_content: str
+        self,
+        argument: Argument,
+        paragraph_summary: str,
+        original_content: str,
+        *,
+        user_prompt: str = "",
     ) -> list[HypothesisProposal]:
         if self._propose_factory is not None:
             return self._propose_factory(argument, paragraph_summary, original_content)
         return []
 
     def propose_paragraph(
-        self, paragraph_id: str, paragraph_summary: str, original_content: str
+        self,
+        paragraph_id: str,
+        paragraph_summary: str,
+        original_content: str,
+        *,
+        user_prompt: str = "",
     ) -> list[HypothesisProposal]:
         if self._paragraph_propose_factory is not None:
             return self._paragraph_propose_factory(

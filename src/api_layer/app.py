@@ -44,8 +44,10 @@ from api_layer.paragraph_revision_api import register_paragraph_revision_routes
 from api_layer.run import RunRequest, RunResponse, RunService
 from api_layer.talent_jobs import (
     MAX_PDF_BYTES,
+    MAX_USER_PROMPT_CHARS,
     TalentProgramJobService,
     looks_like_binary_document_text,
+    normalize_user_prompt,
 )
 from api_layer.talent_models import (
     CreateRevisionJobResponse,
@@ -55,6 +57,7 @@ from api_layer.talent_models import (
 from api_layer.user_instruction_api import register_user_instruction_routes
 from api_layer.ws import WSSenderService
 from domain import ProgramContext
+from infra.bocha_balance import BochaBalanceService
 
 if TYPE_CHECKING:
     from api_layer.ops import OpsService
@@ -118,6 +121,7 @@ class _AppDeps:
     ops_service: OpsService | None
     talent_service: TalentProgramJobService | None
     talent_ws_service: BusinessWSSenderService | None
+    bocha_balance_service: BochaBalanceService | None
 
 
 def _graph_view_to_response(gv: GraphView) -> GraphResponse:
@@ -158,6 +162,7 @@ def create_app(
     retrieval_runtime: object | None = None,
     rewrite_llm: object | None = None,
     langfuse_handler: object | None = None,
+    bocha_balance_service: BochaBalanceService | None = None,
 ) -> FastAPI:
     """装配 FastAPI 应用。
 
@@ -182,15 +187,21 @@ def create_app(
         ops_service=ops_service,
         talent_service=talent_service,
         talent_ws_service=talent_ws_service,
+        bocha_balance_service=bocha_balance_service,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
+            if deps.bocha_balance_service is not None:
+                # Startup never trusts a previous job-level cache entry.
+                await deps.bocha_balance_service.preflight(use_cache=False)
             yield
         finally:
             if deps.talent_service is not None:
                 await deps.talent_service.aclose()
+            if deps.bocha_balance_service is not None:
+                await deps.bocha_balance_service.aclose()
 
     app = FastAPI(title="HypoArgus 控制面", version="1.0.0", lifespan=lifespan)
     app.state.deps = deps
@@ -335,35 +346,48 @@ def create_app(
             response_model=CreateRevisionJobResponse,
         )
         async def create_revision_job(
-            scheme_name: Annotated[str, Form()],
-            major_name: Annotated[str, Form()],
-            enrollment_year: Annotated[int, Form()],
-            employment_region: Annotated[str, Form()],
+            scheme_name: Annotated[str | None, Form()] = None,
+            major_name: Annotated[str | None, Form()] = None,
+            enrollment_year: Annotated[int | None, Form()] = None,
+            employment_region: Annotated[str | None, Form()] = None,
             file: Annotated[UploadFile | None, File()] = None,
             text: Annotated[str | None, Form()] = None,
+            user_prompt: Annotated[
+                str | None,
+                Form(max_length=MAX_USER_PROMPT_CHARS),
+            ] = None,
             x_user_id: str | None = Header(default=None, alias="X-User-Id"),
         ) -> CreateRevisionJobResponse:
             if not x_user_id or not x_user_id.strip():
                 raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
             values = {
-                "scheme_name": scheme_name.strip(),
-                "major_name": major_name.strip(),
-                "employment_region": employment_region.strip(),
+                "scheme_name": scheme_name.strip() if scheme_name else None,
+                "major_name": major_name.strip() if major_name else None,
+                "employment_region": (
+                    employment_region.strip() if employment_region else None
+                ),
             }
-            if not all(values.values()):
-                raise ApiError(ErrorCode.PARAM_ERROR, "业务文本参数不能为空")
-            if enrollment_year < 1900 or enrollment_year > 2200:
-                raise ApiError(ErrorCode.PARAM_ERROR, "enrollment_year 必须为合理四位年份")
-
-            # file 走 MinerU，text 直接进入切分。部分 API 调试工具在取消
-            # 勾选 text 后仍会把输入框中的旧值发送出来；只要上传了 file，
-            # 服务端就明确采用 file 并忽略残留 text。
-            has_file = file is not None
-            has_text = bool(text and text.strip())
-            if not has_file and not has_text:
+            if enrollment_year is not None and not 1900 <= enrollment_year <= 2200:
                 raise ApiError(
                     ErrorCode.PARAM_ERROR,
-                    "file 与 text 至少传一个",
+                    "enrollment_year 必须为 1900 至 2200 之间的四位年份",
+                )
+            normalized_user_prompt = normalize_user_prompt(user_prompt)
+
+            has_file = file is not None
+            has_text = bool(text and text.strip())
+            if has_file == has_text:
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "file 与 text 必须且只能传一个",
+                )
+            if has_file and (
+                not all(values.values()) or enrollment_year is None
+            ):
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "file 模式必须同时提供 scheme_name、major_name、"
+                    "enrollment_year、employment_region",
                 )
 
             file_bytes = b""
@@ -390,12 +414,15 @@ def create_app(
                 file_bytes = raw
             else:
                 assert text is not None
-                markdown = text
+                markdown = text.strip()
                 if looks_like_binary_document_text(markdown):
                     raise ApiError(
                         ErrorCode.UNSUPPORTED_FILE_TYPE,
                         "text 只能传 Markdown/纯文本，检测到 ZIP/DOCX 二进制内容",
                     )
+
+            if deps.bocha_balance_service is not None:
+                await deps.bocha_balance_service.preflight()
 
             return await talent.create_job(
                 user_id=x_user_id,
@@ -409,6 +436,7 @@ def create_app(
                 file_bytes=file_bytes,
                 file_kind=file_kind,
                 markdown=markdown,
+                user_prompt=normalized_user_prompt,
             )
 
         @app.get(
@@ -467,6 +495,7 @@ def create_app(
         retrieval_runtime=retrieval_runtime,
         rewrite_llm=rewrite_llm,
         langfuse_handler=langfuse_handler,
+        bocha_balance_service=deps.bocha_balance_service,
     )
     register_user_instruction_routes(
         app,

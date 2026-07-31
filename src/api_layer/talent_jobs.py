@@ -39,10 +39,11 @@ from api_layer.talent_models import (
     RevisionJobType,
 )
 from api_layer.trace_store import EventType, TraceEvent, TraceEventStoreBase
-from domain import ProgramContext, RewriteEligibilitySummary, SessionContext
+from domain import ProgramContext, SessionContext
 from runtime.orchestrator import Orchestrator
 
 MAX_PDF_BYTES = 50 * 1024 * 1024
+MAX_USER_PROMPT_CHARS = 4000
 _HYPOARGUS_RESULT_MAX_BYTES = int(os.environ.get("HYPOARGUS_RESULT_MAX_BYTES", "2097152"))
 _logger = logging.getLogger(__name__)
 
@@ -54,6 +55,25 @@ def looks_like_binary_document_text(value: str) -> bool:
     return normalized.startswith(("PK\x03\x04", "PK\x05\x06", "PK\x07\x08")) or (
         "\x00" in normalized[:1024]
     )
+
+
+def normalize_user_prompt(value: str | None) -> str:
+    """Normalize the existing SessionContext instruction field at the API seam."""
+
+    normalized = (value or "").strip()
+    if not normalized:
+        return ""
+    if len(normalized) > MAX_USER_PROMPT_CHARS:
+        raise ApiError(
+            ErrorCode.PARAM_ERROR,
+            f"user_prompt 不能超过 {MAX_USER_PROMPT_CHARS} 个字符",
+        )
+    if looks_like_binary_document_text(normalized):
+        raise ApiError(
+            ErrorCode.PARAM_ERROR,
+            "user_prompt 必须是文本，不能包含二进制文件内容",
+        )
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -403,6 +423,8 @@ class RevisionJobRecord:
     file_bytes: bytes = b""  # pdf/docx 原始 bytes（file 路径）；text 路径为空
     file_kind: str = ""  # "pdf" / "docx"；text 路径为空
     markdown: str = ""  # text 路径直传的 markdown（不转换）；file 路径为空
+    user_prompt: str = ""
+    input_mode: str = ""
     status: RevisionJobStatus = RevisionJobStatus.CREATED
     current_stage: BusinessStageCode | None = None
     progress: int = 0
@@ -425,7 +447,7 @@ class RevisionJobRecord:
 class JobProgressReporter:
     """Small callback facade used by non-LangGraph jobs such as paragraph revision."""
 
-    def __init__(self, service: "TalentProgramJobService", record: RevisionJobRecord) -> None:
+    def __init__(self, service: TalentProgramJobService, record: RevisionJobRecord) -> None:
         self._service = service
         self._record = record
 
@@ -491,6 +513,7 @@ class TalentProgramJobService:
         pdf_parser: Callable[..., Any] | None = None,
         projector: DiagnosisResultProjector | None = None,
         session_cache: SessionCacheBase | None = None,
+        metrics: object | None = None,
     ) -> None:
         self._engine = engine
         self._trace_store = trace_store
@@ -501,7 +524,13 @@ class TalentProgramJobService:
             raise ValueError("必须配置 file_parser")
         self._projector = projector or DiagnosisResultProjector()
         self._session_cache = session_cache
+        self._metrics = metrics
         self._jobs: dict[str, RevisionJobRecord] = {}
+
+    def _inc_metric(self, name: str) -> None:
+        metric = getattr(self._metrics, name, None)
+        if metric is not None and hasattr(metric, "inc"):
+            metric.inc()
 
     async def create_job(
         self,
@@ -512,6 +541,7 @@ class TalentProgramJobService:
         file_bytes: bytes = b"",
         file_kind: str = "",
         markdown: str = "",
+        user_prompt: str = "",
     ) -> CreateRevisionJobResponse:
         if not user_id.strip():
             raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
@@ -528,6 +558,7 @@ class TalentProgramJobService:
                 raise ApiError(ErrorCode.UNSUPPORTED_FILE_TYPE, "file_kind 必须为 pdf 或 docx")
             if len(file_bytes) > MAX_PDF_BYTES:
                 raise ApiError(ErrorCode.FILE_TOO_LARGE, "文件超过 50MB")
+        user_prompt = normalize_user_prompt(user_prompt)
         job_id = f"job_{uuid.uuid4().hex}"
         record = RevisionJobRecord(
             job_id=job_id,
@@ -536,10 +567,26 @@ class TalentProgramJobService:
             file_bytes=file_bytes,
             file_kind=file_kind,
             markdown=markdown,
+            user_prompt=user_prompt,
+            input_mode="file" if file_bytes else "text",
             program_context=program_context,
             job_type=RevisionJobType.FULL_DOCUMENT_REVISION,
         )
         self._jobs[job_id] = record
+        if markdown.strip():
+            self._inc_metric("text_mode_job_count")
+            if any(
+                value is None
+                for value in (
+                    program_context.scheme_name,
+                    program_context.major_name,
+                    program_context.enrollment_year,
+                    program_context.employment_region,
+                )
+            ):
+                self._inc_metric("text_mode_missing_scheme_metadata_count")
+        if user_prompt:
+            self._inc_metric("user_prompt_present_count")
         if self._session_cache is not None:
             await self._session_cache.set_session_owner(job_id, user_id)
             await self._session_cache.touch_session_owner(job_id)
@@ -557,6 +604,7 @@ class TalentProgramJobService:
         program_context: ProgramContext,
         runner: ResultJobRunner,
         filename: str = "",
+        user_prompt: str = "",
     ) -> CreateRevisionJobResponse:
         """Create a background job whose runner returns an API-ready result.
 
@@ -567,15 +615,20 @@ class TalentProgramJobService:
 
         if not user_id.strip():
             raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
+        user_prompt = normalize_user_prompt(user_prompt)
         job_id = f"job_{uuid.uuid4().hex}"
         record = RevisionJobRecord(
             job_id=job_id,
             user_id=user_id,
             filename=filename,
+            user_prompt=user_prompt,
+            input_mode="paragraph",
             program_context=program_context,
             job_type=RevisionJobType.SINGLE_PARAGRAPH_REVISION,
         )
         self._jobs[job_id] = record
+        if user_prompt:
+            self._inc_metric("user_prompt_present_count")
         if self._session_cache is not None:
             await self._session_cache.set_session_owner(job_id, user_id)
             await self._session_cache.touch_session_owner(job_id)
@@ -706,6 +759,16 @@ class TalentProgramJobService:
             file_bytes=b"",
             file_kind="",
             markdown="",
+            user_prompt=(
+                str(getattr(state.get("session_context"), "user_prompt", "") or "")
+                if state
+                else ""
+            ),
+            input_mode=(
+                str(started_event.payload.get("input_mode") or "")
+                if started_event is not None
+                else ""
+            ),
             program_context=program_context,
             job_type=job_type,
             status=status,
@@ -803,6 +866,8 @@ class TalentProgramJobService:
             timings_ms = dict(result.timings_ms)
             timings_ms.setdefault("total_ms", int((perf_counter() - started) * 1000))
             result.timings_ms = timings_ms
+            result.summary.total_ms = timings_ms["total_ms"]
+            result.summary.user_prompt_present_count = int(bool(record.user_prompt))
             payload_bytes = result.model_dump_json().encode("utf-8")
             if len(payload_bytes) > _HYPOARGUS_RESULT_MAX_BYTES:
                 raise ResultProjectionError(
@@ -903,6 +968,9 @@ class TalentProgramJobService:
         return {
             "progress": 0,
             "job_type": record.job_type.value,
+            "input_mode": record.input_mode,
+            "user_prompt_present": bool(record.user_prompt),
+            "user_prompt_length": len(record.user_prompt),
             "workflow": {
                 "code": profile.code,
                 "version": profile.version,
@@ -1536,12 +1604,7 @@ class TalentProgramJobService:
                 session_id=record.job_id,
                 user_id=record.user_id,
                 current_time=datetime.now(tz=UTC),
-                user_prompt=(
-                    f"培养方案：{record.program_context.scheme_name}；"
-                    f"专业：{record.program_context.major_name}；"
-                    f"入学年份：{record.program_context.enrollment_year}；"
-                    f"就业区域：{record.program_context.employment_region}"
-                ),
+                user_prompt=record.user_prompt,
                 program_context=record.program_context,
             )
             # 1) 驱动图到 hitl2 pause（rewrite_loop 已跑完，proposed_rewrites 在 state）
@@ -1617,6 +1680,21 @@ class TalentProgramJobService:
                 total_ms=int((perf_counter() - total_started) * 1000),
             )
             result.timings_ms = timings_ms
+            result.summary.total_ms = timings_ms["total_ms"]
+            result.summary.text_mode_job_count = int(record.input_mode == "text")
+            result.summary.text_mode_missing_scheme_metadata_count = int(
+                record.input_mode == "text"
+                and any(
+                    value is None
+                    for value in (
+                        record.program_context.scheme_name,
+                        record.program_context.major_name,
+                        record.program_context.enrollment_year,
+                        record.program_context.employment_region,
+                    )
+                )
+            )
+            result.summary.user_prompt_present_count = int(bool(record.user_prompt))
             # 3) Result 响应体大小闸门
             payload_bytes = result.model_dump_json().encode("utf-8")
             if len(payload_bytes) > _HYPOARGUS_RESULT_MAX_BYTES:
@@ -1635,8 +1713,17 @@ class TalentProgramJobService:
                 )
                 raise ResultProjectionError(
                     f"Result 响应体过大：{len(payload_bytes)} bytes"
-                )
+            )
             record.result = result
+            # Persist the final projected response so restart recovery retains
+            # its total timing and safe input-mode/user-prompt observability.
+            # This internal event is intentionally not emitted on the business
+            # WebSocket.
+            await self._emit(
+                record,
+                EventType.RESULT_SNAPSHOT,
+                {"result": result.model_dump(mode="json")},
+            )
             await self._emit(
                 record,
                 EventType.LOG,

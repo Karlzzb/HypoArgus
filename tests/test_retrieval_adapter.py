@@ -542,7 +542,13 @@ def test_build_payload_forward_item_uses_paragraph_original_content() -> None:
 
 
 def test_build_payload_keeps_program_context_outside_organization_context() -> None:
-    """Program metadata stays in retrieval_policy, not the strict tenant context."""
+    """Full program metadata never enters the strict tenant-context schema.
+
+    This guards the production failure where ``major_name`` and
+    ``enrollment_year`` were passed to ``SearchAgentInputState`` as
+    ``organization_context`` extras.  They are program metadata and belong
+    solely to ``retrieval_policy.program_context``.
+    """
 
     program_context = ProgramContext(
         scheme_name="2026 curriculum",
@@ -571,8 +577,14 @@ def test_build_payload_keeps_program_context_outside_organization_context() -> N
     [payload] = build_search_agent_payload([argument], {}, session_context, [paragraph])
 
     assert payload.organization_context is not None
-    assert payload.organization_context.model_dump(exclude_none=True) == {"region": "Shanghai"}
-    assert payload.retrieval_policy["program_context"] == program_context.model_dump(mode="json")
+    organization_context = payload.organization_context.model_dump(exclude_none=True)
+    assert organization_context == {"region": "Shanghai"}
+    assert "major_name" not in organization_context
+    assert "enrollment_year" not in organization_context
+    assert payload.retrieval_policy["program_context"] == program_context.model_dump(
+        mode="json",
+        exclude_none=True,
+    )
 
 
 def test_build_payload_redacts_pii_in_target_text_and_paragraph_text() -> None:

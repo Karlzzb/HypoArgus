@@ -17,7 +17,7 @@ from langgraph.prebuilt import ToolNode
 
 from ..schemas import EvidenceCandidate, RetrievalTask
 from .contracts import StructuredToolCallRecord, StructuredToolResult, utc_now
-from .intent_agent import RequestedToolCall
+from .intent_agent import RequestedToolCall, StructuredIntentAgent
 from .registry import StructuredToolDefinition, build_structured_tool_registry, tools_from_registry
 from .result_mapper import map_structured_tool_result
 
@@ -38,7 +38,7 @@ class StructuredSubgraphState(TypedDict, total=False):
     metrics: dict[str, Any]
     tool_round: int
     repair_feedback: str
-    forced_calls: list[RequestedToolCall]
+    attempted_tool_names: list[str]
 
 
 class StructuredToolCallingSubgraph:
@@ -75,21 +75,14 @@ class StructuredToolCallingSubgraph:
 
         async def structured_intent_agent(state: StructuredSubgraphState):
             started = time.monotonic()
-            forced_calls = state.get("forced_calls")
-            planner_selected = forced_calls is not None
-            if forced_calls is not None:
-                # New ReAct path: the shared Planner already selected the
-                # concrete SQ Function Tools.  This node only materializes
-                # the ToolNode message; it never invokes another LLM.
-                calls = list(forced_calls)
-                warnings = ["REACT_PLANNER_TOOL_SELECTION"]
-            else:
-                # The old nested StructuredIntentAgent path is intentionally
-                # disabled.  Production callers must provide the shared
-                # Planner's concrete calls; an empty plan is auditable and
-                # cannot silently trigger a second LLM.
-                calls = []
-                warnings = ["REACT_PLANNER_CALLS_REQUIRED"]
+            intent = StructuredIntentAgent(self.model, registry, self.config)
+            calls, warnings = await intent.select(
+                state["paragraph_text"],
+                state["tasks"],
+                feedback=state.get("repair_feedback") or None,
+                organization_context=state.get("organization_context", {}),
+                excluded_tool_names=set(state.get("attempted_tool_names", [])),
+            )
             message = AIMessage(
                 content="",
                 tool_calls=[{
@@ -119,12 +112,9 @@ class StructuredToolCallingSubgraph:
             )
             metrics["intent_llm_call_count"] = (
                 metrics.get("intent_llm_call_count", 0)
-                + int(not planner_selected and not deterministic)
+                + int(not deterministic and bool(calls))
             )
             metrics["intent_mode"] = (
-                "planner"
-                if planner_selected
-                else
                 "no_match"
                 if "STRUCTURED_NO_MATCH" in warnings
                 else "deterministic"
@@ -136,6 +126,12 @@ class StructuredToolCallingSubgraph:
                 "structured_messages": [message],
                 "warnings": list(dict.fromkeys([*state.get("warnings", []), *warnings])),
                 "metrics": metrics,
+                "attempted_tool_names": list(
+                    dict.fromkeys([
+                        *state.get("attempted_tool_names", []),
+                        *[call.tool_name for call in calls],
+                    ])
+                ),
             }
 
         async def validate_tool_results(state: StructuredSubgraphState):
@@ -249,11 +245,15 @@ class StructuredToolCallingSubgraph:
                 if result.status not in {"SUCCESS", "NO_DATA"}:
                     warnings.append(f"STRUCTURED_{result.status}:{result.tool_call_id}")
 
-            current_invalid = [row for row in parsed if row.status == "INVALID_ARGUMENT"]
+            current_retryable = [
+                row
+                for row in parsed
+                if row.status in {"NO_DATA", "NO_MATCH", "INVALID_ARGUMENT", "TOOL_ERROR"}
+            ]
             round_number = int(state.get("tool_round", 0)) + 1
             feedback = "; ".join(
                 f"{row.tool_name}: {row.error_message or row.error_code or 'INVALID_ARGUMENT'}"
-                for row in current_invalid
+                for row in current_retryable
             )
             metrics = dict(state.get("metrics", {}))
             metrics["tool_node_elapsed_ms"] = metrics.get("tool_node_elapsed_ms", 0) + int((time.monotonic() - started) * 1000)
@@ -267,7 +267,25 @@ class StructuredToolCallingSubgraph:
             }
 
         def need_more_tools(state: StructuredSubgraphState):
-            return "repair" if state.get("repair_feedback") and state.get("tool_round", 0) < 2 else "done"
+            attempted = set(state.get("attempted_tool_names", []))
+            available = {
+                definition.tool.name
+                for definition in registry.values()
+                if definition.tool.name != "no_structured_query"
+            }
+            current = state.get("tool_results", [])
+            has_success = any(row.status == "SUCCESS" and row.rows for row in current)
+            max_rounds = getattr(self.config, "structured_max_rounds", 2) if self.config else 2
+            return (
+                "more"
+                if not has_success
+                and attempted < available
+                and state.get("tool_round", 0) < max_rounds
+                else "done"
+            )
+
+        def route_after_intent(state: StructuredSubgraphState):
+            return "tool" if state.get("requested_calls") else "done"
 
         async def map_structured_candidates(state: StructuredSubgraphState):
             task_by_id = {task.task_id: task for task in state["tasks"]}
@@ -300,12 +318,16 @@ class StructuredToolCallingSubgraph:
         graph.add_node("map_structured_candidates", map_structured_candidates)
         graph.add_edge(START, "prepare_structured_context")
         graph.add_edge("prepare_structured_context", "structured_intent_agent")
-        graph.add_edge("structured_intent_agent", "structured_tool_node")
+        graph.add_conditional_edges(
+            "structured_intent_agent",
+            route_after_intent,
+            {"tool": "structured_tool_node", "done": "map_structured_candidates"},
+        )
         graph.add_edge("structured_tool_node", "validate_tool_results")
         graph.add_conditional_edges(
             "validate_tool_results",
             need_more_tools,
-            {"repair": "structured_intent_agent", "done": "map_structured_candidates"},
+            {"more": "structured_intent_agent", "done": "map_structured_candidates"},
         )
         graph.add_edge("map_structured_candidates", END)
         return graph.compile()
@@ -340,7 +362,7 @@ class StructuredToolCallingSubgraph:
             "metrics": {},
             "tool_round": 0,
             "repair_feedback": "",
-            "forced_calls": forced_calls,
+            "attempted_tool_names": [],
         })
 
 

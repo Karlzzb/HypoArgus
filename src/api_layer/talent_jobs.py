@@ -39,10 +39,11 @@ from api_layer.talent_models import (
     RevisionJobType,
 )
 from api_layer.trace_store import EventType, TraceEvent, TraceEventStoreBase
-from domain import ProgramContext, RewriteEligibilitySummary, SessionContext
+from domain import ProgramContext, SessionContext
 from runtime.orchestrator import Orchestrator
 
 MAX_PDF_BYTES = 50 * 1024 * 1024
+MAX_USER_PROMPT_CHARS = 4000
 _HYPOARGUS_RESULT_MAX_BYTES = int(os.environ.get("HYPOARGUS_RESULT_MAX_BYTES", "2097152"))
 _logger = logging.getLogger(__name__)
 
@@ -54,6 +55,25 @@ def looks_like_binary_document_text(value: str) -> bool:
     return normalized.startswith(("PK\x03\x04", "PK\x05\x06", "PK\x07\x08")) or (
         "\x00" in normalized[:1024]
     )
+
+
+def normalize_user_prompt(value: str | None) -> str:
+    """Normalize the existing SessionContext instruction field at the API seam."""
+
+    normalized = (value or "").strip()
+    if not normalized:
+        return ""
+    if len(normalized) > MAX_USER_PROMPT_CHARS:
+        raise ApiError(
+            ErrorCode.PARAM_ERROR,
+            f"user_prompt 不能超过 {MAX_USER_PROMPT_CHARS} 个字符",
+        )
+    if looks_like_binary_document_text(normalized):
+        raise ApiError(
+            ErrorCode.PARAM_ERROR,
+            "user_prompt 必须是文本，不能包含二进制文件内容",
+        )
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -198,6 +218,7 @@ def _result_timing_metrics(
         "kb_retrieval_ms": int(sources.get("knowledge_base", 0)),
         "structured_retrieval_ms": int(sources.get("structured", 0)),
         "evidence_judge_ms": int(sources.get("evidence_judge", 0)),
+        "unified_judgment_ms": int(stages.get("unified_judgment_ms", 0)),
         "citation_projection_ms": int(stages.get("citation_projection", 0)),
         "recovery_ms": int(node.get("recovery_ms", 0)),
         "evidence_backed_rewrite_ms": int(node.get("evidence_backed_rewrite_ms", 0)),
@@ -402,6 +423,8 @@ class RevisionJobRecord:
     file_bytes: bytes = b""  # pdf/docx 原始 bytes（file 路径）；text 路径为空
     file_kind: str = ""  # "pdf" / "docx"；text 路径为空
     markdown: str = ""  # text 路径直传的 markdown（不转换）；file 路径为空
+    user_prompt: str = ""
+    input_mode: str = ""
     status: RevisionJobStatus = RevisionJobStatus.CREATED
     current_stage: BusinessStageCode | None = None
     progress: int = 0
@@ -424,7 +447,7 @@ class RevisionJobRecord:
 class JobProgressReporter:
     """Small callback facade used by non-LangGraph jobs such as paragraph revision."""
 
-    def __init__(self, service: "TalentProgramJobService", record: RevisionJobRecord) -> None:
+    def __init__(self, service: TalentProgramJobService, record: RevisionJobRecord) -> None:
         self._service = service
         self._record = record
 
@@ -490,6 +513,7 @@ class TalentProgramJobService:
         pdf_parser: Callable[..., Any] | None = None,
         projector: DiagnosisResultProjector | None = None,
         session_cache: SessionCacheBase | None = None,
+        metrics: object | None = None,
     ) -> None:
         self._engine = engine
         self._trace_store = trace_store
@@ -500,7 +524,13 @@ class TalentProgramJobService:
             raise ValueError("必须配置 file_parser")
         self._projector = projector or DiagnosisResultProjector()
         self._session_cache = session_cache
+        self._metrics = metrics
         self._jobs: dict[str, RevisionJobRecord] = {}
+
+    def _inc_metric(self, name: str) -> None:
+        metric = getattr(self._metrics, name, None)
+        if metric is not None and hasattr(metric, "inc"):
+            metric.inc()
 
     async def create_job(
         self,
@@ -511,6 +541,7 @@ class TalentProgramJobService:
         file_bytes: bytes = b"",
         file_kind: str = "",
         markdown: str = "",
+        user_prompt: str = "",
     ) -> CreateRevisionJobResponse:
         if not user_id.strip():
             raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
@@ -527,6 +558,7 @@ class TalentProgramJobService:
                 raise ApiError(ErrorCode.UNSUPPORTED_FILE_TYPE, "file_kind 必须为 pdf 或 docx")
             if len(file_bytes) > MAX_PDF_BYTES:
                 raise ApiError(ErrorCode.FILE_TOO_LARGE, "文件超过 50MB")
+        user_prompt = normalize_user_prompt(user_prompt)
         job_id = f"job_{uuid.uuid4().hex}"
         record = RevisionJobRecord(
             job_id=job_id,
@@ -535,10 +567,26 @@ class TalentProgramJobService:
             file_bytes=file_bytes,
             file_kind=file_kind,
             markdown=markdown,
+            user_prompt=user_prompt,
+            input_mode="file" if file_bytes else "text",
             program_context=program_context,
             job_type=RevisionJobType.FULL_DOCUMENT_REVISION,
         )
         self._jobs[job_id] = record
+        if markdown.strip():
+            self._inc_metric("text_mode_job_count")
+            if any(
+                value is None
+                for value in (
+                    program_context.scheme_name,
+                    program_context.major_name,
+                    program_context.enrollment_year,
+                    program_context.employment_region,
+                )
+            ):
+                self._inc_metric("text_mode_missing_scheme_metadata_count")
+        if user_prompt:
+            self._inc_metric("user_prompt_present_count")
         if self._session_cache is not None:
             await self._session_cache.set_session_owner(job_id, user_id)
             await self._session_cache.touch_session_owner(job_id)
@@ -556,6 +604,7 @@ class TalentProgramJobService:
         program_context: ProgramContext,
         runner: ResultJobRunner,
         filename: str = "",
+        user_prompt: str = "",
     ) -> CreateRevisionJobResponse:
         """Create a background job whose runner returns an API-ready result.
 
@@ -566,15 +615,20 @@ class TalentProgramJobService:
 
         if not user_id.strip():
             raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
+        user_prompt = normalize_user_prompt(user_prompt)
         job_id = f"job_{uuid.uuid4().hex}"
         record = RevisionJobRecord(
             job_id=job_id,
             user_id=user_id,
             filename=filename,
+            user_prompt=user_prompt,
+            input_mode="paragraph",
             program_context=program_context,
             job_type=RevisionJobType.SINGLE_PARAGRAPH_REVISION,
         )
         self._jobs[job_id] = record
+        if user_prompt:
+            self._inc_metric("user_prompt_present_count")
         if self._session_cache is not None:
             await self._session_cache.set_session_owner(job_id, user_id)
             await self._session_cache.touch_session_owner(job_id)
@@ -705,6 +759,16 @@ class TalentProgramJobService:
             file_bytes=b"",
             file_kind="",
             markdown="",
+            user_prompt=(
+                str(getattr(state.get("session_context"), "user_prompt", "") or "")
+                if state
+                else ""
+            ),
+            input_mode=(
+                str(started_event.payload.get("input_mode") or "")
+                if started_event is not None
+                else ""
+            ),
             program_context=program_context,
             job_type=job_type,
             status=status,
@@ -802,6 +866,8 @@ class TalentProgramJobService:
             timings_ms = dict(result.timings_ms)
             timings_ms.setdefault("total_ms", int((perf_counter() - started) * 1000))
             result.timings_ms = timings_ms
+            result.summary.total_ms = timings_ms["total_ms"]
+            result.summary.user_prompt_present_count = int(bool(record.user_prompt))
             payload_bytes = result.model_dump_json().encode("utf-8")
             if len(payload_bytes) > _HYPOARGUS_RESULT_MAX_BYTES:
                 raise ResultProjectionError(
@@ -902,6 +968,9 @@ class TalentProgramJobService:
         return {
             "progress": 0,
             "job_type": record.job_type.value,
+            "input_mode": record.input_mode,
+            "user_prompt_present": bool(record.user_prompt),
+            "user_prompt_length": len(record.user_prompt),
             "workflow": {
                 "code": profile.code,
                 "version": profile.version,
@@ -1221,37 +1290,15 @@ class TalentProgramJobService:
                 code="CLAIM_EXTRACTION_STARTED",
                 message="正在提取需要核验的关键表述。",
             )
-        elif node_name == "retrieval":
+        elif node_name == "parallel_retrieval":
             await self._transition(record, BusinessStageCode.SOURCE_RETRIEVAL)
             await self._progress(
                 record,
                 62,
                 code="SOURCE_RETRIEVAL_STARTED",
-                message="正在检索公开资料、知识库和结构化数据。",
+                message="博查检索与结构化查询正在并行执行。",
             )
-        elif node_name in {"batch_prepare", "prefetch_shared_resources"}:
-            if record.current_stage is BusinessStageCode.SOURCE_RETRIEVAL:
-                await self._activity(
-                    record,
-                    code="SOURCE_RETRIEVAL_PREPARING",
-                    message="正在规划检索范围并准备相关资料源。",
-                )
-        elif node_name == "run_retrieval_tasks":
-            if record.current_stage is BusinessStageCode.SOURCE_RETRIEVAL:
-                await self._activity(
-                    record,
-                    code="SOURCE_RETRIEVAL_RUNNING",
-                    message="多个资料源正在并行检索，请稍候。",
-                )
-        elif node_name == "batch_finalize":
-            if record.current_stage is BusinessStageCode.SOURCE_RETRIEVAL:
-                await self._progress(
-                    record,
-                    78,
-                    code="SOURCE_RETRIEVAL_COMPLETING",
-                    message="资料检索已完成，正在整理候选来源。",
-                )
-        elif node_name == "decision_apply":
+        elif node_name == "judgment":
             await self._transition(record, BusinessStageCode.EVIDENCE_AND_REWRITE)
             await self._progress(
                 record,
@@ -1259,139 +1306,67 @@ class TalentProgramJobService:
                 code="EVIDENCE_JUDGMENT_COMPLETED",
                 message="资料核验已完成，正在归纳判断结果。",
             )
-        elif node_name == "rewrite_loop":
+        elif node_name == "rewrite":
             await self._transition(record, BusinessStageCode.EVIDENCE_AND_REWRITE)
             await self._progress(
                 record,
                 87,
-                code="REWRITE_ELIGIBILITY_STARTED",
-                message="正在确定需要修订的内容。",
+                code="REWRITE_STARTED",
+                message="正在依据段落判断一次性生成修订建议。",
             )
 
     async def _emit_rewrite_outcome(
         self, record: RevisionJobRecord, state: dict[str, Any]
     ) -> None:
-        summary_obj = state.get("rewrite_eligibility_summary")
-        summary = (
-            summary_obj.model_dump(mode="json")
-            if isinstance(summary_obj, RewriteEligibilitySummary)
-            else dict(summary_obj or {})
-        )
         diagnostics = dict(state.get("rewrite_diagnostics") or {})
         retrieval = dict(state.get("retrieval_diagnostics") or {})
-
-        retrieval_candidates = int(retrieval.get("retrieval_candidate_count", 0))
-        mapped_sources = int(retrieval.get("mapped_source_count", 0))
-        admitted_sources = int(retrieval.get("admitted_citation_count", 0))
+        decisions = dict(state.get("judgment_decisions") or {})
+        ai_search_bundles = dict(state.get("ai_search_bundles") or {})
+        structured_snapshots = list(state.get("structured_snapshots") or [])
         await self._emit(
             record,
             EventType.LOG,
             {
                 "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
                 "level": "INFO",
-                "code": "CITATION_GATE_COMPLETED",
+                "code": "PARALLEL_RETRIEVAL_COMPLETED",
                 "message": (
-                    f"已获取{retrieval_candidates}条候选资料，"
-                    f"其中{admitted_sources}条可直接作为修订依据。"
+                    f"博查检索返回{len(ai_search_bundles)}项结果，"
+                    f"结构化查询成功保存{len(structured_snapshots)}项快照。"
                 ),
                 "metrics": {
-                    "retrieval_candidate_count": retrieval_candidates,
-                    "mapped_source_count": mapped_sources,
-                    "admitted_citation_count": admitted_sources,
-                    "citation_accepted_count": int(retrieval.get("citation_accepted_count", 0)),
-                    "citation_degraded_count": int(retrieval.get("citation_degraded_count", 0)),
-                    "raw_citation_record_count": int(retrieval.get("raw_citation_record_count", 0)),
+                    "ai_search_bundle_count": len(ai_search_bundles),
+                    "structured_snapshot_count": len(structured_snapshots),
+                    "web_search_call_count": int(retrieval.get("web_search_call_count", 0)),
                 },
             },
         )
-
-        if bool(state.get("rewrite_recovery_attempted", False)):
-            recovery_ids = list(state.get("rewrite_recovery_hypothesis_ids") or [])
-            await self._emit(
-                record,
-                EventType.LOG,
-                {
-                    "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
-                    "level": "INFO",
-                    "code": "EVIDENCE_RECOVERY_STARTED",
-                    "message": f"正在为{len(recovery_ids)}项证据不足的内容补充检索。",
-                    "metrics": {"item_count": len(recovery_ids)},
-                },
-            )
-            await self._emit(
-                record,
-                EventType.LOG,
-                {
-                    "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
-                    "level": "INFO",
-                    "code": "EVIDENCE_RECOVERY_COMPLETED",
-                    "message": (
-                        "补充检索完成："
-                        f"{int(state.get('rewrite_recovery_supported_count', 0))}项获得有效支持。"
-                    ),
-                    "metrics": {
-                        "decision_count": int(state.get("rewrite_recovery_decision_count", 0)),
-                        "supported_count": int(state.get("rewrite_recovery_supported_count", 0)),
-                    },
-                },
-            )
-
-        eligible_hypotheses = int(summary.get("eligible_hypotheses", 0))
-        eligible_paragraphs = int(summary.get("eligible_paragraphs", 0))
-        planned = int(diagnostics.get("planned_paragraph_count", eligible_paragraphs))
-        generated_hypotheses = int(diagnostics.get("generated_hypothesis_count", 0))
-        searched_hypotheses = int(diagnostics.get("searched_hypothesis_count", 0))
-        internally_verified = int(diagnostics.get("internally_verified_hypothesis_count", 0))
-        judged_hypotheses = int(diagnostics.get("judged_hypothesis_count", 0))
-        decision_actionable = int(diagnostics.get("decision_actionable_hypothesis_count", 0))
-        applied_hypotheses = int(diagnostics.get("applied_hypothesis_count", 0))
+        eligible_paragraphs = sum(
+            int(bool(getattr(value, "rewrite_required", False) if not isinstance(value, dict) else value.get("rewrite_required")))
+            for value in decisions.values()
+        )
+        planned = len(decisions)
         await self._emit(
             record,
             EventType.LOG,
             {
                 "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
                 "level": "INFO",
-                "code": "HYPOTHESIS_FUNNEL_COMPLETED",
+                "code": "PARAGRAPH_JUDGMENT_COMPLETED",
                 "message": (
-                    f"已处理{generated_hypotheses}项待核验内容，"
-                    f"其中{judged_hypotheses}项完成判断，"
-                    f"{decision_actionable}项形成明确处理建议。"
+                    f"已完成{planned}个段落的统一判断，"
+                    f"其中{eligible_paragraphs}个进入一次性重写。"
                 ),
                 "metrics": {
-                    "generated_hypothesis_count": generated_hypotheses,
-                    "searched_hypothesis_count": searched_hypotheses,
-                    "internally_verified_hypothesis_count": internally_verified,
-                    "judged_hypothesis_count": judged_hypotheses,
-                    "decision_actionable_hypothesis_count": decision_actionable,
-                    "applied_hypothesis_count": applied_hypotheses,
-                },
-            },
-        )
-
-        blocked_reason_counts = dict(summary.get("blocked_reason_counts") or {})
-        await self._emit(
-            record,
-            EventType.LOG,
-            {
-                "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
-                "level": "INFO",
-                "code": "REWRITE_ELIGIBILITY_COMPLETED",
-                "message": f"已评估{planned}个正文段落，其中{eligible_paragraphs}个进入修订生成。",
-                "metrics": {
-                    "eligible_hypothesis_count": eligible_hypotheses,
-                    "eligible_paragraph_count": eligible_paragraphs,
-                    "planned_paragraph_count": planned,
-                    "blocked_paragraph_count": sum(
-                        int(value) for value in blocked_reason_counts.values()
-                        if isinstance(value, (int, float))
-                    ),
+                    "judgment_decision_count": planned,
+                    "rewrite_required_paragraph_count": eligible_paragraphs,
                 },
             },
         )
         await self._progress(
             record,
             89,
-            code="REWRITE_ELIGIBILITY_COMPLETED",
+            code="PARAGRAPH_JUDGMENT_COMPLETED",
             message=(
                 f"已确定{eligible_paragraphs}个需要生成修订建议的段落。"
                 if eligible_paragraphs
@@ -1404,27 +1379,23 @@ class TalentProgramJobService:
         )
 
         rewrite_calls = int(diagnostics.get("rewrite_llm_call_count", 0))
-        safe_calls = int(diagnostics.get("safe_rewrite_llm_call_count", 0))
         generated = int(diagnostics.get("generated_rewrite_count", 0))
         substantive = int(diagnostics.get("substantive_rewrite_count", generated))
         evidence_backed = int(diagnostics.get("evidence_backed_rewrite_count", 0))
-        safe_generated = int(diagnostics.get("safe_editorial_rewrite_count", 0))
         returned_text_count = int(diagnostics.get("returned_text_count", generated))
         failed_rewrite_count = int(diagnostics.get("failed_rewrite_count", 0))
         empty_ids = list(diagnostics.get("empty_generation_paragraph_ids") or [])
         errors = list(diagnostics.get("errors") or [])
         chain_failed = bool(diagnostics.get("chain_failed", False))
-        target_count = int(diagnostics.get("target_count", eligible_paragraphs))
+        target_count = eligible_paragraphs
 
         public_rewrite_metrics = {
             "target_count": target_count,
             "rewrite_llm_call_count": rewrite_calls,
-            "safe_rewrite_llm_call_count": safe_calls,
             "returned_text_count": returned_text_count,
             "generated_rewrite_count": generated,
             "substantive_rewrite_count": substantive,
             "evidence_backed_rewrite_count": evidence_backed,
-            "safe_editorial_rewrite_count": safe_generated,
             "failed_rewrite_count": failed_rewrite_count,
             "empty_generation_count": len(empty_ids),
             "error_count": len(errors),
@@ -1438,7 +1409,7 @@ class TalentProgramJobService:
                 message="正在依据核验结果生成段落修订建议。",
                 metrics={
                     "eligible_paragraph_count": eligible_paragraphs,
-                    "eligible_hypothesis_count": eligible_hypotheses,
+                    "judgment_decision_count": planned,
                 },
             )
             await self._emit(
@@ -1466,21 +1437,6 @@ class TalentProgramJobService:
                     },
                 },
             )
-            if safe_calls:
-                await self._emit(
-                    record,
-                    EventType.LOG,
-                    {
-                        "stage_code": BusinessStageCode.EVIDENCE_AND_REWRITE.value,
-                        "level": "INFO",
-                        "code": "SAFE_EDITORIAL_REWRITE_COMPLETED",
-                        "message": f"已生成{safe_generated}条不新增外部事实的编辑型修订建议。",
-                        "metrics": {
-                            "safe_rewrite_llm_call_count": safe_calls,
-                            "safe_generated_rewrite_count": safe_generated,
-                        },
-                    },
-                )
         else:
             await self._emit(
                 record,
@@ -1501,23 +1457,18 @@ class TalentProgramJobService:
             target_count > 0
             or eligible_paragraphs > 0
             or rewrite_calls > 0
-            or safe_calls > 0
         )
         failed = (
             chain_failed
             or bool(errors)
             or bool(empty_ids)
             or failed_rewrite_count > 0
-            or (eligible_paragraphs > 0 and rewrite_calls == 0 and safe_calls == 0 and generated == 0)
+            or (eligible_paragraphs > 0 and rewrite_calls == 0 and generated == 0)
             or (rewrite_calls > 0 and generated == 0)
-            or (safe_calls > 0 and safe_generated == 0)
         )
         if attempted and failed:
             record.warning_count += 1
-            if safe_calls > 0 and safe_generated == 0 and rewrite_calls == 0:
-                warning_code = "SAFE_REWRITE_EMPTY_OUTPUT"
-                warning_message = "部分内容已进入编辑型修订，但未生成可用文本。"
-            elif generated == 0:
+            if generated == 0:
                 warning_code = "REWRITE_LLM_EMPTY_OUTPUT"
                 warning_message = "部分内容已进入自动修订，但未生成可用文本。"
             else:
@@ -1653,12 +1604,7 @@ class TalentProgramJobService:
                 session_id=record.job_id,
                 user_id=record.user_id,
                 current_time=datetime.now(tz=UTC),
-                user_prompt=(
-                    f"培养方案：{record.program_context.scheme_name}；"
-                    f"专业：{record.program_context.major_name}；"
-                    f"入学年份：{record.program_context.enrollment_year}；"
-                    f"就业区域：{record.program_context.employment_region}"
-                ),
+                user_prompt=record.user_prompt,
                 program_context=record.program_context,
             )
             # 1) 驱动图到 hitl2 pause（rewrite_loop 已跑完，proposed_rewrites 在 state）
@@ -1734,6 +1680,21 @@ class TalentProgramJobService:
                 total_ms=int((perf_counter() - total_started) * 1000),
             )
             result.timings_ms = timings_ms
+            result.summary.total_ms = timings_ms["total_ms"]
+            result.summary.text_mode_job_count = int(record.input_mode == "text")
+            result.summary.text_mode_missing_scheme_metadata_count = int(
+                record.input_mode == "text"
+                and any(
+                    value is None
+                    for value in (
+                        record.program_context.scheme_name,
+                        record.program_context.major_name,
+                        record.program_context.enrollment_year,
+                        record.program_context.employment_region,
+                    )
+                )
+            )
+            result.summary.user_prompt_present_count = int(bool(record.user_prompt))
             # 3) Result 响应体大小闸门
             payload_bytes = result.model_dump_json().encode("utf-8")
             if len(payload_bytes) > _HYPOARGUS_RESULT_MAX_BYTES:
@@ -1752,8 +1713,17 @@ class TalentProgramJobService:
                 )
                 raise ResultProjectionError(
                     f"Result 响应体过大：{len(payload_bytes)} bytes"
-                )
+            )
             record.result = result
+            # Persist the final projected response so restart recovery retains
+            # its total timing and safe input-mode/user-prompt observability.
+            # This internal event is intentionally not emitted on the business
+            # WebSocket.
+            await self._emit(
+                record,
+                EventType.RESULT_SNAPSHOT,
+                {"result": result.model_dump(mode="json")},
+            )
             await self._emit(
                 record,
                 EventType.LOG,

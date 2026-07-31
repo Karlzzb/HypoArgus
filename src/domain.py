@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -182,6 +182,19 @@ class SearchRewriteType(StrEnum):
     CAUTIOUS_REWRITE = "CAUTIOUS_REWRITE"
     EDITORIAL_REWRITE = "EDITORIAL_REWRITE"
     KEEP = "KEEP"
+
+
+class ParagraphJudgmentRewriteType(StrEnum):
+    """The three rewrite kinds owned by the simplified full-document path.
+
+    This is deliberately separate from the public API ``RewriteType`` and
+    from the historical ``SearchRewriteType``.  Caution is an instruction
+    strategy, never a fourth rewrite kind.
+    """
+
+    FACT_CORRECTION = "FACT_CORRECTION"
+    EVIDENCE_ENHANCEMENT = "EVIDENCE_ENHANCEMENT"
+    EDITORIAL_REWRITE = "EDITORIAL_REWRITE"
 
 
 class AISearchEvidenceType(StrEnum):
@@ -467,6 +480,10 @@ class SearchRewriteDecision(BaseModel):
     target_text: str = ""
     rewrite_instruction: str = ""
     replacement_fact: str = ""
+    # Final sentence-level text produced by Unified Judgment.  A non-KEEP
+    # decision should return this value so the rewrite stage can apply the
+    # exact edit without a second model call.
+    replacement_text: str = ""
     source_ids: list[str] = Field(default_factory=list)
     source_urls: list[str] = Field(default_factory=list)
     answer: str | None = None
@@ -484,6 +501,7 @@ class SearchRewriteDecision(BaseModel):
         "target_text",
         "rewrite_instruction",
         "replacement_fact",
+        "replacement_text",
         mode="before",
     )
     @classmethod
@@ -510,6 +528,65 @@ class SearchRewriteDecision(BaseModel):
                 if item is not None and str(item).strip()
             ]
         return [str(value).strip()] if value is not None and str(value).strip() else []
+
+
+class ParagraphJudgmentDecision(BaseModel):
+    """One and only one non-generative judgment for a paragraph.
+
+    The model is the contract between the simplified retrieval stage and the
+    only prose-generating Rewrite stage.  It intentionally has no target,
+    replacement, or final-paragraph field: Judgment decides *whether and how*
+    to edit; Rewrite alone generates text.
+    """
+
+    paragraph_id: str
+    rewrite_required: bool = False
+    rewrite_type: ParagraphJudgmentRewriteType | None = None
+    reason: str = ""
+    basis: str = ""
+    rewrite_instruction: str = ""
+    protected_constraints: list[str] = Field(default_factory=list)
+    internal_claim_ids: list[str] = Field(default_factory=list)
+    external_task_ids: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
+    source_urls: list[str] = Field(default_factory=list)
+    structured_result_ids: list[str] = Field(default_factory=list)
+    evidence_type: AISearchEvidenceType | None = None
+    source_confidence: AISearchSourceConfidence = AISearchSourceConfidence.UNKNOWN
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator(
+        "paragraph_id",
+        "reason",
+        "basis",
+        "rewrite_instruction",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+    @field_validator(
+        "protected_constraints",
+        "internal_claim_ids",
+        "external_task_ids",
+        "source_ids",
+        "source_urls",
+        "structured_result_ids",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_strings(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        values = value if isinstance(value, (list, tuple, set)) else [value]
+        return list(
+            dict.fromkeys(
+                str(item).strip()
+                for item in values
+                if item is not None and str(item).strip()
+            )
+        )
 
 
 class MergeDecision(BaseModel):
@@ -662,10 +739,12 @@ class TimeRange(BaseModel):
 class ProgramContext(BaseModel):
     """人才培养方案业务上下文；由 V1 Job API 注入并随会话贯穿全链。"""
 
-    scheme_name: str
-    major_name: str
-    enrollment_year: int = Field(ge=1900, le=2200)
-    employment_region: str
+    # File-mode callers still supply all four values.  Text-mode callers may
+    # be editing an unsaved report and must not receive fabricated metadata.
+    scheme_name: str | None = None
+    major_name: str | None = None
+    enrollment_year: int | None = Field(default=None, ge=1900, le=2200)
+    employment_region: str | None = None
     task_id: str | None = Field(
         default=None,
         description="MinerU 解析任务 ID；text 直传及单段落修订不经过 MinerU 时为 null",

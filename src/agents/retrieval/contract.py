@@ -115,6 +115,7 @@ class RetrievalDiagnostics(BaseModel):
     ai_search_unbundled_success_count: int = 0
     ai_search_provider_errors: list[dict[str, Any]] = Field(default_factory=list)
     search_rewrite_bundle_count: int = 0
+    retrieval_internal_judgment_call_count: int = 0
     search_rewrite_judgment_attempt_count: int = 0
     search_rewrite_judgment_failure_count: int = 0
     search_rewrite_decision_missing_count: int = 0
@@ -123,8 +124,18 @@ class RetrievalDiagnostics(BaseModel):
     search_rewrite_required_count: int = 0
     web_fetch_call_count: int = 0
     kb_call_count: int = 0
+    structured_scene_llm_call_count: int = 0
     structured_intent_call_count: int = 0
     structured_tool_call_count: int = 0
+    structured_snapshot_count: int = 0
+    structured_no_data_count: int = 0
+    web_source_count_before_blacklist: int = 0
+    web_source_count_after_blacklist: int = 0
+    web_source_blacklist_rejection_count: int = 0
+    web_source_blacklist_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
+    blacklisted_source_rejection_count: int = 0
+    source_applicability_rejection_count: int = 0
+    source_applicability_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
     judge_batch_count: int = 0
     legacy_judge_call_count: int = 0
     gap_retrieval_count: int = 0
@@ -412,12 +423,15 @@ def map_retrieval_diagnostics(
     if after_dedup == 0:
         after_dedup = sum(source_counts.values())
 
-    scenarios = [
-        str(row.get("scenario_key"))
+    structured_rows = [
+        row
         for row in structured.get("calls", [])
         if isinstance(row, dict)
-        and row.get("scenario_key")
-        and row.get("scenario_key") != "no_structured_query"
+    ]
+    scenarios = [
+        str(row.get("scenario_key"))
+        for row in structured_rows
+        if row.get("scenario_key") and row.get("scenario_key") != "no_structured_query"
     ]
     structured_snapshots = [
         {
@@ -430,11 +444,14 @@ def map_retrieval_diagnostics(
             "page_size": int(row.get("structured_page_size") or 100),
             "page_count": int(row.get("structured_page_count") or 0),
         }
-        for row in structured.get("calls", [])
-        if isinstance(row, dict)
-        and row.get("status") == "SUCCESS"
-        and row.get("structured_result_id")
+        for row in structured_rows
+        if row.get("status") == "SUCCESS" and row.get("structured_result_id")
     ]
+    structured_no_data_count = sum(
+        1
+        for row in structured_rows
+        if str(row.get("status") or "").upper() in {"NO_DATA", "NO_MATCH"}
+    )
     structured_warnings = [str(value) for value in structured.get("warnings", [])]
     fallback = next(
         (
@@ -562,14 +579,30 @@ def map_retrieval_diagnostics(
         search_rewrite_bundle_count=int(
             metrics.get("search_rewrite_bundle_count", 0)
         ),
-        web_search_call_count=int(calls.get("web_search", 0)),
+        web_search_call_count=max(
+            int(calls.get("web_search", 0)),
+            int(metrics.get("web_search_call_count", 0)),
+            int(metrics.get("ai_search_success_count", 0)),
+        ),
         web_fetch_call_count=int(calls.get("web_fetch", 0)),
         kb_call_count=int(calls.get("public_kb_retrieve", 0))
         + int(calls.get("selected_kb_retrieve", 0)),
-        structured_intent_call_count=int(
-            structured.get("structured_intent_call_count", 0)
+        structured_scene_llm_call_count=max(
+            int(structured.get("intent_llm_call_count", 0)),
+            int(structured.get("structured_scene_llm_call_count", 0)),
+            int(structured.get("structured_intent_call_count", 0)),
         ),
-        structured_tool_call_count=int(structured.get("tool_call_count", 0)),
+        structured_intent_call_count=int(
+            structured.get(
+                "structured_intent_call_count",
+                structured.get("intent_llm_call_count", 0),
+            )
+        ),
+        structured_tool_call_count=int(
+            structured.get("structured_tool_call_count", structured.get("tool_call_count", 0))
+        ),
+        structured_snapshot_count=len(structured_snapshots),
+        structured_no_data_count=structured_no_data_count,
         judge_batch_count=len(metrics.get("judge_batches", [])),
         legacy_judge_call_count=int(calls.get("llm_batch_evidence_judge", 0))
         + int(calls.get("deterministic_batch_evidence_judge", 0)),
@@ -790,10 +823,15 @@ def build_search_agent_payload(
         argument.argument_id: argument for argument in argument_tree
     }
     hypotheses_by_paragraph: dict[str, list[Hypothesis]] = {}
+    external_argument_ids: set[str] = set()
+    has_external_hypotheses = False
     for _owner_id, rows in hypotheses.items():
         for hypothesis in rows:
             if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH:
                 continue
+            has_external_hypotheses = True
+            if hypothesis.argument_id:
+                external_argument_ids.add(hypothesis.argument_id)
             if not hypothesis.paragraph_id:
                 continue
             hypotheses_by_paragraph.setdefault(hypothesis.paragraph_id, []).append(hypothesis)
@@ -807,6 +845,12 @@ def build_search_agent_payload(
         forward_items: list[ForwardItem] = []
         reverse_items: list[ReverseItem] = []
         for argument_id in record.argument_tree_ids:
+            # Full-document retrieval passes only external hypotheses.  In
+            # that mode an argument may become a forward item only when an
+            # external task explicitly references it.  This makes internal
+            # claims structurally unable to enter WEB/Structured.
+            if has_external_hypotheses and argument_id not in external_argument_ids:
+                continue
             argument = argument_ids_by_para.get(argument_id)
             if argument is None:
                 raise ValueError(
@@ -903,6 +947,10 @@ def build_search_agent_payload(
             }
             for argument_id in record.argument_tree_ids
             if argument_id in argument_ids_by_para
+            and (
+                not has_external_hypotheses
+                or argument_id in external_argument_ids
+            )
         ][:3]
         payloads.append(
             SearchAgentInputState(
@@ -929,10 +977,15 @@ def build_search_agent_payload(
                         **(
                             {"region": program_context.employment_region}
                             if program_context is not None
+                            and program_context.employment_region
                             else {}
                         ),
                     }
-                    if organization_name or program_context is not None
+                    if organization_name
+                    or (
+                        program_context is not None
+                        and program_context.employment_region
+                    )
                     else None
                 ),
                 retrieval_policy={
@@ -946,7 +999,7 @@ def build_search_agent_payload(
                         "document_fingerprint": document_id,
                     },
                     "program_context": (
-                        program_context.model_dump(mode="json")
+                        program_context.model_dump(mode="json", exclude_none=True)
                         if program_context is not None
                         else None
                     ),

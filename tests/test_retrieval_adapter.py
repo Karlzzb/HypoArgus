@@ -46,6 +46,7 @@ from domain import (
     HypothesisStatus,
     MergeAction,
     ParagraphRecord,
+    ProgramContext,
     SessionContext,
 )
 from infra.retrieval import RetrievalKind, Source
@@ -538,6 +539,52 @@ def test_build_payload_forward_item_uses_paragraph_original_content() -> None:
     assert forward.target_text == "本段需要核验的事实陈述。"
     assert forward.required_slots == []
     assert payload.paragraph.reverse_items == []
+
+
+def test_build_payload_keeps_program_context_outside_organization_context() -> None:
+    """Full program metadata never enters the strict tenant-context schema.
+
+    This guards the production failure where ``major_name`` and
+    ``enrollment_year`` were passed to ``SearchAgentInputState`` as
+    ``organization_context`` extras.  They are program metadata and belong
+    solely to ``retrieval_policy.program_context``.
+    """
+
+    program_context = ProgramContext(
+        scheme_name="2026 curriculum",
+        major_name="Computer Application Technology",
+        enrollment_year=2026,
+        employment_region="Shanghai",
+    )
+    session_context = SessionContext(
+        session_id="sess-1",
+        user_id="u-1",
+        current_time=_session().current_time,
+        program_context=program_context,
+    )
+    paragraph = ParagraphRecord(
+        paragraph_id="p0",
+        original_content="This paragraph needs fact checking.",
+        argument_tree_ids=["n0001"],
+    )
+    argument = Argument(
+        argument_id="n0001",
+        paragraph_id="p0",
+        source_anchor=paragraph.original_content,
+        argument_type=ArgumentType.SUB_CLAIM,
+    )
+
+    [payload] = build_search_agent_payload([argument], {}, session_context, [paragraph])
+
+    assert payload.organization_context is not None
+    organization_context = payload.organization_context.model_dump(exclude_none=True)
+    assert organization_context == {"region": "Shanghai"}
+    assert "major_name" not in organization_context
+    assert "enrollment_year" not in organization_context
+    assert payload.retrieval_policy["program_context"] == program_context.model_dump(
+        mode="json",
+        exclude_none=True,
+    )
 
 
 def test_build_payload_redacts_pii_in_target_text_and_paragraph_text() -> None:

@@ -25,6 +25,11 @@ from agents.judgment.contract import (
     JudgmentOutcome,
     JudgmentResult,
 )
+from agents.judgment.paragraph import (
+    FakeParagraphJudgmentLlmClient,
+    ParagraphJudgmentLlmClient,
+    judge_paragraphs,
+)
 
 __all__ = [
     "JudgmentArgumentVerdict",
@@ -38,4 +43,7 @@ __all__ = [
     "judge_and_adjudicate",
     "apply_evidence_decisions",
     "apply_single_evidence_decision",
+    "ParagraphJudgmentLlmClient",
+    "FakeParagraphJudgmentLlmClient",
+    "judge_paragraphs",
 ]

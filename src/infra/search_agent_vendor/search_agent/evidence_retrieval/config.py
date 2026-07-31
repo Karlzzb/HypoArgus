@@ -255,7 +255,8 @@ class EvidenceRetrievalConfig(BaseModel):
     # === Structured Tool Calling 配置 ===
     # SQ 任务的真实场景调用边界；不计 no_structured_query。
     structured_min_tool_calls: int = Field(default=1, ge=1, le=12)
-    structured_max_tool_calls: int = Field(default=5, ge=1, le=12)
+    structured_max_tool_calls: int = Field(default=3, ge=1, le=12)
+    structured_max_rounds: int = Field(default=2, ge=1, le=5)
 
     # === 证据充分性、安全闸门与最终判定阈值（请求不可放宽） ===
     min_effective_evidence_count: int = Field(default=2, ge=1)

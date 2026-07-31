@@ -243,6 +243,10 @@ class RewriteLoopOutcome(BaseModel):
     direct_rewrite_attempt_count: int = 0
     direct_rewrite_success_count: int = 0
     direct_rewrite_failure_count: int = 0
+    unified_rewrite_candidate_count: int = 0
+    unified_rewrite_first_pass_success_count: int = 0
+    unified_rewrite_repair_call_count: int = 0
+    unified_rewrite_repair_success_count: int = 0
     safe_candidate_paragraph_count: int = 0
     skipped_paragraph_count: int = 0
     blocked_reason_counts: dict[str, int] = Field(default_factory=dict)

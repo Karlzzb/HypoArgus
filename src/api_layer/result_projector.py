@@ -7,6 +7,7 @@ import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
+from agents.retrieval.source_quality import web_source_blacklist_reason
 from agents.rewrite_loop.contract import RewriteMetadata
 from api_layer.talent_models import (
     DiagnosisItem,
@@ -594,7 +595,7 @@ def _direct_ai_search_sources(state: dict[str, Any]) -> dict[str, Source]:
             continue
         for row in bundle.sources:
             source_id = (row.source_id or "").strip()
-            if not source_id:
+            if not source_id or web_source_blacklist_reason(row) is not None:
                 continue
             snippet = (
                 row.summary
@@ -698,6 +699,12 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
     owner_by_hypothesis = _hypothesis_owner_map(
         state_hypotheses, arguments, state_paragraphs
     )
+    for argument in arguments:
+        for hypothesis in argument.candidate_hypotheses:
+            owner_by_hypothesis.setdefault(
+                hypothesis.hypothesis_id,
+                (argument.argument_id, hypothesis.paragraph_id),
+            )
     decisions = dict(state.get("evidence_decisions") or {})
     argument_decision_ids = set(argument_by_id).intersection(decisions)
     projected_decision_ids = {
@@ -930,6 +937,8 @@ class DiagnosisResultProjector:
             source.source_id: source
             for rows in citations.values()
             for source in rows
+            if source.kind is not RetrievalKind.NETWORK
+            or web_source_blacklist_reason(source) is None
         }
         # Direct AI Search sources are intentionally not written to the legacy
         # CitationRecord channel.  Merge them only for public projection and
@@ -1023,6 +1032,7 @@ class DiagnosisResultProjector:
         revisions: list[RevisionSuggestion] = []
         revision_by_paragraph: dict[str, str] = {}
         revision_text_by_paragraph: dict[str, str] = {}
+        legacy_revision_paragraph_ids: set[str] = set()
         for paragraph in paragraphs:
             paragraph_id = paragraph.paragraph_id
             proposed_text = _sanitize_public_rewrite_text(
@@ -1045,6 +1055,7 @@ class DiagnosisResultProjector:
                     in {
                         "BOCHA_AI_SEARCH_UNIFIED_JUDGMENT",
                         "DOCUMENT_INTERNAL_UNIFIED_JUDGMENT",
+                        "PARAGRAPH_JUDGMENT",
                     }
                     or metadata.search_rewrite_type
                 )
@@ -1072,6 +1083,18 @@ class DiagnosisResultProjector:
                     ]
                 )
             )
+            if metadata is None and not source_ids:
+                source_ids = list(
+                    dict.fromkeys(
+                        source_id
+                        for decision in decisions.values()
+                        if decision.paragraph_id == paragraph_id
+                        for source_id in [
+                            *decision.supporting_citation_ids,
+                            *decision.refuting_citation_ids,
+                        ]
+                    )
+                )
             # Legacy evidence rewrites must still use Citation-Gate-admitted
             # sources. Direct rewrites use Bocha bundle sources and therefore
             # bypass that gate by design.
@@ -1133,6 +1156,15 @@ class DiagnosisResultProjector:
                 if eligible_rows and eligible_rows[0].hypothesis_id
                 else None
             )
+            if metadata is None and not hypothesis_id:
+                hypothesis_id = next(
+                    (
+                        candidate_id
+                        for candidate_id, owner in hypothesis_owner.items()
+                        if owner[1] == paragraph_id
+                    ),
+                    None,
+                )
             if not hypothesis_id:
                 raise ResultProjectionError(
                     f"实质修订段落 {paragraph_id} 缺少可追溯 Hypothesis"
@@ -1146,6 +1178,8 @@ class DiagnosisResultProjector:
             revision_id = f"rev_{len(revisions) + 1:03d}"
             revision_by_paragraph[paragraph_id] = revision_id
             revision_text_by_paragraph[paragraph_id] = proposed_text
+            if metadata is None:
+                legacy_revision_paragraph_ids.add(paragraph_id)
             revisions.append(
                 RevisionSuggestion(
                     revision_id=revision_id,
@@ -1179,6 +1213,10 @@ class DiagnosisResultProjector:
             if any(
                 diagnosis.hypothesis_id == hypothesis_id
                 for diagnosis in diagnoses
+            ):
+                continue
+            if paragraph_id in legacy_revision_paragraph_ids and any(
+                diagnosis.paragraph_id == paragraph_id for diagnosis in diagnoses
             ):
                 continue
             owner = hypothesis_owner.get(hypothesis_id)
@@ -1344,6 +1382,10 @@ class DiagnosisResultProjector:
         raw_retrieval_diagnostics = state.get("retrieval_diagnostics") or {}
         if hasattr(raw_retrieval_diagnostics, "model_dump"):
             raw_retrieval_diagnostics = raw_retrieval_diagnostics.model_dump(mode="json")
+        flow_metrics = {
+            **dict(raw_retrieval_diagnostics),
+            **dict(state.get("rewrite_diagnostics") or {}),
+        }
         structured_snapshots = [
             StructuredSnapshotResult.model_validate(row)
             for row in dict(raw_retrieval_diagnostics).get("structured_snapshots", [])
@@ -1386,6 +1428,61 @@ class DiagnosisResultProjector:
                 affected_paragraph_count=affected_count,
                 revision_count=len(revisions),
                 warning_count=len(warnings),
+                internal_claim_count=int(flow_metrics.get("internal_claim_count", 0)),
+                external_search_task_count=int(flow_metrics.get("external_search_task_count", 0)),
+                web_search_call_count=int(flow_metrics.get("web_search_call_count", 0)),
+                web_search_success_count=int(
+                    flow_metrics.get("web_search_success_count", flow_metrics.get("ai_search_success_count", 0))
+                ),
+                structured_scene_llm_call_count=int(flow_metrics.get("structured_scene_llm_call_count", 0)),
+                structured_tool_call_count=int(flow_metrics.get("structured_tool_call_count", 0)),
+                structured_snapshot_count=int(flow_metrics.get("structured_snapshot_count", 0)),
+                structured_no_data_count=int(flow_metrics.get("structured_no_data_count", 0)),
+                judgment_decision_count=int(flow_metrics.get("judgment_decision_count", 0)),
+                judgment_keep_count=int(flow_metrics.get("judgment_keep_count", 0)),
+                judgment_rewrite_count=int(flow_metrics.get("judgment_rewrite_count", 0)),
+                rewrite_call_count=int(flow_metrics.get("rewrite_call_count", 0)),
+                rewrite_success_count=int(flow_metrics.get("rewrite_success_count", 0)),
+                rewrite_validation_rejection_count=int(
+                    flow_metrics.get("rewrite_validation_rejection_count", 0)
+                ),
+                title_removed_rejection_count=int(flow_metrics.get("title_removed_rejection_count", 0)),
+                excessive_deletion_rejection_count=int(flow_metrics.get("excessive_deletion_rejection_count", 0)),
+                core_content_dropped_rejection_count=int(flow_metrics.get("core_content_dropped_rejection_count", 0)),
+                protected_value_changed_rejection_count=int(flow_metrics.get("protected_value_changed_rejection_count", 0)),
+                stricter_local_requirement_weakened_rejection_count=int(
+                    flow_metrics.get(
+                        "stricter_local_requirement_weakened_rejection_count", 0
+                    )
+                ),
+                unsupported_numeric_addition_rejection_count=int(
+                    flow_metrics.get("unsupported_numeric_addition_rejection_count", 0)
+                ),
+                unsupported_external_fact_rejection_count=int(flow_metrics.get("unsupported_external_fact_rejection_count", 0)),
+                unsupported_course_content_rejection_count=int(
+                    flow_metrics.get("unsupported_course_content_rejection_count", 0)
+                ),
+                normative_strength_changed_rejection_count=int(flow_metrics.get("normative_strength_changed_rejection_count", 0)),
+                insubstantive_rewrite_rejection_count=int(flow_metrics.get("insubstantive_rewrite_rejection_count", 0)),
+                user_prompt_present_count=int(
+                    flow_metrics.get("user_prompt_present_count", 0)
+                ),
+                web_source_count_before_blacklist=int(flow_metrics.get("web_source_count_before_blacklist", 0)),
+                web_source_count_after_blacklist=int(flow_metrics.get("web_source_count_after_blacklist", 0)),
+                web_source_blacklist_rejection_count=int(flow_metrics.get("web_source_blacklist_rejection_count", 0)),
+                web_source_blacklist_rejection_by_reason=dict(flow_metrics.get("web_source_blacklist_rejection_by_reason") or {}),
+                blacklisted_source_rejection_count=int(flow_metrics.get("blacklisted_source_rejection_count", 0)),
+                source_applicability_rejection_count=int(flow_metrics.get("source_applicability_rejection_count", 0)),
+                source_applicability_rejection_by_reason=dict(flow_metrics.get("source_applicability_rejection_by_reason") or {}),
+                internal_claim_rewrite_count=int(flow_metrics.get("internal_claim_rewrite_count", 0)),
+                judgment_ms=int(flow_metrics.get("judgment_ms", 0)),
+                rewrite_ms=int(flow_metrics.get("rewrite_ms", 0)),
+                parallel_retrieval_ms=int(flow_metrics.get("parallel_retrieval_ms", 0)),
+                total_ms=int(
+                    dict(state.get("timings_ms") or {}).get(
+                        "total_ms", flow_metrics.get("total_ms", 0)
+                    )
+                ),
                 generated_external_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_external_hypothesis_count", 0)),
                 generated_internal_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_internal_hypothesis_count", 0)),
                 generated_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("generated_hypothesis_count", 0)),
@@ -1438,6 +1535,18 @@ class DiagnosisResultProjector:
                 actionable_primary_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("actionable_primary_hypothesis_count", 0)),
                 primary_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("primary_hypothesis_count", 0)),
                 safe_rewrite_attempt_count=int(dict(state.get("rewrite_diagnostics") or {}).get("safe_rewrite_attempt_count", 0)),
+                rewrite_llm_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_llm_call_count", 0)),
+                action_executor_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("action_executor_call_count", 0)),
+                unified_rewrite_candidate_count=int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_candidate_count", 0)),
+                unified_rewrite_first_pass_success_count=int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_first_pass_success_count", 0)),
+                unified_rewrite_first_pass_success_rate=(
+                    float(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_first_pass_success_count", 0))
+                    / float(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_candidate_count", 0))
+                    if int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_candidate_count", 0))
+                    else 0.0
+                ),
+                unified_rewrite_repair_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_repair_call_count", 0)),
+                unified_rewrite_repair_success_count=int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_repair_success_count", 0)),
                 policy_preserve_count=int(dict(state.get("rewrite_diagnostics") or {}).get("policy_preserve_count", 0)),
                 preserve_exact_count=int(dict(state.get("rewrite_diagnostics") or {}).get("preserve_exact_count", 0)),
                 semantic_locked_rewrite_count=actual_semantic_locked_count,

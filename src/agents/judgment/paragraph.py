@@ -125,8 +125,15 @@ def _external_attribution_guard() -> str:
         "population, region, and policy scope. State a source fact as a current local fact "
         "only when it explicitly concerns this programme or institution, its current region, "
         "or an applicable national scope. Otherwise frame it as an external reference, "
-        "comparative example, benchmark, or minimum; never transfer another subject's outcome, "
-        "rate, ratio, value, rule, or requirement into a local achievement or obligation."
+        "comparative example, benchmark, or minimum; never infer a current-institution, "
+        "current-programme, or current-city fact from it. An external institution's procedure "
+        "is a reference practice whose local implementation follows current institutional rules. "
+        "An external outcome, rate, ratio, threshold, credit, class-hour, duration, or staffing "
+        "value remains an external example, never a new local achievement, target, minimum, or "
+        "mandatory requirement. Preserve stricter original local values and normative "
+        "requirements. A single external case shows reference value, not universal effectiveness; "
+        "a national source may be described only at national scope unless it directly establishes "
+        "local applicability."
     )
 
 

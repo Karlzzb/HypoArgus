@@ -68,8 +68,11 @@ _UNSUPPORTED_ADDITION_MARKERS = (
     "开设课程", "公文模板", "政策依据",
 )
 _RAW_CITATION_MARKER_RE = re.compile(
-    r"(?:\[\s*(?:引用|引文|citation)\s*(?:[:：]\s*\d+(?:\s*[,，;；]\s*\d+)*)?\s*\]"
-    r"|【\s*(?:引用|引文|citation)\s*(?:[:：]\s*\d+(?:\s*[,，;；]\s*\d+)*)?\s*】)",
+    r"(?:[\[【]\s*(?:引用|引文|citation)\s*"
+    r"(?:(?:[:：]\s*)?\d+(?:\s*[,，;；]\s*\d+)*)?\s*[\]】]"
+    r"|[\[【]\s*(?:来源|source)\s*[:：]\s*[\]】]"
+    r"|[（(]\s*(?:来源|source)\s*[:：]\s*[）)]"
+    r"|(?:来源|source)\s*[:：]\s*(?=(?:[。；，、！？.!?]|$)))",
     re.I,
 )
 _NUMBER_WITH_UNIT_RE = re.compile(

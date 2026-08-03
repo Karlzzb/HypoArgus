@@ -107,6 +107,35 @@ def _bundle_sources(bundles: list[AISearchEvidenceBundle]) -> tuple[list[str], l
     return list(dict.fromkeys(source_ids))[:5], list(dict.fromkeys(source_urls))[:5]
 
 
+def _external_evidence_instruction() -> str:
+    """Safe minimum instruction when a source-backed Judgment omits one."""
+
+    return (
+        "Retain the paragraph's verified local requirements. Use the selected AI Search "
+        "evidence to add or qualify only its directly supported factual basis, scope, or "
+        "conditions; do not weaken stricter local requirements or add unsupported facts."
+    )
+
+
+def _external_attribution_guard() -> str:
+    """Keep source-specific facts from becoming facts about the current programme."""
+
+    return (
+        "Attribution guard: identify each selected source's actual institution, programme, "
+        "population, region, and policy scope. State a source fact as a current local fact "
+        "only when it explicitly concerns this programme or institution, its current region, "
+        "or an applicable national scope. Otherwise frame it as an external reference, "
+        "comparative example, benchmark, or minimum; never transfer another subject's outcome, "
+        "rate, ratio, value, rule, or requirement into a local achievement or obligation."
+    )
+
+
+def _with_external_attribution_guard(instruction: str) -> str:
+    return " ".join(
+        part for part in (instruction.strip(), _external_attribution_guard()) if part
+    )
+
+
 def _fallback_decision(
     paragraph: ParagraphRecord,
     internal_claims: list[Hypothesis],
@@ -240,7 +269,36 @@ def judge_paragraphs(
         )
         rewrite_type = decision.rewrite_type
         rewrite_required = bool(decision.rewrite_required and rewrite_type is not None)
-        if (
+        has_selected_external_evidence = bool(tasks and normalized_source_ids)
+        if has_selected_external_evidence:
+            # AI Search evidence is a rewrite input, rather than a second gate
+            # that can leave a source-backed external task unchanged.  A model
+            # may retain FACT_CORRECTION only for a clear contradiction; every
+            # other source-backed external decision remains evidence-based.
+            rewrite_required = True
+            rewrite_type = (
+                ParagraphJudgmentRewriteType.FACT_CORRECTION
+                if rewrite_type is ParagraphJudgmentRewriteType.FACT_CORRECTION
+                else ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
+            )
+            reason = " | ".join(
+                part
+                for part in (decision.reason, "EXTERNAL_EVIDENCE_DEFAULT_REWRITE")
+                if part
+            )
+            rewrite_instruction = _with_external_attribution_guard(
+                decision.rewrite_instruction or _external_evidence_instruction()
+            )
+        elif tasks and not normalized_source_ids:
+            # For an EXTERNAL_SEARCH task, answer-only/filtered-out evidence
+            # cannot authorize either factual or editorial prose changes.
+            rewrite_type = None
+            rewrite_required = False
+            reason = " | ".join(
+                part for part in (decision.reason, "NO_EXTERNAL_EVIDENCE") if part
+            )
+            rewrite_instruction = decision.rewrite_instruction
+        elif (
             rewrite_type
             in {
                 ParagraphJudgmentRewriteType.FACT_CORRECTION,
@@ -264,14 +322,17 @@ def judge_paragraphs(
             reason = " | ".join(
                 part for part in (decision.reason, "NO_EXTERNAL_EVIDENCE") if part
             )
+            rewrite_instruction = decision.rewrite_instruction
         else:
             reason = decision.reason
+            rewrite_instruction = decision.rewrite_instruction
         return decision.model_copy(
             update={
                 "paragraph_id": paragraph_id,
                 "rewrite_required": rewrite_required,
                 "rewrite_type": rewrite_type if rewrite_required else None,
                 "reason": reason,
+                "rewrite_instruction": rewrite_instruction,
                 "internal_claim_ids": [row.hypothesis_id for row in claims],
                 "external_task_ids": [row.hypothesis_id for row in tasks],
                 "source_ids": normalized_source_ids,

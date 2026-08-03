@@ -67,6 +67,11 @@ _UNSUPPORTED_ADDITION_MARKERS = (
     "business analysis", "product management", "institutional policy", "新增课程",
     "开设课程", "公文模板", "政策依据",
 )
+_RAW_CITATION_MARKER_RE = re.compile(
+    r"(?:\[\s*(?:引用|引文|citation)\s*(?:[:：]\s*\d+(?:\s*[,，;；]\s*\d+)*)?\s*\]"
+    r"|【\s*(?:引用|引文|citation)\s*(?:[:：]\s*\d+(?:\s*[,，;；]\s*\d+)*)?\s*】)",
+    re.I,
+)
 _NUMBER_WITH_UNIT_RE = re.compile(
     r"(?<![\w.])\d+(?:\.\d+)?(?:\s*[–—~-]\s*\d+(?:\.\d+)?)?"
     r"\s*(?:%|credits?|class\s*hours?|hours?|weeks?|months?|years?|times?|"
@@ -176,6 +181,12 @@ def _sources(
     for row in rows:
         unique.setdefault(row.source_id, row)
     return list(unique.values())[:5]
+
+
+def _strip_raw_citation_markers(value: str) -> str:
+    """Remove unresolved inline citation placeholders, not source metadata."""
+
+    return _RAW_CITATION_MARKER_RE.sub("", value or "").strip()
 
 
 def _is_substantive(
@@ -693,7 +704,7 @@ def rewrite_paragraphs(
                 f"{type(exc).__name__}: {exc}",
                 True,
             )
-        proposal_text = str(proposal or "").strip()
+        proposal_text = _strip_raw_citation_markers(str(proposal or ""))
         validation_error = _deterministic_quality_error(
             paragraph.original_content,
             proposal_text,

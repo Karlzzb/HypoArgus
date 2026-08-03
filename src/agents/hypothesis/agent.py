@@ -45,6 +45,7 @@ from agents.judgment.rewrite_policy import (
 from domain import (
     Argument,
     ArgumentType,
+    ClaimType,
     ClaimProvenance,
     EvidenceVerdict,
     Hypothesis,
@@ -83,6 +84,16 @@ _GENERIC_QUERY_TERMS = (
     "核验", "原文", "主张", "准确性", "适用范围", "时效性", "外部证据",
     "是否", "建议", "增加", "改写", "培养方案",
 )
+_EXTERNAL_SOFT_MIN_PERCENT = 50
+_EXTERNAL_SOFT_MAX_PERCENT = 70
+_EXTERNAL_PROMOTION_MIN_SIGNAL_SCORE = 6
+_INTERNAL_ONLY_CLAIM_TYPES = frozenset(
+    {
+        ClaimType.INTERNAL_ARITHMETIC,
+        ClaimType.INTERNAL_CONSISTENCY,
+        ClaimType.FORM_FIELD,
+    }
+)
 
 
 class HypothesisCoverageError(RuntimeError):
@@ -97,6 +108,71 @@ def _should_hypothesize(argument: Argument) -> bool:
         and bool(argument.source_anchor)
         and argument.alignment_confidence >= 0.72
     )
+
+
+def _external_soft_bounds(eligible_content_count: int) -> tuple[int, int]:
+    """Return dynamic external-search guidance from eligible content only."""
+
+    minimum = (
+        eligible_content_count * _EXTERNAL_SOFT_MIN_PERCENT + 99
+    ) // 100
+    maximum = max(
+        minimum,
+        eligible_content_count * _EXTERNAL_SOFT_MAX_PERCENT // 100,
+    )
+    return minimum, maximum
+
+
+def _external_promotion_score(hypothesis: Hypothesis) -> int | None:
+    """Return an existing claim's external-verifiability score, if justified."""
+
+    if (
+        hypothesis.verification_route is not VerificationRoute.DOCUMENT_INTERNAL
+        or hypothesis.claim_type_hint in _INTERNAL_ONLY_CLAIM_TYPES
+    ):
+        return None
+    score = paragraph_verifiability_score(hypothesis.source_claim)
+    return score if score >= _EXTERNAL_PROMOTION_MIN_SIGNAL_SCORE else None
+
+
+def _promote_external_candidates(
+    updates: dict[str, list[Hypothesis]],
+    *,
+    target_count: int,
+) -> int:
+    """Promote only existing, externally verifiable primary candidates."""
+
+    external_count = sum(
+        hypothesis.verification_route is VerificationRoute.EXTERNAL_SEARCH
+        for rows in updates.values()
+        for hypothesis in rows
+    )
+    candidates: list[tuple[int, str, str, str, int]] = []
+    for owner_key, rows in updates.items():
+        for index, hypothesis in enumerate(rows):
+            score = _external_promotion_score(hypothesis)
+            if score is not None:
+                candidates.append(
+                    (
+                        -score,
+                        hypothesis.paragraph_id,
+                        hypothesis.hypothesis_id,
+                        owner_key,
+                        index,
+                    )
+                )
+
+    promoted_count = 0
+    for _negative_score, _paragraph_id, _hypothesis_id, owner_key, index in sorted(candidates):
+        if external_count >= target_count:
+            break
+        hypothesis = updates[owner_key][index]
+        updates[owner_key][index] = hypothesis.model_copy(
+            update={"verification_route": VerificationRoute.EXTERNAL_SEARCH}
+        )
+        external_count += 1
+        promoted_count += 1
+    return promoted_count
 
 
 def _norm(value: str) -> str:
@@ -411,6 +487,7 @@ def propose_hypotheses(
             "argument not owned by any paragraph: " + ",".join(missing_owner_ids)
         )
     target_min, target_max, paragraph_target = target_bounds(paragraph_list)
+    external_soft_min, external_soft_max = _external_soft_bounds(len(content_rows))
     # One selected content paragraph owns exactly one primary hypothesis.
     # Claim Type chooses external or document-internal verification later.
 
@@ -437,6 +514,11 @@ def propose_hypotheses(
         "target_count": paragraph_target,
         "target_external_hypothesis_count": 0,
         "target_primary_hypothesis_count": paragraph_target,
+        "external_soft_target_min_count": external_soft_min,
+        "external_soft_target_max_count": external_soft_max,
+        "external_candidate_promotion_count": 0,
+        "external_soft_target_unmet_count": 0,
+        "external_primary_hypothesis_rate": 0.0,
         "primary_hypothesis_count": 0,
         "primary_external_hypothesis_count": 0,
         "primary_eligible_paragraph_count": len(content_rows),
@@ -832,6 +914,11 @@ def propose_hypotheses(
             seen_hypothesis_ids.add(hypothesis.hypothesis_id)
             updates.setdefault(owner_key, []).append(hypothesis)
 
+    diagnostics["external_candidate_promotion_count"] = _promote_external_candidates(
+        updates,
+        target_count=external_soft_min,
+    )
+
     external_rows = [
         hypothesis
         for rows in updates.values()
@@ -849,6 +936,13 @@ def propose_hypotheses(
     covered = {row.paragraph_id for row in all_rows}
     diagnostics["generated_external_hypothesis_count"] = len(external_rows)
     diagnostics["target_external_hypothesis_count"] = len(external_rows)
+    diagnostics["external_primary_hypothesis_rate"] = (
+        len(external_rows) / len(content_rows) if content_rows else 0.0
+    )
+    diagnostics["external_soft_target_unmet_count"] = max(
+        0,
+        external_soft_min - len(external_rows),
+    )
     diagnostics["generated_external_hypothesis_paragraph_count"] = len(
         {row.paragraph_id for row in external_rows}
     )

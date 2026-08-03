@@ -79,6 +79,7 @@ from domain import (
     EvidenceDecision,
     EvidenceVerdict,
     Hypothesis,
+    HypothesisOrigin,
     ParagraphJudgmentDecision,
     ParagraphRecord,
     RewriteEligibility,
@@ -1235,6 +1236,10 @@ def _batch_validate_node(_agents: Agents) -> NodeFn:
         errors: list[str] = []
         for rows in state.get("external_search_tasks", {}).values():
             for task in rows:
+                if task.paragraph_id not in paragraphs:
+                    errors.append(f"UNKNOWN_PARAGRAPH_ID:{task.hypothesis_id}:{task.paragraph_id}")
+                if task.origin is HypothesisOrigin.PARAGRAPH:
+                    continue
                 argument = arguments.get(task.argument_id)
                 if argument is None:
                     errors.append(f"UNKNOWN_ARGUMENT_ID:{task.hypothesis_id}:{task.argument_id}")
@@ -1242,8 +1247,6 @@ def _batch_validate_node(_agents: Agents) -> NodeFn:
                     errors.append(
                         f"CROSS_PARAGRAPH_ARGUMENT:{task.hypothesis_id}:{task.argument_id}"
                     )
-                elif task.paragraph_id not in paragraphs:
-                    errors.append(f"UNKNOWN_PARAGRAPH_ID:{task.hypothesis_id}:{task.paragraph_id}")
         diagnostics = dict(state.get("retrieval_diagnostics", {}))
         diagnostics["task_validation_error_count"] = len(errors)
         return {
@@ -1269,6 +1272,9 @@ def _repair_task_anchors_node(_agents: Agents) -> NodeFn:
         rejected_count = 0
         for owner_id, rows in state.get("external_search_tasks", {}).items():
             for task in rows:
+                if task.origin is HypothesisOrigin.PARAGRAPH:
+                    repaired_tasks.setdefault(owner_id, []).append(task)
+                    continue
                 argument = arguments.get(task.argument_id)
                 if argument is not None and argument.paragraph_id == task.paragraph_id:
                     repaired_tasks.setdefault(owner_id, []).append(task)

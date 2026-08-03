@@ -125,8 +125,15 @@ def _external_attribution_guard() -> str:
         "population, region, and policy scope. State a source fact as a current local fact "
         "only when it explicitly concerns this programme or institution, its current region, "
         "or an applicable national scope. Otherwise frame it as an external reference, "
-        "comparative example, benchmark, or minimum; never transfer another subject's outcome, "
-        "rate, ratio, value, rule, or requirement into a local achievement or obligation."
+        "comparative example, benchmark, or minimum; never infer a current-institution, "
+        "current-programme, or current-city fact from it. An external institution's procedure "
+        "is a reference practice whose local implementation follows current institutional rules. "
+        "An external outcome, rate, ratio, threshold, credit, class-hour, duration, or staffing "
+        "value remains an external example, never a new local achievement, target, minimum, or "
+        "mandatory requirement. Preserve stricter original local values and normative "
+        "requirements. A single external case shows reference value, not universal effectiveness; "
+        "a national source may be described only at national scope unless it directly establishes "
+        "local applicability."
     )
 
 
@@ -269,7 +276,9 @@ def judge_paragraphs(
         )
         rewrite_type = decision.rewrite_type
         rewrite_required = bool(decision.rewrite_required and rewrite_type is not None)
-        has_selected_external_evidence = bool(tasks and normalized_source_ids)
+        has_selected_external_evidence = bool(
+            tasks and (normalized_source_ids or structured_result_ids)
+        )
         if has_selected_external_evidence:
             # AI Search evidence is a rewrite input, rather than a second gate
             # that can leave a source-backed external task unchanged.  A model
@@ -289,7 +298,7 @@ def judge_paragraphs(
             rewrite_instruction = _with_external_attribution_guard(
                 decision.rewrite_instruction or _external_evidence_instruction()
             )
-        elif tasks and not normalized_source_ids:
+        elif tasks and not normalized_source_ids and not structured_result_ids:
             # For an EXTERNAL_SEARCH task, answer-only/filtered-out evidence
             # cannot authorize either factual or editorial prose changes.
             rewrite_type = None
@@ -304,12 +313,8 @@ def judge_paragraphs(
                 ParagraphJudgmentRewriteType.FACT_CORRECTION,
                 ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
             }
-            # ``structured_snapshots`` deliberately retain only outward-facing
-            # result metadata.  An id/count is not source material from which a
-            # new factual assertion can be derived.  Until a selected structured
-            # result is materialized into the evidence map, only selected WEB
-            # sources may authorize an external prose rewrite.
             and not normalized_source_ids
+            and not structured_result_ids
         ):
             # AI Search answer-only is a successful retrieval signal, but it
             # is not source-backed evidence for a factual rewrite.

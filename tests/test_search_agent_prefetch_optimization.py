@@ -174,7 +174,7 @@ async def test_hypoargus_lazy_runtime_enables_search_agent_evidence_judge(
     }]
 
 
-async def test_structured_no_match_still_satisfies_configured_minimum_scene() -> None:
+async def test_structured_no_match_skips_configured_minimum_scene() -> None:
     from langchain_core.messages import AIMessage
     from search_agent.evidence_retrieval.config import EvidenceRetrievalConfig
     from search_agent.evidence_retrieval.structured.intent_agent import StructuredIntentAgent
@@ -222,10 +222,10 @@ async def test_structured_no_match_still_satisfies_configured_minimum_scene() ->
 
     calls, warnings = await agent.select("公开市场事实", [task])
 
-    assert model.tool_names
-    assert len(calls) == 1
-    assert calls[0].tool_name != "no_structured_query"
-    assert "STRUCTURED_MINIMUM_FALLBACK" in warnings
+    assert "no_structured_query" in model.tool_names
+    assert calls == []
+    assert "STRUCTURED_NO_MATCH" in warnings
+    assert "STRUCTURED_MINIMUM_FALLBACK" not in warnings
 
 
 def _client(

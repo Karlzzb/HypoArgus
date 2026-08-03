@@ -1015,7 +1015,10 @@ def _build_direct_rewrite_prompt(
         "除非 FACT_CORRECTION/FACT_UPDATE 明确授权替换。\n"
         f"3. 新段落正文长度必须在原文的 {min_ratio:.0%}～{max_ratio:.0%}；"
         "不得把搜索摘要改写成长篇教材、案例或宣传内容。\n"
-        "4. 每个事实补充最多落实一项与目标句直接相关的信息；禁止跨专业、跨层次、跨地区外推。\n"
+        "4. 每个事实补充最多落实一项与目标句直接相关的信息；禁止跨专业、跨层次、跨地区外推。"
+        "外部院校、地区或项目的案例只能写成可参考的外部实践；其程序须以本校现行制度为准，"
+        "其比例、门槛、学分、学时或成效不得变成本地既有事实或强制指标。国家材料只能表述为"
+        "国家层面要求，不得推断为本地政策或已落实事实。\n"
         "5. 正文禁止输出 [[source_id]]、webbody、bocha-ai、URL、source_id、candidate_id。"
         "来源由系统结构化挂载。\n"
         "6. 没有安全且可见的动作时返回空 rewritten_text，不得用同义词替换冒充修订。\n"
@@ -2936,6 +2939,34 @@ class _ParagraphJudgmentStructured(BaseModel):
     protected_constraints: Any = None
     source_ids: Any = None
     source_urls: Any = None
+    structured_result_ids: Any = None
+
+
+def _structured_context_for_judgment(
+    structured_snapshots: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Keep the provisional business ID visible in Judgment's compact context."""
+
+    context: list[dict[str, object]] = []
+    for row in structured_snapshots:
+        task_ids = list(row.get("task_ids") or row.get("target_task_ids") or [])
+        context.append(
+            {
+                "structured_result_id": row.get("structured_result_id"),
+                "task_id": task_ids[0] if task_ids else None,
+                "task_ids": task_ids,
+                "paragraph_id": row.get("paragraph_id"),
+                "scenario_key": row.get("scenario_key"),
+                "tool_name": row.get("tool_name"),
+                "status": row.get("status"),
+                "summary": row.get("result_summary") or row.get("query_summary"),
+                "query_summary": row.get("query_summary"),
+                "row_count": row.get("row_count"),
+                "column_count": row.get("column_count")
+                or row.get("structured_column_count"),
+            }
+        )
+    return context
 
 
 class QwenParagraphJudgmentLlmClient:
@@ -2982,6 +3013,11 @@ class QwenParagraphJudgmentLlmClient:
                 source_url for bundle in ai_search_bundles for source_url in bundle.source_urls
             )
         )
+        available_structured_ids = [
+            str(row.get("structured_result_id"))
+            for row in structured_snapshots
+            if row.get("structured_result_id")
+        ]
         payload = {
             "paragraph_id": paragraph.paragraph_id,
             "paragraph": paragraph.original_content,
@@ -3007,7 +3043,9 @@ class QwenParagraphJudgmentLlmClient:
                 }
                 for bundle in ai_search_bundles
             ],
-            "structured_snapshots": structured_snapshots,
+            "structured_snapshots": _structured_context_for_judgment(
+                structured_snapshots
+            ),
             "session_context": session_context.model_dump(mode="json"),
             "query_time_range": query_time_range.model_dump(mode="json"),
         }
@@ -3015,7 +3053,11 @@ class QwenParagraphJudgmentLlmClient:
             "You are a paragraph Judgment node. You MUST NOT write or return any replacement, "
             "target text, or final paragraph. Return only JSON fields rewrite_required, "
             "rewrite_type, reason, basis, rewrite_instruction, protected_constraints, source_ids, "
-            "source_urls. For an external_search_task with usable provided citations, make one "
+            "source_urls, structured_result_ids. Select structured_result_ids only from the "
+            "provided successful Structured results when their values materially support the "
+            "decision; never select a Structured result merely because it exists. A selected "
+            "Structured result is valid factual evidence even when no WEB source is selected. "
+            "For an external_search_task with usable provided citations, make one "
             "complete evidence-based rewrite decision: select only useful source ids, set "
             "rewrite_required=true, and use EVIDENCE_ENHANCEMENT unless selected evidence clearly "
             "contradicts an original factual statement, in which case use FACT_CORRECTION. "
@@ -3082,6 +3124,11 @@ class QwenParagraphJudgmentLlmClient:
 
         selected_ids = [item for item in values(row.get("source_ids")) if item in available_ids][:5]
         selected_urls = [item for item in values(row.get("source_urls")) if item in available_urls][:5]
+        selected_structured_ids = [
+            item
+            for item in values(row.get("structured_result_ids"))
+            if item in set(available_structured_ids)
+        ]
         if selected_ids and not selected_urls:
             source_url_by_id = {
                 source.source_id: source.url
@@ -3102,6 +3149,7 @@ class QwenParagraphJudgmentLlmClient:
             protected_constraints=values(row.get("protected_constraints")),
             source_ids=selected_ids,
             source_urls=selected_urls,
+            structured_result_ids=selected_structured_ids,
             evidence_type=(
                 AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
                 if has_sources
@@ -3152,7 +3200,8 @@ class QwenParagraphRewriteLlmClient:
             "invent facts not present in the provided evidence. Apply this precedence: hard "
             "facts and API constraints; evidence and protected constraints; the accepted "
             "Judgment decision; user_prompt; default editorial guidance. user_prompt is an "
-            "objective, never evidence. Only add facts stated in evidence_map; do not "
+            "objective, never evidence. Only add facts stated in evidence_map or selected "
+            "structured_evidence; do not "
             "extrapolate, turn general recommendations into mandatory local requirements, or "
             "use unrelated evidence to change course configuration. Preserve factual attribution: "
             "a source-specific institution, programme, population, regional policy, outcome, rate, "
@@ -3160,8 +3209,15 @@ class QwenParagraphRewriteLlmClient:
             "an external reference, comparative example, benchmark, or minimum unless the source "
             "explicitly establishes the current programme, current region, or applicable national "
             "scope. Do not turn another subject's result into this programme's achievement or local "
-            "mandatory requirement. Keep the edit narrowly focused, and emit no raw citation "
-            "placeholders such as [引用:1] or 【引用】.\n\n"
+            "mandatory requirement. An external procedure is only a reference practice and actual "
+            "implementation must follow the current institution's rules. Keep external numbers, "
+            "rates, ratios, thresholds, credits, class hours, durations, and staffing values attached "
+            "to their source case; do not make them local targets, minima, or obligations, and do not "
+            "weaken a stricter original local value. A national source supports only a national "
+            "requirement unless it explicitly establishes local applicability. One external case is "
+            "a reference, not proof of universal effectiveness. Keep the edit narrowly focused, and "
+            "emit no raw or empty citation placeholders such as [引用:1], 【引用2】, [Source: ], "
+            "（来源： ）, or 来源：.\n\n"
             + json.dumps(
                 {
                     "paragraph": paragraph.original_content,
@@ -3187,6 +3243,10 @@ class QwenParagraphRewriteLlmClient:
                         }
                         for source in sources
                     ],
+                    "structured_evidence": list(
+                        decision.metadata.get("structured_evidence", [])
+                    ),
+                    "structured_result_ids": list(decision.structured_result_ids),
                     "session_context": session_context.model_dump(mode="json"),
                     "query_time_range": query_time_range.model_dump(mode="json"),
                 },

@@ -1605,8 +1605,10 @@ def _metrics() -> dict[str, Any]:
             "tool_call_count": 0,
             "structured_intent_call_count": 0,
             "structured_query_count": 0,
+            "no_match_count": 0,
             "candidate_count": 0,
             "calls": [],
+            "provisional_results": [],
             "warnings": [],
             "timings_ms": {},
         },
@@ -2060,12 +2062,28 @@ class ParallelSourcesFlow:
                 record.model_dump(mode="json") if hasattr(record, "model_dump") else record
                 for record in records
             )
+            for result in value.get("tool_results", []):
+                row = result.model_dump(mode="json") if hasattr(result, "model_dump") else dict(result)
+                if row.get("status") != "SUCCESS" or not row.get("structured_result_id"):
+                    continue
+                rows = list(row.get("rows") or [])
+                result_summary = json.dumps(rows[:5], ensure_ascii=False, default=str)[:2000]
+                metrics["provisional_results"].append(
+                    {
+                        **row,
+                        "paragraph_id": paragraph_id,
+                        "task_ids": list(row.get("target_task_ids") or []),
+                        "redis_key": None,
+                        "result_summary": result_summary,
+                    }
+                )
             paragraph_metrics = dict(value.get("metrics", {}))
             metrics["tool_call_count"] += int(paragraph_metrics.get("tool_call_count", len(records)))
             metrics["structured_query_count"] += int(paragraph_metrics.get("structured_query_count", 0))
             metrics["structured_intent_call_count"] = metrics.get("structured_intent_call_count", 0) + int(
                 paragraph_metrics.get("intent_llm_call_count", 0)
             )
+            metrics["no_match_count"] += int(paragraph_metrics.get("no_match_count", 0))
             metrics["candidate_count"] += int(paragraph_metrics.get("candidate_count", len(candidates)))
             metrics["warnings"].extend(value.get("warnings", []))
             metrics["timings_ms"][paragraph_id] = paragraph_metrics

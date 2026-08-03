@@ -170,6 +170,7 @@ class RevisionSuggestion(BaseModel):
     basis: str
     source_ids: list[str] = Field(default_factory=list)
     related_source_ids: list[str] = Field(default_factory=list)
+    structured_result_ids: list[str] = Field(default_factory=list)
 
 
 class EvidenceSource(BaseModel):
@@ -188,8 +189,16 @@ class StructuredSnapshotResult(BaseModel):
     """Redis snapshot created by a successful Structured Query execution."""
 
     structured_result_id: str
+    redis_key: str
+    task_id: str | None = None
     paragraph_id: str
+    task_ids: list[str] = Field(default_factory=list)
     scenario_key: str
+    tool_name: str = ""
+    status: str = "SUCCESS"
+    query_summary: str = ""
+    result_summary: str = ""
+    summary: str = ""
     data_type: str
     row_count: int = 0
     column_count: int = 0
@@ -217,7 +226,15 @@ class ResultSummary(BaseModel):
     web_search_success_count: int = 0
     structured_scene_llm_call_count: int = 0
     structured_tool_call_count: int = 0
+    structured_provisional_count: int = 0
+    structured_judgment_selected_count: int = 0
+    structured_redis_write_attempt_count: int = 0
+    structured_redis_write_success_count: int = 0
+    structured_redis_write_failure_count: int = 0
+    structured_final_snapshot_count: int = 0
+    structured_revision_reference_count: int = 0
     structured_snapshot_count: int = 0
+    structured_no_match_count: int = 0
     structured_no_data_count: int = 0
     judgment_decision_count: int = 0
     judgment_keep_count: int = 0

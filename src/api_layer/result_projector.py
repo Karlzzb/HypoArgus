@@ -661,6 +661,21 @@ def _warnings_from_state(state: dict[str, Any]) -> list[ResultWarning]:
                 },
             )
         )
+    structured_redis_warnings = [
+        str(value)
+        for value in diagnostics.get("warnings", [])
+        if str(value).startswith(
+            ("STRUCTURED_REDIS_WRITE_FAILED:", "STRUCTURED_REDIS_NOT_CONFIGURED:")
+        )
+    ]
+    if structured_redis_warnings:
+        warnings.append(
+            ResultWarning(
+                code="STRUCTURED_REDIS_WRITE_FAILED",
+                message="部分已选结构化结果未能写入 Redis，相关引用已从修订和最终快照中移除。",
+                details={"failures": structured_redis_warnings},
+            )
+        )
     return warnings
 
 
@@ -750,12 +765,22 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
     if len(snapshot_ids) != len(set(snapshot_ids)):
         raise ResultProjectionError("Result.structured_snapshots 存在重复 structured_result_id")
     for snapshot in result.structured_snapshots:
+        if not snapshot.redis_key:
+            raise ResultProjectionError("Structured snapshot missing redis_key")
         if not snapshot.structured_result_id:
             raise ResultProjectionError("Structured snapshot 缺少 structured_result_id")
         if snapshot.paragraph_id not in paragraph_by_id:
             raise ResultProjectionError(
                 f"Structured snapshot 引用了不存在的段落 {snapshot.paragraph_id}"
             )
+
+    referenced_structured_ids = {
+        result_id
+        for revision in result.revisions
+        for result_id in revision.structured_result_ids
+    }
+    if not referenced_structured_ids.issubset(set(snapshot_ids)):
+        raise ResultProjectionError("Revision references a missing Structured snapshot")
 
     for diagnosis in result.diagnoses:
         expected_paragraph_id = (
@@ -1128,7 +1153,16 @@ class DiagnosisResultProjector:
                 )
                 and source_id not in set(source_ids)
             ]
-            if rewrite_type is RewriteType.EVIDENCE_BACKED and not source_ids:
+            structured_result_ids = list(
+                dict.fromkeys(
+                    metadata.structured_result_ids if metadata is not None else []
+                )
+            )
+            if (
+                rewrite_type is RewriteType.EVIDENCE_BACKED
+                and not source_ids
+                and not structured_result_ids
+            ):
                 if is_direct_rewrite:
                     # Answer-only Direct judgments are valid, but they are not
                     # public evidence-backed revisions because no URL source is
@@ -1195,6 +1229,7 @@ class DiagnosisResultProjector:
                     basis=basis,
                     source_ids=source_ids,
                     related_source_ids=related_source_ids,
+                    structured_result_ids=structured_result_ids,
                 )
             )
 
@@ -1388,8 +1423,11 @@ class DiagnosisResultProjector:
         }
         structured_snapshots = [
             StructuredSnapshotResult.model_validate(row)
-            for row in dict(raw_retrieval_diagnostics).get("structured_snapshots", [])
+            for row in list(state.get("structured_snapshots") or [])
         ]
+        flow_metrics["structured_revision_reference_count"] = sum(
+            len(row.structured_result_ids) for row in revisions
+        )
         affected_count = sum(
             row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
             for row in result_paragraphs
@@ -1401,7 +1439,8 @@ class DiagnosisResultProjector:
             if paragraph_id in accepted_paragraph_ids
         ]
         actual_external_evidence_count = sum(
-            row.rewrite_type is RewriteType.EVIDENCE_BACKED and bool(row.source_ids)
+            row.rewrite_type is RewriteType.EVIDENCE_BACKED
+            and bool(row.source_ids or row.structured_result_ids)
             for row in revisions
         )
         actual_document_constrained_count = sum(
@@ -1436,7 +1475,15 @@ class DiagnosisResultProjector:
                 ),
                 structured_scene_llm_call_count=int(flow_metrics.get("structured_scene_llm_call_count", 0)),
                 structured_tool_call_count=int(flow_metrics.get("structured_tool_call_count", 0)),
+                structured_provisional_count=int(flow_metrics.get("structured_provisional_count", 0)),
+                structured_judgment_selected_count=int(flow_metrics.get("structured_judgment_selected_count", 0)),
+                structured_redis_write_attempt_count=int(flow_metrics.get("structured_redis_write_attempt_count", 0)),
+                structured_redis_write_success_count=int(flow_metrics.get("structured_redis_write_success_count", 0)),
+                structured_redis_write_failure_count=int(flow_metrics.get("structured_redis_write_failure_count", 0)),
+                structured_final_snapshot_count=len(structured_snapshots),
+                structured_revision_reference_count=int(flow_metrics.get("structured_revision_reference_count", 0)),
                 structured_snapshot_count=int(flow_metrics.get("structured_snapshot_count", 0)),
+                structured_no_match_count=int(flow_metrics.get("structured_no_match_count", 0)),
                 structured_no_data_count=int(flow_metrics.get("structured_no_data_count", 0)),
                 judgment_decision_count=int(flow_metrics.get("judgment_decision_count", 0)),
                 judgment_keep_count=int(flow_metrics.get("judgment_keep_count", 0)),

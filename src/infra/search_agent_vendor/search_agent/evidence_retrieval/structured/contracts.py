@@ -1,12 +1,41 @@
 """Structured Tool Calling schemas shared by registry, executor and tracing."""
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import Field
 
 from ..schemas import StrictModel
+
+
+def stable_structured_result_id(
+    *,
+    job_id: str,
+    task_ids: list[str],
+    scenario_key: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> str:
+    """Return the business-stable ID used from provisional result to API output."""
+
+    normalized = {
+        "job_id": str(job_id).strip(),
+        "task_ids": sorted({str(value).strip() for value in task_ids if str(value).strip()}),
+        "scenario_key": str(scenario_key).strip(),
+        "tool_name": str(tool_name).strip(),
+        "arguments": arguments,
+    }
+    payload = json.dumps(
+        normalized,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return f"sr_{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:32]}"
 
 
 class StructuredToolResult(StrictModel):
@@ -87,5 +116,6 @@ def utc_now() -> str:
 
 
 __all__ = [
-    "NoStructuredQueryArgs", "StructuredQueryResponse", "StructuredToolCallRecord", "StructuredToolResult", "utc_now",
+    "NoStructuredQueryArgs", "StructuredQueryResponse", "StructuredToolCallRecord", "StructuredToolResult",
+    "stable_structured_result_id", "utc_now",
 ]

@@ -10,12 +10,15 @@ import json
 import math
 import os
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field, SecretStr
+
+
+STRUCTURED_RESULT_TTL_SECONDS = 5_184_000
 
 
 class StructuredSnapshotError(RuntimeError):
@@ -36,7 +39,7 @@ class StructuredRedisConfig(BaseModel):
     timeout_ms: int = Field(default=10000, ge=100)
     ssl: bool = False
     prefix: str = "hypoargus:structured"
-    ttl_seconds: int = Field(default=604800, ge=60)
+    ttl_seconds: int = Field(default=STRUCTURED_RESULT_TTL_SECONDS, ge=60)
     page_size: int = Field(default=100, ge=1, le=10000)
 
     @classmethod
@@ -55,13 +58,19 @@ class StructuredRedisConfig(BaseModel):
             prefix=os.environ.get(
                 "HYPOARGUS_STRUCTURED_REDIS_PREFIX", "hypoargus:structured"
             ).rstrip(":"),
-            ttl_seconds=int(os.environ.get("HYPOARGUS_STRUCTURED_RESULT_TTL_SECONDS", "604800")),
+            ttl_seconds=int(
+                os.environ.get(
+                    "HYPOARGUS_STRUCTURED_RESULT_TTL_SECONDS",
+                    str(STRUCTURED_RESULT_TTL_SECONDS),
+                )
+            ),
             page_size=int(os.environ.get("HYPOARGUS_STRUCTURED_PAGE_SIZE", "100")),
         )
 
 
 class StructuredSnapshotMeta(BaseModel):
     structured_result_id: str
+    redis_key: str | None = None
     data_type: StructuredDataType
     row_count: int
     column_count: int
@@ -138,6 +147,9 @@ class StructuredSnapshotRepository:
     def _page_key(self, result_id: str, page: int) -> str:
         return f"{self.config.prefix}:{result_id}:page:{page}"
 
+    def selected_result_key(self, job_id: str, result_id: str) -> str:
+        return f"{self.config.prefix}:{job_id}:{result_id}"
+
     async def ping(self) -> bool:
         try:
             return bool(await self._redis().ping())
@@ -167,6 +179,7 @@ class StructuredSnapshotRepository:
             page_count = math.ceil(len(rows) / self.config.page_size)
         meta = StructuredSnapshotMeta(
             structured_result_id=result_id,
+            redis_key=self._meta_key(result_id),
             data_type=data_type,
             row_count=len(rows),
             column_count=len(normalized_columns),
@@ -205,6 +218,90 @@ class StructuredSnapshotRepository:
             raise StructuredSnapshotError("Structured Redis snapshot write failed") from exc
         return meta
 
+    async def save_selected_result(
+        self,
+        *,
+        job_id: str,
+        provisional_result: dict[str, Any],
+    ) -> StructuredSnapshotMeta:
+        """Atomically persist one Judgment-selected complete result under one key."""
+
+        result_id = str(provisional_result.get("structured_result_id") or "").strip()
+        if not result_id:
+            raise StructuredSnapshotError("selected Structured result has no stable ID")
+        rows = list(provisional_result.get("rows") or [])
+        columns = list(provisional_result.get("columns") or [])
+        if not columns:
+            columns = list(dict.fromkeys(key for row in rows for key in row))
+        data_type = _classify(rows, columns)
+        page_count = math.ceil(len(rows) / self.config.page_size) if rows else 0
+        redis_key = self.selected_result_key(job_id, result_id)
+        meta = StructuredSnapshotMeta(
+            structured_result_id=result_id,
+            redis_key=redis_key,
+            data_type=data_type,
+            row_count=len(rows),
+            column_count=len(columns),
+            columns=columns,
+            page_size=self.config.page_size,
+            page_count=page_count,
+            value=(
+                json.loads(_dumps(rows[0].get(columns[0])))
+                if data_type is StructuredDataType.SCALAR and columns
+                else None
+            ),
+            unit=provisional_result.get("unit"),
+        )
+        payload = {
+            "schema_version": "structured-selected-result/v1",
+            "job_id": job_id,
+            "structured_result_id": result_id,
+            "redis_key": redis_key,
+            "task_id": next(
+                iter(provisional_result.get("task_ids") or []),
+                None,
+            ),
+            "task_ids": list(provisional_result.get("task_ids") or []),
+            "paragraph_id": provisional_result.get("paragraph_id"),
+            "scenario_key": provisional_result.get("scenario_key"),
+            "tool_name": provisional_result.get("tool_name"),
+            "query_arguments": dict(provisional_result.get("arguments") or {}),
+            "status": "SUCCESS",
+            "query_summary": provisional_result.get("query_summary"),
+            "summary": provisional_result.get("result_summary")
+            or provisional_result.get("query_summary"),
+            "data_type": meta.data_type.value,
+            "columns": columns,
+            "row_count": meta.row_count,
+            "column_count": meta.column_count,
+            "meta": meta.model_dump(mode="json"),
+            "rows": rows,
+            "created_at": datetime.now(UTC).isoformat(),
+            "expires_in_seconds": self.config.ttl_seconds,
+        }
+        redis = self._redis()
+        try:
+            pipe = redis.pipeline(transaction=True)
+            pipe.set(redis_key, _dumps(payload), ex=self.config.ttl_seconds)
+            await pipe.execute()
+        except Exception as exc:
+            try:
+                await redis.delete(redis_key)
+            except Exception:
+                pass
+            raise StructuredSnapshotError("selected Structured Redis write failed") from exc
+        return meta
+
+    async def get_selected_result(self, redis_key: str) -> dict[str, Any] | None:
+        expected_prefix = f"{self.config.prefix}:"
+        if not redis_key.startswith(expected_prefix):
+            raise ValueError("redis_key is outside the Structured result namespace")
+        try:
+            raw = await self._redis().get(redis_key)
+        except Exception as exc:
+            raise StructuredSnapshotError("selected Structured Redis read failed") from exc
+        return json.loads(raw) if raw else None
+
     async def get_meta(self, structured_result_id: str) -> StructuredSnapshotMeta | None:
         try:
             raw = await self._redis().get(self._meta_key(structured_result_id))
@@ -220,6 +317,23 @@ class StructuredSnapshotRepository:
         except Exception as exc:
             raise StructuredSnapshotError("Structured Redis page read failed") from exc
         return json.loads(raw) if raw else None
+
+    async def materialize_result(self, structured_result_id: str) -> dict[str, Any] | None:
+        """Read all legacy paged rows, failing closed if any page is missing."""
+
+        meta = await self.get_meta(structured_result_id)
+        if meta is None:
+            return None
+        if meta.data_type is StructuredDataType.SCALAR:
+            rows = [{meta.columns[0]: meta.value}] if meta.columns else []
+        else:
+            rows: list[dict[str, Any]] = []
+            for page in range(1, meta.page_count + 1):
+                value = await self.get_page(structured_result_id, page)
+                if value is None:
+                    return None
+                rows.extend(value.get("rows") or [])
+        return {"meta": meta.model_dump(mode="json"), "rows": rows}
 
     async def delete_result(self, structured_result_id: str) -> None:
         meta = await self.get_meta(structured_result_id)
@@ -240,10 +354,83 @@ class StructuredSnapshotRepository:
         self._client = None
 
 
+async def persist_selected_structured_results(
+    *,
+    job_id: str,
+    provisional_results: list[dict[str, Any]],
+    selected_result_ids: list[str],
+    repository: StructuredSnapshotRepository | None,
+) -> dict[str, Any]:
+    """Persist only explicitly selected provisional results, degrading per result."""
+
+    selected_ids = list(dict.fromkeys(value for value in selected_result_ids if value))
+    provisional_by_id = {
+        str(row.get("structured_result_id")): row
+        for row in provisional_results
+        if row.get("status") == "SUCCESS" and row.get("structured_result_id")
+    }
+    final_snapshots: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    attempt_count = 0
+    failure_count = 0
+    for result_id in selected_ids:
+        row = provisional_by_id.get(result_id)
+        if row is None:
+            warnings.append(f"STRUCTURED_SELECTED_RESULT_MISSING:{result_id}")
+            continue
+        attempt_count += 1
+        if repository is None:
+            failure_count += 1
+            warnings.append(f"STRUCTURED_REDIS_NOT_CONFIGURED:{result_id}")
+            continue
+        try:
+            meta = await repository.save_selected_result(
+                job_id=job_id,
+                provisional_result=row,
+            )
+        except Exception as exc:  # one failed result must not cancel the others
+            failure_count += 1
+            warnings.append(f"STRUCTURED_REDIS_WRITE_FAILED:{result_id}:{type(exc).__name__}")
+            continue
+        final_snapshots.append(
+            {
+                "structured_result_id": result_id,
+                "redis_key": meta.redis_key,
+                "task_id": next(
+                    iter(row.get("task_ids") or row.get("target_task_ids") or []),
+                    None,
+                ),
+                "paragraph_id": str(row.get("paragraph_id") or ""),
+                "task_ids": list(row.get("task_ids") or row.get("target_task_ids") or []),
+                "scenario_key": str(row.get("scenario_key") or ""),
+                "tool_name": str(row.get("tool_name") or ""),
+                "status": "SUCCESS",
+                "query_summary": str(row.get("query_summary") or ""),
+                "result_summary": str(row.get("result_summary") or ""),
+                "summary": str(row.get("result_summary") or row.get("query_summary") or ""),
+                "data_type": meta.data_type.value,
+                "row_count": meta.row_count,
+                "column_count": meta.column_count,
+                "page_size": meta.page_size,
+                "page_count": meta.page_count,
+            }
+        )
+    return {
+        "selected_count": len(selected_ids),
+        "attempt_count": attempt_count,
+        "success_count": len(final_snapshots),
+        "failure_count": failure_count,
+        "final_snapshots": final_snapshots,
+        "warnings": warnings,
+    }
+
+
 __all__ = [
+    "STRUCTURED_RESULT_TTL_SECONDS",
     "StructuredDataType",
     "StructuredRedisConfig",
     "StructuredSnapshotError",
     "StructuredSnapshotMeta",
     "StructuredSnapshotRepository",
+    "persist_selected_structured_results",
 ]

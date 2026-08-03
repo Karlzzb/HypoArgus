@@ -7,6 +7,7 @@ scenario executor.
 from __future__ import annotations
 
 import json
+import math
 import time
 from typing import Annotated, Any, TypedDict
 
@@ -16,7 +17,12 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
 from ..schemas import EvidenceCandidate, RetrievalTask
-from .contracts import StructuredToolCallRecord, StructuredToolResult, utc_now
+from .contracts import (
+    StructuredToolCallRecord,
+    StructuredToolResult,
+    stable_structured_result_id,
+    utc_now,
+)
 from .intent_agent import RequestedToolCall, StructuredIntentAgent
 from .registry import StructuredToolDefinition, build_structured_tool_registry, tools_from_registry
 from .result_mapper import map_structured_tool_result
@@ -106,13 +112,17 @@ class StructuredToolCallingSubgraph:
                 pass
             metrics = dict(state.get("metrics", {}))
             metrics["intent_elapsed_ms"] = metrics.get("intent_elapsed_ms", 0) + elapsed
+            llm_no_match = "STRUCTURED_LLM_NO_MATCH" in warnings
             deterministic = any(
                 warning in {"STRUCTURED_DETERMINISTIC_ROUTE", "STRUCTURED_NO_MATCH"}
                 for warning in warnings
-            )
+            ) and not llm_no_match
             metrics["intent_llm_call_count"] = (
                 metrics.get("intent_llm_call_count", 0)
-                + int(not deterministic and bool(calls))
+                + int(llm_no_match or (not deterministic and bool(calls)))
+            )
+            metrics["no_match_count"] = metrics.get("no_match_count", 0) + int(
+                "STRUCTURED_NO_MATCH" in warnings
             )
             metrics["intent_mode"] = (
                 "no_match"
@@ -167,41 +177,39 @@ class StructuredToolCallingSubgraph:
                         error_message=f"{type(exc).__name__}: {exc}",
                     )
                 if result.status == "SUCCESS" and result.rows:
-                    if self.snapshot_repository is None:
-                        result = result.model_copy(
-                            update={
-                                "status": "TOOL_ERROR",
-                                "error_code": "STRUCTURED_SNAPSHOT_NOT_CONFIGURED",
-                                "error_message": "Structured Redis snapshot repository is not configured",
-                                "structured_result_id": None,
-                            }
+                    columns = list(result.columns) or list(
+                        dict.fromkeys(key for row in result.rows for key in row)
+                    )
+                    data_type = (
+                        "SCALAR"
+                        if len(result.rows) == 1 and len(columns) == 1
+                        else "LIST"
+                        if len(columns) == 1
+                        else "TABLE"
+                    )
+                    page_size = int(
+                        getattr(
+                            getattr(self.snapshot_repository, "config", None),
+                            "page_size",
+                            100,
                         )
-                    else:
-                        try:
-                            snapshot = await self.snapshot_repository.save_result(
-                                result.rows,
-                                result.columns,
-                            )
-                            result = result.model_copy(
-                                update={
-                                    "structured_result_id": snapshot.structured_result_id,
-                                    "structured_data_type": snapshot.data_type.value,
-                                    "structured_column_count": snapshot.column_count,
-                                    "structured_page_size": snapshot.page_size,
-                                    "structured_page_count": snapshot.page_count,
-                                }
-                            )
-                        except Exception as exc:
-                            # A dangling ID is worse than losing this candidate:
-                            # fail the Structured result before candidate mapping.
-                            result = result.model_copy(
-                                update={
-                                    "status": "TOOL_ERROR",
-                                    "error_code": "STRUCTURED_SNAPSHOT_FAILED",
-                                    "error_message": type(exc).__name__,
-                                    "structured_result_id": None,
-                                }
-                            )
+                    )
+                    result = result.model_copy(
+                        update={
+                            "columns": columns,
+                            "structured_result_id": stable_structured_result_id(
+                                job_id=state["request_id"],
+                                task_ids=result.target_task_ids,
+                                scenario_key=result.scenario_key,
+                                tool_name=result.tool_name,
+                                arguments=result.arguments,
+                            ),
+                            "structured_data_type": data_type,
+                            "structured_column_count": len(columns),
+                            "structured_page_size": page_size,
+                            "structured_page_count": math.ceil(len(result.rows) / page_size),
+                        }
+                    )
                 parsed.append(result)
                 trace_meta = {
                     "request_id": state["request_id"],
@@ -275,7 +283,10 @@ class StructuredToolCallingSubgraph:
             }
             current = state.get("tool_results", [])
             has_success = any(row.status == "SUCCESS" and row.rows for row in current)
-            max_rounds = getattr(self.config, "structured_max_rounds", 2) if self.config else 2
+            max_rounds = min(
+                2,
+                getattr(self.config, "structured_max_rounds", 2) if self.config else 2,
+            )
             return (
                 "more"
                 if not has_success

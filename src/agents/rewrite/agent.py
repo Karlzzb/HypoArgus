@@ -334,6 +334,11 @@ def _evidence_text(
             decision.basis or "",
             decision.rewrite_instruction or "",
             *(source.snippet for source in sources),
+            *(
+                str(row.get("result_summary") or row.get("query_summary") or "")
+                for row in decision.metadata.get("structured_evidence", [])
+                if isinstance(row, dict)
+            ),
         ]
     )
 
@@ -449,11 +454,7 @@ def _deterministic_quality_error(
     rewrite_type = decision.rewrite_type
     if rewrite_type is None:
         return "MISSING_REWRITE_TYPE"
-    # Structured snapshot metadata is intentionally not treated as source text.
-    # A fact/evidence rewrite requires an explicitly selected, materialized WEB
-    # source; otherwise the source-to-change map would be based on the LLM's
-    # ``basis`` rather than evidence.
-    has_external_evidence = bool(sources)
+    has_external_evidence = bool(sources or decision.structured_result_ids)
     evidence_text = _evidence_text(decision, list(sources or []))
     if (
         rewrite_type
@@ -600,7 +601,7 @@ def rewrite_paragraphs(
                 ParagraphJudgmentRewriteType.FACT_CORRECTION,
                 ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
             }
-            and not decision.source_ids
+            and not (decision.source_ids or decision.structured_result_ids)
         ):
             return (
                 paragraph.paragraph_id,
@@ -624,7 +625,7 @@ def rewrite_paragraphs(
                 ParagraphJudgmentRewriteType.FACT_CORRECTION,
                 ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
             }
-            and not sources
+            and not (sources or decision.structured_result_ids)
         ):
             return (
                 paragraph.paragraph_id,
@@ -635,7 +636,7 @@ def rewrite_paragraphs(
             )
         mode = _mode(rewrite_type)
         policy = _policy(rewrite_type)
-        has_external_evidence = bool(sources)
+        has_external_evidence = bool(sources or decision.structured_result_ids)
         action = RewriteActionUnit(
             item_id=(decision.external_task_ids or decision.internal_claim_ids or [paragraph.paragraph_id])[0],
             hypothesis_id=(decision.external_task_ids or decision.internal_claim_ids or [paragraph.paragraph_id])[0],
@@ -727,6 +728,7 @@ def rewrite_paragraphs(
             rewrite_type=_public_rewrite_type(decision),
             hypothesis_ids=list(dict.fromkeys([*decision.internal_claim_ids, *decision.external_task_ids])),
             source_ids=list(decision.source_ids),
+            structured_result_ids=list(decision.structured_result_ids),
             decision_reason=decision.reason,
             rewrite_mode=mode,
             quality_status="PASSED",

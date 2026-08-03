@@ -127,7 +127,15 @@ class RetrievalDiagnostics(BaseModel):
     structured_scene_llm_call_count: int = 0
     structured_intent_call_count: int = 0
     structured_tool_call_count: int = 0
+    structured_provisional_count: int = 0
+    structured_judgment_selected_count: int = 0
+    structured_redis_write_attempt_count: int = 0
+    structured_redis_write_success_count: int = 0
+    structured_redis_write_failure_count: int = 0
+    structured_final_snapshot_count: int = 0
+    structured_revision_reference_count: int = 0
     structured_snapshot_count: int = 0
+    structured_no_match_count: int = 0
     structured_no_data_count: int = 0
     web_source_count_before_blacklist: int = 0
     web_source_count_after_blacklist: int = 0
@@ -434,18 +442,11 @@ def map_retrieval_diagnostics(
         if row.get("scenario_key") and row.get("scenario_key") != "no_structured_query"
     ]
     structured_snapshots = [
-        {
-            "structured_result_id": str(row["structured_result_id"]),
-            "paragraph_id": str(row.get("paragraph_id") or ""),
-            "scenario_key": str(row.get("scenario_key") or ""),
-            "data_type": str(row.get("structured_data_type") or "TABLE"),
-            "row_count": int(row.get("row_count") or 0),
-            "column_count": int(row.get("structured_column_count") or 0),
-            "page_size": int(row.get("structured_page_size") or 100),
-            "page_count": int(row.get("structured_page_count") or 0),
-        }
-        for row in structured_rows
-        if row.get("status") == "SUCCESS" and row.get("structured_result_id")
+        dict(row)
+        for row in structured.get("provisional_results", [])
+        if isinstance(row, dict)
+        and row.get("status") == "SUCCESS"
+        and row.get("structured_result_id")
     ]
     structured_no_data_count = sum(
         1
@@ -601,7 +602,9 @@ def map_retrieval_diagnostics(
         structured_tool_call_count=int(
             structured.get("structured_tool_call_count", structured.get("tool_call_count", 0))
         ),
-        structured_snapshot_count=len(structured_snapshots),
+        structured_provisional_count=len(structured_snapshots),
+        structured_snapshot_count=0,
+        structured_no_match_count=int(structured.get("no_match_count", 0)),
         structured_no_data_count=structured_no_data_count,
         judge_batch_count=len(metrics.get("judge_batches", [])),
         legacy_judge_call_count=int(calls.get("llm_batch_evidence_judge", 0))

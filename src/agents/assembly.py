@@ -81,6 +81,7 @@ from domain import (
     Hypothesis,
     HypothesisOrigin,
     ParagraphJudgmentDecision,
+    ParagraphJudgmentRewriteType,
     ParagraphRecord,
     RewriteEligibility,
     SearchRewriteDecision,
@@ -297,6 +298,18 @@ class ParagraphRewriteFn(Protocol):
     ) -> Any: ...
 
 
+class StructuredSelectionPersistFn(Protocol):
+    """Judgment-to-Redis closure; implemented by the retrieval runtime owner."""
+
+    def __call__(
+        self,
+        *,
+        job_id: str,
+        provisional_results: list[dict[str, object]],
+        selected_result_ids: list[str],
+    ) -> dict[str, Any]: ...
+
+
 class Hitl2Fn(Protocol):
     """HITL-2 终稿文本确认闸门（#9 接入，不可跳过硬闸门·重定位）。
 
@@ -334,6 +347,7 @@ class Agents:
     parallel_retrieval: RetrievalFn | None = None
     paragraph_judgment: ParagraphJudgmentFn | None = None
     rewrite: ParagraphRewriteFn | None = None
+    structured_selection_persist: StructuredSelectionPersistFn | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -1384,6 +1398,7 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
                     "structured_scene_llm_call_count": 0,
                     "structured_tool_call_count": 0,
                     "structured_snapshot_count": 0,
+                    "structured_no_match_count": 0,
                     "structured_no_data_count": 0,
                     "parallel_retrieval_ms": 0,
                 },
@@ -1450,8 +1465,102 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
             )
+            provisional_results = list(state.get("structured_snapshots", []))
+            selected_result_ids = list(
+                dict.fromkeys(
+                    result_id
+                    for decision in decisions.values()
+                    for result_id in decision.structured_result_ids
+                )
+            )
+            persistence: dict[str, Any] = {
+                "selected_count": len(selected_result_ids),
+                "attempt_count": 0,
+                "success_count": 0,
+                "failure_count": 0,
+                "final_snapshots": [],
+                "warnings": [],
+            }
+            if selected_result_ids:
+                if agents.structured_selection_persist is None:
+                    persistence.update(
+                        {
+                            "attempt_count": len(selected_result_ids),
+                            "failure_count": len(selected_result_ids),
+                            "warnings": [
+                                f"STRUCTURED_REDIS_NOT_CONFIGURED:{result_id}"
+                                for result_id in selected_result_ids
+                            ],
+                        }
+                    )
+                else:
+                    try:
+                        persistence = agents.structured_selection_persist(
+                            job_id=str(state["session_context"].session_id),
+                            provisional_results=provisional_results,
+                            selected_result_ids=selected_result_ids,
+                        )
+                    except Exception as exc:  # Redis degradation must not fail the job
+                        persistence.update(
+                            {
+                                "attempt_count": len(selected_result_ids),
+                                "failure_count": len(selected_result_ids),
+                                "warnings": [
+                                    f"STRUCTURED_REDIS_WRITE_FAILED:{result_id}:{type(exc).__name__}"
+                                    for result_id in selected_result_ids
+                                ],
+                            }
+                        )
+            final_snapshots = list(persistence.get("final_snapshots") or [])
+            final_by_id = {
+                str(row.get("structured_result_id")): row
+                for row in final_snapshots
+                if row.get("structured_result_id") and row.get("redis_key")
+            }
+            finalized_decisions: dict[str, ParagraphJudgmentDecision] = {}
+            for paragraph_id, decision in decisions.items():
+                surviving_ids = [
+                    result_id
+                    for result_id in decision.structured_result_ids
+                    if result_id in final_by_id
+                ]
+                update: dict[str, Any] = {
+                    "structured_result_ids": surviving_ids,
+                    "metadata": {
+                        **decision.metadata,
+                        "structured_evidence": [
+                            final_by_id[result_id] for result_id in surviving_ids
+                        ],
+                    },
+                }
+                if (
+                    decision.rewrite_type
+                    in {
+                        ParagraphJudgmentRewriteType.FACT_CORRECTION,
+                        ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
+                    }
+                    and not decision.source_ids
+                    and not surviving_ids
+                ):
+                    update.update(
+                        {
+                            "rewrite_required": False,
+                            "rewrite_type": None,
+                            "reason": " | ".join(
+                                part
+                                for part in (
+                                    decision.reason,
+                                    "STRUCTURED_PERSISTENCE_UNAVAILABLE",
+                                )
+                                if part
+                            ),
+                        }
+                    )
+                finalized_decisions[paragraph_id] = decision.model_copy(update=update)
+            decisions = finalized_decisions
             elapsed_ms = int((perf_counter() - started) * 1000)
             retrieval_diagnostics = dict(state.get("retrieval_diagnostics", {}))
+            structured_warnings = list(persistence.get("warnings") or [])
             retrieval_diagnostics.update(
                 {
                     "internal_claim_count": sum(
@@ -1473,12 +1582,36 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                         "HYPOARGUS_JUDGMENT_CONCURRENCY"
                     ),
                     "judgment_ms": elapsed_ms,
+                    "structured_judgment_selected_count": int(
+                        persistence.get("selected_count", len(selected_result_ids))
+                    ),
+                    "structured_redis_write_attempt_count": int(
+                        persistence.get("attempt_count", 0)
+                    ),
+                    "structured_redis_write_success_count": int(
+                        persistence.get("success_count", 0)
+                    ),
+                    "structured_redis_write_failure_count": int(
+                        persistence.get("failure_count", 0)
+                    ),
+                    "structured_final_snapshot_count": len(final_snapshots),
+                    "structured_snapshot_count": len(final_snapshots),
+                    "structured_snapshots": final_snapshots,
+                    "warnings": list(
+                        dict.fromkeys(
+                            [
+                                *list(retrieval_diagnostics.get("warnings") or []),
+                                *structured_warnings,
+                            ]
+                        )
+                    ),
                 }
             )
             timings = dict(state.get("timings_ms", {}))
             timings["judgment_ms"] = elapsed_ms
             return {
                 "judgment_decisions": decisions,
+                "structured_snapshots": final_snapshots,
                 "retrieval_diagnostics": retrieval_diagnostics,
                 "timings_ms": timings,
             }
@@ -2172,4 +2305,11 @@ def create_real_agents(
         fn = entry.real(deps)
         if fn is not None:
             patches[entry.field] = fn
+    structured_persist = getattr(
+        retrieval_runtime,
+        "persist_selected_structured_results_sync",
+        None,
+    )
+    if structured_persist is not None:
+        patches["structured_selection_persist"] = structured_persist
     return replace(agents, **patches)

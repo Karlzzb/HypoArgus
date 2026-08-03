@@ -319,6 +319,24 @@ class SearchAgentRuntime:
             "diagnostic_output": diagnostic,
         }
 
+    async def persist_selected_structured_results(
+        self,
+        *,
+        job_id: str,
+        provisional_results: list[dict[str, Any]],
+        selected_result_ids: list[str],
+    ) -> dict[str, Any]:
+        """Use the runtime's loop-affine Redis repository after Judgment selection."""
+
+        from infra.structured_snapshot_redis import persist_selected_structured_results
+
+        return await persist_selected_structured_results(
+            job_id=job_id,
+            provisional_results=provisional_results,
+            selected_result_ids=selected_result_ids,
+            repository=self._dependencies.structured_snapshot_repository,
+        )
+
     async def aclose(self) -> None:
         """Idempotently close all dependency resources (HTTP/LLM/KB clients)."""
         if self._closed:

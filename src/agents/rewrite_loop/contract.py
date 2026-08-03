@@ -162,6 +162,7 @@ class RewriteMetadata(BaseModel):
     hypothesis_ids: list[str] = Field(default_factory=list)
     diagnosis_ids: list[str] = Field(default_factory=list)
     source_ids: list[str] = Field(default_factory=list)
+    structured_result_ids: list[str] = Field(default_factory=list)
     argument_ids: list[str] = Field(default_factory=list)
     decision_reason: str = ""
     rewrite_mode: RewriteMode | None = None

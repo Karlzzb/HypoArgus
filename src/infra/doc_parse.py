@@ -173,6 +173,11 @@ def _post_to_parse(
     )
     resp.raise_for_status()
     markdown = _extract_markdown(resp)
+    # 补回 MinerU 漏发的章节标题前缀（见 heading_normalize）：纯文本章节号行 → ## ，
+    # 避免 partition_sections 把整章并入相邻节、章节顺序断裂。仅 PDF→md 边界做一次。
+    from heading_normalize import promote_chapter_headings
+
+    markdown = promote_chapter_headings(markdown)
     # MinerU 把图片上传 MinIO 后，响应头带 X-Task-Id（图片路径前缀）
     task_id = resp.headers.get("X-Task-Id")
     return ParseResult(markdown=markdown, task_id=task_id)

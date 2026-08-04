@@ -62,6 +62,7 @@ from domain import (
     ParagraphJudgmentDecision,
     ParagraphJudgmentRewriteType,
     ParagraphRecord,
+    ParagraphRewriteText,
     SearchRewriteDecision,
     SearchRewriteType,
     SessionContext,
@@ -2933,6 +2934,10 @@ class _ParagraphJudgmentStructured(BaseModel):
 
     rewrite_required: Any = False
     rewrite_type: Any = None
+    diagnosis_title: Any = None
+    diagnosis_content: Any = None
+    revision_reason_plan: Any = None
+    revision_basis: Any = None
     reason: Any = None
     basis: Any = None
     rewrite_instruction: Any = None
@@ -3052,8 +3057,14 @@ class QwenParagraphJudgmentLlmClient:
         prompt = (
             "You are a paragraph Judgment node. You MUST NOT write or return any replacement, "
             "target text, or final paragraph. Return only JSON fields rewrite_required, "
-            "rewrite_type, reason, basis, rewrite_instruction, protected_constraints, source_ids, "
-            "source_urls, structured_result_ids. Select structured_result_ids only from the "
+            "rewrite_type, diagnosis_title, diagnosis_content, revision_reason_plan, revision_basis, "
+            "reason, basis, rewrite_instruction, protected_constraints, source_ids, source_urls, "
+            "structured_result_ids. Decide KEEP/REWRITE and rewrite_type from all "
+            "provided work items before writing any explanatory text. A generally strong or "
+            "complete paragraph is still REWRITE when one or more concrete internal items or "
+            "applicable evidence items require a safe change. Merge all compatible work-item "
+            "requirements for the paragraph; do not keep only the last item. Select "
+            "structured_result_ids only from the "
             "provided successful Structured results when their values materially support the "
             "decision; never select a Structured result merely because it exists. A selected "
             "Structured result is valid factual evidence even when no WEB source is selected. "
@@ -3068,6 +3079,14 @@ class QwenParagraphJudgmentLlmClient:
             "external task only when no usable citation remains, the evidence is unrelated, or a "
             "safe rewrite cannot be supported. Do not use EDITORIAL_REWRITE for a source-backed "
             "external task; put wording or structural improvements in rewrite_instruction. "
+            "Only after the decision is fixed, write product-facing explanation fields. For KEEP, "
+            "diagnosis_title and diagnosis_content must identify the paragraph's actual topic, "
+            "two to four complete substantive elements when available, their relationship, why "
+            "no actionable defect remains, and exactly one preservation conclusion. Never use "
+            "character-sliced fragments, append filler such as 等 to a broken clause, expose "
+            "Markdown/internal identifiers, or choose a title from an incidental keyword. For "
+            "REWRITE, keep diagnosis and revision basis paragraph-specific and evidence-scoped; "
+            "these explanation fields must not alter the already fixed decision or rewrite type. "
             "For every selected source, identify its actual institution, programme, population, "
             "region, and policy scope in basis and rewrite_instruction. Present an external "
             "institution's outcomes, rates, ratios, values, rules, or requirements only as an "
@@ -3129,6 +3148,14 @@ class QwenParagraphJudgmentLlmClient:
             for item in values(row.get("structured_result_ids"))
             if item in set(available_structured_ids)
         ]
+        reason = str(row.get("reason") or "").strip()
+        basis = str(row.get("basis") or "").strip()
+        revision_reason_plan = str(row.get("revision_reason_plan") or "").strip()
+        revision_basis = str(row.get("revision_basis") or "").strip()
+        try:
+            confidence = min(1.0, max(0.0, float(row.get("confidence") or 0.8)))
+        except (TypeError, ValueError):
+            confidence = 0.8
         if selected_ids and not selected_urls:
             source_url_by_id = {
                 source.source_id: source.url
@@ -3143,9 +3170,14 @@ class QwenParagraphJudgmentLlmClient:
             paragraph_id=paragraph.paragraph_id,
             rewrite_required=rewrite_required,
             rewrite_type=rewrite_type,
-            reason=str(row.get("reason") or "").strip(),
-            basis=str(row.get("basis") or "").strip(),
+            diagnosis_title=str(row.get("diagnosis_title") or "").strip(),
+            diagnosis_content=str(row.get("diagnosis_content") or "").strip(),
+            revision_reason_plan=revision_reason_plan,
+            revision_basis=revision_basis,
+            reason=reason,
+            basis=basis,
             rewrite_instruction=str(row.get("rewrite_instruction") or "").strip(),
+            confidence=confidence,
             protected_constraints=values(row.get("protected_constraints")),
             source_ids=selected_ids,
             source_urls=selected_urls,
@@ -3193,15 +3225,26 @@ class QwenParagraphRewriteLlmClient:
         session_context: SessionContext,
         query_time_range: TimeRange,
     ) -> str:
+        scope_contract = dict(
+            decision.metadata.get("evidence_scope_contract") or {}
+        )
         prompt = (
-            "You are the sole final Rewrite node. Produce one complete revised paragraph, "
-            "not commentary, JSON, citations, URLs, or analysis. The edit must be substantive "
+            "You are the sole final Rewrite node. Your primary task is to produce one complete "
+            "revised Markdown paragraph, not a changed fragment, commentary, citations, URLs, or "
+            "analysis. Form the entire proposed_text first. It must retain the complete original "
+            "paragraph container and apply only the requested changes. Preserve the original "
+            "Markdown heading exactly, including its # markers, numbering, text, and line break, "
+            "unless the Judgment instruction explicitly requires a heading change. Preserve every "
+            "unaffected sentence, list item, table row/column, subsection, and their original order. "
+            "Do not shorten the paragraph by deleting unrelated content, and never return only the "
+            "edited sentence or item. Preserve list, table, and section structure unless a specific "
+            "structural change is requested. The edit must be substantive "
             "and follow the judgment instruction. Preserve every protected constraint. Do not "
             "invent facts not present in the provided evidence. Apply this precedence: hard "
             "facts and API constraints; evidence and protected constraints; the accepted "
             "Judgment decision; user_prompt; default editorial guidance. user_prompt is an "
             "objective, never evidence. Only add facts stated in evidence_map or selected "
-            "structured_evidence; do not "
+            "structured_evidence and permitted by evidence_scope_contract; do not "
             "extrapolate, turn general recommendations into mandatory local requirements, or "
             "use unrelated evidence to change course configuration. Preserve factual attribution: "
             "a source-specific institution, programme, population, regional policy, outcome, rate, "
@@ -3216,8 +3259,23 @@ class QwenParagraphRewriteLlmClient:
             "weaken a stricter original local value. A national source supports only a national "
             "requirement unless it explicitly establishes local applicability. One external case is "
             "a reference, not proof of universal effectiveness. Keep the edit narrowly focused, and "
-            "emit no raw or empty citation placeholders such as [引用:1], 【引用2】, [Source: ], "
-            "（来源： ）, or 来源：.\n\n"
+            "Treat every forbidden_transfer and forbidden_atom in evidence_scope_contract as a hard "
+            "constraint. For a fact-closed DOCUMENT_INTERNAL rewrite, add no date, number, threshold, "
+            "region, education-level rule, institution, policy, management mechanism, or procedure "
+            "that is absent from the original paragraph. Structured evidence authorizes only its "
+            "returned_dimensions and allowed summaries; never infer an unreturned category or population. "
+            "emit no raw or empty citation placeholders in proposed_text such as [引用:1], 【引用2】, [Source: ], "
+            "（来源： ）, or 来源：. Only after the complete proposed_text has been formed, write a "
+            "secondary applied_change_summary that concisely describes the changes actually present "
+            "in proposed_text and the important content preserved. The summary must not replace, "
+            "shorten, or compete with proposed_text and must not merely repeat the Judgment plan. "
+            "Use completed-action language only; do not write future plans such as 计划、建议后续、"
+            "拟通过 or 可考虑, and do not expose internal item numbers, hypothesis/task ids, "
+            "scenario/tool names, Redis keys, raw JSON, test-document names, or internal scheme "
+            "labels in applied_change_summary. Do not claim a heading or title changed unless the "
+            "proposed_text actually changes it. "
+            "Return one strict JSON object with exactly proposed_text and applied_change_summary; "
+            "do not use a Markdown code block.\n\n"
             + json.dumps(
                 {
                     "paragraph": paragraph.original_content,
@@ -3238,7 +3296,7 @@ class QwenParagraphRewriteLlmClient:
                         {
                             "source_id": source.source_id,
                             "supported_claim": source.snippet[:700],
-                            "applicable_scope": decision.basis,
+                            "applicable_scope": scope_contract.get("scope_constraints", {}),
                             "allowed_change": decision.rewrite_instruction,
                         }
                         for source in sources
@@ -3246,6 +3304,7 @@ class QwenParagraphRewriteLlmClient:
                     "structured_evidence": list(
                         decision.metadata.get("structured_evidence", [])
                     ),
+                    "evidence_scope_contract": scope_contract,
                     "structured_result_ids": list(decision.structured_result_ids),
                     "session_context": session_context.model_dump(mode="json"),
                     "query_time_range": query_time_range.model_dump(mode="json"),
@@ -3262,4 +3321,24 @@ class QwenParagraphRewriteLlmClient:
             result = self._chat.invoke(prompt, config=config)
         except TypeError:
             result = self._chat.invoke(prompt)
-        return _message_text(result).strip()
+        raw = _message_text(result).strip()
+        try:
+            parsed = _json_object_from_text(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            proposed_text = str(
+                parsed.get("proposed_text")
+                or parsed.get("rewritten_text")
+                or parsed.get("revised_text")
+                or ""
+            ).strip()
+            if proposed_text:
+                return ParagraphRewriteText(
+                    proposed_text,
+                    str(parsed.get("applied_change_summary") or ""),
+                )
+        # Backward-compatible transport fallback for gateways/test doubles that
+        # still return plain paragraph text. Result Projection observes this via
+        # the generic revision-reason fallback counter.
+        return ParagraphRewriteText(raw)

@@ -530,6 +530,21 @@ class SearchRewriteDecision(BaseModel):
         return [str(value).strip()] if value is not None and str(value).strip() else []
 
 
+class ParagraphRewriteText(str):
+    """Internal string-compatible Rewrite output with an accepted-change summary."""
+
+    applied_change_summary: str
+
+    def __new__(
+        cls,
+        proposed_text: str,
+        applied_change_summary: str = "",
+    ) -> ParagraphRewriteText:
+        value = super().__new__(cls, proposed_text)
+        value.applied_change_summary = applied_change_summary.strip()
+        return value
+
+
 class ParagraphJudgmentDecision(BaseModel):
     """One and only one non-generative judgment for a paragraph.
 
@@ -542,9 +557,14 @@ class ParagraphJudgmentDecision(BaseModel):
     paragraph_id: str
     rewrite_required: bool = False
     rewrite_type: ParagraphJudgmentRewriteType | None = None
+    diagnosis_title: str = ""
+    diagnosis_content: str = ""
+    revision_reason_plan: str = ""
+    revision_basis: str = ""
     reason: str = ""
     basis: str = ""
     rewrite_instruction: str = ""
+    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     protected_constraints: list[str] = Field(default_factory=list)
     internal_claim_ids: list[str] = Field(default_factory=list)
     external_task_ids: list[str] = Field(default_factory=list)
@@ -557,6 +577,10 @@ class ParagraphJudgmentDecision(BaseModel):
 
     @field_validator(
         "paragraph_id",
+        "diagnosis_title",
+        "diagnosis_content",
+        "revision_reason_plan",
+        "revision_basis",
         "reason",
         "basis",
         "rewrite_instruction",

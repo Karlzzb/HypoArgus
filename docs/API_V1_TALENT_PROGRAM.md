@@ -1,7 +1,5 @@
-# HypoArgus V1 人才培养方案修订 API 对接文档
-
-> 文档版本：2.4.0  
-> 最后更新：2026-07-28  
+> 文档版本：2.5.0  
+> 最后更新：2026-08-04  
 > 文档负责：Lzx  
 > 接口地址：`http://127.0.0.1:8000`
 
@@ -136,10 +134,6 @@ CREATED/RUNNING → FAILED
 - `404 JOB_NOT_FOUND`：任务不存在。
 - `409 RESULT_NOT_READY`：任务结果尚未生成。
 - `413 FILE_TOO_LARGE`：上传文件超过 50 MB。
-- `503 BOCHA_INSUFFICIENT_BALANCE`：Bocha 账户余额不足、已停用或欠费，未创建任务。
-- `503 BOCHA_BALANCE_CHECK_FAILED`：Bocha 余额预检无法完成，服务按失败关闭处理，未创建任务。
-- `503 BOCHA_BALANCE_RESPONSE_INVALID`：Bocha 余额响应不符合契约，未创建任务。
-- `503 BOCHA_AUTHENTICATION_FAILED`：Bocha 鉴权失败，未创建任务。
 - `500 JOB_FAILED`：后台任务执行失败。
 - `500 INTERNAL_ERROR`：服务内部错误。
 
@@ -279,10 +273,12 @@ X-User-Id: <创建任务时使用的用户 ID>
 ```json
 {
   "progress": 100,
-  "diagnosis_count": 8,
-  "revision_count": 12,
   "paragraph_count": 40,
-  "affected_paragraph_count": 12
+  "diagnosis_count": 40,
+  "pass_diagnosis_count": 16,
+  "actionable_diagnosis_count": 24,
+  "affected_paragraph_count": 24,
+  "revision_count": 20
 }
 ```
 
@@ -343,9 +339,7 @@ X-User-Id: <创建任务时使用的用户 ID>
 
 ## 3. 创建全文修订任务
 
-该接口用于提交完整培养方案。请求必须上传 **恰好一种** 输入：PDF/DOCX 文件，或 Markdown/纯文本。文件会调用 MinerU 转换，文本会直接进入切分流程。
-
-服务启动时会实际检查一次 Bocha 余额；每次创建全文或单段落任务前也会执行带短期缓存的余额预检。余额不足、账户停用/欠费、鉴权失败、响应异常或检查失败时，任务不会创建。状态查询、结果查询和 WebSocket 订阅不会触发余额检查。
+该接口用于提交完整培养方案。请求可以上传 PDF/DOCX 文件，也可以直接传入 Markdown/纯文本。正常调用时选择一种；如果调试工具在上传文件时仍附带了未勾选的旧 `text` 值，服务端以 `file` 为准并忽略 `text`。文件会调用 MinerU 转换，文本会直接进入切分流程。
 
 ```http
 POST /api/v1/talent-program/revision-jobs
@@ -364,20 +358,18 @@ X-User-Id: <用户唯一 ID>
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|:---:|---|
-| `file` | file | 条件必填 | PDF 或 DOCX 文件，最大 50 MB；与 `text` 恰好传一个 |
-| `text` | string | 条件必填 | Markdown 或纯文本；与 `file` 恰好传一个 |
-| `scheme_name` | string | 文件方式必填 | 培养方案名称；文本方式可省略 |
-| `major_name` | string | 文件方式必填 | 专业名称；文本方式可省略 |
-| `enrollment_year` | integer | 文件方式必填 | 入学年份，范围 `1900`～`2200`；文本方式可省略 |
-| `employment_region` | string | 文件方式必填 | 就业目标区域；文本方式可省略 |
-| `user_prompt` | string | 否 | 用户目标或约束，去除首尾空白后最长 4000 字符；仅影响编辑优先级，不作为证据 |
+| `file` | file | 条件必填 | PDF 或 DOCX 文件，最大 50 MB；存在有效文件时优先使用 |
+| `text` | string | 条件必填 | Markdown 或纯文本；未上传文件时使用 |
+| `scheme_name` | string | 是 | 培养方案名称 |
+| `major_name` | string | 是 | 专业名称 |
+| `enrollment_year` | integer | 是 | 入学年份，范围 `1900`～`2200` |
+| `employment_region` | string | 是 | 就业目标区域 |
 
 约束：
 
 ```text
-file 与 text：恰好传一个；同时传或同时不传均为 400 PARAM_ERROR
-file 方式：scheme_name、major_name、enrollment_year、employment_region 必须同时完整传入
-text 方式：上述方案字段可省略；省略的结果字段返回 null，服务不会伪造默认元数据
+file 有值时：text 必须为空
+text 有值时：file 必须为空
 ```
 
 文件方式示例：
@@ -389,8 +381,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs" \
   -F "scheme_name=2026版人才培养方案" \
   -F "major_name=软件工程" \
   -F "enrollment_year=2026" \
-  -F "employment_region=全国" \
-  -F "user_prompt=保留所有已验证的数值和本地约束"
+  -F "employment_region=全国"
 ```
 
 文本方式示例：
@@ -399,7 +390,10 @@ curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs" \
 curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs" \
   -H "X-User-Id: user-001" \
   -F "text=# 软件工程专业人才培养方案" \
-  -F "user_prompt=只优化表述清晰度，不新增外部事实"
+  -F "scheme_name=2026版人才培养方案" \
+  -F "major_name=软件工程" \
+  -F "enrollment_year=2026" \
+  -F "employment_region=全国"
 ```
 
 ### 返回
@@ -451,7 +445,6 @@ X-User-Id: <用户唯一 ID>
 | `enrollment_year` | integer | 条件必填 | 入学年份，范围 `1900`～`2200` |
 | `employment_region` | string | 条件必填 | 就业区域；方案字段必须全部传入或全部不传 |
 | `keep_original_if_no_issue` | boolean | 否 | 无问题时是否保留原文，默认 `false` |
-| `user_prompt` | string | 否 | 用户目标或约束，去除首尾空白后最长 4000 字符；仅影响编辑优先级，不作为证据 |
 
 `original_items` 是 multipart 中的普通文本字段，其内容必须是 JSON 数组字符串。每个数组项：
 
@@ -483,11 +476,10 @@ curl -X POST "http://127.0.0.1:8000/api/v1/talent-program/paragraph-revisions" \
   -F "scheme_name=2026版人才培养方案" \
   -F "major_name=软件工程" \
   -F "enrollment_year=2026" \
-  -F "employment_region=全国" \
-  -F "user_prompt=保留既有学时、比例和措辞强度"
+  -F "employment_region=全国"
 ```
 
-如果不传 `original_items`，服务先从 `paragraph_text` 中提取论据，再继续检索和重写。方案字段全部不传时，结果中的对应方案字段为 `null`；服务不会伪造默认值。单段落不调用 MinerU，因此 `scheme.task_id` 始终为 `null`。
+如果不传 `original_items`，服务先从 `paragraph_text` 中提取论据，再继续检索和重写。方案字段全部不传时，结果中的方案信息使用服务默认值；单段落不调用 MinerU，因此 `scheme.task_id` 始终为 `null`。
 
 ### 返回
 
@@ -881,21 +873,22 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
     "employment_region": "全国",
     "task_id": "mineru-task-123"
   },
-  "diagnosed_at": "2026-07-26T08:35:00+00:00",
+  "diagnosed_at": "2026-08-04T08:35:00+00:00",
   "summary": {
-    "paragraph_count": 40,
-    "diagnosis_count": 18,
-    "affected_paragraph_count": 24,
-    "revision_count": 24,
-    "warning_count": 1
+    "paragraph_count": 2,
+    "diagnosis_count": 2,
+    "pass_diagnosis_count": 1,
+    "actionable_diagnosis_count": 1,
+    "affected_paragraph_count": 1,
+    "revision_count": 1,
+    "warning_count": 0
   },
   "timings_ms": {
     "pdf_parse_ms": 1200,
     "structure_analysis_ms": 850,
+    "hypothesis_generation_ms": 6000,
     "web_retrieval_ms": 28000,
-    "evidence_judge_ms": 9000,
-    "evidence_backed_rewrite_ms": 6000,
-    "safe_editorial_rewrite_ms": 8000,
+    "structured_retrieval_ms": 900,
     "result_projection_ms": 120,
     "total_ms": 65000
   },
@@ -906,9 +899,9 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
       "level": 1,
       "title": "培养目标",
       "order": 0,
-      "paragraph_ids": ["p-001"],
+      "paragraph_ids": ["p-001", "p-002"],
       "status": "OPTIMIZE",
-      "diagnosis_count": 1
+      "diagnosis_count": 2
     }
   ],
   "paragraphs": [
@@ -922,6 +915,17 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
       "diagnosis_ids": ["diag-001"],
       "revision_id": "rev-001",
       "proposed_content": "修改后的完整段落内容。"
+    },
+    {
+      "paragraph_id": "p-002",
+      "section_id": "section-1",
+      "order": 1,
+      "paragraph_type": "PARAGRAPH",
+      "original_content": "要素完整、无需修改的原始段落。",
+      "status": "PASS",
+      "diagnosis_ids": ["diag-002"],
+      "revision_id": null,
+      "proposed_content": null
     }
   ],
   "diagnoses": [
@@ -938,13 +942,34 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
       },
       "status": "OPTIMIZE",
       "status_name": "优化",
-      "title": "建议补强论证",
-      "content": "当前论证可进一步补充可靠依据。",
-      "effective_verdict": "INCONCLUSIVE",
-      "confidence": 0.62,
-      "source_ids": [],
-      "related_source_ids": ["source-001"],
+      "title": "补充政策依据并限定范围",
+      "content": "已核验资料能够支持国家层面的原则性要求，但当前段落未说明其适用范围。本次建议补充可确认的政策原则，同时保留原有对象、数值和本地要求，不将地方案例表述为全国统一规则。",
+      "effective_verdict": "SUPPORTED",
+      "confidence": 0.86,
+      "source_ids": ["source-001", "source-002"],
+      "related_source_ids": [],
       "revision_id": "rev-001"
+    },
+    {
+      "diagnosis_id": "diag-002",
+      "section_id": "section-1",
+      "paragraph_id": "p-002",
+      "argument_id": null,
+      "target_text": "要素完整、无需修改的原始段落。",
+      "finding_type": "STRENGTH",
+      "tag": {
+        "code": "CONTENT_STRENGTH",
+        "name": "内容良好"
+      },
+      "status": "PASS",
+      "status_name": "符合",
+      "title": "培养要素与实施路径衔接完整",
+      "content": "该段已经完整说明培养对象、能力目标和实施路径，并将课程学习、实践训练与结果评价形成连续关系。现有内容未发现关键要素缺失、范围冲突或前后不一致，因此建议保留原文。",
+      "effective_verdict": "SUPPORTED",
+      "confidence": 0.90,
+      "source_ids": [],
+      "related_source_ids": [],
+      "revision_id": null
     }
   ],
   "revisions": [
@@ -953,15 +978,16 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
       "section_id": "section-1",
       "paragraph_id": "p-001",
       "hypothesis_id": "hypothesis-001",
-      "rewrite_type": "JUDGMENT_DRIVEN",
+      "rewrite_type": "EVIDENCE_BACKED",
       "action": "REPLACE",
       "target": "完整段落 p-001",
       "original_text": "原始段落内容。",
       "proposed_text": "修改后的完整段落内容。",
-      "reason": "检索未形成直接结论，按裁决执行审慎措辞调整。",
-      "basis": "相关资料仅用于展示，不构成对新增事实的授权。",
-      "source_ids": [],
-      "related_source_ids": ["source-001"]
+      "reason": "补充了已核验的国家层面原则，并明确其与当前段落的关系；原有对象、数值、适用范围和更严格的本地要求均保持不变。",
+      "basis": "依据已准入的政策资料和当前数据库样本。政策资料仅支持原则性要求，结构化结果仅反映已收录样本，均不授权将地方案例、样本趋势或其他教育层次要求直接写成当前方案的普遍规则。",
+      "source_ids": ["source-001", "source-002"],
+      "related_source_ids": [],
+      "structured_result_ids": ["sr-001"]
     }
   ],
   "sources": [
@@ -975,22 +1001,38 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
       "file_id": null,
       "chunk_id": null,
       "structured_result_id": null
+    },
+    {
+      "source_id": "source-002",
+      "source_type": "STRUCTURED",
+      "admission_status": "ACCEPTED",
+      "title": "区域岗位样本查询",
+      "url": null,
+      "snippet": "当前数据库样本中的岗位数量和薪资区间。",
+      "file_id": null,
+      "chunk_id": null,
+      "structured_result_id": "sr-001"
     }
   ],
-  "structured_snapshots": [],
-  "warnings": [
+  "structured_snapshots": [
     {
-      "code": "REWRITE_LLM_PARTIAL_FAILED",
-      "message": "部分段落首次生成失败，已执行重试或兜底。",
-      "stage": "FULL_DIAGNOSIS",
-      "paragraph_ids": ["p-008"],
-      "details": {
-        "retry_count": 1
-      }
+      "structured_result_id": "sr-001",
+      "redis_key": "hypoargus:structured:job_xxx:sr-001",
+      "paragraph_id": "p-001",
+      "task_ids": ["job_xxx:task:1"],
+      "scenario_key": "industry_monthly_job_trend",
+      "tool_name": "query_industry_monthly_job_trend",
+      "query_summary": "按行业和月份查询岗位样本数量及平均薪资",
+      "result_summary": "当前数据库样本覆盖指定行业和时间范围；结果仅代表已收录样本。",
+      "data_type": "TABLE",
+      "row_count": 5,
+      "column_count": 4,
+      "page_size": 100,
+      "page_count": 1
     }
-  ]
-}
-```
+  ],
+  "warnings": []
+}```
 
 ### 字段说明
 
@@ -1001,21 +1043,20 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
 | `job_id` | string | 任务 ID |
 | `status` | string | 返回结果时为 `RESULT_READY` 或 `COMPLETED` |
 | `scheme` | object | 任务对应的培养方案信息 |
-| `scheme.scheme_name` | string/null | 培养方案名称；文本方式或未提供单段落元数据时为 `null` |
-| `scheme.major_name` | string/null | 专业名称；文本方式或未提供单段落元数据时为 `null` |
-| `scheme.enrollment_year` | integer/null | 入学年份；文本方式或未提供单段落元数据时为 `null` |
-| `scheme.employment_region` | string/null | 就业区域；文本方式或未提供单段落元数据时为 `null` |
+| `scheme.scheme_name` | string | 培养方案名称 |
+| `scheme.major_name` | string | 专业名称 |
+| `scheme.enrollment_year` | integer | 入学年份 |
+| `scheme.employment_region` | string | 就业区域 |
 | `scheme.task_id` | string/null | MinerU 任务 ID；文本方式和单段落任务为 `null` |
 | `diagnosed_at` | string(date-time) | 结果生成时间 |
 | `summary` | object | 结果数量汇总 |
 | `summary.paragraph_count` | integer | `paragraphs` 数量 |
-| `summary.diagnosis_count` | integer | `diagnoses` 数量 |
-| `summary.affected_paragraph_count` | integer | 被诊断或修订影响的去重段落数 |
-| `summary.revision_count` | integer | `revisions` 数量 |
+| `summary.diagnosis_count` | integer | 全部诊断数量，包括 `PASS`、`OPTIMIZE` 和 `FIX` |
+| `summary.pass_diagnosis_count` | integer | `status=PASS` 的正向诊断数量 |
+| `summary.actionable_diagnosis_count` | integer | `status=OPTIMIZE` 或 `FIX` 的可行动诊断数量 |
+| `summary.affected_paragraph_count` | integer | 至少包含一条 `OPTIMIZE` 或 `FIX` 诊断的去重段落数，与修订是否通过质量校验无关 |
+| `summary.revision_count` | integer | 已生成并通过质量校验的 `revisions` 数量；可能小于 `affected_paragraph_count` |
 | `summary.warning_count` | integer | `warnings` 数量 |
-| `summary.user_prompt_present_count` | integer | 本任务是否接收非空用户指令（0 或 1）；不返回指令正文 |
-| `summary.text_mode_job_count` | integer | 本任务是否为全文 text 方式（0 或 1） |
-| `summary.text_mode_missing_scheme_metadata_count` | integer | text 方式是否缺少至少一个方案元数据字段（0 或 1） |
 | `timings_ms` | object | 各阶段耗时，键值单位均为毫秒；单段任务可能只返回 `total_ms` |
 | `outline` | array<object> | 章节目录；单段任务通常为空数组 |
 | `outline[].section_id` | string | 章节 ID |
@@ -1025,7 +1066,7 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
 | `outline[].order` | integer | 章节顺序 |
 | `outline[].paragraph_ids` | array<string> | 章节包含的段落 ID |
 | `outline[].status` | string | 章节状态 |
-| `outline[].diagnosis_count` | integer | 章节下的诊断数量 |
+| `outline[].diagnosis_count` | integer | 章节下的全部诊断数量，包括 PASS 正向诊断；不得据此判断章节一定存在问题 |
 | `paragraphs` | array<object> | 全文任务返回全部切分段落；单段任务固定返回一个段落 |
 | `paragraphs[].paragraph_id` | string | 段落 ID |
 | `paragraphs[].section_id` | string/null | 所属章节 ID |
@@ -1033,14 +1074,14 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
 | `paragraphs[].paragraph_type` | string | 段落类型 |
 | `paragraphs[].original_content` | string | 未修改的原始段落 |
 | `paragraphs[].status` | string | 段落诊断状态 |
-| `paragraphs[].diagnosis_ids` | array<string> | 关联的诊断 ID |
-| `paragraphs[].revision_id` | string/null | 关联的修订 ID |
-| `paragraphs[].proposed_content` | string/null | 通过质量校验的完整修改文本 |
+| `paragraphs[].diagnosis_ids` | array<string> | 关联的诊断 ID；所有有效返回段落至少包含一条诊断，PASS 段落关联正向诊断 |
+| `paragraphs[].revision_id` | string/null | 关联的修订 ID；PASS 或重写未通过质量校验时为 `null` |
+| `paragraphs[].proposed_content` | string/null | 通过质量校验的完整修改文本；PASS 或重写未通过质量校验时为 `null` |
 | `diagnoses` | array<object> | 诊断列表 |
 | `diagnoses[].diagnosis_id` | string | 诊断 ID |
 | `diagnoses[].section_id` | string/null | 所属章节 ID |
 | `diagnoses[].paragraph_id` | string | 所属段落 ID |
-| `diagnoses[].argument_id` | string | 论点或论据 ID；编辑型诊断可能使用合成追踪 ID |
+| `diagnoses[].argument_id` | string/null | 论点或论据 ID；段落级或 PASS 正向诊断可以为 `null` |
 | `diagnoses[].target_text` | string | 当前诊断针对的原文或假说文本 |
 | `diagnoses[].finding_type` | string | 发现类型 |
 | `diagnoses[].tag` | object | 前端展示标签 |
@@ -1049,12 +1090,12 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
 | `diagnoses[].status` | string | 诊断状态 |
 | `diagnoses[].status_name` | string | 状态中文名称 |
 | `diagnoses[].title` | string | 诊断标题，最长 40 个字符 |
-| `diagnoses[].content` | string | 诊断说明，最长 300 个字符 |
+| `diagnoses[].content` | string | 用户可见的诊断结论，说明段落优势或问题、判断依据、处理方向和保留边界，最长 300 个字符 |
 | `diagnoses[].effective_verdict` | string | 生效的证据判定 |
 | `diagnoses[].confidence` | number | 置信度，范围 `0`～`1` |
 | `diagnoses[].source_ids` | array<string> | 诊断引用的来源 ID |
 | `diagnoses[].related_source_ids` | array<string> | 仅与问题相关、但不构成直接支持或反驳的来源 ID |
-| `diagnoses[].revision_id` | string/null | 关联的修订 ID |
+| `diagnoses[].revision_id` | string/null | 关联的修订 ID；PASS 或重写未通过质量校验时为 `null` |
 | `revisions` | array<object> | 通过质量校验的段落修订建议 |
 | `revisions[].revision_id` | string | 修订 ID |
 | `revisions[].section_id` | string/null | 所属章节 ID |
@@ -1065,10 +1106,11 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
 | `revisions[].target` | string | 可读的修改范围 |
 | `revisions[].original_text` | string | 修改前的完整段落 |
 | `revisions[].proposed_text` | string | 修改后的完整段落 |
-| `revisions[].reason` | string | 修改原因 |
-| `revisions[].basis` | string | 修改依据 |
+| `revisions[].reason` | string | 对最终已通过质量校验的实际修改进行说明，包括改了什么、采用何种编辑方式以及保留了什么 |
+| `revisions[].basis` | string | 用户可见的修改依据摘要，说明文内依据、外部证据或结构化结果的核心支持内容及适用边界 |
 | `revisions[].source_ids` | array<string> | 修订引用的来源 ID |
 | `revisions[].related_source_ids` | array<string> | 可供展示的相关/待核验资料 ID；不授权正文新增外部事实 |
+| `revisions[].structured_result_ids` | array<string> | 当前修订实际采用的结构化结果 ID；均应指向 `structured_snapshots[].structured_result_id` |
 | `sources` | array<object> | 被诊断或修订实际引用的证据来源 |
 | `sources[].source_id` | string | 来源 ID |
 | `sources[].source_type` | string | 来源类型 |
@@ -1081,6 +1123,11 @@ curl "http://127.0.0.1:8000/api/v1/talent-program/revision-jobs/job_xxx/result" 
 | `sources[].structured_result_id` | string/null | 结构化查询结果快照 ID |
 | `structured_snapshots` | array<object> | 成功执行的结构化查询结果快照元数据 |
 | `structured_snapshots[].structured_result_id` | string | 结构化结果快照 ID |
+| `structured_snapshots[].redis_key` | string | 后端读取完整结构化明细使用的 Redis Key；只有写入成功的已选结果才返回 |
+| `structured_snapshots[].task_ids` | array<string> | 触发该结构化查询的内部任务 ID，仅用于后端追踪 |
+| `structured_snapshots[].tool_name` | string | 实际执行的已注册只读查询工具名称 |
+| `structured_snapshots[].query_summary` | string | 查询条件与目标的简要说明 |
+| `structured_snapshots[].result_summary` | string | 结构化结果的自然语言摘要及适用范围 |
 | `structured_snapshots[].paragraph_id` | string | 关联段落 ID |
 | `structured_snapshots[].scenario_key` | string | 结构化查询场景标识 |
 | `structured_snapshots[].data_type` | string | `SCALAR`、`LIST` 或 `TABLE` |
@@ -1117,7 +1164,7 @@ total_ms
 
 内容状态 `outline[].status`、`paragraphs[].status`、`diagnoses[].status`：
 
-- `PASS`：无需修改。
+- `PASS`：无需修改；仍返回一条 `STRENGTH` 正向诊断说明保留原因。
 - `OPTIMIZE`：可以使用，但建议优化。
 - `FIX`：存在明确问题，需要修正。
 
@@ -1188,14 +1235,107 @@ total_ms
 ```text
 summary.paragraph_count == paragraphs.length
 summary.diagnosis_count == diagnoses.length
+summary.pass_diagnosis_count
+  == count(diagnoses where status == PASS)
+summary.actionable_diagnosis_count
+  == count(diagnoses where status in {OPTIMIZE, FIX})
+summary.diagnosis_count
+  == summary.pass_diagnosis_count + summary.actionable_diagnosis_count
+summary.affected_paragraph_count
+  == distinct count of paragraph_id where diagnosis.status in {OPTIMIZE, FIX}
 summary.revision_count == revisions.length
 summary.warning_count == warnings.length
 
 revision.original_text == paragraph.original_content
 revision.proposed_text == paragraph.proposed_content
+revision.structured_result_ids
+  is a subset of structured_snapshots.structured_result_id
 ```
 
 `paragraphs[].proposed_content` 和 `revisions[].proposed_text` 只表示已经生成并通过质量校验的有效重写；没有有效重写时返回 `null`，不会使用原文冒充修订结果。
+
+
+### 7.1 PASS、可行动诊断与修订对象的关系
+
+`diagnosis_ids` 表示“诊断结论”，不再等同于“发现问题”。所有有效返回段落至少关联一条诊断：
+
+- `PASS` 段落关联 `finding_type=STRENGTH` 的正向诊断，用于说明当前内容的优势及为什么无需修改；
+- `OPTIMIZE` 或 `FIX` 段落关联可行动诊断；
+- PASS 段落始终保持 `revision_id=null`、`proposed_content=null`；
+- 可行动段落如果 Rewrite 失败或未通过质量校验，同样可能返回
+  `revision_id=null`、`proposed_content=null`，但诊断对象仍然保留。
+
+因此：
+
+```text
+diagnosis_count
+=
+pass_diagnosis_count
++
+actionable_diagnosis_count
+
+affected_paragraph_count
+=
+包含 OPTIMIZE/FIX 诊断的去重段落数
+
+revision_count
+=
+最终通过质量校验的修订对象数
+```
+
+`revision_count` 可以小于 `affected_paragraph_count`。前端判断段落是否需要处理时，应使用
+`paragraphs[].status`；判断是否存在可直接采用的修改文本时，应检查
+`paragraphs[].revision_id` 和 `paragraphs[].proposed_content`。
+
+`outline[].diagnosis_count` 包含 PASS 正向诊断，因此不得使用
+`diagnosis_count > 0` 判断章节存在问题，章节状态以 `outline[].status` 为准。
+
+### 7.2 Diagnosis、Reason 与 Basis 的展示语义
+
+三个字段职责不同：
+
+- `diagnoses[].content`：诊断结论。说明当前段落具体写得好或存在什么问题、依据是什么、为什么判定为 PASS/OPTIMIZE/FIX，以及建议的处理方向；
+- `revisions[].reason`：实际修改说明。只描述最终通过质量校验的文本具体改了什么、采用了什么编辑方式、哪些原有内容保持不变；
+- `revisions[].basis`：修改依据摘要。说明实际采用的文内依据、外部资料或结构化结果能够支持什么，以及不能外推到什么范围。
+
+这些字段是用户可见的决策与证据摘要，不是模型隐藏 Chain of Thought（思维链）。前端可以使用“修订依据”“修订理由”或“AI 分析说明”等名称展示，但不应将其描述为完整模型推理过程。
+
+不同修订路线的 `basis` 语义：
+
+- `DOCUMENT_INTERNAL`：指出原文内部的重复、结构、衔接或一致性问题，并明确未使用外部资料、不得新增政策、数据或事实；
+- `EVIDENCE_BACKED`：概括已选来源的核心支持内容，并说明地区、教育层次、机构类型、政策权限、时间或样本范围等适用边界；
+- 使用 Structured Query 时：说明查询维度、时间/地区/样本范围、核心结果和不能代表的总体范围。
+
+### 7.3 结构化结果选择、Redis 与引用关系
+
+结构化查询采用“Judgment 选中后再持久化”的闭环：
+
+```text
+结构化候选成功
+→ Judgment 选择 structured_result_id
+→ 仅持久化已选结果
+→ 返回 redis_key 和 structured_snapshots
+→ Revision 通过 structured_result_ids 引用
+```
+
+规则：
+
+- `NO_MATCH`：没有相关已注册场景，不执行 SQL，不返回快照；
+- `NO_DATA`：场景适用但查询无数据，不返回可用快照，不阻塞 Web 检索；
+- 查询成功但未被 Judgment 选中：不写 Redis，不进入最终 `structured_snapshots`；
+- 已选结果写入 Redis 成功：返回 `redis_key`，并允许
+  `revisions[].structured_result_ids` 引用；
+- Redis 写入失败：不返回伪造 Key，相关 ID 会从最终可用快照和 Revision 引用中移除，并通过 `warnings` 返回降级信息。
+
+当前 Redis TTL 为 60 天，即 `5,184,000` 秒。调用方不应自行拼接 Redis Key，应使用接口返回的 `structured_snapshots[].redis_key`。
+
+对象关联补充：
+
+- `revisions[].structured_result_ids` 指向
+  `structured_snapshots[].structured_result_id`；
+- `sources[].structured_result_id` 指向同一快照；
+- `structured_snapshots[].redis_key` 用于后端读取完整分页数据；
+- 用户可见说明优先使用 `result_summary`，不应直接展示原始 JSON、工具参数或 Redis Key。
 
 ## 8. Langfuse 后端可观测性
 

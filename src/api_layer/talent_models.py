@@ -217,9 +217,14 @@ class ResultWarning(BaseModel):
 class ResultSummary(BaseModel):
     paragraph_count: int = 0
     diagnosis_count: int = 0
+    pass_diagnosis_count: int = 0
+    actionable_diagnosis_count: int = 0
     affected_paragraph_count: int = 0
     revision_count: int = 0
     warning_count: int = 0
+    generic_diagnosis_fallback_count: int = 0
+    generic_revision_reason_fallback_count: int = 0
+    generic_revision_basis_fallback_count: int = 0
     internal_claim_count: int = 0
     external_search_task_count: int = 0
     web_search_call_count: int = 0
@@ -239,6 +244,10 @@ class ResultSummary(BaseModel):
     judgment_decision_count: int = 0
     judgment_keep_count: int = 0
     judgment_rewrite_count: int = 0
+    actionable_internal_item_count: int = 0
+    actionable_external_item_count: int = 0
+    actionable_item_to_rewrite_paragraph_count: int = 0
+    judgment_actionable_item_drop_count: int = 0
     rewrite_call_count: int = 0
     rewrite_success_count: int = 0
     rewrite_validation_rejection_count: int = 0

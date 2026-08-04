@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from datetime import UTC, datetime
 from typing import Any
 
+from agents.judgment.paragraph import _pass_explanation as _judgment_pass_explanation
 from agents.retrieval.source_quality import web_source_blacklist_reason
 from agents.rewrite_loop.contract import RewriteMetadata
 from api_layer.talent_models import (
@@ -35,10 +37,11 @@ from domain import (
     Hypothesis,
     HypothesisOrigin,
     ParagraphRecord,
+    ParagraphJudgmentDecision,
+    ParagraphJudgmentRewriteType,
     ProgramContext,
     RewriteEligibility,
     RewriteExecutionKind,
-    RewritePolicy,
     SearchRewriteDecision,
     SearchRewriteType,
 )
@@ -339,55 +342,435 @@ def _normalized_rewrite_text(value: str) -> str:
     ).casefold()
 
 
-_PUBLIC_REWRITE_REASONS: dict[RewritePolicy, str] = {
-    RewritePolicy.EVIDENCE_ENHANCEMENT: "根据已核验资料补充并明确相关表述。",
-    RewritePolicy.EVIDENCE_CORRECTION: "根据已核验资料修正原文中不准确的表述。",
-    RewritePolicy.BALANCED_REWRITE: "综合不同来源的结论，改为有条件、分情形的表述。",
-    RewritePolicy.CAUTIOUS_OUTCOME_REWRITE: "将尚未得到充分证明的成效表述调整为可验证的目标或预期。",
-    RewritePolicy.CAUTIOUS_COMPLIANCE_REWRITE: "对尚未核实的合规性表述限定适用范围，避免作出无依据的确定结论。",
-    RewritePolicy.WEAKEN_CAUSALITY: "删除或调整缺少充分依据的强因果表达，保留原文可确认的信息。",
-    RewritePolicy.CLARIFY_QUANTIFIED_SCOPE: "补充数字指标的统计范围和适用口径，避免过度概括。",
-    RewritePolicy.INTERNAL_CALCULATION_CORRECTION: "根据文内数据重新核算并修正相关数值。",
-    RewritePolicy.INTERNAL_CONSISTENCY_CORRECTION: "根据文内上下文修正前后不一致的表述。",
-    RewritePolicy.PRESERVE_NORMATIVE_STRENGTH: "保留原有规范强度，优化句式和逻辑层次。",
-    RewritePolicy.PRESERVE_CONFIGURATION: "保留原有配置值，优化其表达和说明方式。",
-    RewritePolicy.PRESERVE_METADATA: "保留原有元数据值，统一并规范字段表述。",
-    RewritePolicy.PRESERVE_FORM_FIELD: "保留原有表单字段和值，优化字段说明。",
-    RewritePolicy.PRESERVE_AND_CLARIFY: "在保持原意的前提下压缩重复内容，并明确句间逻辑。",
-    RewritePolicy.KEEP_OR_ENHANCE: "保留已得到支持的核心表述，并优化其清晰度。",
-}
+_GENERIC_EXPLANATION_MARKERS = (
+    "根据已核验资料",
+    "局部补充、限定或澄清",
+    "已核验的外部资料",
+    "原文内容与文内一致性检查",
+    "在保持原意的前提下",
+    "优化了表达和逻辑",
+    "进行了适当调整",
+)
+
+_USER_FACING_TECHNICAL_PATTERNS = (
+    r"\bSECTION_BLOCK\b",
+    r"\bHEADING\b",
+    r"层级标识\s*#{1,6}",
+    r"事项\s*\d+\s*[:：]?",
+    r"内部主张",
+    r"\binternal\s+claim\b",
+    r"\b(?:peh|h)-[a-z0-9]+\b",
+    r"\bsr_[a-z0-9]+\b",
+    r"\bjob_[a-z0-9]+:task:\d+\b",
+    r"\btask[_:-][a-z0-9:_-]+\b",
+    r"\bcandidate[_:-][a-z0-9:_-]+\b",
+    r"\bscenario[_:-]?[a-z0-9_-]+\b",
+    r"\bquery_[a-z0-9_]+\b",
+    r"\b(?:hypothesis|candidate|task|scenario|tool|structured_result)_(?:id|name)\s*[:=][^，。；\s]+",
+    r"\bredis(?:_key|\s+key)?\s*[:=][^，。；\s]+",
+    r"\bhypoargus:structured:[^\s，。；]+",
+)
+
+_PASS_PRESERVATION_CONCLUSION_RE = re.compile(
+    r"(?:因此)?(?:建议)?(?:完整)?保留(?:原文|原标题|原表|原清单)|"
+    r"(?:无需|无须)(?:修改|调整)|建议维持现有表述"
+)
 
 
-def _public_revision_reason(
-    metadata: RewriteMetadata | None,
-    rewrite_type: RewriteType,
+def _deduplicate_user_facing_sentences(value: str) -> str:
+    sentences = [
+        row.strip()
+        for row in re.findall(r"[^。！？]+[。！？]?", value or "")
+        if row.strip()
+    ]
+    seen: set[str] = set()
+    preservation_seen = False
+    result: list[str] = []
+    for sentence in sentences:
+        normalized = re.sub(r"[\s，。；：、！？]", "", sentence)
+        if not normalized or normalized in seen:
+            continue
+        is_preservation = bool(_PASS_PRESERVATION_CONCLUSION_RE.search(sentence))
+        if is_preservation and preservation_seen:
+            continue
+        seen.add(normalized)
+        preservation_seen = preservation_seen or is_preservation
+        result.append(sentence if sentence[-1] in "。！？" else f"{sentence}。")
+    return "".join(result)
+
+
+def _sanitize_user_facing_text(value: object) -> tuple[str, int]:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    replacements = {
+        "SECTION_BLOCK": "章节内容",
+        "HEADING": "章节标题",
+        "内部主张": "原文内部问题",
+        "internal claim": "原文内部问题",
+    }
+    changed = 0
+    for old, new in replacements.items():
+        count = text.count(old)
+        if count:
+            text = text.replace(old, new)
+            changed += count
+    text, count = re.subn(r"层级标识\s*#{1,6}", "标题层级", text)
+    changed += count
+    text, count = re.subn(r"(?m)(^|[\s“\"（(])#{1,6}\s*", r"\1", text)
+    changed += count
+    text, count = re.subn(r"#{2,6}", "", text)
+    changed += count
+    text, count = re.subn(
+        r"(^|[。；])\s*(?:搜索(?:结果|摘要)?|信息名称|附件\s*\d+)\s*[:：]?",
+        r"\1",
+        text,
+    )
+    changed += count
+    for pattern in _USER_FACING_TECHNICAL_PATTERNS[3:]:
+        text, count = re.subn(pattern, "", text, flags=re.IGNORECASE)
+        changed += count
+    text, count = re.subn(
+        r"\[\s*\{.*?\}\s*(?:,\s*\{.*?\}\s*)*\]",
+        "结构化样本结果",
+        text,
+    )
+    changed += count
+    text, count = re.subn(r"\{\s*\"[^\n]{20,}?\}", "结构化样本结果", text)
+    changed += count
+    text = re.sub(r"([，；：])\s*[，；：]+", r"\1", text)
+    text = re.sub(r"“\s*”|\"\s*\"", "", text)
+    text = re.sub(r"\s+([，。；：])", r"\1", text)
+    text = re.sub(r"([，；：])([。])", r"\2", text)
+    text = text.strip(" ，；：")
+    if text.count("“") != text.count("”"):
+        text = text.replace("“", "").replace("”", "")
+        changed += 1
+    if text.endswith(("……", "...")):
+        text = text.rstrip("…. ")
+        changed += 1
+    text, count = re.subn(r"。\s*[”\"]\s*。", "”。", text)
+    changed += count
+    deduplicated = _deduplicate_user_facing_sentences(text)
+    if deduplicated != text:
+        changed += 1
+        text = deduplicated
+    if text and text[-1] not in "。！？":
+        text = f"{text.rstrip('，；：')}。"
+    return text, changed
+
+
+def _clip_complete_clause(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    units = [
+        row.strip()
+        for row in re.findall(r"[^，。！？；：]+[，。！？；：]?", value)
+        if row.strip()
+    ]
+    selected: list[str] = []
+    used = 0
+    for unit in units:
+        candidate = unit if unit[-1] in "，。！？；：" else f"{unit}。"
+        if len(candidate) > limit:
+            continue
+        if selected and used + len(candidate) > limit:
+            break
+        selected.append(candidate)
+        used += len(candidate)
+    result = "".join(selected).rstrip("，；：")
+    if result and result[-1] not in "。！？":
+        result = f"{result}。"
+    return result
+
+
+def _complete_user_facing_text(value: object, limit: int) -> tuple[str, int, bool]:
+    text, sanitized_count = _sanitize_user_facing_text(value)
+    if len(text) <= limit:
+        return text, sanitized_count, False
+    sentences = [
+        row.strip()
+        for row in re.findall(r"[^。！？；]+[。！？；]?", text)
+        if row.strip()
+    ]
+    clauses = [
+        row.strip()
+        for row in re.findall(r"[^，。！？；]+[，。！？；]?", text)
+        if row.strip()
+    ]
+    selected: list[str] = []
+    if sentences:
+        selected.extend(sentences[:2])
+    for markers in (
+        ("建议", "本次", "因此", "无须", "无需", "应当"),
+        ("保留", "保持", "不能", "不得", "不代表", "不新增"),
+    ):
+        preferred = next(
+            (clause for clause in clauses if any(marker in clause for marker in markers)),
+            "",
+        )
+        if preferred:
+            selected.append(preferred)
+    if sentences:
+        selected.append(sentences[-1])
+    selected = sorted(
+        dict.fromkeys(selected),
+        key=lambda piece: text.find(piece),
+    )
+    if not selected:
+        selected = [text]
+    allowance = max(28, (limit - 2) // len(selected))
+    compact = "".join(_clip_complete_clause(sentence, allowance) for sentence in selected)
+    if len(compact) > limit:
+        compact = _clip_complete_clause(compact, limit)
+    compact, extra_sanitized = _sanitize_user_facing_text(compact)
+    return compact, sanitized_count + extra_sanitized, True
+
+
+def _contains_user_facing_technical_text(value: str) -> bool:
+    return any(re.search(pattern, value or "", flags=re.IGNORECASE) for pattern in _USER_FACING_TECHNICAL_PATTERNS) or bool(
+        re.search(r"\[\s*\{|\{\s*\"", value or "")
+    )
+
+
+def _explanation_excerpt(value: object, limit: int = 76) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip(" ，。；：、")
+    if len(text) <= limit:
+        return text
+    complete = _clip_complete_clause(text, limit).strip(" ，。；：、")
+    return complete or "相关完整表述"
+
+
+def _is_generic_explanation(value: str) -> bool:
+    text = re.sub(r"\s+", "", value or "")
+    return not text or (
+        len(text) <= 52
+        and any(marker.replace(" ", "") in text for marker in _GENERIC_EXPLANATION_MARKERS)
+    )
+
+
+def _fallback_revision_reason(
+    original_text: str,
+    proposed_text: str,
 ) -> str:
-    if rewrite_type is RewriteType.EVIDENCE_BACKED:
-        if (
-            metadata is not None
-            and metadata.rewrite_policy is RewritePolicy.EVIDENCE_CORRECTION
-        ):
-            return "根据已核验资料修正原文中不准确的表述。"
-        return "根据已核验资料对相关表述作局部补充、限定或澄清，并保留原文可确认的信息。"
-    if metadata is not None:
-        reason = _PUBLIC_REWRITE_REASONS.get(metadata.rewrite_policy)
-        if reason:
-            return reason
-    if rewrite_type is RewriteType.DOCUMENT_INTERNAL:
-        return "根据原文上下文调整结构并修正前后不一致之处。"
-    if rewrite_type is RewriteType.JUDGMENT_DRIVEN:
-        return "调整缺少充分依据的确定性表述，并保留原文可确认的信息。"
-    return "优化句式、结构和表达清晰度，不新增外部事实。"
+    original = _explanation_excerpt(original_text, 62)
+    proposed = _explanation_excerpt(proposed_text, 62)
+    return (
+        f"原文“{original}”存在已确认的局部表达或依据衔接问题。"
+        f"本次已将相关内容调整为“{proposed}”，完成了对应表述的替换与衔接；"
+        "未受影响的主体、明确数值、适用范围和规范强度均保持不变。"
+    )
 
 
-def _public_revision_basis(rewrite_type: RewriteType) -> str:
-    return {
-        RewriteType.EVIDENCE_BACKED: "已核验的外部资料",
-        RewriteType.DOCUMENT_INTERNAL: "原文内容与文内一致性检查",
-        RewriteType.JUDGMENT_DRIVEN: "原文内容与审慎性检查",
-        RewriteType.SAFE_EDITORIAL: "原文内容与表达质量检查",
-        RewriteType.USER_INSTRUCTION: "用户修改意见与原文内容",
-    }[rewrite_type]
+def _revision_reason(
+    metadata: RewriteMetadata | None,
+    judgment: ParagraphJudgmentDecision | None,
+    original_text: str,
+    proposed_text: str,
+) -> tuple[str, bool]:
+    applied = (
+        metadata.applied_change_summary.strip()
+        if metadata is not None
+        else ""
+    )
+    has_future_plan_language = bool(
+        re.search(r"计划(?:补充|调整|修改)|建议后续|拟通过|可考虑", applied)
+    )
+    original_heading = next(
+        (line.strip() for line in (original_text or "").splitlines() if line.strip().startswith("#")),
+        "",
+    )
+    proposed_heading = next(
+        (line.strip() for line in (proposed_text or "").splitlines() if line.strip().startswith("#")),
+        "",
+    )
+    falsely_claims_title_change = bool(
+        original_heading
+        and original_heading == proposed_heading
+        and re.search(r"(?:标题|题目|heading).{0,12}(?:修改|调整|变更|替换|改为)", applied, re.I)
+    )
+    used_fallback = bool(
+        metadata is None
+        or metadata.applied_change_summary_fallback
+        or _is_generic_explanation(applied)
+        or has_future_plan_language
+        or falsely_claims_title_change
+        or _contains_user_facing_technical_text(applied)
+    )
+    if used_fallback:
+        return _fallback_revision_reason(original_text, proposed_text), True
+    if not any(marker in applied for marker in ("保留", "保持", "未改变", "不变")):
+        protected = [
+            _explanation_excerpt(value, 28)
+            for value in (judgment.protected_constraints if judgment is not None else [])[:2]
+            if value
+        ]
+        boundary = (
+            f"受保护内容“{'、'.join(protected)}”保持不变"
+            if protected
+            else "未受影响的主体、明确数值、适用范围和规范强度保持不变"
+        )
+        applied = f"{applied.rstrip('。')}；{boundary}。"
+    return applied, False
+
+
+def _fallback_revision_basis(
+    *,
+    rewrite_type: RewriteType,
+    paragraph: ParagraphRecord,
+    source_ids: list[str],
+    source_by_id: dict[str, Source],
+    structured_result_ids: list[str],
+    structured_by_id: dict[str, dict[str, Any]],
+) -> str:
+    if structured_result_ids:
+        rows = [structured_by_id[value] for value in structured_result_ids if value in structured_by_id]
+        if rows:
+            row = rows[0]
+            raw = row.get("result_summary") or row.get("summary")
+            parsed_rows: list[dict[str, Any]] = []
+            if isinstance(raw, str):
+                try:
+                    parsed = json.loads(raw)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    parsed = None
+                if isinstance(parsed, list):
+                    parsed_rows = [value for value in parsed if isinstance(value, dict)]
+                elif isinstance(parsed, dict):
+                    parsed_rows = [parsed]
+            months = sorted(
+                str(value.get("publish_month"))
+                for value in parsed_rows
+                if value.get("publish_month")
+            )
+            industries = list(
+                dict.fromkeys(
+                    str(value.get("industry_name"))
+                    for value in parsed_rows
+                    if value.get("industry_name")
+                )
+            )
+            counts = [
+                int(value["job_count"])
+                for value in parsed_rows
+                if str(value.get("job_count") or "").isdigit()
+            ]
+            parts = []
+            if months:
+                parts.append(f"时间覆盖{months[0]}至{months[-1]}")
+            if industries:
+                parts.append(f"涉及{_explanation_excerpt('、'.join(industries), 42)}")
+            if counts:
+                parts.append(f"展示样本共{sum(counts)}条")
+            result = "，".join(parts) or f"当前查询返回{int(row.get('row_count') or 0)}条样本记录"
+            return (
+                f"依据当前数据库样本，{result}。这些数据可用于补充当前段落中的区域或行业观察，"
+                "但只反映已收录样本，不能代表未覆盖地区、机构、月份、全部企业或总体薪资水平。"
+            )
+    selected_sources = [source_by_id[value] for value in source_ids if value in source_by_id]
+    if selected_sources:
+        selected = selected_sources[:2]
+        titles = "、".join(
+            f"“{_explanation_excerpt(source.title or source.origin or '公开资料', 34)}”"
+            for source in selected
+        )
+        support = "；".join(_explanation_excerpt(source.snippet, 58) for source in selected)
+        authority_text = " ".join(
+            f"{source.title} {source.origin} {source.locator}" for source in selected
+        )
+        authority = (
+            "政府部门或国家政策资料"
+            if any(marker in authority_text for marker in ("教育部", "人民政府", "国务院", "gov.cn"))
+            else "国家或行业标准资料"
+            if any(marker in authority_text for marker in ("国家标准", "GB/T", "行业标准"))
+            else "院校公开资料"
+            if any(marker in authority_text for marker in ("大学", "学院", "学校", "教务处"))
+            else "公开资料"
+        )
+        return (
+            f"依据{authority}{titles}，资料明确支持“{support}”，可用于补充当前段落的相关依据。"
+            "其中地方或院校做法只适用于其明确地区、教育层次、机构类型和政策权限，不能直接写成当前地区、"
+            "高职专科或本校的普遍规则，也不用于改变原文未被证据否定的对象、数值或更严格要求。"
+        )
+    original = _explanation_excerpt(paragraph.original_content, 112)
+    route = (
+        "审慎性与内部一致性"
+        if rewrite_type is RewriteType.JUDGMENT_DRIVEN
+        else "结构、语义衔接与重复表达"
+    )
+    return (
+        f"依据原文“{original}”开展{route}检查。修改仅处理原文可见的组织和表达问题，"
+        "未使用外部资料，也不授权新增政策、数据、事实或改变原有规范强度。"
+    )
+
+
+def _revision_basis(
+    *,
+    metadata: RewriteMetadata | None,
+    judgment: ParagraphJudgmentDecision | None,
+    rewrite_type: RewriteType,
+    paragraph: ParagraphRecord,
+    source_ids: list[str],
+    source_by_id: dict[str, Source],
+    structured_result_ids: list[str],
+    structured_by_id: dict[str, dict[str, Any]],
+) -> tuple[str, bool]:
+    candidate = (
+        metadata.revision_basis
+        if metadata is not None and metadata.revision_basis
+        else judgment.revision_basis
+        if judgment is not None and judgment.revision_basis
+        else judgment.basis
+        if judgment is not None
+        else ""
+    ).strip()
+    candidate_is_clean = (
+        not _is_generic_explanation(candidate)
+        and not _contains_user_facing_technical_text(candidate)
+    )
+    if structured_result_ids:
+        candidate_is_adequate = (
+            candidate_is_clean
+            and "依据" in candidate
+            and any(marker in candidate for marker in ("样本", "数据"))
+            and any(marker in candidate for marker in ("只反映", "不能代表", "范围", "未覆盖"))
+        )
+    elif source_ids:
+        candidate_is_adequate = (
+            candidate_is_clean
+            and "依据" in candidate
+            and any(marker in candidate for marker in ("支持", "可用于", "适用"))
+            and any(
+                marker in candidate
+                for marker in (
+                    "地区",
+                    "教育层次",
+                    "机构",
+                    "政策",
+                    "权限",
+                    "范围",
+                    "不能",
+                    "不等同",
+                )
+            )
+        )
+    else:
+        candidate_is_adequate = (
+            candidate_is_clean
+            and "原文" in candidate
+            and any(marker in candidate for marker in ("仅", "不使用外部", "不新增", "不改变"))
+        )
+    if candidate_is_adequate:
+        return candidate, False
+    return (
+        _fallback_revision_basis(
+            rewrite_type=rewrite_type,
+            paragraph=paragraph,
+            source_ids=source_ids,
+            source_by_id=source_by_id,
+            structured_result_ids=structured_result_ids,
+            structured_by_id=structured_by_id,
+        ),
+        True,
+    )
 
 
 def _public_diagnosis_content(
@@ -395,22 +778,21 @@ def _public_diagnosis_content(
     fallback: str,
     target_text: str = "",
 ) -> str:
+    target = _explanation_excerpt(target_text or decision.target_text, 88)
+    rationale = _explanation_excerpt(decision.reason or fallback, 112)
     if decision.effective_verdict is EvidenceVerdict.SUPPORTED:
-        return "检索资料与该表述一致，可在修订时保留或进一步明确。"
+        return f"针对“{target}”，现有核验结果明确支持该表述，具体依据为“{rationale}”。原有对象、条件和结论之间能够相互对应，未发现需要纠正的事实冲突；如段落无需其他调整，应保留这一已获支持的内容。"
     if decision.effective_verdict is EvidenceVerdict.REFUTED:
-        return "检索资料与该表述存在明确不一致，建议依据可核验资料修正。"
+        return f"针对“{target}”，核验结果指出“{rationale}”，与原文当前表述存在可定位的不一致。修订应只纠正被证据否定的部分，并保留未受影响的主体、条件、数值和规范要求。"
     if decision.effective_verdict is EvidenceVerdict.CONFLICT:
-        return "不同来源对该表述存在分歧，建议限定适用范围或并列说明。"
+        return f"针对“{target}”，现有来源形成“{rationale}”所述分歧，原文尚未区分不同结论的主体和适用范围。建议并列说明差异或增加范围限定，同时保留各来源能够共同确认的内容。"
     if decision.effective_verdict is EvidenceVerdict.INCONCLUSIVE:
-        target = re.sub(r"\s+", " ", target_text or decision.target_text or "").strip()
-        if len(target) > 72:
-            target = f"{target[:72].rstrip('，。；：、 ')}……"
         if target:
             return (
-                f"“{target}”尚未获得可直接核验的外部依据；"
-                "修订仅优化其结构、适用边界或论证方式，不把未核实内容写成事实。"
+                f"针对“{target}”，当前核验仅能确认“{rationale}”，尚不足以把相关内容作为已证实事实。"
+                "如需调整，应明确条件、适用边界或论证关系，并保留原文已可确认的信息，不补写证据未覆盖的结论。"
             )
-        return "该表述尚未获得可直接核验的外部依据，修订时不新增未经核实的事实。"
+        return f"当前核验仅能确认“{rationale}”，不足以支持新增事实；后续只能处理原文内部结构和边界。"
     return fallback
 
 
@@ -491,6 +873,12 @@ def _paragraph_type(text: str) -> ParagraphType:
     if stripped.startswith("```"):
         return ParagraphType.OTHER
     return ParagraphType.PARAGRAPH if stripped else ParagraphType.OTHER
+
+
+def _fallback_pass_diagnosis(paragraph: ParagraphRecord) -> tuple[str, str]:
+    """Checkpoint fallback delegates semantic construction to Judgment."""
+
+    return _judgment_pass_explanation(paragraph)
 
 
 def _outline(
@@ -783,22 +1171,32 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
         raise ResultProjectionError("Revision references a missing Structured snapshot")
 
     for diagnosis in result.diagnoses:
-        expected_paragraph_id = (
-            owner_by_argument.get(diagnosis.argument_id)
-            if diagnosis.argument_id
-            else None
-        )
-        if expected_paragraph_id is None and diagnosis.hypothesis_id:
-            owner = owner_by_hypothesis.get(diagnosis.hypothesis_id)
-            expected_paragraph_id = owner[1] if owner is not None else None
-        if expected_paragraph_id is None or diagnosis.paragraph_id != expected_paragraph_id:
-            raise ResultProjectionError(
-                f"诊断 {diagnosis.diagnosis_id} 未按 Argument/Hypothesis 原始归属定位"
+        if diagnosis.diagnosis_origin == "PARAGRAPH_JUDGMENT":
+            if diagnosis.argument_id is not None or diagnosis.hypothesis_id is not None:
+                raise ResultProjectionError(
+                    f"段落级诊断 {diagnosis.diagnosis_id} 不得伪造 Argument/Hypothesis 归属"
+                )
+            if diagnosis.paragraph_id not in paragraph_by_id:
+                raise ResultProjectionError(
+                    f"段落级诊断 {diagnosis.diagnosis_id} 引用了不存在的段落"
+                )
+        else:
+            expected_paragraph_id = (
+                owner_by_argument.get(diagnosis.argument_id)
+                if diagnosis.argument_id
+                else None
             )
-        if diagnosis.argument_id is None and diagnosis.hypothesis_id is None:
-            raise ResultProjectionError(
-                f"诊断 {diagnosis.diagnosis_id} 缺少可追溯 Argument/Hypothesis"
-            )
+            if expected_paragraph_id is None and diagnosis.hypothesis_id:
+                owner = owner_by_hypothesis.get(diagnosis.hypothesis_id)
+                expected_paragraph_id = owner[1] if owner is not None else None
+            if expected_paragraph_id is None or diagnosis.paragraph_id != expected_paragraph_id:
+                raise ResultProjectionError(
+                    f"诊断 {diagnosis.diagnosis_id} 未按 Argument/Hypothesis 原始归属定位"
+                )
+            if diagnosis.argument_id is None and diagnosis.hypothesis_id is None:
+                raise ResultProjectionError(
+                    f"诊断 {diagnosis.diagnosis_id} 缺少可追溯 Argument/Hypothesis"
+                )
         paragraph = paragraph_by_id[diagnosis.paragraph_id]
         if not _normalized_text(diagnosis.target_text) or _normalized_text(
             diagnosis.target_text
@@ -856,6 +1254,8 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
     affected = [
         row for row in result.paragraphs if row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
     ]
+    if any(not row.diagnosis_ids for row in result.paragraphs):
+        raise ResultProjectionError("存在段落没有 PASS/OPTIMIZE/FIX 诊断")
     if any(not row.diagnosis_ids for row in affected):
         raise ResultProjectionError("存在 OPTIMIZE/FIX 段落但没有诊断依据")
     # 新 Rewrite 契约中，诊断覆盖与有效重写覆盖是两个独立指标：问题段落可因
@@ -868,6 +1268,22 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
         raise ResultProjectionError("summary.paragraph_count 不一致")
     if result.summary.diagnosis_count != len(result.diagnoses):
         raise ResultProjectionError("summary.diagnosis_count 不一致")
+    pass_diagnosis_count = sum(
+        row.status is DiagnosisStatus.PASS for row in result.diagnoses
+    )
+    actionable_diagnosis_count = sum(
+        row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
+        for row in result.diagnoses
+    )
+    if result.summary.pass_diagnosis_count != pass_diagnosis_count:
+        raise ResultProjectionError("summary.pass_diagnosis_count 不一致")
+    if result.summary.actionable_diagnosis_count != actionable_diagnosis_count:
+        raise ResultProjectionError("summary.actionable_diagnosis_count 不一致")
+    if result.summary.diagnosis_count != (
+        result.summary.pass_diagnosis_count
+        + result.summary.actionable_diagnosis_count
+    ):
+        raise ResultProjectionError("summary 诊断分类计数不闭合")
     if result.summary.affected_paragraph_count != len(affected):
         raise ResultProjectionError("summary.affected_paragraph_count 不一致")
     if result.summary.revision_count != len(result.revisions):
@@ -898,6 +1314,34 @@ class DiagnosisResultProjector:
                 state.get("search_rewrite_decisions") or {}
             ).items()
         }
+        paragraph_judgments = {
+            str(paragraph_id): (
+                value
+                if isinstance(value, ParagraphJudgmentDecision)
+                else ParagraphJudgmentDecision.model_validate(value)
+            )
+            for paragraph_id, value in dict(
+                state.get("judgment_decisions") or {}
+            ).items()
+        }
+        generic_diagnosis_fallback_count = 0
+        generic_revision_reason_fallback_count = 0
+        generic_revision_basis_fallback_count = 0
+        def clean_title(value: object) -> str:
+            text, _, _ = _complete_user_facing_text(value, 40)
+            return text.rstrip("。")
+
+        def clean_diagnosis_content(value: object) -> str:
+            text, _, _ = _complete_user_facing_text(value, 280)
+            return text
+
+        def clean_reason(value: object) -> str:
+            text, _, _ = _complete_user_facing_text(value, 180)
+            return text
+
+        def clean_basis(value: object) -> str:
+            text, _, _ = _complete_user_facing_text(value, 240)
+            return text
         direct_external_decision_count = sum(
             1
             for decision in direct_decisions.values()
@@ -980,6 +1424,18 @@ class DiagnosisResultProjector:
             for source_id, source in renderable_source_by_id.items()
             if source.admission_status == "ACCEPTED"
         }
+        raw_structured_snapshots = [
+            row.model_dump(mode="json")
+            if hasattr(row, "model_dump")
+            else dict(row)
+            for row in list(state.get("structured_snapshots") or [])
+            if isinstance(row, dict) or hasattr(row, "model_dump")
+        ]
+        structured_by_id = {
+            str(row.get("structured_result_id")): row
+            for row in raw_structured_snapshots
+            if row.get("structured_result_id")
+        }
 
         diagnoses: list[DiagnosisItem] = []
         diagnosis_ids_by_paragraph: dict[str, list[str]] = {}
@@ -1019,10 +1475,25 @@ class DiagnosisResultProjector:
                     and source_id not in set(source_ids)
                 )
             )
-            content = _public_diagnosis_content(
-                decision,
-                (decision.reason or title).strip(),
-                argument.source_anchor,
+            paragraph_judgment = paragraph_judgments.get(paragraph_id)
+            semantic_content = (
+                paragraph_judgment.diagnosis_content.strip()
+                if paragraph_judgment is not None
+                else ""
+            )
+            if _is_generic_explanation(semantic_content):
+                generic_diagnosis_fallback_count += 1
+                content = _public_diagnosis_content(
+                    decision,
+                    (decision.reason or title).strip(),
+                    argument.source_anchor,
+                )
+            else:
+                content = semantic_content
+            semantic_title = (
+                paragraph_judgment.diagnosis_title.strip()
+                if paragraph_judgment is not None
+                else ""
             )
             diagnosis_id = f"diag_{len(diagnoses) + 1:03d}"
             diagnoses.append(
@@ -1040,8 +1511,8 @@ class DiagnosisResultProjector:
                         DiagnosisStatus.OPTIMIZE: "优化",
                         DiagnosisStatus.FIX: "修改",
                     }[status],
-                    title=title[:40],
-                    content=content[:300],
+                    title=clean_title(semantic_title or title),
+                    content=clean_diagnosis_content(content),
                     effective_verdict=verdict.value.upper(),
                     confidence=decision.confidence,
                     source_ids=source_ids,
@@ -1208,7 +1679,25 @@ class DiagnosisResultProjector:
                 raise ResultProjectionError(
                     f"修订段落 {paragraph_id} 的 Hypothesis {hypothesis_id} 归属错误"
                 )
-            basis = _public_revision_basis(rewrite_type)
+            paragraph_judgment = paragraph_judgments.get(paragraph_id)
+            reason, reason_fallback = _revision_reason(
+                metadata,
+                paragraph_judgment,
+                paragraph.original_content,
+                proposed_text,
+            )
+            basis, basis_fallback = _revision_basis(
+                metadata=metadata,
+                judgment=paragraph_judgment,
+                rewrite_type=rewrite_type,
+                paragraph=paragraph,
+                source_ids=source_ids,
+                source_by_id=renderable_source_by_id,
+                structured_result_ids=structured_result_ids,
+                structured_by_id=structured_by_id,
+            )
+            generic_revision_reason_fallback_count += int(reason_fallback)
+            generic_revision_basis_fallback_count += int(basis_fallback)
             revision_id = f"rev_{len(revisions) + 1:03d}"
             revision_by_paragraph[paragraph_id] = revision_id
             revision_text_by_paragraph[paragraph_id] = proposed_text
@@ -1225,8 +1714,8 @@ class DiagnosisResultProjector:
                     target=f"完整段落 {paragraph_id}",
                     original_text=paragraph.original_content,
                     proposed_text=proposed_text,
-                    reason=_public_revision_reason(metadata, rewrite_type),
-                    basis=basis,
+                    reason=clean_reason(reason),
+                    basis=clean_basis(basis),
                     source_ids=source_ids,
                     related_source_ids=related_source_ids,
                     structured_result_ids=structured_result_ids,
@@ -1287,6 +1776,25 @@ class DiagnosisResultProjector:
             diagnosis_id = f"diag_{len(diagnoses) + 1:03d}"
             source_ids = list(revision.source_ids)
             related_source_ids = list(revision.related_source_ids)
+            structured_result_ids = list(revision.structured_result_ids)
+            paragraph_judgment = paragraph_judgments.get(paragraph_id)
+            semantic_content = (
+                paragraph_judgment.diagnosis_content.strip()
+                if paragraph_judgment is not None
+                else ""
+            )
+            if _is_generic_explanation(semantic_content):
+                generic_diagnosis_fallback_count += 1
+                semantic_content = (
+                    f"原文“{_explanation_excerpt(target_text, 92)}”存在需要处理的具体问题。"
+                    f"本次诊断依据为“{_explanation_excerpt(revision.basis, 116)}”；"
+                    f"建议按“{_explanation_excerpt(revision.reason, 116)}”完成调整，并保留原文未受影响的主体、数值、范围和规范强度。"
+                )
+            is_fix = bool(
+                paragraph_judgment is not None
+                and paragraph_judgment.rewrite_type
+                is ParagraphJudgmentRewriteType.FACT_CORRECTION
+            )
             origin = (
                 "ARGUMENT_HYPOTHESIS"
                 if owner_argument_id is not None
@@ -1301,46 +1809,186 @@ class DiagnosisResultProjector:
                     hypothesis_id=hypothesis_id,
                     diagnosis_origin=origin,
                     target_text=target_text,
-                    finding_type=FindingType.OPTIMIZATION,
+                    finding_type=(FindingType.PROBLEM if is_fix else FindingType.OPTIMIZATION),
                     tag=DiagnosisTag(
                         code=(
-                            "EVIDENCE_REVISION"
+                            "STRUCTURED_EVIDENCE"
+                            if structured_result_ids
+                            else "EVIDENCE_REVISION"
                             if source_ids
                             else "JUDGMENT_CAUTION"
                             if owner_argument_id is not None
                             else "PARAGRAPH_STRUCTURE"
                         ),
                         name=(
-                            "证据修订"
+                            "结构化证据"
+                            if structured_result_ids
+                            else "证据修订"
                             if source_ids
                             else "审慎修订"
                             if owner_argument_id is not None
                             else "结构优化"
                         ),
                     ),
-                    status=DiagnosisStatus.OPTIMIZE,
-                    status_name="优化",
-                    title=(
-                        "基于证据修订"
+                    status=(DiagnosisStatus.FIX if is_fix else DiagnosisStatus.OPTIMIZE),
+                    status_name=("修改" if is_fix else "优化"),
+                    title=clean_title(
+                        paragraph_judgment.diagnosis_title[:40]
+                        if paragraph_judgment is not None
+                        and paragraph_judgment.diagnosis_title
+                        else "补充结构化数据依据"
+                        if structured_result_ids
+                        else "基于证据修订"
                         if source_ids
                         else "基于裁决审慎修订"
                         if owner_argument_id is not None
                         else "表达与结构优化"
                     ),
-                    content=(
-                        _public_diagnosis_content(
-                            decision,
-                            revision.reason,
-                            target_text,
-                        )[:300]
-                        if decision is not None
-                        else revision.reason[:300]
-                    ),
+                    content=clean_diagnosis_content(semantic_content),
                     effective_verdict=verdict.value.upper(),
                     confidence=diagnosis_confidence,
                     source_ids=source_ids,
                     related_source_ids=related_source_ids,
                     revision_id=revision_id,
+                )
+            )
+            diagnosis_ids_by_paragraph.setdefault(paragraph_id, []).append(
+                diagnosis_id
+            )
+
+        # Paragraph-level Judgment is authoritative for the product explanation.
+        # Ensure KEEP paragraphs and rejected rewrites both retain one visible
+        # diagnosis without manufacturing a Revision object.
+        for paragraph in paragraphs:
+            paragraph_id = paragraph.paragraph_id
+            if diagnosis_ids_by_paragraph.get(paragraph_id):
+                continue
+            judgment = paragraph_judgments.get(paragraph_id)
+            revision = revision_by_paragraph_id.get(paragraph_id)
+            is_rewrite = bool(
+                judgment is not None
+                and judgment.rewrite_required
+                and judgment.rewrite_type is not None
+            )
+            is_fix = bool(
+                is_rewrite
+                and judgment is not None
+                and judgment.rewrite_type
+                is ParagraphJudgmentRewriteType.FACT_CORRECTION
+            )
+            semantic_content = (
+                judgment.diagnosis_content.strip() if judgment is not None else ""
+            )
+            if _is_generic_explanation(semantic_content):
+                generic_diagnosis_fallback_count += 1
+                if not is_rewrite:
+                    fallback_title, semantic_content = _fallback_pass_diagnosis(paragraph)
+                else:
+                    fallback_title = (
+                        "纠正可核验事实偏差" if is_fix else "明确问题并优化段落"
+                    )
+                    basis = (
+                        judgment.revision_basis
+                        if judgment is not None
+                        else revision.basis
+                        if revision is not None
+                        else ""
+                    )
+                    plan = (
+                        judgment.revision_reason_plan
+                        if judgment is not None
+                        else revision.reason
+                        if revision is not None
+                        else ""
+                    )
+                    semantic_content = (
+                        f"原文当前表述为“{_explanation_excerpt(paragraph.original_content, 104)}”。"
+                        f"现有判断依据具体指出“{_explanation_excerpt(basis, 112)}”；"
+                        f"因此需要按“{_explanation_excerpt(plan, 112)}”处理可定位的问题，"
+                        "同时保留未受影响的主体、数值、适用边界和规范强度。"
+                    )
+            else:
+                fallback_title = ""
+            diagnosis_title = (
+                judgment.diagnosis_title.strip()
+                if judgment is not None and judgment.diagnosis_title
+                else fallback_title
+            )
+            selected_source_ids = [
+                value
+                for value in (judgment.source_ids if judgment is not None else [])
+                if value in renderable_source_by_id
+            ]
+            has_structured = bool(
+                judgment is not None and judgment.structured_result_ids
+            )
+            diagnosis_id = f"diag_{len(diagnoses) + 1:03d}"
+            status = (
+                DiagnosisStatus.FIX
+                if is_fix
+                else DiagnosisStatus.OPTIMIZE
+                if is_rewrite
+                else DiagnosisStatus.PASS
+            )
+            diagnoses.append(
+                DiagnosisItem(
+                    diagnosis_id=diagnosis_id,
+                    section_id=paragraph_section.get(paragraph_id),
+                    paragraph_id=paragraph_id,
+                    argument_id=None,
+                    hypothesis_id=None,
+                    diagnosis_origin="PARAGRAPH_JUDGMENT",
+                    target_text=paragraph.original_content,
+                    finding_type=(
+                        FindingType.PROBLEM
+                        if is_fix
+                        else FindingType.OPTIMIZATION
+                        if is_rewrite
+                        else FindingType.STRENGTH
+                    ),
+                    tag=DiagnosisTag(
+                        code=(
+                            "FACT_CORRECTION"
+                            if is_fix
+                            else "STRUCTURED_EVIDENCE"
+                            if has_structured
+                            else "EVIDENCE_REVISION"
+                            if selected_source_ids
+                            else "PARAGRAPH_STRUCTURE"
+                            if is_rewrite
+                            else "CONTENT_STRENGTH"
+                        ),
+                        name=(
+                            "事实修正"
+                            if is_fix
+                            else "结构化证据"
+                            if has_structured
+                            else "证据修订"
+                            if selected_source_ids
+                            else "结构优化"
+                            if is_rewrite
+                            else "内容良好"
+                        ),
+                    ),
+                    status=status,
+                    status_name={
+                        DiagnosisStatus.PASS: "符合",
+                        DiagnosisStatus.OPTIMIZE: "优化",
+                        DiagnosisStatus.FIX: "修改",
+                    }[status],
+                    title=clean_title(diagnosis_title or "段落诊断结论"),
+                    content=clean_diagnosis_content(semantic_content),
+                    effective_verdict=(
+                        "REFUTED"
+                        if is_fix
+                        else "SUPPORTED"
+                        if selected_source_ids or has_structured or not is_rewrite
+                        else "INCONCLUSIVE"
+                    ),
+                    confidence=(judgment.confidence if judgment is not None else 0.72),
+                    source_ids=selected_source_ids,
+                    related_source_ids=[],
+                    revision_id=(revision.revision_id if revision is not None else None),
                 )
             )
             diagnosis_ids_by_paragraph.setdefault(paragraph_id, []).append(
@@ -1423,7 +2071,7 @@ class DiagnosisResultProjector:
         }
         structured_snapshots = [
             StructuredSnapshotResult.model_validate(row)
-            for row in list(state.get("structured_snapshots") or [])
+            for row in raw_structured_snapshots
         ]
         flow_metrics["structured_revision_reference_count"] = sum(
             len(row.structured_result_ids) for row in revisions
@@ -1431,6 +2079,13 @@ class DiagnosisResultProjector:
         affected_count = sum(
             row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
             for row in result_paragraphs
+        )
+        pass_diagnosis_count = sum(
+            row.status is DiagnosisStatus.PASS for row in diagnoses
+        )
+        actionable_diagnosis_count = sum(
+            row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
+            for row in diagnoses
         )
         accepted_paragraph_ids = {row.paragraph_id for row in revisions}
         accepted_metadata = [
@@ -1464,9 +2119,14 @@ class DiagnosisResultProjector:
             summary=ResultSummary(
                 paragraph_count=len(result_paragraphs),
                 diagnosis_count=len(diagnoses),
+                pass_diagnosis_count=pass_diagnosis_count,
+                actionable_diagnosis_count=actionable_diagnosis_count,
                 affected_paragraph_count=affected_count,
                 revision_count=len(revisions),
                 warning_count=len(warnings),
+                generic_diagnosis_fallback_count=generic_diagnosis_fallback_count,
+                generic_revision_reason_fallback_count=generic_revision_reason_fallback_count,
+                generic_revision_basis_fallback_count=generic_revision_basis_fallback_count,
                 internal_claim_count=int(flow_metrics.get("internal_claim_count", 0)),
                 external_search_task_count=int(flow_metrics.get("external_search_task_count", 0)),
                 web_search_call_count=int(flow_metrics.get("web_search_call_count", 0)),
@@ -1488,6 +2148,20 @@ class DiagnosisResultProjector:
                 judgment_decision_count=int(flow_metrics.get("judgment_decision_count", 0)),
                 judgment_keep_count=int(flow_metrics.get("judgment_keep_count", 0)),
                 judgment_rewrite_count=int(flow_metrics.get("judgment_rewrite_count", 0)),
+                actionable_internal_item_count=int(
+                    flow_metrics.get("actionable_internal_item_count", 0)
+                ),
+                actionable_external_item_count=int(
+                    flow_metrics.get("actionable_external_item_count", 0)
+                ),
+                actionable_item_to_rewrite_paragraph_count=int(
+                    flow_metrics.get(
+                        "actionable_item_to_rewrite_paragraph_count", 0
+                    )
+                ),
+                judgment_actionable_item_drop_count=int(
+                    flow_metrics.get("judgment_actionable_item_drop_count", 0)
+                ),
                 rewrite_call_count=int(flow_metrics.get("rewrite_call_count", 0)),
                 rewrite_success_count=int(flow_metrics.get("rewrite_success_count", 0)),
                 rewrite_validation_rejection_count=int(

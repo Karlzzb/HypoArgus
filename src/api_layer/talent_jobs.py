@@ -889,6 +889,8 @@ class TalentProgramJobService:
                 message="单段落诊断与修订建议已整理完成。",
                 metrics={
                     "diagnosis_count": result.summary.diagnosis_count,
+                    "pass_diagnosis_count": result.summary.pass_diagnosis_count,
+                    "actionable_diagnosis_count": result.summary.actionable_diagnosis_count,
                     "revision_count": result.summary.revision_count,
                     "source_count": len(result.sources),
                 },
@@ -901,6 +903,8 @@ class TalentProgramJobService:
                 {
                     "progress": 100,
                     "diagnosis_count": result.summary.diagnosis_count,
+                    "pass_diagnosis_count": result.summary.pass_diagnosis_count,
+                    "actionable_diagnosis_count": result.summary.actionable_diagnosis_count,
                     "revision_count": result.summary.revision_count,
                     "paragraph_count": len(result.paragraphs),
                     "affected_paragraph_count": result.summary.affected_paragraph_count,
@@ -1360,6 +1364,20 @@ class TalentProgramJobService:
                 "metrics": {
                     "judgment_decision_count": planned,
                     "rewrite_required_paragraph_count": eligible_paragraphs,
+                    "actionable_internal_item_count": int(
+                        retrieval.get("actionable_internal_item_count", 0)
+                    ),
+                    "actionable_external_item_count": int(
+                        retrieval.get("actionable_external_item_count", 0)
+                    ),
+                    "actionable_item_to_rewrite_paragraph_count": int(
+                        retrieval.get(
+                            "actionable_item_to_rewrite_paragraph_count", 0
+                        )
+                    ),
+                    "judgment_actionable_item_drop_count": int(
+                        retrieval.get("judgment_actionable_item_drop_count", 0)
+                    ),
                 },
             },
         )
@@ -1742,6 +1760,8 @@ class TalentProgramJobService:
                         "paragraph_count": len(result.paragraphs),
                         "affected_paragraph_count": result.summary.affected_paragraph_count,
                         "diagnosis_count": len(result.diagnoses),
+                        "pass_diagnosis_count": result.summary.pass_diagnosis_count,
+                        "actionable_diagnosis_count": result.summary.actionable_diagnosis_count,
                         "revision_count": len(result.revisions),
                         "response_bytes": len(payload_bytes),
                         **timings_ms,
@@ -1759,6 +1779,8 @@ class TalentProgramJobService:
                 metrics={
                     "paragraph_count": len(result.paragraphs),
                     "diagnosis_count": len(result.diagnoses),
+                    "pass_diagnosis_count": result.summary.pass_diagnosis_count,
+                    "actionable_diagnosis_count": result.summary.actionable_diagnosis_count,
                     "revision_count": len(result.revisions),
                 },
             )
@@ -1771,6 +1793,8 @@ class TalentProgramJobService:
                 {
                     "progress": 100,
                     "diagnosis_count": result.summary.diagnosis_count,
+                    "pass_diagnosis_count": result.summary.pass_diagnosis_count,
+                    "actionable_diagnosis_count": result.summary.actionable_diagnosis_count,
                     "revision_count": result.summary.revision_count,
                     "paragraph_count": len(result.paragraphs),
                     "affected_paragraph_count": result.summary.affected_paragraph_count,

@@ -1465,6 +1465,19 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
             )
+            actionable_internal_item_ids = {
+                item_id
+                for decision in decisions.values()
+                if decision.rewrite_required
+                for item_id in decision.internal_claim_ids
+            }
+            actionable_external_item_ids = {
+                item_id
+                for decision in decisions.values()
+                if decision.rewrite_required
+                and bool(decision.source_ids or decision.structured_result_ids)
+                for item_id in decision.external_task_ids
+            }
             provisional_results = list(state.get("structured_snapshots", []))
             selected_result_ids = list(
                 dict.fromkeys(
@@ -1517,6 +1530,11 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 for row in final_snapshots
                 if row.get("structured_result_id") and row.get("redis_key")
             }
+            internal_claim_text_by_id = {
+                hypothesis.hypothesis_id: hypothesis.text
+                for rows in state.get("internal_claims", {}).values()
+                for hypothesis in rows
+            }
             finalized_decisions: dict[str, ParagraphJudgmentDecision] = {}
             for paragraph_id, decision in decisions.items():
                 surviving_ids = [
@@ -1542,22 +1560,71 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                     and not decision.source_ids
                     and not surviving_ids
                 ):
-                    update.update(
-                        {
-                            "rewrite_required": False,
-                            "rewrite_type": None,
-                            "reason": " | ".join(
-                                part
-                                for part in (
-                                    decision.reason,
-                                    "STRUCTURED_PERSISTENCE_UNAVAILABLE",
-                                )
-                                if part
-                            ),
-                        }
+                    reason = " | ".join(
+                        part
+                        for part in (
+                            decision.reason,
+                            "STRUCTURED_PERSISTENCE_UNAVAILABLE",
+                        )
+                        if part
                     )
+                    internal_items = [
+                        internal_claim_text_by_id[item_id]
+                        for item_id in decision.internal_claim_ids
+                        if item_id in internal_claim_text_by_id
+                    ]
+                    if internal_items:
+                        internal_plan = "；".join(
+                            f"内部事项{index + 1}：{text}"
+                            for index, text in enumerate(internal_items)
+                        )
+                        update.update(
+                            {
+                                "rewrite_required": True,
+                                "rewrite_type": ParagraphJudgmentRewriteType.EDITORIAL_REWRITE,
+                                "reason": f"{reason} | INTERNAL_CLAIM_REWRITE",
+                                "basis": "原文内部工作项与段落一致性检查",
+                                "rewrite_instruction": (
+                                    f"仅依据原文处理全部内部事项：{internal_plan}。"
+                                    "不得使用未持久化的结构化结果，不新增外部事实，并保留其余内容。"
+                                ),
+                                "diagnosis_title": "处理段落内部问题",
+                                "diagnosis_content": (
+                                    f"结构化结果未进入最终证据，但原文仍存在可独立处理的内部事项："
+                                    f"{internal_plan}。本次只处理这些段落内部问题并保留其余内容。"
+                                ),
+                                "revision_reason_plan": (
+                                    f"处理全部内部事项：{internal_plan}；保留未受影响内容。"
+                                ),
+                                "revision_basis": "依据原文内部工作项与段落一致性检查，不使用外部资料。",
+                            }
+                        )
+                    else:
+                        update.update(
+                            {
+                                "rewrite_required": False,
+                                "rewrite_type": None,
+                                "reason": reason,
+                            }
+                        )
                 finalized_decisions[paragraph_id] = decision.model_copy(update=update)
             decisions = finalized_decisions
+            surviving_actionable_item_ids = {
+                item_id
+                for decision in decisions.values()
+                if decision.rewrite_required
+                for item_id in (
+                    *decision.internal_claim_ids,
+                    *(
+                        decision.external_task_ids
+                        if decision.source_ids or decision.structured_result_ids
+                        else []
+                    ),
+                )
+            }
+            actionable_item_ids = (
+                actionable_internal_item_ids | actionable_external_item_ids
+            )
             elapsed_ms = int((perf_counter() - started) * 1000)
             retrieval_diagnostics = dict(state.get("retrieval_diagnostics", {}))
             structured_warnings = list(persistence.get("warnings") or [])
@@ -1577,6 +1644,23 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                     ),
                     "judgment_rewrite_count": sum(
                         decision.rewrite_required for decision in decisions.values()
+                    ),
+                    "actionable_internal_item_count": len(
+                        actionable_internal_item_ids
+                    ),
+                    "actionable_external_item_count": len(
+                        actionable_external_item_ids
+                    ),
+                    "actionable_item_to_rewrite_paragraph_count": sum(
+                        decision.rewrite_required
+                        and bool(
+                            set(decision.internal_claim_ids)
+                            | set(decision.external_task_ids)
+                        )
+                        for decision in decisions.values()
+                    ),
+                    "judgment_actionable_item_drop_count": len(
+                        actionable_item_ids - surviving_actionable_item_ids
                     ),
                     "judgment_max_concurrency": _configured_concurrency(
                         "HYPOARGUS_JUDGMENT_CONCURRENCY"

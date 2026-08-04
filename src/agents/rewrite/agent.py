@@ -78,8 +78,15 @@ _RAW_CITATION_MARKER_RE = re.compile(
 _NUMBER_WITH_UNIT_RE = re.compile(
     r"(?<![\w.])\d+(?:\.\d+)?(?:\s*[–—~-]\s*\d+(?:\.\d+)?)?"
     r"\s*(?:%|credits?|class\s*hours?|hours?|weeks?|months?|years?|times?|"
-    r"学分|课时|学时|小时|周|个月|月|年|人|次)?(?![\w.])",
+    r"学分|课时|学时|小时|周|个月|月|年|人|次|元|万元|条|项|个|名|家|份)?(?![\w.])",
     re.I,
+)
+_DATE_ATOM_RE = re.compile(
+    r"(?:\d{4}年(?:\d{1,2}月(?:\d{1,2}日)?)?|\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?)"
+)
+_VERSION_ATOM_RE = re.compile(r"(?<![\w.])(?:v(?:ersion)?\s*)?\d+(?:\.\d+){1,3}(?![\w.])", re.I)
+_CHINESE_NUMBER_UNIT_RE = re.compile(
+    r"[零一二三四五六七八九十百千万两]+\s*(?:%|学分|课时|学时|小时|周|个月|月|年|人|次|元|万元|条|项|个|名|家|份)"
 )
 _LOWER_BOUND_RE = re.compile(
     r"(?:不低于|不少于|至少|最低|minimum(?:\s+of)?|at\s+least|not\s+less\s+than)"
@@ -113,6 +120,38 @@ _EXTERNAL_FACT_MARKERS = (
     "industry data",
     "has implemented",
 )
+_REGION_ATOM_RE = re.compile(r"[\u4e00-\u9fff]{2,6}市(?!场|级)")
+_REGION_ATOM_NAMES = (
+    "北京", "上海", "天津", "重庆", "河北", "山西", "辽宁", "吉林", "黑龙江",
+    "江苏", "浙江", "安徽", "福建", "江西", "山东", "河南", "湖北", "湖南", "广东",
+    "海南", "四川", "贵州", "云南", "陕西", "甘肃", "青海", "台湾", "内蒙古", "广西",
+    "西藏", "宁夏", "新疆", "香港", "澳门",
+)
+_EDUCATION_ATOMS = (
+    "高职专科", "高等职业", "高职", "专科", "职业教育", "中等职业", "中职", "普通本科",
+    "本科", "研究生", "硕士", "博士", "普通高中", "高中", "初中", "义务教育",
+)
+_INSTITUTION_ATOMS = (
+    "政府咨询委员会", "政府顾问委员会", "行业协会", "研究机构", "大学", "本科院校",
+    "高职院校", "职业技术学院", "职业学院", "学校专业建设委员会", "专业建设委员会", "中小学",
+)
+_MANAGEMENT_ATOMS = (
+    "同行评议", "专家评审", "专家论证", "第三方评价", "双导师", "年度考核", "定期检查",
+    "准入机制", "退出机制", "淘汰机制", "审批机制", "备案制度", "专家邀请", "邀请专家",
+    "委员会审议", "委员会审批", "固定审批", "强制评审",
+)
+_NAMED_SCOPE_ATOM_RE = re.compile(
+    r"《[^》]{2,60}》|[\u4e00-\u9fffA-Za-z0-9+#]{2,24}"
+    r"(?:委员会|协会|大学|学院|学校|研究院|岗位|角色|类别|专业|证书|"
+    r"机制|制度|程序|规则|办法|条例|规定|意见|指南|标准)"
+)
+_NORMATIVE_ATOMS = (
+    "必须", "应当", "不得", "严禁", "禁止", "要求", "只限", "仅限", "不低于", "不少于",
+    "不高于", "不超过", "至少", "至多", "must", "shall", "required", "prohibited",
+    "not less than", "not more than", "only",
+)
+_TREND_ATOMS = ("增长", "上升", "下降", "增加", "减少", "逐月", "同比", "环比", "趋势")
+_GENERALIZATION_ATOMS = ("全部企业", "所有企业", "全部学生", "所有学生", "全市", "全省", "普遍", "总体")
 
 
 @dataclass
@@ -146,6 +185,42 @@ def _public_rewrite_type(decision: ParagraphJudgmentDecision) -> str:
         "EVIDENCE_BACKED"
         if decision.source_ids or decision.structured_result_ids
         else "JUDGMENT_DRIVEN"
+    )
+
+
+def _explanation_excerpt(value: str, limit: int = 58) -> str:
+    text = re.sub(r"\s+", " ", value or "").strip(" ，。；：、")
+    return text if len(text) <= limit else f"{text[:limit].rstrip('，。；：、 ')}……"
+
+
+def _fallback_applied_change_summary(
+    original: str,
+    proposal: str,
+    decision: ParagraphJudgmentDecision,
+) -> str:
+    """Describe an accepted plain-text Rewrite without inventing a change."""
+
+    original_excerpt = _explanation_excerpt(original)
+    proposal_excerpt = _explanation_excerpt(proposal)
+    plan = _explanation_excerpt(
+        decision.revision_reason_plan
+        or decision.rewrite_instruction
+        or decision.reason,
+        78,
+    )
+    constraints = "、".join(
+        _explanation_excerpt(value, 32)
+        for value in decision.protected_constraints[:2]
+        if value
+    )
+    preserved = (
+        f"受保护内容“{constraints}”保持不变"
+        if constraints
+        else "原文主体、明确数值及规范强度均未被扩大或削弱"
+    )
+    return (
+        f"原文以“{original_excerpt}”展开；本次按照“{plan or '既定修订要求'}”完成实际修改，"
+        f"最终表述调整为“{proposal_excerpt}”。{preserved}。"
     )
 
 
@@ -318,29 +393,183 @@ def _explicitly_authorizes_normative_change(
 
 
 def _numeric_tokens(value: str) -> set[str]:
-    return {
+    tokens = {
         re.sub(r"\s+", "", match.group(0)).casefold()
         for match in _NUMBER_WITH_UNIT_RE.finditer(value or "")
         if match.group(0).strip()
     }
+    for pattern in (_DATE_ATOM_RE, _VERSION_ATOM_RE, _CHINESE_NUMBER_UNIT_RE):
+        tokens.update(
+            re.sub(r"\s+", "", match.group(0)).casefold()
+            for match in pattern.finditer(value or "")
+            if match.group(0).strip()
+        )
+    return tokens
 
 
 def _evidence_text(
     decision: ParagraphJudgmentDecision,
     sources: list[Source],
 ) -> str:
+    contract = dict(decision.metadata.get("evidence_scope_contract") or {})
+    allowed_claims = [
+        str(value)
+        for value in contract.get("allowed_evidence_claims", [])
+        if value
+    ]
+    structured_rows = [
+        row
+        for row in contract.get("structured_evidence", [])
+        if isinstance(row, dict)
+    ]
     return " ".join(
         [
-            decision.basis or "",
-            decision.rewrite_instruction or "",
-            *(source.snippet for source in sources),
+            *(f"{source.title or ''} {source.snippet}" for source in sources),
+            *allowed_claims,
             *(
-                str(row.get("result_summary") or row.get("query_summary") or "")
-                for row in decision.metadata.get("structured_evidence", [])
-                if isinstance(row, dict)
+                " ".join(
+                    str(row.get(key) or "")
+                    for key in (
+                        "result_summary",
+                        "query_summary",
+                        "allowed_summary",
+                        "returned_dimensions",
+                    )
+                )
+                for row in structured_rows
             ),
         ]
     )
+
+
+def _scope_contract(decision: ParagraphJudgmentDecision) -> dict[str, object]:
+    return dict(decision.metadata.get("evidence_scope_contract") or {})
+
+
+def _scoped_factual_atoms(value: str) -> set[str]:
+    text = value or ""
+    atoms = set(_REGION_ATOM_RE.findall(text))
+    atoms.update(marker for marker in _REGION_ATOM_NAMES if marker in text)
+    atoms.update(marker for marker in _EDUCATION_ATOMS if marker in text)
+    atoms.update(marker for marker in _INSTITUTION_ATOMS if marker in text)
+    atoms.update(marker for marker in _MANAGEMENT_ATOMS if marker in text)
+    atoms.update(match.group(0) for match in _NAMED_SCOPE_ATOM_RE.finditer(text))
+    return {atom.strip() for atom in atoms if atom.strip()}
+
+
+def _atom_supported(atom: str, evidence_text: str) -> bool:
+    atom_folded = re.sub(r"\s+", "", atom or "").casefold()
+    evidence_folded = re.sub(r"\s+", "", evidence_text or "").casefold()
+    if atom_folded and atom_folded in evidence_folded:
+        return True
+    core = re.sub(
+        r"(?:委员会|协会|大学|学院|学校|研究院|岗位|角色|类别|专业|证书|"
+        r"机制|制度|程序|规则|办法|条例|规定|意见|指南|标准)$",
+        "",
+        atom_folded,
+    )
+    if len(core) >= 2 and core in evidence_folded:
+        return True
+    for separator in ("显示", "包括", "涉及", "设置", "建立", "新增", "采用", "组织", "面向", "依据"):
+        if separator in core:
+            tail = core.rsplit(separator, 1)[-1]
+            if len(tail) >= 2 and tail in evidence_folded:
+                return True
+    return False
+
+
+def _unsupported_scoped_addition(
+    original: str,
+    proposal: str,
+    evidence_text: str,
+) -> bool:
+    added = _scoped_factual_atoms(proposal) - _scoped_factual_atoms(original)
+    return any(not _atom_supported(atom, evidence_text) for atom in added)
+
+
+def _new_markers(original: str, proposal: str, markers: tuple[str, ...]) -> set[str]:
+    original_folded = (original or "").casefold()
+    proposal_folded = (proposal or "").casefold()
+    return {
+        marker
+        for marker in markers
+        if marker.casefold() in proposal_folded and marker.casefold() not in original_folded
+    }
+
+
+def _violates_scope_contract(
+    original: str,
+    proposal: str,
+    decision: ParagraphJudgmentDecision,
+    evidence_text: str,
+) -> bool:
+    contract = _scope_contract(decision)
+    if not contract:
+        return False
+    constraints = dict(contract.get("scope_constraints") or {})
+    original_folded = (original or "").casefold()
+    proposal_folded = (proposal or "").casefold()
+    for atom in contract.get("forbidden_atoms", []):
+        value = str(atom or "").casefold()
+        if value and value in proposal_folded and value not in original_folded:
+            return True
+
+    added_normative = _new_markers(original, proposal, _NORMATIVE_ATOMS)
+    if added_normative and not bool(constraints.get("allow_normative_transfer")):
+        return True
+
+    current_region = str(constraints.get("current_region") or "").strip()
+    if current_region and bool(constraints.get("region_mismatch")):
+        original_clauses = {
+            re.sub(r"\s+", "", clause)
+            for clause in re.split(r"[。！？；\n]+", original or "")
+            if clause.strip()
+        }
+        for clause in re.split(r"[。！？；\n]+", proposal or ""):
+            if current_region not in clause:
+                continue
+            compact = re.sub(r"\s+", "", clause)
+            if compact in original_clauses:
+                continue
+            if any(
+                marker in clause
+                for marker in ("规定", "要求", "实施", "必须", "应当", "建立", "采用", "执行", "现行")
+            ):
+                return True
+
+    authority = str(constraints.get("policy_authority") or "")
+    if authority in {"school_example", "industry_practice", "public_reference"}:
+        added_scoped = _scoped_factual_atoms(proposal) - _scoped_factual_atoms(original)
+        for atom in added_scoped:
+            if not _atom_supported(atom, evidence_text):
+                continue
+            clause = next(
+                (row for row in re.split(r"[。！？；\n]+", proposal or "") if atom in row),
+                "",
+            )
+            if clause and not any(
+                marker in clause
+                for marker in ("案例", "示例", "参考", "该校", "该地", "来源", "外部", "某大学", "某学院")
+            ):
+                return True
+
+    structured = list(contract.get("structured_evidence") or [])
+    if structured:
+        if _new_markers(original, proposal, _GENERALIZATION_ATOMS):
+            return True
+        if _new_markers(original, proposal, _TREND_ATOMS) and not bool(
+            constraints.get("allow_time_trend")
+        ):
+            return True
+        structured_evidence = " ".join(
+            " ".join(str(value) for value in row.values())
+            for row in structured
+            if isinstance(row, dict)
+        )
+        added_scoped = _scoped_factual_atoms(proposal) - _scoped_factual_atoms(original)
+        if any(not _atom_supported(atom, structured_evidence) for atom in added_scoped):
+            return True
+    return False
 
 
 def _unsupported_numeric_addition(
@@ -486,6 +715,10 @@ def _deterministic_quality_error(
         return "UNSUPPORTED_NUMERIC_ADDITION"
     if _unsupported_course_content(original, proposal, evidence_text):
         return "UNSUPPORTED_COURSE_CONTENT"
+    if _violates_scope_contract(original, proposal, decision, evidence_text):
+        return "UNSUPPORTED_EXTERNAL_FACT"
+    if _unsupported_scoped_addition(original, proposal, evidence_text):
+        return "UNSUPPORTED_EXTERNAL_FACT"
     if _unsupported_external_addition(original, proposal, evidence_text):
         return "UNSUPPORTED_EXTERNAL_FACT"
 
@@ -573,6 +806,7 @@ def rewrite_paragraphs(
             "action_executor_call_count": 0,
             "safe_editorial_call_count": 0,
             "unified_first_apply_count": 0,
+            "generic_revision_reason_fallback_count": 0,
         }
     )
     arguments_by_paragraph: dict[str, list[Argument]] = {}
@@ -637,6 +871,24 @@ def rewrite_paragraphs(
         mode = _mode(rewrite_type)
         policy = _policy(rewrite_type)
         has_external_evidence = bool(sources or decision.structured_result_ids)
+        scope_contract = _scope_contract(decision)
+        allowed_assertions = [
+            str(value)
+            for value in scope_contract.get("allowed_evidence_claims", [])
+            if value
+        ]
+        forbidden_assertions = list(
+            dict.fromkeys(
+                [
+                    *decision.protected_constraints,
+                    *(
+                        str(value)
+                        for value in scope_contract.get("forbidden_transfers", [])
+                        if value
+                    ),
+                ]
+            )
+        )
         action = RewriteActionUnit(
             item_id=(decision.external_task_ids or decision.internal_claim_ids or [paragraph.paragraph_id])[0],
             hypothesis_id=(decision.external_task_ids or decision.internal_claim_ids or [paragraph.paragraph_id])[0],
@@ -648,8 +900,8 @@ def rewrite_paragraphs(
             selected_action=rewrite_type.value,
             rewrite_instruction=decision.rewrite_instruction,
             supporting_citation_ids=list(decision.source_ids),
-            allowed_assertions=[decision.basis] if decision.basis else [],
-            forbidden_assertions=list(decision.protected_constraints),
+            allowed_assertions=allowed_assertions,
+            forbidden_assertions=forbidden_assertions,
             claim_type=ClaimType.DESCRIPTIVE_CONTENT,
             rewrite_policy=policy,
             rewrite_execution_kind=(
@@ -666,8 +918,8 @@ def rewrite_paragraphs(
             reverse_hypothesis_ids=[*decision.internal_claim_ids, *decision.external_task_ids],
             positive_citation_ids=list(decision.source_ids),
             action_units=[action],
-            allowed_assertions=[decision.basis] if decision.basis else [],
-            forbidden_assertions=list(decision.protected_constraints),
+            allowed_assertions=allowed_assertions,
+            forbidden_assertions=forbidden_assertions,
             trigger_reasons=[decision.reason],
             certainty_level=RewriteCertainty.MEDIUM,
             diagnosis=[decision.reason],
@@ -708,6 +960,9 @@ def rewrite_paragraphs(
                 f"{type(exc).__name__}: {exc}",
                 True,
             )
+        applied_change_summary = str(
+            getattr(proposal, "applied_change_summary", "") or ""
+        ).strip()
         proposal_text = _strip_raw_citation_markers(str(proposal or ""))
         validation_error = _deterministic_quality_error(
             paragraph.original_content,
@@ -723,9 +978,22 @@ def rewrite_paragraphs(
                 validation_error,
                 True,
             )
+        applied_change_summary_fallback = not bool(applied_change_summary)
+        if applied_change_summary_fallback:
+            applied_change_summary = _fallback_applied_change_summary(
+                paragraph.original_content,
+                proposal_text,
+                decision,
+            )
         metadata = RewriteMetadata(
             paragraph_id=paragraph.paragraph_id,
             rewrite_type=_public_rewrite_type(decision),
+            diagnosis_title=decision.diagnosis_title,
+            diagnosis_content=decision.diagnosis_content,
+            revision_reason_plan=decision.revision_reason_plan or decision.reason,
+            revision_basis=decision.revision_basis or decision.basis,
+            applied_change_summary=applied_change_summary,
+            applied_change_summary_fallback=applied_change_summary_fallback,
             hypothesis_ids=list(dict.fromkeys([*decision.internal_claim_ids, *decision.external_task_ids])),
             source_ids=list(decision.source_ids),
             structured_result_ids=list(decision.structured_result_ids),
@@ -786,6 +1054,11 @@ def rewrite_paragraphs(
         assert proposal is not None and metadata is not None
         outcome.proposed_rewrites[paragraph_id] = proposal
         outcome.rewrite_metadata[paragraph_id] = metadata
+        if metadata.applied_change_summary_fallback:
+            outcome.diagnostics["generic_revision_reason_fallback_count"] = (
+                int(outcome.diagnostics["generic_revision_reason_fallback_count"])
+                + 1
+            )
         outcome.diagnostics["generated_rewrite_count"] = (
             int(outcome.diagnostics["generated_rewrite_count"]) + 1
         )

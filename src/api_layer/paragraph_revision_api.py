@@ -21,10 +21,12 @@ from agents.rewrite_loop import propose_single_paragraph_rewrite
 from api_layer.errors import ApiError, ErrorCode
 from api_layer.evidence_api import _get_chat
 from api_layer.result_projector import (
+    _complete_user_facing_text,
+    _fallback_pass_diagnosis,
     _normalized_rewrite_text,
     _public_diagnosis_content,
-    _public_revision_basis,
-    _public_revision_reason,
+    _revision_basis,
+    _revision_reason,
     align_revision_pairs,
 )
 from api_layer.talent_jobs import (
@@ -51,7 +53,7 @@ from api_layer.talent_models import (
     RevisionSuggestion,
     RewriteType,
 )
-from domain import DEFAULT_QUERY_TIME_RANGE, ProgramContext, SessionContext
+from domain import DEFAULT_QUERY_TIME_RANGE, ParagraphRecord, ProgramContext, SessionContext
 from infra.bocha_balance import BochaBalanceService
 from infra.retrieval import Source
 
@@ -394,6 +396,9 @@ async def run_single_paragraph_revision(
         )
 
     diagnosis_rows: list[DiagnosisItem] = []
+    def public_text(value: object, limit: int) -> str:
+        text, _, _ = _complete_user_facing_text(value, limit)
+        return text
     for index, decision in enumerate(decisions.values()):
         verdict = decision.effective_verdict.value
         diagnosis_status = _status_for_verdict(verdict)
@@ -407,11 +412,14 @@ async def run_single_paragraph_revision(
                 tag=DiagnosisTag(code=f"EVIDENCE_{verdict}", name="证据判断"),
                 status=diagnosis_status,
                 status_name=_status_name(diagnosis_status),
-                title="原文论据核验",
-                content=_public_diagnosis_content(
-                    decision,
-                    decision.target_text,
-                    decision.target_text,
+                title=public_text("原文论据核验", 40).rstrip("。"),
+                content=public_text(
+                    _public_diagnosis_content(
+                        decision,
+                        decision.target_text,
+                        decision.target_text,
+                    ),
+                    280,
                 ),
                 effective_verdict=verdict,
                 confidence=decision.confidence,
@@ -420,17 +428,9 @@ async def run_single_paragraph_revision(
         )
 
     proposed = dict(rewrite.proposed_rewrites) if rewrite is not None else {}
-    paragraph_status = (
-        DiagnosisStatus.FIX
-        if any(row.status is DiagnosisStatus.FIX for row in diagnosis_rows)
-        else DiagnosisStatus.OPTIMIZE
-        if (
-            any(row.status is DiagnosisStatus.OPTIMIZE for row in diagnosis_rows)
-            or not diagnosis_rows
-        )
-        else DiagnosisStatus.PASS
-    )
     revisions = []
+    reason_fallback = False
+    basis_fallback = False
     if (
         req.paragraph_id in proposed
         and _normalized_rewrite_text(req.paragraph_text)
@@ -443,6 +443,26 @@ async def run_single_paragraph_revision(
             if metadata is not None
             else RewriteType.SAFE_EDITORIAL
         )
+        paragraph_record = ParagraphRecord(
+            paragraph_id=req.paragraph_id,
+            original_content=req.paragraph_text,
+        )
+        revision_reason, reason_fallback = _revision_reason(
+            metadata,
+            None,
+            req.paragraph_text,
+            proposed[req.paragraph_id],
+        )
+        revision_basis, basis_fallback = _revision_basis(
+            metadata=metadata,
+            judgment=None,
+            rewrite_type=rewrite_type,
+            paragraph=paragraph_record,
+            source_ids=source_ids,
+            source_by_id=all_sources,
+            structured_result_ids=[],
+            structured_by_id={},
+        )
         revisions.append(
             RevisionSuggestion(
                 revision_id=f"{request_id}:revision:1",
@@ -452,11 +472,76 @@ async def run_single_paragraph_revision(
                 target=req.paragraph_text,
                 original_text=req.paragraph_text,
                 proposed_text=proposed[req.paragraph_id],
-                reason=_public_revision_reason(metadata, rewrite_type),
-                basis=_public_revision_basis(rewrite_type),
+                reason=public_text(revision_reason, 180),
+                basis=public_text(revision_basis, 240),
                 source_ids=source_ids,
             )
         )
+
+    if not diagnosis_rows:
+        paragraph_record = ParagraphRecord(
+            paragraph_id=req.paragraph_id,
+            original_content=req.paragraph_text,
+        )
+        if revisions:
+            revision = revisions[0]
+            diagnosis_status = DiagnosisStatus.OPTIMIZE
+            diagnosis_title = "明确问题并优化段落"
+            diagnosis_content = (
+                f"原文当前表述为“{req.paragraph_text[:100]}”。"
+                f"修订依据具体说明“{revision.basis}”；实际采用“{revision.reason}”所述方式完成调整，"
+                "并保留原文未受影响的主体、数值、范围和规范强度。"
+            )
+        else:
+            diagnosis_status = DiagnosisStatus.PASS
+            diagnosis_title, diagnosis_content = _fallback_pass_diagnosis(
+                paragraph_record
+            )
+        diagnosis_rows.append(
+            DiagnosisItem(
+                diagnosis_id=f"{request_id}:diagnosis:1",
+                paragraph_id=req.paragraph_id,
+                argument_id=None,
+                diagnosis_origin="PARAGRAPH_JUDGMENT",
+                target_text=req.paragraph_text,
+                finding_type=(
+                    FindingType.STRENGTH
+                    if diagnosis_status is DiagnosisStatus.PASS
+                    else FindingType.OPTIMIZATION
+                ),
+                tag=DiagnosisTag(
+                    code=(
+                        "CONTENT_STRENGTH"
+                        if diagnosis_status is DiagnosisStatus.PASS
+                        else "PARAGRAPH_STRUCTURE"
+                    ),
+                    name=(
+                        "内容良好"
+                        if diagnosis_status is DiagnosisStatus.PASS
+                        else "结构优化"
+                    ),
+                ),
+                status=diagnosis_status,
+                status_name=_status_name(diagnosis_status),
+                title=public_text(diagnosis_title, 40).rstrip("。"),
+                content=public_text(diagnosis_content, 280),
+                effective_verdict=(
+                    "SUPPORTED"
+                    if diagnosis_status is DiagnosisStatus.PASS
+                    else "INCONCLUSIVE"
+                ),
+                confidence=0.72,
+                revision_id=(revisions[0].revision_id if revisions else None),
+            )
+        )
+
+    paragraph_status = (
+        DiagnosisStatus.FIX
+        if any(row.status is DiagnosisStatus.FIX for row in diagnosis_rows)
+        else DiagnosisStatus.OPTIMIZE
+        if any(row.status is DiagnosisStatus.OPTIMIZE for row in diagnosis_rows)
+        else DiagnosisStatus.PASS
+    )
 
     warnings = extraction_warnings + [
         ResultWarning(
@@ -475,9 +560,23 @@ async def run_single_paragraph_revision(
         summary=ResultSummary(
             paragraph_count=1,
             diagnosis_count=len(diagnosis_rows),
-            affected_paragraph_count=int(bool(diagnosis_rows or revisions)),
+            pass_diagnosis_count=sum(
+                row.status is DiagnosisStatus.PASS for row in diagnosis_rows
+            ),
+            actionable_diagnosis_count=sum(
+                row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
+                for row in diagnosis_rows
+            ),
+            affected_paragraph_count=int(
+                any(
+                    row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
+                    for row in diagnosis_rows
+                )
+            ),
             revision_count=len(revisions),
             warning_count=len(warnings),
+            generic_revision_reason_fallback_count=int(reason_fallback),
+            generic_revision_basis_fallback_count=int(basis_fallback),
         ),
         paragraphs=[
             ResultParagraph(

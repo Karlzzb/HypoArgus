@@ -159,6 +159,12 @@ class RewriteMetadata(BaseModel):
 
     paragraph_id: str
     rewrite_type: str
+    diagnosis_title: str = ""
+    diagnosis_content: str = ""
+    revision_reason_plan: str = ""
+    revision_basis: str = ""
+    applied_change_summary: str = ""
+    applied_change_summary_fallback: bool = False
     hypothesis_ids: list[str] = Field(default_factory=list)
     diagnosis_ids: list[str] = Field(default_factory=list)
     source_ids: list[str] = Field(default_factory=list)

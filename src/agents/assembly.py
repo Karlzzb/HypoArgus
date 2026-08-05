@@ -607,6 +607,36 @@ def _mark_verify_scope_error(argument_tree: list[Argument], reason: str) -> list
     return out
 
 
+def _is_fatal_provider_configuration_error(exc: Exception) -> bool:
+    """Return True for provider/auth/model configuration failures.
+
+    These errors are not transient stage-quality failures.  Falling back after
+    an invalid model ID or credential hides the real cause and can leave stale
+    provisional state for result projection, so they must fail the job with the
+    original exception.
+    """
+
+    status_code = getattr(exc, "status_code", None)
+    message = str(exc).lower()
+    if status_code in {401, 403}:
+        return True
+    if status_code == 404 and (
+        "model" in message or "model_not_found" in message or "not found" in message
+    ):
+        return True
+    return any(
+        token in message
+        for token in (
+            "model_not_found",
+            "model does not exist",
+            "invalid api key",
+            "incorrect api key",
+            "authenticationerror",
+            "permissiondenied",
+        )
+    )
+
+
 def _guarded(
     stage: str,
     body: Callable[[], dict[str, object]],
@@ -640,6 +670,13 @@ def _guarded(
     ):
         raise
     except Exception as exc:
+        if _is_fatal_provider_configuration_error(exc):
+            _logger.exception(
+                "[retrieval-diag] stage=%s provider configuration failure; aborting job",
+                stage,
+                exc_info=exc,
+            )
+            raise
         # 完整 traceback 落日志——stage 异常兜底不可静默（PRD §13 / e2e 不吞错），
         # 仅响应里塞一行摘要（``_log_error_patch``），但服务端日志必须保留根因可溯。
         _logger.exception("[retrieval-diag] stage=%s 兜底降级", stage, exc_info=exc)
@@ -1539,6 +1576,10 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 for rows in state.get("internal_claims", {}).values()
                 for hypothesis in rows
             }
+            paragraph_text_by_id = {
+                paragraph.paragraph_id: paragraph.original_content
+                for paragraph in state.get("paragraph_list", [])
+            }
             finalized_decisions: dict[str, ParagraphJudgmentDecision] = {}
             for paragraph_id, decision in decisions.items():
                 surviving_ids = [
@@ -1578,10 +1619,22 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                         if item_id in internal_claim_text_by_id
                     ]
                     if internal_items:
-                        internal_plan = "；".join(
-                            f"内部事项{index + 1}：{text}"
-                            for index, text in enumerate(internal_items)
+                        clean_items = [
+                            re.sub(r"\s+", " ", text).strip(" ，。；：")
+                            for text in internal_items
+                            if str(text).strip()
+                        ]
+                        internal_plan = "；".join(clean_items[:3])
+                        paragraph_text = paragraph_text_by_id.get(paragraph_id, "")
+                        heading = next(
+                            (
+                                re.sub(r"^#{1,6}\s*", "", line.strip())
+                                for line in paragraph_text.splitlines()
+                                if line.strip().startswith("#")
+                            ),
+                            "本段内容",
                         )
+                        diagnosis_title = f"{heading[:14]}内部表达需理顺"
                         update.update(
                             {
                                 "rewrite_required": True,
@@ -1592,15 +1645,19 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                                     f"仅依据原文处理全部内部事项：{internal_plan}。"
                                     "不得使用未持久化的结构化结果，不新增外部事实，并保留其余内容。"
                                 ),
-                                "diagnosis_title": "处理段落内部问题",
+                                "diagnosis_title": diagnosis_title,
                                 "diagnosis_content": (
-                                    f"结构化结果未进入最终证据，但原文仍存在可独立处理的内部事项："
-                                    f"{internal_plan}。本次只处理这些段落内部问题并保留其余内容。"
+                                    f"原文在“{heading}”部分仍存在可直接依据现有文本处理的表达问题："
+                                    f"{internal_plan}。本次仅整理这些既有内容的句式、层次或衔接，"
+                                    "不采用未持久化的数据结果，也不改变原有主体、数值、职责和规范强度。"
                                 ),
                                 "revision_reason_plan": (
-                                    f"处理全部内部事项：{internal_plan}；保留未受影响内容。"
+                                    f"依据原文处理以下表达问题：{internal_plan}；保留未受影响内容及原有事实边界。"
                                 ),
-                                "revision_basis": "依据原文内部工作项与段落一致性检查，不使用外部资料。",
+                                "revision_basis": (
+                                    f"依据“{heading}”原文中已经出现的具体表达问题进行内部一致性检查："
+                                    f"{internal_plan}。本次不使用外部资料或未持久化数据，只调整原文已有内容的组织与表达。"
+                                ),
                             }
                         )
                     else:
@@ -1717,10 +1774,31 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 "retrieval_diagnostics": retrieval_diagnostics,
                 "timings_ms": timings,
             }
+        def judgment_fallback() -> dict[str, object]:
+            diagnostics = dict(state.get("retrieval_diagnostics") or {})
+            diagnostics.update(
+                {
+                    "judgment_decision_count": 0,
+                    "judgment_keep_count": 0,
+                    "judgment_rewrite_count": 0,
+                    "structured_judgment_selected_count": 0,
+                    "structured_final_snapshot_count": 0,
+                    "structured_snapshot_count": 0,
+                    "structured_snapshots": [],
+                }
+            )
+            return {
+                "judgment_decisions": {},
+                # Never carry provisional Structured rows into the public
+                # result when Judgment did not finalize/persist them.
+                "structured_snapshots": [],
+                "retrieval_diagnostics": diagnostics,
+            }
+
         return _guarded(
             "judgment",
             body,
-            lambda: {"judgment_decisions": {}},
+            judgment_fallback,
         )
 
     return paragraph_judgment_node

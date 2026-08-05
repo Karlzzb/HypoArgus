@@ -18,6 +18,7 @@ rewrite / search_agent）用 ``<NODE>_LLM_KEY/_LLM_BASE_URL/_LLM_MODEL`` 命名�
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +40,34 @@ __all__ = [
 
 DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_MODEL = "qwen-max"
+
+_logger = logging.getLogger(__name__)
+
+# Compatibility aliases for model IDs that were circulated before the
+# corresponding Alibaba Cloud Model Studio snapshot became generally callable.
+# Keep this list deliberately small: arbitrary unknown model names must still
+# fail fast instead of being silently redirected.
+_MODEL_NAME_ALIASES = {
+    "deepseek-v4-flash-260425": "deepseek-v4-flash-0731",
+}
+
+
+def _normalize_model_name(model: str) -> str:
+    normalized = _MODEL_NAME_ALIASES.get(model.strip(), model.strip())
+    if normalized != model.strip():
+        _logger.warning(
+            "LLM model alias normalized: requested=%s resolved=%s",
+            model.strip(),
+            normalized,
+        )
+    return normalized
+
+
+def _global_base_url() -> str:
+    # One shared endpoint remains the default.  A workspace-specific Model
+    # Studio endpoint can be supplied once through DASHSCOPE_BASE_URL and is
+    # inherited by every node unless that node explicitly overrides it.
+    return os.environ.get("DASHSCOPE_BASE_URL") or DASHSCOPE_BASE_URL
 
 
 def _load_env_file(path: Path) -> None:
@@ -91,10 +120,10 @@ def build_qwen_chat_model(
             "缺少 DASHSCOPE_API_KEY：请在 .env 或环境变量设置 DASHSCOPE_API_KEY"
             "（绝不硬编码 key）"
         )
-    resolved_model = model or os.environ.get("DASHSCOPE_MODEL") or DEFAULT_MODEL
+    resolved_model = _normalize_model_name(model or os.environ.get("DASHSCOPE_MODEL") or DEFAULT_MODEL)
     kwargs: dict[str, Any] = {
         "model": resolved_model,
-        "base_url": base_url or DASHSCOPE_BASE_URL,
+        "base_url": base_url or _global_base_url(),
         "api_key": SecretStr(resolved_key),
         "temperature": temperature,
         "timeout": timeout,
@@ -139,8 +168,12 @@ def resolve_node_llm(node: str) -> NodeLlmConfig:
     prefix = node.upper()
     return NodeLlmConfig(
         api_key=os.environ.get(f"{prefix}_LLM_KEY") or os.environ.get("DASHSCOPE_API_KEY") or "",
-        base_url=os.environ.get(f"{prefix}_LLM_BASE_URL") or DASHSCOPE_BASE_URL,
-        model=os.environ.get(f"{prefix}_LLM_MODEL") or os.environ.get("DASHSCOPE_MODEL") or DEFAULT_MODEL,
+        base_url=os.environ.get(f"{prefix}_LLM_BASE_URL") or _global_base_url(),
+        model=_normalize_model_name(
+            os.environ.get(f"{prefix}_LLM_MODEL")
+            or os.environ.get("DASHSCOPE_MODEL")
+            or DEFAULT_MODEL
+        ),
     )
 
 
@@ -175,7 +208,7 @@ def build_node_chat_model(
             f"(子智能体 {node.upper()} 经 resolve_node_llm 回退主智能体 key)"
         )
     kwargs: dict[str, Any] = {
-        "model": model or cfg.model,
+        "model": _normalize_model_name(model or cfg.model),
         "base_url": base_url or cfg.base_url,
         "api_key": SecretStr(resolved_key),
         "temperature": temperature,

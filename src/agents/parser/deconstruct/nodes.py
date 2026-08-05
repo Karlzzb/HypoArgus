@@ -79,10 +79,115 @@ def to_markdown(text: str) -> str:
 
 
 # ============ 节点 1：parse_tree（建树，首轮一次，loop 内不再跑）============
+def _json_payload_from_response(response) -> object:
+    """从 ChatModel 响应中提取 JSON，兼容纯文本、代码块与 content parts。
+
+    parse_tree 不再直接使用 ``with_structured_output(ArgumentationTree)``：部分
+    OpenAI-compatible 模型会返回语义正确但顶层形状略有差异的 JSON（例如
+    ``{"node_001": {...}}``），OpenAI SDK 会在业务代码拿到响应前就抛出
+    Pydantic ValidationError，导致无法做兼容归一化。这里保留单次 LLM 调用，
+    先取得 JSON，再由代码归一化为稳定的 ``{"nodes": [...]}`` 契约。
+    """
+    content = getattr(response, "content", response)
+    if isinstance(content, dict):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                value = part.get("text") or part.get("content")
+                if isinstance(value, str):
+                    parts.append(value)
+        content = "".join(parts)
+    if not isinstance(content, str):
+        raise TypeError(f"parse_tree LLM 返回了不支持的响应类型: {type(content).__name__}")
+
+    raw = content.strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", raw, flags=re.IGNORECASE | re.DOTALL)
+    if fenced:
+        raw = fenced.group(1).strip()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        start_obj, end_obj = raw.find("{"), raw.rfind("}")
+        start_arr, end_arr = raw.find("["), raw.rfind("]")
+        candidates: list[str] = []
+        if 0 <= start_obj < end_obj:
+            candidates.append(raw[start_obj : end_obj + 1])
+        if 0 <= start_arr < end_arr:
+            candidates.append(raw[start_arr : end_arr + 1])
+        for candidate in candidates:
+            try:
+                return json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+        raise ValueError("parse_tree LLM 未返回可解析的 JSON")
+
+
+def _normalize_argument_tree_payload(payload: object) -> dict:
+    """兼容常见论证树 JSON 形状，并统一成 Pydantic 契约。
+
+    支持：
+    - ``{"nodes": [{...}]}``（标准）；
+    - ``{"nodes": {"node_001": {...}}}``；
+    - ``{"node_001": {...}, ...}``（本次 qwen-max 实际返回）；
+    - ``[{...}]``。
+    同时归一化少量稳定别名，如 ``type -> node_type``。
+    """
+    keyed_nodes: dict[str, object] | None = None
+    if isinstance(payload, list):
+        nodes_raw: object = payload
+    elif isinstance(payload, dict):
+        if "nodes" in payload:
+            nodes_raw = payload["nodes"]
+        elif payload and all(re.fullmatch(r"node_\d+", str(key)) for key in payload):
+            keyed_nodes = payload
+            nodes_raw = payload
+        else:
+            raise ValueError("parse_tree JSON 顶层缺少 nodes，且不是 node_id 映射")
+    else:
+        raise TypeError(f"parse_tree JSON 顶层类型不支持: {type(payload).__name__}")
+
+    normalized: list[dict] = []
+    if isinstance(nodes_raw, dict):
+        keyed_nodes = nodes_raw
+        iterable = list(nodes_raw.items())
+    elif isinstance(nodes_raw, list):
+        iterable = [(None, item) for item in nodes_raw]
+    else:
+        raise TypeError("parse_tree JSON 的 nodes 必须是列表或 node_id 映射")
+
+    aliases = {
+        "id": "node_id",
+        "type": "node_type",
+        "anchor": "text_anchor",
+        "source_text": "text_anchor",
+        "parent": "parent_id",
+        "children": "children_ids",
+        "weight": "argument_weight",
+    }
+    for keyed_id, item in iterable:
+        if not isinstance(item, dict):
+            raise TypeError("parse_tree 每个节点都必须是 JSON 对象")
+        node = dict(item)
+        for old_name, new_name in aliases.items():
+            if new_name not in node and old_name in node:
+                node[new_name] = node.pop(old_name)
+        if not node.get("node_id") and keyed_id is not None:
+            node["node_id"] = str(keyed_id)
+        normalized.append(node)
+
+    if not normalized:
+        raise ValueError("parse_tree LLM 返回了空节点集合")
+    return {"nodes": normalized}
+
+
 def parse_tree_node(state: dict) -> dict:
     print(f"🔍 [1] 解析论证树（LLM 建树，≤{config.PARSE_MAX_NODES} 节点）…", flush=True)
     doc_text = read_doc_text(state["doc_path"])
-    llm = config.make_llm().with_structured_output(ArgumentationTree)
+    llm = config.make_llm()
     prompt = f"""你是论证结构解析智能体。把下面的文档解构为论证树，最多 3 层：
 L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 限定条件(qualification)挂在论点上、不计层级；背景(background)/评价(evaluation)作为只读影子节点。
@@ -117,10 +222,39 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 - depth ∈ {{1,2,3}}；qualification/background/evaluation 的 depth 按其所属论点。
 - 不得为无论点的段落硬造论点（归为 background 影子节点）。
 
-只输出 JSON（结构遵循 schema）。原文：
+只输出 JSON。顶层必须是对象，且必须只有一个 ``nodes`` 数组字段；不要把 node_id 作为顶层键。
+每个节点必须使用以下字段名：
+- node_id
+- node_type
+- content
+- text_anchor
+- parent_id
+- children_ids
+- depth
+- argument_weight
+
+最小形状示例：
+{{
+  "nodes": [
+    {{
+      "node_id": "node_001",
+      "node_type": "main_claim",
+      "content": "简短概括",
+      "text_anchor": "原文连续逐字片段",
+      "parent_id": null,
+      "children_ids": ["node_002"],
+      "depth": 1,
+      "argument_weight": 70
+    }}
+  ]
+}}
+
+原文：
 {doc_text}"""
     response = llm.invoke(prompt)
-    tree = response if isinstance(response, ArgumentationTree) else ArgumentationTree.model_validate(response)
+    payload = _json_payload_from_response(response)
+    normalized_payload = _normalize_argument_tree_payload(payload)
+    tree = ArgumentationTree.model_validate(normalized_payload)
 
     # Structured output only validates field shapes; it does not guarantee that
     # node_id values are globally unique.  Canonicalize before anchor repair and
@@ -173,7 +307,8 @@ def _extract_query_time_range(doc_text: str, llm) -> dict:
 日期可能出现在论据、引用资料、统计数据、事件描述中。只提取文档内容里提到的日期，不要提取文档制定时间。
 如果没有明确日期，填空字符串。
 
-格式要求：YYYY-MM-DD（年月日用-分隔）
+输出要求：只输出 JSON 对象，不要输出解释、Markdown 或代码块。
+JSON 字段必须为 start_time 和 end_time；日期格式为 YYYY-MM-DD（年月日用-分隔）。
 
 文档内容：
 {sample}"""
@@ -316,6 +451,7 @@ def _generate_paragraph_summaries(chunks: list[dict]) -> dict[str, str]:
         body = "\n\n".join(f"[{c['chunk_id']}] {c['text'][:500]}" for c in batch)
         prompt = f"""请为以下每个切分段落写一句话总结（≤{config.SUMMARY_MAX_CHARS} 字），概括该段的主要内容。
 要求：总结要包含关键信息，不要只写标题或空字符串。如果段落内容很少，也要总结。
+只输出 JSON 对象，字段结构遵循 schema，不要输出解释、Markdown 或代码块。
 
 段落：
 {body}"""
@@ -392,8 +528,8 @@ def align_node(state: dict) -> dict:
     prompt = f"""你是节点-段落对齐智能体。任务：把每个论证节点归到它所属的那个 chunk。
 依据：节点的 text_anchor（原文片段）出现在哪个 chunk 的文本里，就归那个 chunk_id。
 
-【输出格式】mapping 是 node_id → chunk_id 的映射。chunk_id 必须直接填 chunk 清单里出现的那个 id 字符串本身（如 "0"、"3"），绝对不要包成对象（不要写 {{"chunk_id": 0}}）。
-正确示例：{example}
+【JSON 输出格式】只输出 JSON 对象，不要输出解释、Markdown 或代码块。mapping 是 node_id → chunk_id 的映射。chunk_id 必须直接填 chunk 清单里出现的那个 id 字符串本身（如 "0"、"3"），绝对不要包成对象（不要写 {{"chunk_id": 0}}）。
+正确 JSON 示例：{example}
 
 【要求】
 - 每个节点都归到一个 chunk；只有 anchor 真的找不到对应 chunk 时才省略。
@@ -450,7 +586,7 @@ def score_chunks(chunks: list[dict], llm) -> tuple[list, list]:
    - 7-10：信息密集、层次清晰、上下文完整
 2. 对每对相邻段打「语义重合度」分（0-10）：0=完全不同，10=几乎相同。
 depth 数组按段序（第 i 个 = 第 i 段分数，共 {len(valid)} 个）；overlap 数组按对序（第 i 个 = 第 i 与 i+1 段重合度，共 {len(valid) - 1} 个）。
-只给分数，不要解释。
+只输出 JSON 对象并给出分数，不要输出解释、Markdown 或代码块。JSON 字段必须为 depth 和 overlap。
 
 段落：
 {body}"""

@@ -3025,6 +3025,8 @@ class QwenParagraphJudgmentLlmClient:
         ]
         payload = {
             "paragraph_id": paragraph.paragraph_id,
+            "paragraph_role": paragraph.role.value,
+            "paragraph_summary": paragraph.summary,
             "paragraph": paragraph.original_content,
             "internal_claims": [
                 {"id": item.hypothesis_id, "claim": item.text} for item in internal_claims
@@ -3079,14 +3081,29 @@ class QwenParagraphJudgmentLlmClient:
             "external task only when no usable citation remains, the evidence is unrelated, or a "
             "safe rewrite cannot be supported. Do not use EDITORIAL_REWRITE for a source-backed "
             "external task; put wording or structural improvements in rewrite_instruction. "
-            "Only after the decision is fixed, write product-facing explanation fields. For KEEP, "
-            "diagnosis_title and diagnosis_content must identify the paragraph's actual topic, "
-            "two to four complete substantive elements when available, their relationship, why "
-            "no actionable defect remains, and exactly one preservation conclusion. Never use "
-            "character-sliced fragments, append filler such as 等 to a broken clause, expose "
-            "Markdown/internal identifiers, or choose a title from an incidental keyword. For "
-            "REWRITE, keep diagnosis and revision basis paragraph-specific and evidence-scoped; "
+            "Only after the decision is fixed, write all product-facing fields in fluent Simplified "
+            "Chinese. For KEEP, diagnosis_title must be 8-20 Chinese characters and combine the "
+            "paragraph's actual topic with its demonstrated strength. Do not use generic stock titles "
+            "such as 内容结构完整、主题与层级定位清晰、要素与流程衔接完整, and do not merely append "
+            "a generic suffix to the heading. diagnosis_content should normally be 120-220 Chinese "
+            "characters and must identify two to four complete substantive elements from the full "
+            "paragraph, explain their relationship, state why no actionable defect remains, and end "
+            "with exactly one preservation conclusion. Do not summarize only the heading, first "
+            "sentence, and last sentence. Never use character-sliced fragments, append filler such "
+            "as 等 to a broken clause, expose Markdown/internal identifiers, or choose a title from "
+            "an incidental keyword. A KEEP explanation must not say 需要调整、需要补充、需进一步明确、"
+            "建议修改、仍需完善 or any equivalent unresolved action. For REWRITE, diagnosis_content "
+            "should normally be 140-280 Chinese characters and explain the current content, the exact "
+            "problem, the selected action, the supporting basis, and the protected boundary. Keep "
+            "diagnosis and revision basis paragraph-specific and evidence-scoped; "
             "these explanation fields must not alter the already fixed decision or rewrite type. "
+            "revision_reason_plan must describe the intended textual operation, not an internal "
+            "workflow state. revision_basis must be a user-facing evidence summary: for an internal "
+            "edit, identify the concrete original sentence/structure problem and state that no "
+            "external facts are used; for an external edit, name the selected source, summarize the "
+            "specific supported claim, relate it to this paragraph, and state a concise applicability "
+            "boundary. Do not output raw snippets, 附件1, 相关完整表述, DOCUMENT_INTERNAL, candidate, "
+            "fallback, Validator, fact_closed, internal ids, raw JSON, or duplicated limitation text. "
             "For every selected source, identify its actual institution, programme, population, "
             "region, and policy scope in basis and rewrite_instruction. Present an external "
             "institution's outcomes, rates, ratios, values, rules, or requirements only as an "
@@ -3196,7 +3213,7 @@ class QwenParagraphJudgmentLlmClient:
                 if has_answer
                 else AISearchSourceConfidence.UNKNOWN
             ),
-            metadata={"judgment_provider": "qwen_openai_compatible"},
+            metadata={"judgment_provider": "openai_compatible"},
         )
 
 
@@ -3278,14 +3295,18 @@ class QwenParagraphRewriteLlmClient:
             "returned_dimensions and allowed summaries; never infer an unreturned category or population. "
             "emit no raw or empty citation placeholders in proposed_text such as [引用:1], 【引用2】, [Source: ], "
             "（来源： ）, or 来源：. Only after the complete proposed_text has been formed, write a "
-            "secondary applied_change_summary that concisely describes the changes actually present "
-            "in proposed_text and the important content preserved. The summary must not replace, "
+            "secondary applied_change_summary in fluent Simplified Chinese that concisely describes "
+            "the changes actually present in proposed_text and the important content preserved. The "
+            "summary must normally be 80-180 Chinese characters, must not replace, "
             "shorten, or compete with proposed_text and must not merely repeat the Judgment plan. "
             "Use completed-action language only; do not write future plans such as 计划、建议后续、"
             "拟通过 or 可考虑, and do not expose internal item numbers, hypothesis/task ids, "
             "scenario/tool names, Redis keys, raw JSON, test-document names, or internal scheme "
-            "labels in applied_change_summary. Do not claim a heading or title changed unless the "
-            "proposed_text actually changes it. "
+            "labels in applied_change_summary. Do not mention 候选、撤回高风险改动、Validator、"
+            "fallback、fact_closed、告警 or 校验子规则. Describe the final emitted text, not the "
+            "candidate-recovery path. Do not claim a heading/title changed unless proposed_text "
+            "actually changes it; do not claim supplementation, deletion, sentence splitting, number "
+            "restoration, or evidence insertion unless that operation is visible in proposed_text. "
             "Return one strict JSON object with exactly proposed_text and applied_change_summary; "
             "do not use a Markdown code block.\n\n"
             + json.dumps(
@@ -3294,6 +3315,10 @@ class QwenParagraphRewriteLlmClient:
                     "rewrite_type": decision.rewrite_type.value if decision.rewrite_type else "KEEP",
                     "instruction": decision.rewrite_instruction,
                     "basis": decision.basis,
+                    "diagnosis_title": decision.diagnosis_title,
+                    "diagnosis_content": decision.diagnosis_content,
+                    "revision_reason_plan": decision.revision_reason_plan,
+                    "revision_basis": decision.revision_basis,
                     "protected_constraints": decision.protected_constraints,
                     "sources": [
                         {

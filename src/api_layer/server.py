@@ -82,23 +82,28 @@ def _real_agents(
     DashScope。spine 启动调一次、跨所有请求复用。
     """
 
+    judgment_chat = None
     rewrite_chat = None
     if (
         rewrite_llm is None
-        or search_rewrite_llm is None
-        or not hasattr(search_rewrite_llm, "judge")
     ):
         rewrite_chat = build_node_chat_model("REWRITE")
+    if (
+        search_rewrite_llm is None
+        or not hasattr(search_rewrite_llm, "judge")
+        or not hasattr(search_rewrite_llm, "judge_paragraph")
+    ):
+        judgment_chat = build_node_chat_model("JUDGMENT")
     resolved_rewrite_llm = rewrite_llm or QwenParagraphRewriteLlmClient(rewrite_chat)
     resolved_paragraph_judgment_llm = (
         search_rewrite_llm
         if hasattr(search_rewrite_llm, "judge_paragraph")
-        else QwenParagraphJudgmentLlmClient(rewrite_chat)
+        else QwenParagraphJudgmentLlmClient(judgment_chat)
     )
     resolved_search_rewrite_llm = (
         search_rewrite_llm
         if hasattr(search_rewrite_llm, "judge")
-        else QwenSearchRewriteJudgmentLlmClient(rewrite_chat)
+        else QwenSearchRewriteJudgmentLlmClient(judgment_chat)
     )
     _logger.info(
             "Paragraph Judgment wiring: client=%s module=%s",
@@ -165,10 +170,11 @@ async def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     ):
         await saver.setup()
         retrieval_runtime = lazy_search_agent_runtime()
+        judgment_chat = build_node_chat_model("JUDGMENT")
         rewrite_chat = build_node_chat_model("REWRITE")
         rewrite_llm = QwenRewriteLlmClient(rewrite_chat)
         full_document_rewrite_llm = QwenParagraphRewriteLlmClient(rewrite_chat)
-        search_rewrite_llm = QwenParagraphJudgmentLlmClient(rewrite_chat)
+        search_rewrite_llm = QwenParagraphJudgmentLlmClient(judgment_chat)
         orch = Orchestrator(
             agents=_real_agents(
                 retrieval_runtime,

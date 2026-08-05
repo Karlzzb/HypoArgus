@@ -100,6 +100,74 @@ def _sanitize_public_rewrite_text(text: str) -> str:
     return cleaned.strip()
 
 
+def _normalize_final_structured_snapshots(rows: list[object]) -> list[dict[str, Any]]:
+    """Return only Redis-persisted Structured snapshots safe for public DTOs.
+
+    Retrieval emits provisional successful rows before Judgment selects and
+    persists them.  Those rows intentionally have no ``redis_key`` and may lack
+    public-only metadata such as ``data_type``.  They must never be projected as
+    final snapshots.  Older persisted rows with a missing ``data_type`` are
+    normalized conservatively instead of failing an otherwise valid job.
+    """
+
+    normalized_rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw in rows:
+        if hasattr(raw, "model_dump"):
+            row = raw.model_dump(mode="json")
+        elif isinstance(raw, dict):
+            row = dict(raw)
+        else:
+            continue
+
+        if str(row.get("status") or "SUCCESS").upper() != "SUCCESS":
+            continue
+        structured_result_id = str(row.get("structured_result_id") or "").strip()
+        redis_key = str(row.get("redis_key") or "").strip()
+        paragraph_id = str(row.get("paragraph_id") or "").strip()
+        scenario_key = str(row.get("scenario_key") or "").strip()
+        if not (structured_result_id and redis_key and paragraph_id and scenario_key):
+            # Provisional/unpersisted or malformed rows are diagnostic state, not
+            # public StructuredSnapshotResult objects.
+            continue
+        if structured_result_id in seen_ids:
+            continue
+
+        data_type = str(row.get("data_type") or "").strip().upper()
+        if data_type not in {"SCALAR", "LIST", "TABLE"}:
+            row_count = int(row.get("row_count") or 0)
+            column_count = int(row.get("column_count") or 0)
+            if column_count > 1 or row_count > 1:
+                data_type = "TABLE"
+            elif row_count == 1:
+                data_type = "SCALAR"
+            else:
+                data_type = "LIST"
+
+        row.update(
+            {
+                "structured_result_id": structured_result_id,
+                "redis_key": redis_key,
+                "paragraph_id": paragraph_id,
+                "scenario_key": scenario_key,
+                "data_type": data_type,
+                "task_ids": list(row.get("task_ids") or []),
+                "tool_name": str(row.get("tool_name") or ""),
+                "status": "SUCCESS",
+                "query_summary": str(row.get("query_summary") or ""),
+                "result_summary": str(row.get("result_summary") or row.get("summary") or ""),
+                "summary": str(row.get("summary") or row.get("result_summary") or ""),
+                "row_count": int(row.get("row_count") or 0),
+                "column_count": int(row.get("column_count") or 0),
+                "page_size": int(row.get("page_size") or 100),
+                "page_count": int(row.get("page_count") or 0),
+            }
+        )
+        normalized_rows.append(row)
+        seen_ids.add(structured_result_id)
+    return normalized_rows
+
+
 def _direct_diagnosis_verdict(
     decision: SearchRewriteDecision | None,
 ) -> tuple[EvidenceVerdict, float]:
@@ -360,6 +428,9 @@ _GENERIC_EXPLANATION_MARKERS = (
     "依据原文内部工作项与段落一致性检查",
     "已移除或恢复校验发现的高风险改动",
     "已采用事实封闭的保守编辑",
+    "最终仅整理原文已有句式、标点或衔接",
+    "开展结构、语义衔接与重复表达检查",
+    "最终修订只处理这些既有内容的组织和表达",
 )
 
 _USER_FACING_TECHNICAL_PATTERNS = (
@@ -387,6 +458,11 @@ _USER_FACING_TECHNICAL_PATTERNS = (
     r"事实封闭修订",
     r"内部意见指出",
     r"内部建议指出",
+    r"候选(?:内容|文本|结果|改动|中)",
+    r"(?:高风险|不安全)改动",
+    r"校验(?:发现|结果|规则|问题|子规则)",
+    r"(?:无法安全保留|超出来源可写范围)",
+    r"(?:已撤回|被撤回)",
 )
 
 _PASS_PRESERVATION_CONCLUSION_RE = re.compile(
@@ -854,15 +930,13 @@ def _revision_reason(
 
 def _usable_basis_value(value: object) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip(" ，。；：、")
-    if len(text) > 88:
-        text = next(
-            (
-                row.strip(" ，。；：、")
-                for row in re.split(r"[。！？；，,]+", text)
-                if 6 <= len(row.strip(" ，。；：、")) <= 72
-            ),
-            "",
-        )
+    if len(text) > 160:
+        units = [
+            row.strip(" ，。；：、")
+            for row in re.split(r"[。！？；]+", text)
+            if 6 <= len(row.strip(" ，。；：、")) <= 110
+        ]
+        text = "；".join(units[:2])
     if (
         len(text) < 6
         or "相关完整表述" in text
@@ -871,6 +945,31 @@ def _usable_basis_value(value: object) -> str:
     ):
         return ""
     return text
+
+
+def _basis_issue_from_judgment(
+    judgment: ParagraphJudgmentDecision | None,
+    paragraph: ParagraphRecord,
+) -> str:
+    candidates = [
+        judgment.diagnosis_content if judgment is not None else "",
+        judgment.revision_reason_plan if judgment is not None else "",
+        judgment.diagnosis_title if judgment is not None else "",
+    ]
+    for value in candidates:
+        clean, _ = _sanitize_user_facing_text(value)
+        for sentence in re.findall(r"[^。！？；]+[。！？；]?", clean):
+            sentence = sentence.strip(" ，。；：、")
+            if 12 <= len(sentence) <= 100 and any(
+                marker in sentence
+                for marker in (
+                    "长句", "重复", "衔接", "层次", "句式", "术语", "结构", "标点",
+                    "缺口", "未说明", "未明确", "需要", "需", "证据", "依据",
+                )
+            ):
+                return sentence
+    anchors = _paragraph_basis_anchors(paragraph.original_content, maximum=1)
+    return anchors[0] if anchors else _paragraph_explanation_topic(paragraph.original_content)
 
 
 def _fallback_revision_basis(
@@ -1012,14 +1111,11 @@ def _fallback_revision_basis(
         )
     anchors = _paragraph_basis_anchors(paragraph.original_content)
     anchor_text = "与".join(f"“{value}”" for value in anchors) or f"“{topic}”"
-    route = (
-        "审慎性与内部一致性"
-        if rewrite_type is RewriteType.JUDGMENT_DRIVEN
-        else "结构、语义衔接与重复表达"
-    )
+    issue = _basis_issue_from_judgment(judgment, paragraph)
     return (
-        f"依据“{topic}”原文已经写明的{anchor_text}开展{route}检查。"
-        "最终修订只处理这些既有内容的组织和表达，不使用外部资料，也不新增政策、数据、事实或改变原有规范强度。"
+        f"依据“{topic}”原文中的{anchor_text}进行判断。具体问题是：{issue}。"
+        "本次仅据此调整既有句式、层次或衔接，不使用外部资料，也不新增政策、数据或事实，"
+        "原有主体、明确数值和规范强度保持不变。"
     )
 
 
@@ -1044,8 +1140,11 @@ def _revision_basis(
         else ""
     ).strip()
     candidate, _ = _sanitize_user_facing_text(raw_candidate)
+    candidate = _deduplicate_user_facing_clauses(candidate)
+    candidate = _deduplicate_user_facing_sentences(candidate)
     candidate_is_clean = (
-        not _is_generic_explanation(candidate)
+        len(candidate) >= 42
+        and not _is_generic_explanation(candidate)
         and not _contains_user_facing_technical_text(raw_candidate)
         and not re.match(r"^(?:但|但是|然而)", candidate)
         and "所选公开资料所选公开资料" not in raw_candidate
@@ -1058,31 +1157,50 @@ def _revision_basis(
             and any(marker in candidate for marker in ("只反映", "不能代表", "范围", "未覆盖"))
         )
     elif source_ids:
+        selected_titles = [
+            _usable_basis_value(source_by_id[value].title or source_by_id[value].origin or "")
+            for value in source_ids
+            if value in source_by_id
+        ]
+        selected_titles = [value for value in selected_titles if value]
+        mentions_named_source = any(value in candidate for value in selected_titles)
         candidate_is_adequate = (
             candidate_is_clean
-            and any(marker in candidate for marker in ("依据", "所选资料", "所选外部资料"))
-            and any(marker in candidate for marker in ("支持", "可用于", "适用", "核对", "不作为新增事实依据"))
-            and any(
-                marker in candidate
-                for marker in (
-                    "地区",
-                    "教育层次",
-                    "机构",
-                    "政策",
-                    "权限",
-                    "范围",
-                    "不能",
-                    "不等同",
-                )
-            )
+            and (mentions_named_source or "依据" in candidate)
+            and any(marker in candidate for marker in ("支持", "说明", "表明", "可用于", "核对"))
         )
     else:
         candidate_is_adequate = (
             candidate_is_clean
             and "原文" in candidate
-            and any(marker in candidate for marker in ("仅", "不使用外部", "不新增", "不改变"))
+            and any(marker in candidate for marker in ("长句", "重复", "衔接", "层次", "句式", "术语", "结构", "标点", "表达"))
         )
     if candidate_is_adequate:
+        if source_ids and not any(
+            marker in candidate
+            for marker in ("范围", "仅限", "不能", "不代表", "不等同", "适用于", "作为参考")
+        ):
+            contract = dict(
+                judgment.metadata.get("evidence_scope_contract") or {}
+                if judgment is not None
+                else {}
+            )
+            limitation = next(
+                (
+                    _usable_basis_value(value)
+                    for value in (contract.get("forbidden_transfers") or [])
+                    if _usable_basis_value(value)
+                ),
+                "资料仅用于其明确支持的内容，不据此改变原文未被证据否定的主体、数值和规范要求",
+            )
+            candidate = f"{candidate.rstrip('。')}；{limitation}。"
+        elif not source_ids and not any(
+            marker in candidate for marker in ("不使用外部", "未使用外部", "仅依据原文", "不新增")
+        ):
+            candidate = (
+                f"{candidate.rstrip('。')}；本次仅依据原文现有信息进行编辑，"
+                "不使用外部资料，也不新增事实或改变原有规范强度。"
+            )
         return candidate, False
     fallback = _fallback_revision_basis(
         rewrite_type=rewrite_type,
@@ -1747,13 +1865,9 @@ class DiagnosisResultProjector:
             for source_id, source in renderable_source_by_id.items()
             if source.admission_status == "ACCEPTED"
         }
-        raw_structured_snapshots = [
-            row.model_dump(mode="json")
-            if hasattr(row, "model_dump")
-            else dict(row)
-            for row in list(state.get("structured_snapshots") or [])
-            if isinstance(row, dict) or hasattr(row, "model_dump")
-        ]
+        raw_structured_snapshots = _normalize_final_structured_snapshots(
+            list(state.get("structured_snapshots") or [])
+        )
         structured_by_id = {
             str(row.get("structured_result_id")): row
             for row in raw_structured_snapshots

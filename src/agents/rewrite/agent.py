@@ -1290,6 +1290,7 @@ def _fallback_rewrite_metadata(
             final_text,
             decision,
         ),
+        applied_change_summary_fallback=True,
         hypothesis_ids=list(
             dict.fromkeys(
                 [*decision.internal_claim_ids, *decision.external_task_ids]
@@ -1674,6 +1675,9 @@ def rewrite_paragraphs(
                             paragraph.original_content,
                             final_text,
                             decision,
+                        ),
+                        "applied_change_summary_fallback": not bool(
+                            applied_change_summary
                         ),
                     }
                 )

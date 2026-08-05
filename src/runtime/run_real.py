@@ -87,19 +87,20 @@ def _build_session_config(session_id: str) -> dict[str, object]:
 
 def _build_node_chats(
     chat_model: BaseChatModel | None,
-) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel]:
-    """三个 HypoArgus LLM 子智能体各自的 chat；事实 Judge 在 SearchAgent 内。
+) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel, BaseChatModel]:
+    """四个 HypoArgus LLM 子智能体各自的 chat；事实 Judge 在 SearchAgent 内。
 
     注入 ``chat_model`` 则三者共用(override 整条链路,
     测试 / CLI ``--model`` 用);否则按节点规则各建 ``build_node_chat_model(<NODE>)``——
-    ``PARSE``/``HYPOTHESIS``/``REWRITE`` 命名空间未配置则回退主智能体 DashScope。
+    ``PARSE``/``HYPOTHESIS``/``JUDGMENT``/``REWRITE`` 命名空间未配置则回退主智能体。
     """
 
     if chat_model is not None:
-        return chat_model, chat_model, chat_model
+        return chat_model, chat_model, chat_model, chat_model
     return (
         build_node_chat_model("PARSE"),
         build_node_chat_model("HYPOTHESIS"),
+        build_node_chat_model("JUDGMENT"),
         build_node_chat_model("REWRITE"),
     )
 
@@ -129,13 +130,13 @@ def run_real_pipeline(
     经 ``RunnableConfig.callbacks`` 线程贯穿整条 Agent 链路（ADR-0017）。
     """
 
-    parse_chat, hypo_chat, rewrite_chat = _build_node_chats(chat_model)
+    parse_chat, hypo_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=hitl1_gate or CliHitl1Gate(),  # type: ignore[arg-type]
         hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
         rewrite_llm=QwenParagraphRewriteLlmClient(rewrite_chat),
-        paragraph_judgment_llm=QwenParagraphJudgmentLlmClient(rewrite_chat),
+        paragraph_judgment_llm=QwenParagraphJudgmentLlmClient(judgment_chat),
         hitl2_gate=hitl2_gate or CliHitl2Gate(),  # type: ignore[arg-type]
         retrieval_runtime=lazy_search_agent_runtime(),  # Structured Intent + Evidence Judge 均启用；进程级单例。
     )
@@ -359,13 +360,13 @@ async def arun_real_pipeline(
     resume）。``input_fn`` / ``out_fn`` 可注入供单测脚本化驱动。
     """
 
-    parse_chat, hypo_chat, rewrite_chat = _build_node_chats(chat_model)
+    parse_chat, hypo_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=InterruptHitl1Gate(),
         hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
         rewrite_llm=QwenParagraphRewriteLlmClient(rewrite_chat),
-        paragraph_judgment_llm=QwenParagraphJudgmentLlmClient(rewrite_chat),
+        paragraph_judgment_llm=QwenParagraphJudgmentLlmClient(judgment_chat),
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=lazy_search_agent_runtime(),  # CLI 一次性路径同样可用真实检索（PRD story 14）。
     )

@@ -301,21 +301,31 @@ def _specific_pass_title(paragraph: ParagraphRecord, kind: str) -> str:
             topic = subject_match.group(1).strip(" ，。；：、") or topic
     text = paragraph.original_content
     if kind == "HEADING":
-        suffix = "并列范围清楚" if re.search(r"[与及、]", topic) else "章节指向明确"
+        suffix = "并列主题范围清楚" if re.search(r"[与及、]", topic) else "章节内容指向明确"
     elif kind == "TABLE":
         suffix = "表头与数据口径对应"
     elif kind == "LIST":
         suffix = "分类边界与并列关系清楚"
+    elif re.search(r"名称|代码|编码|目录", text):
+        suffix = "名称代码与管理口径对应"
+    elif re.search(r"教育类型|学历层次|专科|高职", text):
+        suffix = "类型定位与培养层次一致"
+    elif re.search(r"修业年限|弹性学制|学分制|学籍", text):
+        suffix = "学制安排与管理机制衔接"
+    elif re.search(r"岗位|职业面向|工作任务|职业能力", text):
+        suffix = "岗位任务与能力要求对应"
+    elif re.search(r"培养目标|培养规格|素质|知识|能力", text):
+        suffix = "培养目标与规格要素贯通"
     elif any(marker in text for marker in ("评价", "审核", "监控", "改进", "反馈")):
         suffix = "评价与反馈关系闭合"
     elif any(marker in text for marker in ("课程", "教学", "实训", "能力")):
-        suffix = "内容与培养目标对应"
+        suffix = "课程内容与学习结果对应"
     elif any(marker in text for marker in ("要求", "规定", "必须", "须", "不得")):
         suffix = "要求与适用边界明确"
     elif any(marker in text for marker in ("档案", "记录", "材料", "历史")):
         suffix = "材料与留痕关系明确"
     else:
-        suffix = "核心要点衔接清楚"
+        suffix = "核心要点与结论衔接清楚"
     candidate = f"{topic}{suffix}"
     if len(candidate) <= 40:
         return candidate
@@ -509,7 +519,38 @@ def _valid_pass_semantics(title: str, content: str) -> bool:
         return False
     return any(
         marker in content
-        for marker in ("保留原文", "保留原标题", "保留原表", "保留原清单", "无需修改", "无须调整", "维持现有表述")
+        for marker in (
+            "保留原文",
+            "保留原标题",
+            "保留原表",
+            "保留原清单",
+            "无需修改",
+            "无须调整",
+            "无需调整",
+            "维持现有表述",
+            "保持现有表述",
+            "不作修改",
+        )
+    )
+
+
+def _remove_pass_contradictory_sentences(content: str) -> str:
+    """Remove only sentences that request an unresolved edit from a KEEP explanation."""
+
+    contradiction = re.compile(
+        r"(?:需要|需|应当|应|建议)(?:根据[^。！？；]{0,24})?"
+        r"(?:进一步|继续|适当)?(?:调整|修改|优化|补充|完善|明确|改进|纠正|修订|处理|关注)|"
+        r"(?<!不)存在[^。！？；]{0,30}(?:问题|不足|缺失|冲突)"
+    )
+    sentences = [
+        row.strip()
+        for row in re.findall(r"[^。！？；]+[。！？；]?", content or "")
+        if row.strip()
+    ]
+    kept = [row for row in sentences if not contradiction.search(row)]
+    return "".join(
+        row if row[-1] in "。！？" else f"{row.rstrip('；')}。"
+        for row in kept
     )
 
 
@@ -530,27 +571,51 @@ def _repair_pass_explanation(
             clean_content,
         )
     )
-    malformed = (
-        not clean_title
-        or not clean_content
-        or len(clean_title) > 40
+    content_malformed = (
+        not clean_content
         or len(clean_content) < 42
-        or contradictory
+        or re.search(
+            r"准确标示了本节的讨论主题及其章节位置|"
+            r"正文从.+?与.+?展开具体说明",
+            clean_content,
+        )
         or re.search(
             r"SECTION_BLOCK|HEADING|事项\s*\d+|(?:task|candidate|scenario|query)_|"
             r"\[\s*\{|\{\s*\"",
-            f"{clean_title} {clean_content}",
+            clean_content,
             re.I,
         )
         or any(
             clean_content.count(left) != clean_content.count(right)
             for left, right in (("（", "）"), ("(", ")"), ("“", "”"), ("《", "》"))
         )
-        or not _pass_title_matches_paragraph(paragraph, clean_title)
     )
-    if malformed:
+    if contradictory and not content_malformed:
+        repaired = _remove_pass_contradictory_sentences(clean_content)
+        if len(repaired) >= 42:
+            clean_content = repaired
+        else:
+            content_malformed = True
+    if content_malformed:
         fallback_title, fallback_content = _pass_explanation(paragraph)
         return fallback_title, fallback_content, True
+    title_malformed = (
+        not clean_title
+        or len(clean_title) > 40
+        or re.search(
+            r"(?:要素与流程衔接完整|主题与层级定位清晰|内容结构完整)$",
+            clean_title,
+        )
+        or re.search(
+            r"SECTION_BLOCK|HEADING|事项\s*\d+|(?:task|candidate|scenario|query)_|"
+            r"\[\s*\{|\{\s*\"",
+            clean_title,
+            re.I,
+        )
+        or not _pass_title_matches_paragraph(paragraph, clean_title)
+    )
+    if title_malformed:
+        clean_title = _specific_pass_title(paragraph, _paragraph_kind(paragraph))
     if not _valid_pass_semantics(clean_title, clean_content):
         conclusion = {
             "HEADING": "上述主题与层级无需调整，应保留原标题。",
@@ -558,7 +623,7 @@ def _repair_pass_explanation(
             "LIST": "上述分类关系无需调整，应保留原清单。",
         }.get(_paragraph_kind(paragraph), "上述内容未形成可执行缺口，应保留原文。")
         clean_content = f"{clean_content.rstrip('。！？；')}。{conclusion}"
-    return clean_title, clean_content, False
+    return clean_title, clean_content, title_malformed or contradictory
 
 
 def _pass_title_matches_paragraph(paragraph: ParagraphRecord, title: str) -> bool:
@@ -575,11 +640,21 @@ def _pass_title_matches_paragraph(paragraph: ParagraphRecord, title: str) -> boo
         return False
     if subject in original:
         return True
-    width = 4 if len(subject) >= 4 else len(subject)
-    return width >= 2 and any(
-        subject[index : index + width] in original
-        for index in range(0, len(subject) - width + 1)
+    generic = (
+        "明确", "清晰", "完整", "对应", "衔接", "一致", "规范", "闭合", "贯通",
+        "主题", "要素", "流程", "关系", "内容", "定位", "范围", "边界",
     )
+    subject_core = subject
+    for token in generic:
+        subject_core = subject_core.replace(token, "")
+    if len(subject_core) >= 2 and subject_core in original:
+        return True
+    shingles = {
+        subject_core[index : index + 2]
+        for index in range(max(0, len(subject_core) - 1))
+        if len(subject_core[index : index + 2]) == 2
+    }
+    return bool(shingles) and sum(piece in original for piece in shingles) >= min(2, len(shingles))
 
 
 def _internal_issue_summary(internal_claims: list[Hypothesis]) -> tuple[str, str]:
@@ -1426,6 +1501,44 @@ def _rewrite_explanation(
     )
 
 
+def _valid_revision_basis_text(
+    value: str,
+    *,
+    has_external: bool,
+    source_titles: list[str],
+) -> bool:
+    """Accept model-authored public basis when it is specific and display-safe."""
+
+    text = re.sub(r"\s+", " ", value or "").strip()
+    if not 48 <= len(text) <= 420:
+        return False
+    if re.search(
+        r"SECTION_BLOCK|HEADING|DOCUMENT_INTERNAL|Validator|fallback|fact_closed|"
+        r"内部主张|内部意见指出|内部建议指出|(?:task|candidate|scenario|query)_|"
+        r"\[\s*\{|\{\s*\"|相关完整表述|附件\s*\d*[:：]?",
+        text,
+        re.I,
+    ):
+        return False
+    if any(
+        text.count(left) != text.count(right)
+        for left, right in (("（", "）"), ("(", ")"), ("“", "”"), ("《", "》"))
+    ):
+        return False
+    if has_external:
+        mentions_source = any(title and title in text for title in source_titles)
+        return mentions_source or (
+            "依据" in text
+            and any(marker in text for marker in ("资料", "文件", "标准", "来源", "数据", "样本"))
+            and any(marker in text for marker in ("支持", "说明", "表明", "用于", "核对"))
+        )
+    return (
+        "原文" in text
+        and any(marker in text for marker in ("长句", "重复", "衔接", "层次", "句式", "术语", "结构", "标点"))
+        and any(marker in text for marker in ("不使用外部", "未使用外部", "仅依据", "不新增", "保持不变"))
+    )
+
+
 def _fallback_decision(
     paragraph: ParagraphRecord,
     internal_claims: list[Hypothesis],
@@ -1779,13 +1892,41 @@ def judge_paragraphs(
             diagnosis_title = decision.diagnosis_title or fallback_title
             diagnosis_content = decision.diagnosis_content or fallback_content
             revision_reason_plan = decision.revision_reason_plan or fallback_plan
+            selected_titles = list(
+                dict.fromkeys(
+                    str(source.title or "").strip()
+                    for bundle in bundles
+                    for source in bundle.sources
+                    if source.source_id in set(normalized_source_ids)
+                    and str(source.title or "").strip()
+                )
+            )
+            model_basis = decision.revision_basis.strip()
             if normalized_source_ids or structured_result_ids:
-                # Public basis, Rewrite instructions and Validator consume the
-                # same selected-evidence scope contract.
-                revision_basis = fallback_basis
+                # The scope contract remains the machine-readable safety source,
+                # while a valid model-authored explanation is preserved for the
+                # user-facing Basis.  Do not replace good prose merely because
+                # selected evidence exists.
+                revision_basis = (
+                    model_basis
+                    if _valid_revision_basis_text(
+                        model_basis,
+                        has_external=True,
+                        source_titles=selected_titles,
+                    )
+                    else fallback_basis
+                )
                 decision_basis = fallback_basis
             else:
-                revision_basis = decision.revision_basis or fallback_basis
+                revision_basis = (
+                    model_basis
+                    if _valid_revision_basis_text(
+                        model_basis,
+                        has_external=False,
+                        source_titles=[],
+                    )
+                    else fallback_basis
+                )
         decision_metadata = dict(decision.metadata)
         decision_metadata["evidence_scope_contract"] = scope_contract
         decision_metadata["structured_evidence"] = list(

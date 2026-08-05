@@ -59,6 +59,10 @@ from agents.parser import ArgumentLocationError, LlmClient
 from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
 from agents.rewrite import rewrite_paragraphs
+from agents.rewrite.agent import (
+    ParagraphRewriteOutcome,
+    ensure_zero_drop_rewrites,
+)
 from agents.rewrite_loop import (
     FakeRewriteLlmClient,
     RewriteAcceptanceError,
@@ -1622,6 +1626,20 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                     ),
                 )
             }
+            # Explicitly classified non-executable work is accounted for, not
+            # silently dropped.  It must not be forced through Rewrite merely
+            # to keep this metric at zero.
+            for decision in decisions.values():
+                metadata = dict(decision.metadata or {})
+                surviving_actionable_item_ids.update(
+                    str(value)
+                    for value in metadata.get(
+                        "non_executable_internal_claim_ids", []
+                    )
+                    if value
+                )
+                if metadata.get("external_no_safe_allowed_claim"):
+                    surviving_actionable_item_ids.update(decision.external_task_ids)
             actionable_item_ids = (
                 actionable_internal_item_ids | actionable_external_item_ids
             )
@@ -1717,13 +1735,19 @@ def _rewrite_node(agents: Agents) -> NodeFn:
         def body() -> dict[str, object]:
             started = perf_counter()
             decisions = state.get("judgment_decisions", {})
+            paragraph_list = state.get("paragraph_list", [])
             outcome = rewrite(
                 decisions=decisions,
-                paragraph_list=state.get("paragraph_list", []),
+                paragraph_list=paragraph_list,
                 argument_tree=state.get("argument_tree", []),
                 ai_search_bundles=state.get("ai_search_bundles", {}),
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+            )
+            outcome = ensure_zero_drop_rewrites(
+                outcome,
+                decisions=decisions,
+                paragraph_list=paragraph_list,
             )
             elapsed_ms = int((perf_counter() - started) * 1000)
             diagnostics = dict(state.get("retrieval_diagnostics", {}))
@@ -1783,23 +1807,44 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                 patch["errors"] = list(outcome.errors)
             return patch
 
+        def zero_drop_fallback() -> dict[str, object]:
+            decisions = state.get("judgment_decisions", {})
+            paragraph_list = state.get("paragraph_list", [])
+            outcome = ensure_zero_drop_rewrites(
+                ParagraphRewriteOutcome(
+                    diagnostics={
+                        "rewrite_llm_call_count": 0,
+                        "rewrite_call_count": 0,
+                        "rewrite_success_count": 0,
+                        "rewrite_validation_rejection_count": 0,
+                        "rewrite_result_drop_count": 0,
+                        "rewrite_fallback_count": 0,
+                        "rewrite_validator_warning_count": 0,
+                        "rewrite_candidate_corrected_count": 0,
+                        "rewrite_candidate_preserved_after_warning_count": 0,
+                        "rewrite_zero_drop_invariant_violation_count": 0,
+                    }
+                ),
+                decisions=decisions,
+                paragraph_list=paragraph_list,
+            )
+            diagnostics = {
+                **dict(state.get("retrieval_diagnostics", {})),
+                **outcome.diagnostics,
+            }
+            return {
+                "proposed_rewrites": outcome.proposed_rewrites,
+                "rewrite_metadata": {
+                    key: value.model_dump(mode="json")
+                    for key, value in outcome.rewrite_metadata.items()
+                },
+                "rewrite_diagnostics": diagnostics,
+            }
+
         return _guarded(
             "rewrite",
             body,
-            lambda: {
-                "proposed_rewrites": {},
-                "rewrite_metadata": {},
-                "rewrite_diagnostics": {
-                    "rewrite_llm_call_count": 0,
-                    "rewrite_call_count": 0,
-                    "rewrite_success_count": 0,
-                    "rewrite_validation_rejection_count": 0,
-                    "repair_call_count": 0,
-                    "legacy_draft_call_count": 0,
-                    "action_executor_call_count": 0,
-                    "safe_editorial_call_count": 0,
-                },
-            },
+            zero_drop_fallback,
         )
 
     return rewrite_node

@@ -6,9 +6,15 @@ import json
 import re
 import unicodedata
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from typing import Any
 
-from agents.judgment.paragraph import _pass_explanation as _judgment_pass_explanation
+from agents.judgment.paragraph import (
+    _pass_explanation as _judgment_pass_explanation,
+)
+from agents.judgment.paragraph import (
+    _repair_pass_explanation as _judgment_repair_pass_explanation,
+)
 from agents.retrieval.source_quality import web_source_blacklist_reason
 from agents.rewrite_loop.contract import RewriteMetadata
 from api_layer.talent_models import (
@@ -350,6 +356,10 @@ _GENERIC_EXPLANATION_MARKERS = (
     "在保持原意的前提下",
     "优化了表达和逻辑",
     "进行了适当调整",
+    "相关完整表述",
+    "依据原文内部工作项与段落一致性检查",
+    "已移除或恢复校验发现的高风险改动",
+    "已采用事实封闭的保守编辑",
 )
 
 _USER_FACING_TECHNICAL_PATTERNS = (
@@ -369,6 +379,14 @@ _USER_FACING_TECHNICAL_PATTERNS = (
     r"\b(?:hypothesis|candidate|task|scenario|tool|structured_result)_(?:id|name)\s*[:=][^，。；\s]+",
     r"\bredis(?:_key|\s+key)?\s*[:=][^，。；\s]+",
     r"\bhypoargus:structured:[^\s，。；]+",
+    r"\bDOCUMENT_INTERNAL\b",
+    r"\bValidator\b",
+    r"\bfallback\b",
+    r"\bfact_closed\b",
+    r"\bvalidator_subrule\b",
+    r"事实封闭修订",
+    r"内部意见指出",
+    r"内部建议指出",
 )
 
 _PASS_PRESERVATION_CONCLUSION_RE = re.compile(
@@ -397,6 +415,37 @@ def _deduplicate_user_facing_sentences(value: str) -> str:
         preservation_seen = preservation_seen or is_preservation
         result.append(sentence if sentence[-1] in "。！？" else f"{sentence}。")
     return "".join(result)
+
+
+def _deduplicate_user_facing_clauses(value: str) -> str:
+    sentences = re.findall(r"[^。！？]+[。！？]?", value or "")
+    cleaned: list[str] = []
+    for sentence in sentences:
+        ending = sentence[-1] if sentence and sentence[-1] in "。！？" else ""
+        body = sentence[:-1] if ending else sentence
+        clauses = [row.strip(" ，；：") for row in re.split(r"[；]+", body) if row.strip(" ，；：")]
+        unique: list[str] = []
+        for clause in clauses:
+            clause = re.sub(
+                r"^(但|但是|然而)[，、]?",
+                "",
+                clause,
+            ) if not unique else clause
+            clause = re.sub(
+                r"(异地来源只能保留为有归属的参考)[，；]\1",
+                r"\1",
+                clause,
+            )
+            normalized = re.sub(r"[\s，。；：、！？]", "", clause)
+            if not normalized or any(
+                normalized == re.sub(r"[\s，。；：、！？]", "", existing)
+                for existing in unique
+            ):
+                continue
+            unique.append(clause)
+        if unique:
+            cleaned.append("；".join(unique) + (ending or "。"))
+    return "".join(cleaned)
 
 
 def _sanitize_user_facing_text(value: object) -> tuple[str, int]:
@@ -437,6 +486,8 @@ def _sanitize_user_facing_text(value: object) -> tuple[str, int]:
     text, count = re.subn(r"\{\s*\"[^\n]{20,}?\}", "结构化样本结果", text)
     changed += count
     text = re.sub(r"([，；：])\s*[，；：]+", r"\1", text)
+    text = text.replace("所选公开资料所选公开资料", "所选公开资料")
+    text = re.sub(r"^(?:但|但是|然而)[，、]?", "", text)
     text = re.sub(r"“\s*”|\"\s*\"", "", text)
     text = re.sub(r"\s+([，。；：])", r"\1", text)
     text = re.sub(r"([，；：])([。])", r"\2", text)
@@ -444,11 +495,21 @@ def _sanitize_user_facing_text(value: object) -> tuple[str, int]:
     if text.count("“") != text.count("”"):
         text = text.replace("“", "").replace("”", "")
         changed += 1
+    if text.count('"') % 2:
+        text = text.replace('"', "")
+        changed += 1
+    if text.count("'") % 2:
+        text = text.replace("'", "")
+        changed += 1
     if text.endswith(("……", "...")):
         text = text.rstrip("…. ")
         changed += 1
     text, count = re.subn(r"。\s*[”\"]\s*。", "”。", text)
     changed += count
+    clause_deduplicated = _deduplicate_user_facing_clauses(text)
+    if clause_deduplicated != text:
+        changed += 1
+        text = clause_deduplicated
     deduplicated = _deduplicate_user_facing_sentences(text)
     if deduplicated != text:
         changed += 1
@@ -541,22 +602,209 @@ def _explanation_excerpt(value: object, limit: int = 76) -> str:
 
 def _is_generic_explanation(value: str) -> bool:
     text = re.sub(r"\s+", "", value or "")
-    return not text or (
-        len(text) <= 52
-        and any(marker.replace(" ", "") in text for marker in _GENERIC_EXPLANATION_MARKERS)
+    unconditional = (
+        "相关完整表述",
+        "依据原文内部工作项与段落一致性检查",
     )
+    return (
+        not text
+        or any(marker in text for marker in unconditional)
+        or (
+            len(text) <= 72
+            and any(
+                marker.replace(" ", "") in text
+                for marker in _GENERIC_EXPLANATION_MARKERS
+            )
+        )
+    )
+
+
+def _paragraph_explanation_topic(value: str) -> str:
+    heading = next(
+        (
+            re.sub(r"^#{1,6}\s*", "", line.strip()).strip(" ，。；：、")
+            for line in (value or "").splitlines()
+            if line.strip().startswith("#")
+        ),
+        "",
+    )
+    if heading:
+        return heading
+    units = [
+        row.strip(" ，。；：、")
+        for row in re.split(r"[。！？；\n]+", value or "")
+        if row.strip(" ，。；：、")
+    ]
+    if not units:
+        return "本段内容"
+    clauses = [
+        row.strip(" ，。；：、")
+        for row in re.split(r"[，,：:]+", units[0])
+        if row.strip(" ，。；：、")
+    ]
+    return next((row for row in clauses if 4 <= len(row) <= 36), "本段核心内容")
+
+
+def _paragraph_basis_anchors(value: str, maximum: int = 2) -> list[str]:
+    body = re.sub(r"(?m)^\s*#{1,6}\s*[^\n]+\n?", "", value or "", count=1)
+    units = [
+        row.strip(" ，。；：、")
+        for row in re.split(r"[。！？；\n]+", body)
+        if row.strip(" ，。；：、")
+    ]
+    anchors: list[str] = []
+    for unit in units:
+        clauses = [
+            row.strip(" ，。；：、")
+            for row in re.split(r"[，,：:]+", unit)
+            if row.strip(" ，。；：、")
+        ]
+        candidate = next((row for row in clauses if 6 <= len(row) <= 52), "")
+        if candidate and candidate not in anchors:
+            anchors.append(candidate)
+        if len(anchors) >= maximum:
+            break
+    return anchors
+
+
+def _change_fragments(original_text: str, proposed_text: str) -> tuple[str, str]:
+    """Return complete changed units; never manufacture a sliced fragment."""
+
+    def containing_unit(text: str, start: int, end: int) -> str:
+        left = max((text.rfind(mark, 0, start) for mark in "\n。！？；，"), default=-1)
+        right_candidates = [
+            position
+            for mark in "\n。！？；，"
+            if (position := text.find(mark, max(start, end))) >= 0
+        ]
+        right = min(right_candidates) + 1 if right_candidates else len(text)
+        unit = text[left + 1 : right].strip(" \r\n，。；：、")
+        return unit if 4 <= len(unit) <= 58 else ""
+
+    matcher = SequenceMatcher(a=original_text or "", b=proposed_text or "", autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        raw_old = (original_text or "")[i1:i2]
+        raw_new = (proposed_text or "")[j1:j2]
+        meaningful = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", f"{raw_old}{raw_new}")
+        if not meaningful:
+            continue
+        old = containing_unit(original_text or "", i1, i2)
+        new = containing_unit(proposed_text or "", j1, j2)
+        if old and new:
+            return old, new
+    return "", ""
+
+
+def _diff_profile(original_text: str, proposed_text: str) -> dict[str, object]:
+    def units(value: str) -> list[str]:
+        body = re.sub(r"(?m)^\s*#{1,6}\s*[^\n]+\n?", "", value or "", count=1)
+        return [
+            row.strip(" \r\n，。；：、")
+            for row in re.split(r"[。！？；\n]+", body)
+            if 6 <= len(row.strip(" \r\n，。；：、")) <= 72
+        ]
+
+    original_units = units(original_text)
+    proposed_units = units(proposed_text)
+    normalize = lambda value: re.sub(  # noqa: E731
+        r"[^\u4e00-\u9fffA-Za-z0-9]", "", value or ""
+    ).casefold()
+    original_norms = [normalize(value) for value in original_units]
+    proposed_norms = [normalize(value) for value in proposed_units]
+    removed = [
+        value for value, normalized in zip(original_units, original_norms, strict=False)
+        if normalized not in set(proposed_norms)
+    ]
+    added = [
+        value for value, normalized in zip(proposed_units, proposed_norms, strict=False)
+        if normalized not in set(original_norms)
+    ]
+    original_heading = next(
+        (line.strip() for line in original_text.splitlines() if line.strip().startswith("#")),
+        "",
+    )
+    proposed_heading = next(
+        (line.strip() for line in proposed_text.splitlines() if line.strip().startswith("#")),
+        "",
+    )
+    return {
+        "semantic_equal": _normalized_rewrite_text(original_text) == _normalized_rewrite_text(proposed_text),
+        "original_units": original_units,
+        "proposed_units": proposed_units,
+        "removed": removed,
+        "added": added,
+        "title_changed": bool(original_heading and original_heading != proposed_heading),
+    }
+
+
+def _summary_matches_final_diff(
+    summary: str,
+    original_text: str,
+    proposed_text: str,
+) -> bool:
+    profile = _diff_profile(original_text, proposed_text)
+    if not summary or _contains_user_facing_technical_text(summary):
+        return False
+    if summary.count("“") != summary.count("”") or summary.count('"') % 2 or summary.count("'") % 2:
+        return False
+    if not profile["title_changed"] and re.search(r"(?:标题|题目).{0,12}(?:修改|调整|变更|替换|改为)", summary):
+        return False
+    added = list(profile["added"])
+    removed = list(profile["removed"])
+    if re.search(r"(?:补充|新增|增加|加入|引入)了", summary) and (not added or removed):
+        return False
+    if re.search(r"(?:删除|移除|删去)了", summary) and (not removed or added):
+        return False
+    if "拆分" in summary and len(list(profile["proposed_units"])) <= len(list(profile["original_units"])):
+        return False
+    if "合并" in summary and len(list(profile["proposed_units"])) >= len(list(profile["original_units"])):
+        return False
+    if profile["semantic_equal"] and re.search(r"补充|新增|增加|删除|移除|恢复.*(?:数值|要求)", summary):
+        return False
+    return True
 
 
 def _fallback_revision_reason(
     original_text: str,
     proposed_text: str,
+    metadata: RewriteMetadata | None = None,
+    judgment: ParagraphJudgmentDecision | None = None,
 ) -> str:
-    original = _explanation_excerpt(original_text, 62)
-    proposed = _explanation_excerpt(proposed_text, 62)
+    topic = _paragraph_explanation_topic(original_text)
+    profile = _diff_profile(original_text, proposed_text)
+    old, new = _change_fragments(original_text, proposed_text)
+    issue = (
+        judgment.diagnosis_title.strip()
+        if judgment is not None and judgment.diagnosis_title
+        else topic
+    )
+    issue, _ = _sanitize_user_facing_text(issue)
+    issue = issue.rstrip("。") or topic
+    if profile["semantic_equal"]:
+        before = len(list(profile["original_units"]))
+        after = len(list(profile["proposed_units"]))
+        action = (
+            "拆分了原文中的过载句，使既有信息分别成句"
+            if after > before
+            else "合并了语义紧密的句子，减少重复衔接"
+            if before > after
+            else "调整了标点、句界或段内停顿，未补充或删除实质内容"
+        )
+    elif old and new:
+        action = f"将“{old}”调整为“{new}”"
+    elif profile["added"] and not profile["removed"]:
+        action = f"补充了“{list(profile['added'])[0]}”"
+    elif profile["removed"] and not profile["added"]:
+        action = f"删除了“{list(profile['removed'])[0]}”"
+    elif profile["title_changed"]:
+        action = "调整了标题，并同步保持正文主题一致"
+    else:
+        action = "重新组织了原文已有措辞与句间衔接"
     return (
-        f"原文“{original}”存在已确认的局部表达或依据衔接问题。"
-        f"本次已将相关内容调整为“{proposed}”，完成了对应表述的替换与衔接；"
-        "未受影响的主体、明确数值、适用范围和规范强度均保持不变。"
+        f"为处理“{issue}”所指向的问题，{action}；"
+        "原有主体、数值、职责、适用范围和规范强度保持不变。"
     )
 
 
@@ -574,29 +822,21 @@ def _revision_reason(
     has_future_plan_language = bool(
         re.search(r"计划(?:补充|调整|修改)|建议后续|拟通过|可考虑", applied)
     )
-    original_heading = next(
-        (line.strip() for line in (original_text or "").splitlines() if line.strip().startswith("#")),
-        "",
-    )
-    proposed_heading = next(
-        (line.strip() for line in (proposed_text or "").splitlines() if line.strip().startswith("#")),
-        "",
-    )
-    falsely_claims_title_change = bool(
-        original_heading
-        and original_heading == proposed_heading
-        and re.search(r"(?:标题|题目|heading).{0,12}(?:修改|调整|变更|替换|改为)", applied, re.I)
-    )
     used_fallback = bool(
         metadata is None
-        or metadata.applied_change_summary_fallback
         or _is_generic_explanation(applied)
         or has_future_plan_language
-        or falsely_claims_title_change
         or _contains_user_facing_technical_text(applied)
+        or not _summary_matches_final_diff(applied, original_text, proposed_text)
     )
     if used_fallback:
-        return _fallback_revision_reason(original_text, proposed_text), True
+        reason = _fallback_revision_reason(
+            original_text,
+            proposed_text,
+            metadata,
+            judgment,
+        )
+        return reason, True
     if not any(marker in applied for marker in ("保留", "保持", "未改变", "不变")):
         protected = [
             _explanation_excerpt(value, 28)
@@ -612,15 +852,63 @@ def _revision_reason(
     return applied, False
 
 
+def _usable_basis_value(value: object) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip(" ，。；：、")
+    if len(text) > 88:
+        text = next(
+            (
+                row.strip(" ，。；：、")
+                for row in re.split(r"[。！？；，,]+", text)
+                if 6 <= len(row.strip(" ，。；：、")) <= 72
+            ),
+            "",
+        )
+    if (
+        len(text) < 6
+        or "相关完整表述" in text
+        or re.fullmatch(r"附件\s*\d*[:：]?", text)
+        or _contains_user_facing_technical_text(text)
+    ):
+        return ""
+    return text
+
+
 def _fallback_revision_basis(
     *,
     rewrite_type: RewriteType,
     paragraph: ParagraphRecord,
+    judgment: ParagraphJudgmentDecision | None,
     source_ids: list[str],
     source_by_id: dict[str, Source],
     structured_result_ids: list[str],
     structured_by_id: dict[str, dict[str, Any]],
 ) -> str:
+    contract = dict(
+        judgment.metadata.get("evidence_scope_contract") or {}
+        if judgment is not None
+        else {}
+    )
+    claims = list(
+        dict.fromkeys(
+            claim
+            for claim in (
+                _usable_basis_value(value)
+                for value in (contract.get("allowed_evidence_claims") or [])
+            )
+            if claim
+        )
+    )
+    limitations = list(
+        dict.fromkeys(
+            limit
+            for limit in (
+                _usable_basis_value(value)
+                for value in (contract.get("forbidden_transfers") or [])
+            )
+            if limit
+        )
+    )
+    topic = _paragraph_explanation_topic(paragraph.original_content)
     if structured_result_ids:
         rows = [structured_by_id[value] for value in structured_result_ids if value in structured_by_id]
         if rows:
@@ -661,18 +949,38 @@ def _fallback_revision_basis(
             if counts:
                 parts.append(f"展示样本共{sum(counts)}条")
             result = "，".join(parts) or f"当前查询返回{int(row.get('row_count') or 0)}条样本记录"
+            dimensions = list(
+                dict(contract.get("scope_constraints") or {}).get(
+                    "structured_dimensions", []
+                )
+                or []
+            )
+            support = f"；可直接使用“{'；'.join(claims[:2])}”" if claims else ""
+            dimension_text = (
+                f"，查询维度为{'、'.join(str(value) for value in dimensions)}"
+                if dimensions
+                else ""
+            )
+            boundary = "；".join(limitations[:2]) or "结果只反映已收录样本，不能代表未覆盖总体"
             return (
-                f"依据当前数据库样本，{result}。这些数据可用于补充当前段落中的区域或行业观察，"
-                "但只反映已收录样本，不能代表未覆盖地区、机构、月份、全部企业或总体薪资水平。"
+                f"依据当前数据库为“{topic}”返回的样本，{result}{dimension_text}{support}。"
+                f"{boundary}。"
             )
     selected_sources = [source_by_id[value] for value in source_ids if value in source_by_id]
     if selected_sources:
         selected = selected_sources[:2]
-        titles = "、".join(
-            f"“{_explanation_excerpt(source.title or source.origin or '公开资料', 34)}”"
+        contract_titles = [
+            _usable_basis_value(value)
+            for value in (contract.get("selected_source_titles") or [])
+        ]
+        source_titles = [
+            _usable_basis_value(source.title or source.origin or "")
             for source in selected
-        )
-        support = "；".join(_explanation_excerpt(source.snippet, 58) for source in selected)
+        ]
+        title_values = list(
+            dict.fromkeys(value for value in [*contract_titles, *source_titles] if value)
+        )[:2]
+        titles = "、".join(f"“{value}”" for value in title_values) or "所选公开资料"
         authority_text = " ".join(
             f"{source.title} {source.origin} {source.locator}" for source in selected
         )
@@ -685,20 +993,33 @@ def _fallback_revision_basis(
             if any(marker in authority_text for marker in ("大学", "学院", "学校", "教务处"))
             else "公开资料"
         )
-        return (
-            f"依据{authority}{titles}，资料明确支持“{support}”，可用于补充当前段落的相关依据。"
-            "其中地方或院校做法只适用于其明确地区、教育层次、机构类型和政策权限，不能直接写成当前地区、"
-            "高职专科或本校的普遍规则，也不用于改变原文未被证据否定的对象、数值或更严格要求。"
+        if claims:
+            boundary = "；".join(limitations[:2]) or (
+                "资料只适用于其明确地区、教育层次、机构类型和政策权限"
+            )
+            return (
+                f"依据{authority}{titles}，可安全用于“{topic}”的内容是“{'；'.join(claims[:2])}”。"
+                f"本次仅在这一证据范围内组织表述；{boundary}。"
+            )
+        anchors = _paragraph_basis_anchors(paragraph.original_content)
+        anchor_text = "、".join(f"“{value}”" for value in anchors) or f"“{topic}”"
+        boundary = "；".join(limitations[:2]) or (
+            "资料的地区、教育层次、机构类型或政策权限与当前段落未形成可直接迁移的结论"
         )
-    original = _explanation_excerpt(paragraph.original_content, 112)
+        return (
+            f"所选{authority}{titles}用于核对“{topic}”，但当前没有形成可安全写入本段的适用结论。"
+            f"最终修订只依据原文已有的{anchor_text}处理表达；{boundary}，所选来源不作为新增事实依据。"
+        )
+    anchors = _paragraph_basis_anchors(paragraph.original_content)
+    anchor_text = "与".join(f"“{value}”" for value in anchors) or f"“{topic}”"
     route = (
         "审慎性与内部一致性"
         if rewrite_type is RewriteType.JUDGMENT_DRIVEN
         else "结构、语义衔接与重复表达"
     )
     return (
-        f"依据原文“{original}”开展{route}检查。修改仅处理原文可见的组织和表达问题，"
-        "未使用外部资料，也不授权新增政策、数据、事实或改变原有规范强度。"
+        f"依据“{topic}”原文已经写明的{anchor_text}开展{route}检查。"
+        "最终修订只处理这些既有内容的组织和表达，不使用外部资料，也不新增政策、数据、事实或改变原有规范强度。"
     )
 
 
@@ -713,7 +1034,7 @@ def _revision_basis(
     structured_result_ids: list[str],
     structured_by_id: dict[str, dict[str, Any]],
 ) -> tuple[str, bool]:
-    candidate = (
+    raw_candidate = (
         metadata.revision_basis
         if metadata is not None and metadata.revision_basis
         else judgment.revision_basis
@@ -722,9 +1043,12 @@ def _revision_basis(
         if judgment is not None
         else ""
     ).strip()
+    candidate, _ = _sanitize_user_facing_text(raw_candidate)
     candidate_is_clean = (
         not _is_generic_explanation(candidate)
-        and not _contains_user_facing_technical_text(candidate)
+        and not _contains_user_facing_technical_text(raw_candidate)
+        and not re.match(r"^(?:但|但是|然而)", candidate)
+        and "所选公开资料所选公开资料" not in raw_candidate
     )
     if structured_result_ids:
         candidate_is_adequate = (
@@ -736,8 +1060,8 @@ def _revision_basis(
     elif source_ids:
         candidate_is_adequate = (
             candidate_is_clean
-            and "依据" in candidate
-            and any(marker in candidate for marker in ("支持", "可用于", "适用"))
+            and any(marker in candidate for marker in ("依据", "所选资料", "所选外部资料"))
+            and any(marker in candidate for marker in ("支持", "可用于", "适用", "核对", "不作为新增事实依据"))
             and any(
                 marker in candidate
                 for marker in (
@@ -760,17 +1084,16 @@ def _revision_basis(
         )
     if candidate_is_adequate:
         return candidate, False
-    return (
-        _fallback_revision_basis(
-            rewrite_type=rewrite_type,
-            paragraph=paragraph,
-            source_ids=source_ids,
-            source_by_id=source_by_id,
-            structured_result_ids=structured_result_ids,
-            structured_by_id=structured_by_id,
-        ),
-        True,
+    fallback = _fallback_revision_basis(
+        rewrite_type=rewrite_type,
+        paragraph=paragraph,
+        judgment=judgment,
+        source_ids=source_ids,
+        source_by_id=source_by_id,
+        structured_result_ids=structured_result_ids,
+        structured_by_id=structured_by_id,
     )
+    return fallback, True
 
 
 def _public_diagnosis_content(
@@ -1531,17 +1854,26 @@ class DiagnosisResultProjector:
         legacy_revision_paragraph_ids: set[str] = set()
         for paragraph in paragraphs:
             paragraph_id = paragraph.paragraph_id
+            is_mandatory_rewrite = bool(
+                (judgment := paragraph_judgments.get(paragraph_id)) is not None
+                and judgment.rewrite_required
+                and judgment.rewrite_type is not None
+            )
             proposed_text = _sanitize_public_rewrite_text(
                 proposed.get(paragraph_id) or ""
             )
             if not proposed_text:
+                if is_mandatory_rewrite:
+                    raise ResultProjectionError(
+                        f"Judgment REWRITE 段落缺少零丢失 Rewrite 结果: {paragraph_id}"
+                    )
                 continue
             # Persisted jobs may contain proposals created before the current
             # quality gate. Never expose unchanged or punctuation-only text as
             # a user-visible revision, and never count it as successful.
             if _normalized_rewrite_text(
                 paragraph.original_content
-            ) == _normalized_rewrite_text(proposed_text):
+            ) == _normalized_rewrite_text(proposed_text) and not is_mandatory_rewrite:
                 continue
             metadata = rewrite_metadata.get(paragraph_id)
             is_direct_rewrite = bool(
@@ -1720,6 +2052,20 @@ class DiagnosisResultProjector:
                     related_source_ids=related_source_ids,
                     structured_result_ids=structured_result_ids,
                 )
+            )
+
+        mandatory_rewrite_ids = {
+            paragraph_id
+            for paragraph_id, judgment in paragraph_judgments.items()
+            if judgment.rewrite_required and judgment.rewrite_type is not None
+        }
+        missing_revision_ids = mandatory_rewrite_ids.difference(
+            revision_by_paragraph
+        )
+        if missing_revision_ids:
+            raise ResultProjectionError(
+                "零丢失 Rewrite 不变量未闭合，缺少 Revision: "
+                f"{sorted(missing_revision_ids)}"
             )
 
         # Every substantive revision receives a diagnosis tied to the exact
@@ -1994,6 +2340,32 @@ class DiagnosisResultProjector:
             diagnosis_ids_by_paragraph.setdefault(paragraph_id, []).append(
                 diagnosis_id
             )
+
+        # PASS explanations cannot participate in Judgment.  Normalize them
+        # only after every decision and Revision has been frozen so this
+        # quality guard cannot change KEEP/REWRITE routing or output counts.
+        for diagnosis in diagnoses:
+            if diagnosis.status is not DiagnosisStatus.PASS:
+                continue
+            judgment = paragraph_judgments.get(diagnosis.paragraph_id)
+            paragraph = paragraph_by_id.get(diagnosis.paragraph_id)
+            if (
+                paragraph is None
+                or judgment is None
+                or judgment.rewrite_required
+            ):
+                continue
+            title, content, used_fallback = _judgment_repair_pass_explanation(
+                paragraph,
+                diagnosis.title,
+                diagnosis.content,
+            )
+            if title == diagnosis.title and content == diagnosis.content:
+                continue
+            if used_fallback and not _is_generic_explanation(diagnosis.content):
+                generic_diagnosis_fallback_count += 1
+            diagnosis.title = clean_title(title)
+            diagnosis.content = clean_diagnosis_content(content)
 
         diagnosis_by_id = {row.diagnosis_id: row for row in diagnoses}
         for diagnosis in diagnoses:

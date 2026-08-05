@@ -192,6 +192,69 @@ def _with_all_internal_items(
     )
 
 
+_ADDITIVE_INSTRUCTION_RE = re.compile(
+    r"(?:新增|增加|添加|增设|引入|建立|设立|创建|补充(?!说明)|制定|配备|"
+    r"add|introduce|establish|create|set\s+up|supplement)",
+    re.I,
+)
+_NEW_FACT_OBJECT_RE = re.compile(
+    r"(?:机制|委员会|措施|政策|制度|流程|程序|门槛|阈值|课程|证书|技术|地区|"
+    r"机构|岗位|责任|职责|补贴|津贴|标准|日期|学分|学时|考核|审批|评审|备案)"
+)
+
+
+def _normalize_fact_closed_instruction(
+    instruction: str,
+    internal_claims: list[Hypothesis],
+    paragraph: ParagraphRecord,
+) -> tuple[str, list[str]]:
+    """Turn fact-closed requests into executable editorial operations.
+
+    Additive wording is never forwarded to Rewrite.  Items asking for a new
+    institutional object absent from the paragraph remain observable as
+    conflicts, while the paragraph keeps its existing Judgment disposition.
+    """
+
+    original = paragraph.original_content.casefold()
+    conflicts: list[str] = []
+    candidates = [("decision_instruction", instruction), *(
+        (claim.hypothesis_id, claim.text) for claim in internal_claims
+    )]
+    for item_id, value in candidates:
+        if not _ADDITIVE_INSTRUCTION_RE.search(value or ""):
+            continue
+        objects = {
+            match.group(0).casefold()
+            for match in _NEW_FACT_OBJECT_RE.finditer(value or "")
+        }
+        if objects and any(atom not in original for atom in objects):
+            conflicts.append(item_id)
+
+    normalized = (
+        "执行事实封闭的段落编辑：仅可合并重复表述、拆分过载句、调整原有要素顺序、"
+        "澄清指代和衔接、统一原文已有术语，并且只可显化原文直接蕴含的关系；"
+        "不得新增原文没有的措施、机制、主体、职责、流程、门槛、日期、数值或外部事实。"
+    )
+    conflict_set = set(conflicts)
+    executable_items = [
+        _short(claim.text, 96)
+        for claim in internal_claims
+        if claim.hypothesis_id not in conflict_set and _short(claim.text, 96)
+    ]
+    if executable_items:
+        normalized += (
+            "处理重点仅限于原文可支持的以下表达问题："
+            + "；".join(executable_items)
+            + "。"
+        )
+    if conflicts:
+        normalized += (
+            "内部事项中的新增内容请求缺少可用事实依据，不得执行该新增动作；"
+            "仍只对原文已有内容进行上述编辑。"
+        )
+    return normalized, list(dict.fromkeys(conflicts))
+
+
 def _short(value: object, limit: int = 72) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip(" ，。；：、")
     text = re.sub(r"(?m)^\s*#{1,6}\s*", "", text)
@@ -236,12 +299,23 @@ def _specific_pass_title(paragraph: ParagraphRecord, kind: str) -> str:
         )
         if subject_match:
             topic = subject_match.group(1).strip(" ，。；：、") or topic
-    suffix = {
-        "HEADING": "主题与层级定位清晰",
-        "TABLE": "数据维度对应清晰",
-        "LIST": "条目分类覆盖完整",
-        "SECTION_BLOCK": "要素与流程衔接完整",
-    }.get(kind, "论述关系完整")
+    text = paragraph.original_content
+    if kind == "HEADING":
+        suffix = "并列范围清楚" if re.search(r"[与及、]", topic) else "章节指向明确"
+    elif kind == "TABLE":
+        suffix = "表头与数据口径对应"
+    elif kind == "LIST":
+        suffix = "分类边界与并列关系清楚"
+    elif any(marker in text for marker in ("评价", "审核", "监控", "改进", "反馈")):
+        suffix = "评价与反馈关系闭合"
+    elif any(marker in text for marker in ("课程", "教学", "实训", "能力")):
+        suffix = "内容与培养目标对应"
+    elif any(marker in text for marker in ("要求", "规定", "必须", "须", "不得")):
+        suffix = "要求与适用边界明确"
+    elif any(marker in text for marker in ("档案", "记录", "材料", "历史")):
+        suffix = "材料与留痕关系明确"
+    else:
+        suffix = "核心要点衔接清楚"
     candidate = f"{topic}{suffix}"
     if len(candidate) <= 40:
         return candidate
@@ -344,40 +418,62 @@ def _paragraph_elements(paragraph: ParagraphRecord) -> list[str]:
 
 def _pass_explanation(paragraph: ParagraphRecord) -> tuple[str, str]:
     kind = _paragraph_kind(paragraph)
-    elements = _paragraph_elements(paragraph)
+    elements = [value for value in _paragraph_elements(paragraph) if len(value) <= 58]
     first = elements[0] if elements else _heading_topic(paragraph)
-    second = elements[1] if len(elements) > 1 else "原有信息边界"
     title = _specific_pass_title(paragraph, kind)
-    named = "、".join(f"“{value}”" for value in elements[:4]) or f"“{first}”"
+
+    def quote(value: str) -> str:
+        return f"“{value.replace('“', '‘').replace('”', '’')}”"
+
+    named = "、".join(quote(value) for value in elements[:4]) or quote(first)
+    text = paragraph.original_content
     if kind == "HEADING":
         content = (
-            f"“{first}”作为{second}，能够直接概括本节讨论对象并明确其在全文中的位置。"
-            "标题用语集中、层次自然，没有混入正文论证或重复下级内容，能够稳定承接所属章节。"
-            "现有主题和层级均无须调整，因此应保留原标题。"
+            f"“{first}”准确标示了本节的讨论主题及其章节位置。"
+            "标题的概念范围与当前层级相符，没有混入正文结论，读者可以据此识别后续内容边界。"
+            "现有标题无需承担额外论证功能，应保留原标题。"
         )
     elif kind == "TABLE":
         content = (
-            f"该表围绕{named}组织信息，表头、数据项和比较口径能够逐列对应。"
-            "行列关系清楚，现有单位与范围没有相互冲突，读者可以直接完成横向比较和逐项核对。"
-            "继续调整不会增加有效信息，因此建议保留原表。"
+            f"该表完整呈现{named}等可核对维度，表头、数据项与行列位置能够对应。"
+            "现有单位、统计范围和比较口径未见相互冲突，既可逐项读取，也可横向核对。"
+            "表格信息结构已经满足阅读与复核需要，应保留原表。"
         )
     elif kind == "LIST":
         content = (
-            f"该清单并列呈现{named}，各条目的对象和功能彼此区分。"
-            "这些条目共同形成边界清楚的分类集合，没有明显交叉、重复或缺项。"
-            "分类边界已经清楚，无须通过改写重新组织，建议保留原清单。"
+            f"该清单并列列出{named}，各项均以完整条目表达对象或职责。"
+            "条目层级一致、分类边界可辨，彼此之间未见明显重叠，也没有破坏整体覆盖的关键缺项。"
+            "现有清单可直接作为分类说明，应保留原清单。"
+        )
+    elif any(marker in text for marker in ("评价", "审核", "监控", "改进", "反馈")):
+        content = (
+            f"本节围绕“{_heading_topic(paragraph)}”具体说明了{named}。"
+            "这些要素从评价依据推进到执行、记录或反馈，能够形成可追踪的闭环，且未见责任或范围冲突。"
+            "现有论证已覆盖该机制的关键环节，应保留原文。"
+        )
+    elif any(marker in text for marker in ("课程", "教学", "实训", "能力")):
+        content = (
+            f"本节围绕“{_heading_topic(paragraph)}”完整呈现{named}。"
+            "课程或教学内容与所要形成的知识、能力或学习结果能够相互对应，主要要素之间不存在明显断层。"
+            "现有内容已足以说明培养逻辑，应保留原文。"
+        )
+    elif any(marker in text for marker in ("要求", "规定", "必须", "须", "不得")):
+        content = (
+            f"本节针对“{_heading_topic(paragraph)}”明确列出{named}。"
+            "相关表述能够对应适用对象、具体要求及执行边界，未见关键条件遗漏或规范强度冲突。"
+            "现有要求具备直接执行和核对基础，应保留原文。"
         )
     elif kind == "SECTION_BLOCK":
         content = (
-            f"本节围绕“{_heading_topic(paragraph)}”展开，重点涵盖{named}。"
-            "各部分从主要要求推进到实施、程序或适用边界，形成前后衔接的完整说明。"
-            "现有内容未发现关键环节缺失、要求冲突或范围扩张，因此建议保留原文。"
+            f"本节围绕“{_heading_topic(paragraph)}”依次说明{named}。"
+            "这些要素从主题界定推进到具体安排与结果说明，能够共同支撑本节结论，未见关键关系断裂。"
+            "现有段落已经形成完整说明，应保留原文。"
         )
     else:
         content = (
-            f"原文围绕{named}展开，核心表述、补充说明和适用边界能够相互对应。"
-            "各项内容在对象、条件和结果之间衔接完整，没有出现关键要素遗漏或要求冲突。"
-            "现有文字已经足以支撑读者理解，因此建议保留原文。"
+            f"原文围绕“{_heading_topic(paragraph)}”说明{named}。"
+            "主要信息在对象、条件和结论之间能够相互印证，未见关键要素遗漏、前后冲突或范围扩张。"
+            "现有论述已足以支撑读者理解，应保留原文。"
         )
     return title, content
 
@@ -396,6 +492,16 @@ def _valid_pass_semantics(title: str, content: str) -> bool:
         return False
     if re.search(r"(?:等\s*[—>-]|[—>-]\s*等)|(?:例如|同时|其中)等", content):
         return False
+    # PASS wording is downstream metadata for an already frozen KEEP decision.
+    # Any request for another edit contradicts that decision, even if the
+    # response later appends a stock preservation sentence.
+    if re.search(
+        r"(?:需要|需|应当|应|建议)(?:根据[^。；]{0,24})?"
+        r"(?:进一步|继续|适当)?(?:调整|修改|优化|补充|完善|明确|改进|纠正|修订|处理|关注)|"
+        r"(?<!不)存在[^。；]{0,30}(?:问题|不足|缺失|冲突)",
+        content,
+    ):
+        return False
     if any(
         content.count(left) != content.count(right)
         for left, right in (("（", "）"), ("(", ")"), ("“", "”"), ("《", "》"))
@@ -404,6 +510,75 @@ def _valid_pass_semantics(title: str, content: str) -> bool:
     return any(
         marker in content
         for marker in ("保留原文", "保留原标题", "保留原表", "保留原清单", "无需修改", "无须调整", "维持现有表述")
+    )
+
+
+def _repair_pass_explanation(
+    paragraph: ParagraphRecord,
+    title: str,
+    content: str,
+) -> tuple[str, str, bool]:
+    """Preserve usable Judgment semantics and repair only their PASS conclusion."""
+
+    clean_title = re.sub(r"\s+", " ", title or "").strip()
+    clean_content = re.sub(r"\s+", " ", content or "").strip()
+    contradictory = bool(
+        re.search(
+            r"(?:需要|需|应当|应|建议)(?:根据[^。；]{0,24})?"
+            r"(?:进一步|继续|适当)?(?:调整|修改|优化|补充|完善|明确|改进|纠正|修订|处理|关注)|"
+            r"(?<!不)存在[^。；]{0,30}(?:问题|不足|缺失|冲突)",
+            clean_content,
+        )
+    )
+    malformed = (
+        not clean_title
+        or not clean_content
+        or len(clean_title) > 40
+        or len(clean_content) < 42
+        or contradictory
+        or re.search(
+            r"SECTION_BLOCK|HEADING|事项\s*\d+|(?:task|candidate|scenario|query)_|"
+            r"\[\s*\{|\{\s*\"",
+            f"{clean_title} {clean_content}",
+            re.I,
+        )
+        or any(
+            clean_content.count(left) != clean_content.count(right)
+            for left, right in (("（", "）"), ("(", ")"), ("“", "”"), ("《", "》"))
+        )
+        or not _pass_title_matches_paragraph(paragraph, clean_title)
+    )
+    if malformed:
+        fallback_title, fallback_content = _pass_explanation(paragraph)
+        return fallback_title, fallback_content, True
+    if not _valid_pass_semantics(clean_title, clean_content):
+        conclusion = {
+            "HEADING": "上述主题与层级无需调整，应保留原标题。",
+            "TABLE": "上述表格关系无需调整，应保留原表。",
+            "LIST": "上述分类关系无需调整，应保留原清单。",
+        }.get(_paragraph_kind(paragraph), "上述内容未形成可执行缺口，应保留原文。")
+        clean_content = f"{clean_content.rstrip('。！？；')}。{conclusion}"
+    return clean_title, clean_content, False
+
+
+def _pass_title_matches_paragraph(paragraph: ParagraphRecord, title: str) -> bool:
+    """Reject fluent but unrelated PASS titles without changing KEEP itself."""
+
+    original = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", paragraph.original_content)
+    subject = re.sub(
+        r"(?:主题与层级定位清晰|数据维度对应清晰|条目分类覆盖完整|"
+        r"要素与流程衔接完整|论述关系完整|内容完整|无需修改)$",
+        "",
+        re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", title or ""),
+    )
+    if not original or not subject:
+        return False
+    if subject in original:
+        return True
+    width = 4 if len(subject) >= 4 else len(subject)
+    return width >= 2 and any(
+        subject[index : index + width] in original
+        for index in range(0, len(subject) - width + 1)
     )
 
 
@@ -549,14 +724,147 @@ def _scope_markers(text: str, markers: tuple[str, ...]) -> list[str]:
     return list(dict.fromkeys(marker for marker in markers if marker in text))
 
 
-def _regions(text: str) -> list[str]:
-    explicit = re.findall(r"[\u4e00-\u9fff]{2,6}市(?!场|级)", text)
-    named = [name for name in _REGION_NAMES if name in text]
-    return list(dict.fromkeys([*explicit, *named]))
+_GENERIC_CITY_PREFIXES = {
+    "我", "本", "全", "该", "某", "城市", "智慧城", "数字城", "未来城", "生态城",
+    "文明城", "卫生城", "园林城", "创新城", "中心城", "海绵城", "低碳城", "宜居城",
+}
+_ADMIN_REGION_CONTEXT_RE = re.compile(
+    r"(?:人民政府|政府|教育局|教育厅|人社局|行政区|地区|地方|辖区|"
+    r"大学|学院|学校|职业院校|中小学|某大学|某学院)"
+)
+
+
+def _regions(text: str, *, known_regions: tuple[str, ...] = ()) -> tuple[list[str], int]:
+    """Extract administrative regions without accepting arbitrary ``…市`` compounds."""
+
+    values: list[str] = []
+    prevented = 0
+    known = tuple(value for value in (*_REGION_NAMES, *known_regions) if value)
+    normalized_known = {_normalized_region(value) for value in known}
+    for name in known:
+        if name in text:
+            values.append(name)
+    for match in re.finditer(r"[\u4e00-\u9fff]{2,6}市", text or ""):
+        candidate = match.group(0)
+        prefix = candidate[:-1]
+        before = text[max(0, match.start() - 8) : match.start()]
+        after = text[match.end() : match.end() + 10]
+        generic = (
+            candidate.endswith("城市")
+            or prefix in _GENERIC_CITY_PREFIXES
+            or any(prefix.endswith(value) for value in _GENERIC_CITY_PREFIXES)
+        )
+        contextual = bool(_ADMIN_REGION_CONTEXT_RE.search(f"{before} {after}"))
+        # Unknown suffix-only compounds are not regions.  An unknown city is
+        # admitted only in explicit administrative context; the current
+        # programme region and the project province lexicon remain exact.
+        if not generic and (
+            _normalized_region(candidate) in normalized_known
+            or (contextual and len(prefix) <= 4)
+        ):
+            values.append(candidate)
+        elif candidate not in values:
+            prevented += 1
+    return list(dict.fromkeys(values)), prevented
 
 
 def _normalized_region(value: str) -> str:
     return re.sub(r"(?:省|市|自治区|自治州|特别行政区)$", "", value or "").strip()
+
+
+_TIME_CANDIDATE_RE = re.compile(r"(?<!\d)\d{4}(?!\d)")
+_REAL_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?:年)?(?!\d)")
+_IDENTIFIER_CONTEXT_RE = re.compile(
+    r"(?:专业代码|代码|编码|编号|文号|文件号|版本|version|\bid)\s*[:：#-]?\s*"
+    r"[A-Za-z0-9._/-]+",
+    re.I,
+)
+_URL_RE = re.compile(r"(?:https?://|www\.)[^\s，。；、]+", re.I)
+
+
+def _time_scopes(text: str) -> tuple[list[str], int]:
+    """Keep real year scopes while excluding URLs, codes and identifiers."""
+
+    raw = text or ""
+    scrubbed = _URL_RE.sub(" ", raw)
+    scrubbed = _IDENTIFIER_CONTEXT_RE.sub(" ", scrubbed)
+    accepted = [match.group(0) for match in _REAL_YEAR_RE.finditer(scrubbed)]
+    broad_candidates = _TIME_CANDIDATE_RE.findall(raw)
+    prevented = max(0, len(broad_candidates) - len(accepted))
+    return list(dict.fromkeys(accepted)), prevented
+
+
+def _claim_sentences(value: object, *, limit: int = 4) -> list[str]:
+    """Return bounded, independently scoped claims instead of one source blob."""
+
+    text = re.sub(r"\s+", " ", str(value or "")).strip(" ，。；：、")
+    if not text:
+        return []
+    claims = [
+        row.strip(" ，。；：、")
+        for row in re.split(r"[。！？；\n]+", text)
+        if len(row.strip(" ，。；：、")) >= 6
+    ]
+    return list(dict.fromkeys(claims))[:limit]
+
+
+def _claim_authority(claim: str, source_context: str) -> str:
+    """Classify authority per claim so a local example cannot taint its source peers."""
+
+    if any(marker in claim for marker in ("教育部", "国务院", "国家标准", "国家规定")):
+        return (
+            "national_guidance"
+            if any(marker in claim for marker in ("指导", "指南", "意见"))
+            else "national_requirement"
+        )
+    if any(marker in claim for marker in ("人民政府", "教育厅", "教育局", "地方实施", "实施办法")):
+        return "local_rule"
+    if any(marker in claim for marker in ("该校", "大学", "学院", "学校", "教务处")):
+        return "school_example"
+    if any(marker in claim for marker in ("行业协会", "行业实践")):
+        return "industry_practice"
+    return _policy_authority(source_context)
+
+
+def _canonical_scope_groups(values: list[str], kind: str) -> set[str]:
+    groups: set[str] = set()
+    for value in values:
+        if kind == "education":
+            if any(marker in value for marker in ("高等职业", "高职", "专科")):
+                groups.add("higher_vocational")
+            elif any(marker in value for marker in ("中等职业", "中职")):
+                groups.add("secondary_vocational")
+            elif any(marker in value for marker in ("普通本科", "本科")):
+                groups.add("undergraduate")
+            elif any(marker in value for marker in ("研究生", "硕士", "博士")):
+                groups.add("postgraduate")
+            elif any(marker in value for marker in ("普通高中", "高中", "初中", "义务教育")):
+                groups.add("general_school")
+            elif value == "职业教育":
+                groups.add("vocational_unspecified")
+        elif kind == "institution":
+            if any(marker in value for marker in ("高职院校", "职业技术学院", "职业学院")):
+                groups.add("higher_vocational_institution")
+            elif any(marker in value for marker in ("本科院校", "大学")):
+                groups.add("university")
+            else:
+                groups.add(value)
+        else:
+            groups.add(value)
+    return groups
+
+
+def _scope_intersection_mismatch(
+    current: list[str], incoming: list[str], *, kind: str
+) -> bool:
+    if not current or not incoming:
+        return False
+    current_groups = _canonical_scope_groups(current, kind)
+    incoming_groups = _canonical_scope_groups(incoming, kind)
+    if kind == "education" and "vocational_unspecified" in incoming_groups:
+        incoming_groups.add("higher_vocational")
+        incoming_groups.add("secondary_vocational")
+    return not bool(current_groups.intersection(incoming_groups))
 
 
 def _structured_rows(snapshot: dict[str, object]) -> list[dict[str, object]]:
@@ -606,30 +914,99 @@ def _build_evidence_scope_contract(
     current_education = _scope_markers(paragraph_text, _EDUCATION_SCOPE_MARKERS)
     current_institutions = _scope_markers(paragraph_text, _INSTITUTION_SCOPE_MARKERS)
     current_business = _scope_markers(paragraph_text, _BUSINESS_SCOPE_MARKERS)
-    source_text = " ".join(
-        " ".join(
+    current_region_normalized = _normalized_region(current_region)
+    selected_claims: list[dict[str, object]] = []
+    admitted_claims: list[dict[str, object]] = []
+    mismatch_dimensions: set[str] = set()
+    rejected_scope_atoms: set[str] = set()
+    region_false_positive_prevented_count = 0
+    time_false_positive_prevented_count = 0
+
+    for source in sources:
+        source_id = str(getattr(source, "source_id", "") or "")
+        source_title = str(getattr(source, "title", "") or "").strip()
+        source_context = " ".join(
             str(getattr(source, field, "") or "")
-            for field in ("title", "site_name", "summary", "snippet", "url")
+            for field in ("title", "site_name", "url")
         )
-        for source in sources
-    )
-    source_regions = _regions(source_text)
-    source_education = _scope_markers(source_text, _EDUCATION_SCOPE_MARKERS)
-    source_institutions = _scope_markers(source_text, _INSTITUTION_SCOPE_MARKERS)
-    source_business = _scope_markers(source_text, _BUSINESS_SCOPE_MARKERS)
-    authority = _policy_authority(source_text) if sources else "sample_data" if snapshots else "document_internal"
-    allowed_claims = list(
-        dict.fromkeys(
-            claim
-            for claim in (
-                _complete_claim(
-                    getattr(source, "summary", "") or getattr(source, "snippet", "")
-                )
-                for source in sources
+        claim_texts = _claim_sentences(
+            getattr(source, "summary", "") or getattr(source, "snippet", "")
+        )
+        for claim in claim_texts:
+            scoped_text = f"{claim} {source_context}"
+            regions, region_prevented = _regions(
+                scoped_text,
+                known_regions=(current_region,) if current_region else (),
             )
-            if claim
-        )
-    )
+            times, time_prevented = _time_scopes(scoped_text)
+            region_false_positive_prevented_count += region_prevented
+            time_false_positive_prevented_count += time_prevented
+            education = _scope_markers(scoped_text, _EDUCATION_SCOPE_MARKERS)
+            institutions = _scope_markers(scoped_text, _INSTITUTION_SCOPE_MARKERS)
+            business = _scope_markers(scoped_text, _BUSINESS_SCOPE_MARKERS)
+            authority = _claim_authority(claim, source_context)
+            normalized_regions = {_normalized_region(value) for value in regions}
+            explicit_local_subject = authority in {"local_rule", "school_example"}
+            region_mismatch = bool(
+                current_region_normalized
+                and (
+                    (normalized_regions and current_region_normalized not in normalized_regions)
+                    or (
+                        explicit_local_subject
+                        and current_region_normalized not in _normalized_region(scoped_text)
+                    )
+                )
+            )
+            dimensions: list[str] = []
+            if region_mismatch:
+                dimensions.append("region")
+            if _scope_intersection_mismatch(
+                current_education, education, kind="education"
+            ):
+                dimensions.append("education_level")
+            if _scope_intersection_mismatch(
+                current_institutions, institutions, kind="institution"
+            ):
+                dimensions.append("institution_type")
+            if _scope_intersection_mismatch(
+                current_business, business, kind="business"
+            ):
+                dimensions.append("business_scenario")
+            # A source-specific local example may remain selected for audit,
+            # but it is not a writable claim when its explicit scope differs.
+            writable = bool(claim) and not dimensions
+            claim_row: dict[str, object] = {
+                "claim": claim,
+                "source_id": source_id,
+                "source_title": source_title or None,
+                "region": regions,
+                "education_level": education,
+                "institution_type": institutions,
+                "policy_authority": authority,
+                "professional_field": (
+                    program_context.major_name if program_context is not None else None
+                ),
+                "business_scenario": business,
+                "time_scope": times,
+                "sample_scope": "source_specific_example"
+                if authority in {"school_example", "industry_practice", "public_reference"}
+                else None,
+                "applicable": writable,
+                "writable": writable,
+                "scope_mismatch_dimensions": dimensions,
+            }
+            selected_claims.append(claim_row)
+            if writable:
+                admitted_claims.append(claim_row)
+            else:
+                mismatch_dimensions.update(dimensions)
+                if "education_level" in dimensions:
+                    rejected_scope_atoms.update(education)
+                if "institution_type" in dimensions:
+                    rejected_scope_atoms.update(institutions)
+                if "business_scenario" in dimensions:
+                    rejected_scope_atoms.update(business)
+
     selected_structured: list[dict[str, object]] = []
     structured_dimensions: list[str] = []
     structured_times: list[str] = []
@@ -646,8 +1023,6 @@ def _build_evidence_scope_contract(
         )
         structured_dimensions.extend(dimensions)
         summary = _structured_data_summary(snapshot)
-        if summary:
-            allowed_claims.append(summary)
         months = {str(row.get("publish_month")) for row in rows if row.get("publish_month")}
         structured_times.extend(sorted(months))
         numeric_count = sum("job_count" in row for row in rows)
@@ -661,74 +1036,118 @@ def _build_evidence_scope_contract(
         )
         selected_structured.append(
             {
-                "result_summary": snapshot.get("result_summary") or snapshot.get("summary"),
-                "query_summary": snapshot.get("query_summary"),
+                "structured_result_id": snapshot.get("structured_result_id"),
                 "row_count": snapshot.get("row_count"),
                 "returned_dimensions": dimensions,
                 "allowed_summary": summary,
+                "sample_scope": "selected_rows_only",
             }
         )
+        if summary and rows:
+            claim_row = {
+                "claim": summary,
+                "source_id": str(snapshot.get("structured_result_id") or ""),
+                "source_title": "selected_structured_result",
+                "region": [],
+                "education_level": [],
+                "institution_type": [],
+                "policy_authority": "sample_data",
+                "professional_field": (
+                    program_context.major_name if program_context is not None else None
+                ),
+                "business_scenario": [],
+                "time_scope": sorted(months),
+                "sample_scope": "selected_rows_only",
+                "returned_dimensions": dimensions,
+                "applicable": True,
+                "writable": True,
+                "scope_mismatch_dimensions": [],
+            }
+            selected_claims.append(claim_row)
+            admitted_claims.append(claim_row)
     structured_dimensions = list(dict.fromkeys(structured_dimensions))
-    allowed_claims = list(dict.fromkeys(claim for claim in allowed_claims if claim))
-
-    current_region_normalized = _normalized_region(current_region)
-    source_region_normalized = {_normalized_region(value) for value in source_regions}
-    region_mismatch = bool(
-        current_region_normalized
-        and source_region_normalized
-        and current_region_normalized not in source_region_normalized
+    allowed_claims = list(
+        dict.fromkeys(
+            str(row.get("claim") or "") for row in admitted_claims if row.get("claim")
+        )
     )
-    education_mismatch = bool(
-        current_education
-        and source_education
-        and not set(current_education).intersection(source_education)
+    admitted_authorities = {
+        str(row.get("policy_authority") or "") for row in admitted_claims
+    }
+    admitted_regions = list(
+        dict.fromkeys(
+            str(region)
+            for row in admitted_claims
+            for region in list(row.get("region") or [])
+            if region
+        )
     )
-    institution_mismatch = bool(
-        current_institutions
-        and source_institutions
-        and not set(current_institutions).intersection(source_institutions)
+    admitted_education = list(
+        dict.fromkeys(
+            str(value)
+            for row in admitted_claims
+            for value in list(row.get("education_level") or [])
+            if value
+        )
     )
-    business_mismatch = bool(
-        current_business
-        and source_business
-        and not set(current_business).intersection(source_business)
+    admitted_institutions = list(
+        dict.fromkeys(
+            str(value)
+            for row in admitted_claims
+            for value in list(row.get("institution_type") or [])
+            if value
+        )
+    )
+    admitted_business = list(
+        dict.fromkeys(
+            str(value)
+            for row in admitted_claims
+            for value in list(row.get("business_scenario") or [])
+            if value
+        )
     )
     forbidden_transfers: list[str] = []
-    forbidden_atoms: list[str] = []
-    if region_mismatch:
+    if "region" in mismatch_dimensions:
         forbidden_transfers.append(
-            f"来源涉及{'、'.join(source_regions)}，只能作为当地案例，不得写成{current_region}的现行规则或事实"
+            f"异地来源只能保留为有归属的参考，不得写成{current_region}的现行规则或事实"
         )
-    if education_mismatch:
-        forbidden_atoms.extend(source_education)
+    if "education_level" in mismatch_dimensions:
         forbidden_transfers.append(
-            f"来源适用于{'、'.join(source_education)}，不得转写为{'、'.join(current_education)}要求"
+            f"不匹配的教育层次不得转写为{'、'.join(current_education)}要求"
         )
-    if institution_mismatch:
-        forbidden_atoms.extend(source_institutions)
+    if "institution_type" in mismatch_dimensions:
         forbidden_transfers.append(
-            f"来源中的{'、'.join(source_institutions)}规则不得转写为{'、'.join(current_institutions)}制度"
+            f"不匹配的机构规则不得转写为{'、'.join(current_institutions)}制度"
         )
-    if business_mismatch:
-        forbidden_atoms.extend(source_business)
+    if "business_scenario" in mismatch_dimensions:
         forbidden_transfers.append(
-            f"来源讨论{'、'.join(source_business)}，不得跨场景转写为{'、'.join(current_business)}事实或规则"
+            f"不匹配的业务场景不得跨场景转写为{'、'.join(current_business)}事实或规则"
         )
-    if authority in {"school_example", "industry_practice", "public_reference"}:
+    if admitted_authorities.intersection(
+        {"school_example", "industry_practice", "public_reference"}
+    ):
         forbidden_transfers.append("来源仅可作为有明确归属的参考案例，不得表述为普遍强制要求")
     if snapshots:
         forbidden_transfers.append(
             "结构化结果只能支持返回列和已收录样本，不得推断未返回的类别、地区总体或人群总体"
         )
-    if not sources and not snapshots:
+    if not admitted_claims:
         forbidden_transfers.append(
             "DOCUMENT_INTERNAL 为事实封闭修订，只能重组原文，不得新增日期、数值、政策、地区、机构或管理规则"
         )
     allow_normative_transfer = bool(
-        authority == "national_requirement"
-        or (authority == "local_rule" and current_region_normalized and not region_mismatch)
+        "national_requirement" in admitted_authorities
+        or "local_rule" in admitted_authorities
+    )
+    admitted_text = " ".join(allowed_claims)
+    forbidden_atoms = sorted(
+        atom
+        for atom in rejected_scope_atoms
+        if atom not in admitted_text and atom not in paragraph_text
     )
     return {
+        "admitted_claims": admitted_claims,
+        "selected_claims": selected_claims,
         "allowed_evidence_claims": allowed_claims,
         "selected_source_titles": list(
             dict.fromkeys(
@@ -739,46 +1158,113 @@ def _build_evidence_scope_contract(
         ),
         "scope_constraints": {
             "current_region": current_region or None,
-            "source_regions": source_regions,
+            "source_regions": admitted_regions,
             "current_education_levels": current_education,
-            "source_education_levels": source_education,
+            "source_education_levels": admitted_education,
             "current_institution_types": current_institutions,
-            "source_institution_types": source_institutions,
-            "policy_authority": authority,
+            "source_institution_types": admitted_institutions,
+            "policy_authority": (
+                next(iter(admitted_authorities))
+                if len(admitted_authorities) == 1
+                else "mixed_claim_level"
+                if admitted_authorities
+                else "document_internal"
+            ),
             "professional_field": (
                 program_context.major_name if program_context is not None else None
             ),
             "source_professional_fields": [],
             "current_business_scenarios": current_business,
-            "source_business_scenarios": source_business,
-            "time_scope": list(
-                dict.fromkeys(
-                    [
-                        *re.findall(r"\d{4}(?:[-年]\d{1,2})?(?:[-月]\d{1,2}日?)?", source_text),
-                        *structured_times,
-                    ]
-                )
-            ),
+            "source_business_scenarios": admitted_business,
+            "time_scope": list(dict.fromkeys([
+                *(
+                    str(value)
+                    for row in admitted_claims
+                    for value in list(row.get("time_scope") or [])
+                    if value
+                ),
+                *structured_times,
+            ])),
             "sample_scope": "selected_rows_only" if snapshots else None,
             "structured_dimensions": structured_dimensions,
             "allow_time_trend": allow_time_trend,
             "allow_normative_transfer": allow_normative_transfer,
-            "region_mismatch": region_mismatch,
-            "education_level_mismatch": education_mismatch,
-            "institution_type_mismatch": institution_mismatch,
-            "business_scenario_mismatch": business_mismatch,
+            "region_mismatch": "region" in mismatch_dimensions,
+            "education_level_mismatch": "education_level" in mismatch_dimensions,
+            "institution_type_mismatch": "institution_type" in mismatch_dimensions,
+            "business_scenario_mismatch": "business_scenario" in mismatch_dimensions,
         },
         "forbidden_transfers": list(dict.fromkeys(forbidden_transfers)),
-        "forbidden_atoms": list(dict.fromkeys(forbidden_atoms)),
+        "forbidden_atoms": forbidden_atoms,
         "structured_evidence": selected_structured,
-        "fact_closed": not sources and not snapshots,
+        "fact_closed": not admitted_claims,
+        "has_safe_allowed_claim": bool(admitted_claims),
+        "scope_mismatch_dimensions": sorted(mismatch_dimensions),
+        "region_false_positive_prevented_count": region_false_positive_prevented_count,
+        "time_false_positive_prevented_count": time_false_positive_prevented_count,
     }
 
 
-def _scope_contract_basis(contract: dict[str, object]) -> str:
-    claims = [str(value) for value in contract.get("allowed_evidence_claims", []) if value]
+def _public_basis_piece(value: object, *, title: bool = False) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip(" ，。；：、")
+    if not text or re.match(r"^(?:附件\s*\d*|信息名称|搜索|各二级学院)", text, re.I):
+        return ""
+    if re.search(
+        r"DOCUMENT_INTERNAL|fact_closed|validator|scenario|redis|query_|task_|\{\s*\"",
+        text,
+        re.I,
+    ):
+        return ""
+    if not title and len(re.findall(r"[A-Za-z]", text)) > len(re.findall(r"[\u4e00-\u9fff]", text)):
+        return ""
+    return text if len(text) <= (72 if title else 96) else ""
+
+
+def _public_limitations(values: object) -> list[str]:
+    rows = values if isinstance(values, list) else []
+    cleaned: list[str] = []
+    for value in rows:
+        text = re.sub(r"\s+", " ", str(value or "")).strip(" ，。；：、")
+        if not text:
+            continue
+        if "DOCUMENT_INTERNAL" in text or "事实封闭" in text:
+            text = "最终表述仅限原文已有事实与要求，不得新增外部规则"
+        if text not in cleaned:
+            cleaned.append(text)
+    # Several mismatch dimensions can emit the same leading restriction with
+    # different tails. Keep the more informative complete clause only once.
+    result: list[str] = []
+    for text in cleaned:
+        if any(text in existing for existing in result):
+            continue
+        result = [existing for existing in result if existing not in text]
+        result.append(text)
+    return result[:2]
+
+
+def _scope_contract_basis(contract: dict[str, object], *, topic: str = "当前段落") -> str:
+    claims = list(
+        dict.fromkeys(
+            text
+            for text in (
+                _public_basis_piece(value)
+                for value in (contract.get("allowed_evidence_claims") or [])
+            )
+            if text
+        )
+    )
     constraints = dict(contract.get("scope_constraints") or {})
-    limitations = [str(value) for value in contract.get("forbidden_transfers", []) if value]
+    limitations = _public_limitations(contract.get("forbidden_transfers"))
+    source_titles = list(
+        dict.fromkeys(
+            text
+            for text in (
+                _public_basis_piece(value, title=True)
+                for value in (contract.get("selected_source_titles") or [])
+            )
+            if text
+        )
+    )[:2]
     if contract.get("structured_evidence"):
         support = "；".join(claims) or "当前数据库返回选定样本"
         boundary = "；".join(limitations) or "结果只适用于已收录样本，不能代表未覆盖总体"
@@ -797,9 +1283,6 @@ def _scope_contract_basis(contract: dict[str, object]) -> str:
             "public_reference": "公开参考资料",
         }
         authority = authority_names.get(str(constraints.get("policy_authority")), "公开资料")
-        source_titles = [
-            str(value) for value in contract.get("selected_source_titles", []) if value
-        ]
         source_label = (
             "“" + "、".join(source_titles[:2]) + "”"
             if source_titles
@@ -808,6 +1291,12 @@ def _scope_contract_basis(contract: dict[str, object]) -> str:
         support = "；".join(claims[:2])
         boundary = "；".join(limitations) or "资料只适用于其明确地区、教育层次、机构类型和政策权限"
         return f"依据所选{authority}{source_label}，资料直接支持“{support}”。{boundary}。"
+    if source_titles:
+        boundary = "；".join(limitations) or "资料的适用范围不足以支持向当前段落迁移新事实"
+        return (
+            f"所选资料“{'、'.join(source_titles)}”仅用于核对“{topic}”的适用范围，"
+            f"未形成可直接写入的新结论。{boundary}；最终编辑仍以原文已有事实和要求为依据。"
+        )
     return (
         "依据原文内部结构与一致性检查。本次修订不使用外部资料，只能调整原有表达和组织，"
         "不得新增原文没有的事实、数值、政策、地区或制度要求。"
@@ -854,7 +1343,7 @@ def _rewrite_explanation(
         snapshot = selected_snapshots[0]
         summary = _structured_data_summary(snapshot)
         basis = (
-            _scope_contract_basis(scope_contract)
+            _scope_contract_basis(scope_contract, topic=_heading_topic(paragraph))
             if scope_contract is not None
             else f"依据当前数据库样本，{summary}。该结果可用于补充当前段落中的区域或行业观察，但只反映已收录样本，不能代表全部企业、地区、月份或总体薪资水平。"
         )
@@ -867,26 +1356,56 @@ def _rewrite_explanation(
     if sources:
         selected = sources[:2]
         authority = _source_authority(selected)
-        source_names = "、".join(
-            f"“{_short(source.title or source.site_name or source.url or '所选来源', 32)}”"
-            for source in selected
+        clean_names = list(
+            dict.fromkeys(
+                name
+                for name in (
+                    _public_basis_piece(
+                        source.title or source.site_name or source.url,
+                        title=True,
+                    )
+                    for source in selected
+                )
+                if name
+            )
         )
-        support = "；".join(_short(source.summary or source.snippet, 56) for source in selected)
+        source_names = "、".join(f"“{name}”" for name in clean_names) or "所选外部资料"
+        contract_claims = [
+            _public_basis_piece(value)
+            for value in (
+                scope_contract.get("allowed_evidence_claims", [])
+                if scope_contract is not None
+                else []
+            )
+        ]
+        contract_claims = [value for value in contract_claims if value]
+        support = "；".join(contract_claims[:2])
         contract_limits = (
-            [str(value) for value in scope_contract.get("forbidden_transfers", []) if value]
+            _public_limitations(scope_contract.get("forbidden_transfers"))
             if scope_contract is not None
             else []
         )
         scope_boundary = "；".join(contract_limits) or _source_scope_boundary(selected)
         basis = (
-            _scope_contract_basis(scope_contract)
+            _scope_contract_basis(scope_contract, topic=_heading_topic(paragraph))
             if scope_contract is not None
             else f"依据{authority}{source_names}。资料明确支持“{support}”，可用于补充当前段落的相关依据；{scope_boundary}，且不能据此改变未被证据否定的对象、数值或本地要求。"
         )
+        if not support:
+            return (
+                f"{_short(_heading_topic(paragraph), 12)}外部依据适用性不足",
+                f"原文已经说明“{first}”和“{second}”。所选{authority}{source_names}可用于核对背景，"
+                f"但未形成可直接迁移到本段的新结论；本次仅整理原文已有表达与衔接。{scope_boundary}，"
+                "原有主体、数值、职责和规范强度保持不变。",
+                f"仅整理“{first}”与“{second}”的表达关系，不写入未获直接支持的外部事实。",
+                basis,
+            )
         return (
-            f"{_short(_heading_topic(paragraph), 12)}依据边界需明确",
-            f"所选{authority}支持“{support}”。原文已说明“{first}”和“{second}”，但尚未把证据结论与当前对象及适用范围准确衔接。建议只补充来源能够直接证明的内容并标明其层级；{scope_boundary}，也不得改变原有主体、数值或更严格要求。",
-            f"将{authority}直接支持的结论与原文衔接，明确政策层级、地区、教育层次和机构适用范围；保留“{first}”、原有数值及规范强度。",
+            f"{_short(_heading_topic(paragraph), 12)}证据结论与范围需衔接",
+            f"原文已说明“{first}”和“{second}”，所选{authority}{source_names}直接支持“{support}”。"
+            f"当前缺口是证据结论尚未与本段对象及适用范围准确衔接；本次只补充来源明确支持的内容。"
+            f"{scope_boundary}，原有主体、数值和更严格要求保持不变。",
+            f"将“{support}”与原文相关论述衔接，并明确其地区、教育层次或机构范围；保留原有数值及规范强度。",
             basis,
         )
     issue, action = _internal_issue_summary(internal_claims)
@@ -1054,14 +1573,47 @@ def judge_paragraphs(
                 if result_id in valid_structured_ids
             )
         )
+        selected_sources = [
+            source
+            for bundle in bundles
+            for source in bundle.sources
+            if source.source_id in set(normalized_source_ids)
+        ]
+        selected_snapshots = [
+            snapshot
+            for snapshot in snapshots
+            if str(snapshot.get("structured_result_id") or "")
+            in set(structured_result_ids)
+        ]
+        scope_contract = _build_evidence_scope_contract(
+            paragraph=paragraph,
+            sources=selected_sources,
+            snapshots=selected_snapshots,
+            session_context=session_context,
+        )
         rewrite_type = decision.rewrite_type
         rewrite_required = bool(decision.rewrite_required and rewrite_type is not None)
         decision_reason = decision.reason
         decision_basis = decision.basis
         has_selected_external_evidence = bool(
-            tasks and (normalized_source_ids or structured_result_ids)
+            (normalized_source_ids or structured_result_ids)
+            and (
+                tasks
+                or rewrite_type
+                in {
+                    ParagraphJudgmentRewriteType.FACT_CORRECTION,
+                    ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
+                }
+            )
         )
-        if has_selected_external_evidence:
+        has_safe_external_claim = bool(
+            has_selected_external_evidence
+            and scope_contract.get("has_safe_allowed_claim")
+        )
+        external_no_safe_allowed_claim = bool(
+            has_selected_external_evidence and not has_safe_external_claim
+        )
+        if has_safe_external_claim:
             # AI Search evidence is a rewrite input, rather than a second gate
             # that can leave a source-backed external task unchanged.  A model
             # may retain FACT_CORRECTION only for a clear contradiction; every
@@ -1080,20 +1632,52 @@ def judge_paragraphs(
             rewrite_instruction = _with_external_attribution_guard(
                 decision.rewrite_instruction or _external_evidence_instruction()
             )
+        elif external_no_safe_allowed_claim:
+            # Evidence limitations constrain what Rewrite may say; they do not
+            # cancel a final Search-backed REWRITE obligation.  Keep the
+            # external route and let the single Rewrite call produce a
+            # document-constrained candidate/fallback.
+            rewrite_required = True
+            rewrite_type = (
+                rewrite_type
+                if rewrite_type
+                in {
+                    ParagraphJudgmentRewriteType.FACT_CORRECTION,
+                    ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
+                }
+                else ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
+            )
+            reason = " | ".join(
+                part
+                for part in (
+                    decision_reason,
+                    "EXTERNAL_NO_SAFE_ALLOWED_CLAIM",
+                    "INTERNAL_CLAIM_REWRITE" if claims else "",
+                )
+                if part
+            )
+            rewrite_instruction = _with_external_attribution_guard(
+                decision.rewrite_instruction or _external_evidence_instruction()
+            )
         elif tasks and not normalized_source_ids and not structured_result_ids:
             # For an EXTERNAL_SEARCH task, answer-only/filtered-out evidence
             # cannot authorize factual prose changes. It must not erase an
             # independent paragraph-internal item targeting the same paragraph.
-            rewrite_type = (
-                ParagraphJudgmentRewriteType.EDITORIAL_REWRITE if claims else None
-            )
-            rewrite_required = bool(claims)
+            if not rewrite_required and claims:
+                rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+                rewrite_required = True
             reason = " | ".join(
                 part
                 for part in (
                     decision_reason,
                     "NO_EXTERNAL_EVIDENCE",
-                    "INTERNAL_CLAIM_REWRITE" if claims else "",
+                    "INTERNAL_CLAIM_REWRITE"
+                    if claims
+                    and rewrite_type
+                    is ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+                    else "SAFE_REWRITE_WITH_EVIDENCE_WARNING"
+                    if rewrite_required
+                    else "",
                 )
                 if part
             )
@@ -1109,44 +1693,59 @@ def judge_paragraphs(
         ):
             # AI Search answer-only is a successful retrieval signal, but it
             # is not source-backed evidence for a factual rewrite.
-            if claims:
+            if rewrite_required:
+                reason = " | ".join(
+                    part
+                    for part in (decision_reason, "NO_EXTERNAL_EVIDENCE_SAFE_REWRITE")
+                    if part
+                )
+                rewrite_instruction = decision.rewrite_instruction
+            elif claims:
                 rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
                 rewrite_required = True
+                reason = " | ".join(
+                    part for part in (decision_reason, "NO_EXTERNAL_EVIDENCE") if part
+                )
+                rewrite_instruction = decision.rewrite_instruction
             else:
                 rewrite_type = None
                 rewrite_required = False
-            reason = " | ".join(
-                part for part in (decision_reason, "NO_EXTERNAL_EVIDENCE") if part
-            )
-            rewrite_instruction = decision.rewrite_instruction
+                reason = " | ".join(
+                    part for part in (decision_reason, "NO_EXTERNAL_EVIDENCE") if part
+                )
+                rewrite_instruction = decision.rewrite_instruction
         else:
             reason = decision_reason
             rewrite_instruction = decision.rewrite_instruction
-        if rewrite_required and claims:
-            rewrite_instruction = _with_all_internal_items(
-                rewrite_instruction,
-                claims,
-            )
-        selected_sources = [
-            source
-            for bundle in bundles
-            for source in bundle.sources
-            if source.source_id in set(normalized_source_ids)
-        ]
-        selected_snapshots = [
-            snapshot
-            for snapshot in snapshots
-            if str(snapshot.get("structured_result_id") or "")
-            in set(structured_result_ids)
-        ]
-        scope_contract: dict[str, object] | None = None
+        internal_instruction_conflict_ids: list[str] = []
+        non_executable_internal_claim_ids: list[str] = []
         if rewrite_required:
-            scope_contract = _build_evidence_scope_contract(
-                paragraph=paragraph,
-                sources=selected_sources,
-                snapshots=selected_snapshots,
-                session_context=session_context,
-            )
+            if bool(scope_contract.get("fact_closed")):
+                rewrite_instruction, internal_instruction_conflict_ids = (
+                    _normalize_fact_closed_instruction(
+                        rewrite_instruction,
+                        claims,
+                        paragraph,
+                    )
+                )
+                conflict_claim_ids = set(internal_instruction_conflict_ids).intersection(
+                    claim.hypothesis_id for claim in claims
+                )
+                if conflict_claim_ids and len(conflict_claim_ids) == len(claims):
+                    non_executable_internal_claim_ids = sorted(conflict_claim_ids)
+                    reason = " | ".join(
+                        part for part in (
+                            reason,
+                            "FACT_CLOSED_INTERNAL_ITEM_USE_SAFE_REWRITE",
+                        )
+                        if part
+                    )
+            elif claims:
+                rewrite_instruction = _with_all_internal_items(
+                    rewrite_instruction,
+                    claims,
+                )
+        if rewrite_required:
             rewrite_instruction = " ".join(
                 part
                 for part in (
@@ -1158,14 +1757,11 @@ def judge_paragraphs(
         if not rewrite_required:
             # PASS explanation is downstream metadata for an already frozen
             # KEEP result; it is never an input to the decision.
-            if _valid_pass_semantics(
+            diagnosis_title, diagnosis_content, _ = _repair_pass_explanation(
+                paragraph,
                 decision.diagnosis_title,
                 decision.diagnosis_content,
-            ):
-                diagnosis_title = decision.diagnosis_title.strip()
-                diagnosis_content = decision.diagnosis_content.strip()
-            else:
-                diagnosis_title, diagnosis_content = _pass_explanation(paragraph)
+            )
             revision_reason_plan = ""
             revision_basis = ""
         else:
@@ -1191,11 +1787,19 @@ def judge_paragraphs(
             else:
                 revision_basis = decision.revision_basis or fallback_basis
         decision_metadata = dict(decision.metadata)
-        if scope_contract is not None:
-            decision_metadata["evidence_scope_contract"] = scope_contract
-            decision_metadata["structured_evidence"] = list(
-                scope_contract.get("structured_evidence", [])
-            )
+        decision_metadata["evidence_scope_contract"] = scope_contract
+        decision_metadata["structured_evidence"] = list(
+            scope_contract.get("structured_evidence", [])
+        )
+        decision_metadata["internal_instruction_conflict_ids"] = list(
+            dict.fromkeys(internal_instruction_conflict_ids)
+        )
+        decision_metadata["non_executable_internal_claim_ids"] = (
+            non_executable_internal_claim_ids
+        )
+        decision_metadata["external_no_safe_allowed_claim"] = (
+            external_no_safe_allowed_claim
+        )
         return decision.model_copy(
             update={
                 "paragraph_id": paragraph_id,

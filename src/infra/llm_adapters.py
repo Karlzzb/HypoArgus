@@ -3228,6 +3228,18 @@ class QwenParagraphRewriteLlmClient:
         scope_contract = dict(
             decision.metadata.get("evidence_scope_contract") or {}
         )
+        admitted_claims = [
+            dict(row)
+            for row in scope_contract.get("admitted_claims", [])
+            if isinstance(row, dict) and row.get("claim") and row.get("writable", True)
+        ]
+        claims_by_source: dict[str, list[str]] = {}
+        for row in admitted_claims:
+            source_id = str(row.get("source_id") or "")
+            if source_id:
+                claims_by_source.setdefault(source_id, []).append(
+                    str(row.get("claim") or "")
+                )
         prompt = (
             "You are the sole final Rewrite node. Your primary task is to produce one complete "
             "revised Markdown paragraph, not a changed fragment, commentary, citations, URLs, or "
@@ -3287,19 +3299,36 @@ class QwenParagraphRewriteLlmClient:
                         {
                             "source_id": source.source_id,
                             "title": source.title,
-                            "content": source.snippet,
+                            "admitted_claims": claims_by_source.get(source.source_id, []),
+                            "reference_only": not bool(
+                                claims_by_source.get(source.source_id)
+                            ),
                             "url": source.locator,
                         }
                         for source in sources
                     ],
                     "evidence_map": [
                         {
-                            "source_id": source.source_id,
-                            "supported_claim": source.snippet[:700],
-                            "applicable_scope": scope_contract.get("scope_constraints", {}),
+                            "source_id": str(row.get("source_id") or ""),
+                            "supported_claim": str(row.get("claim") or "")[:700],
+                            "applicable_scope": {
+                                key: row.get(key)
+                                for key in (
+                                    "region",
+                                    "education_level",
+                                    "institution_type",
+                                    "policy_authority",
+                                    "professional_field",
+                                    "business_scenario",
+                                    "time_scope",
+                                    "sample_scope",
+                                    "returned_dimensions",
+                                )
+                                if row.get(key) not in (None, [], "")
+                            },
                             "allowed_change": decision.rewrite_instruction,
                         }
-                        for source in sources
+                        for row in admitted_claims
                     ],
                     "structured_evidence": list(
                         decision.metadata.get("structured_evidence", [])

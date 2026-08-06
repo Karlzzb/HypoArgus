@@ -1815,7 +1815,8 @@ def _build_user_instruction_prompt(
 必须遵守：
 1. 严格执行“用户意见”，输出完整段落，不只输出被划选的短语；
 2. 划选文本仅用于定位和理解重点，不限制整段必要的句法调整；
-3. 必须产生实质性改写，禁止原样返回、只改空格标点或只添加连接词；
+3. 必须产生实质性改写：输出不得与完整段落原文相同，也不得与任一划选文本相同；
+   禁止只改空格标点、只添加连接词，或直接复制划选文本作为结果；
 4. 原样保护原文已有的数字、单位、专名、政策名称、课程名称、规范强度和事实关系；
 5. 不得新增原文没有的外部事实、数字、政策、机构结论、行业结论或 Citation；
 6. 若用户要求扩写，只能展开原文已有含义，不得补造事实；
@@ -2262,11 +2263,23 @@ class QwenRewriteLlmClient:
                 )
                 continue
             if isinstance(result, RewriteDraftEnvelope):
-                value = (result.rewritten_text or result.revised_text or "").strip()
-                if value and normalize_for_comparison(value) != normalize_for_comparison(
-                    original_content
-                ):
-                    return value
+                # Gate both schema aliases independently.  Do not let an
+                # unchanged ``rewritten_text`` hide a valid ``revised_text``.
+                for raw_value in (result.rewritten_text, result.revised_text):
+                    value = str(raw_value or "").strip()
+                    if not value:
+                        continue
+                    normalized_value = normalize_for_comparison(value)
+                    same_as_original = (
+                        normalized_value == normalize_for_comparison(original_content)
+                    )
+                    same_as_quote = any(
+                        quote.strip()
+                        and normalized_value == normalize_for_comparison(quote)
+                        for quote in quotes
+                    )
+                    if normalized_value and not same_as_original and not same_as_quote:
+                        return value
         return None
 
     def propose_safe_editorial(

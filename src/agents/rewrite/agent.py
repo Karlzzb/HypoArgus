@@ -451,6 +451,104 @@ def _semantic_unit_tokens(value: str) -> set[str]:
     }
 
 
+_ORDERED_LIST_RE = re.compile(r"^\s*(?P<marker>\d+[.)、])\s*(?P<body>.*)$")
+_BULLET_LIST_RE = re.compile(r"^\s*[-*+]\s+(?P<body>.*)$")
+_BOLD_FIELD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+
+
+def _has_markdown_structure(value: str) -> bool:
+    return any(
+        line.strip().startswith(("#", "|"))
+        or _ORDERED_LIST_RE.match(line) is not None
+        or _BULLET_LIST_RE.match(line) is not None
+        for line in (value or "").splitlines()
+    )
+
+
+def _markdown_structure_issue(original: str, proposal: str) -> str | None:
+    """Return a precise reason when a rewrite damages Markdown structure.
+
+    The full-document contract requires headings, list items, labeled fields,
+    and table shape to survive a rewrite.  Semantic token overlap alone cannot
+    detect cases such as an empty ``1.`` item or a dropped eligibility bullet.
+    """
+
+    original_lines = [line.rstrip("\r") for line in (original or "").splitlines()]
+    proposal_lines = [line.rstrip("\r") for line in (proposal or "").splitlines()]
+
+    original_headings = [
+        line.strip()
+        for line in original_lines
+        if line.strip().startswith("#")
+    ]
+    proposal_text = proposal or ""
+    if any(heading not in proposal_text for heading in original_headings):
+        return "HEADING_REMOVED"
+
+    original_ordered = [
+        match
+        for line in original_lines
+        if (match := _ORDERED_LIST_RE.match(line)) is not None
+    ]
+    proposal_ordered = [
+        match
+        for line in proposal_lines
+        if (match := _ORDERED_LIST_RE.match(line)) is not None
+    ]
+    if len(original_ordered) != len(proposal_ordered):
+        return "ORDERED_LIST_ITEM_COUNT_CHANGED"
+    if original_ordered:
+        original_markers = [match.group("marker") for match in original_ordered]
+        proposal_markers = [match.group("marker") for match in proposal_ordered]
+        if original_markers != proposal_markers:
+            return "ORDERED_LIST_MARKER_CHANGED"
+        if any(not match.group("body").strip() for match in proposal_ordered):
+            return "EMPTY_ORDERED_LIST_ITEM"
+
+    original_bullets = [
+        match
+        for line in original_lines
+        if (match := _BULLET_LIST_RE.match(line)) is not None
+    ]
+    proposal_bullets = [
+        match
+        for line in proposal_lines
+        if (match := _BULLET_LIST_RE.match(line)) is not None
+    ]
+    if len(original_bullets) != len(proposal_bullets):
+        return "BULLET_LIST_ITEM_COUNT_CHANGED"
+    if any(not match.group("body").strip() for match in proposal_bullets):
+        return "EMPTY_BULLET_LIST_ITEM"
+
+    # Labeled list fields such as ``1. **教材选用规范**`` are semantic anchors.
+    # A rewrite may edit their body, but it must not silently remove the label.
+    required_labels = list(
+        dict.fromkeys(
+            label.strip()
+            for line in original_lines
+            if _ORDERED_LIST_RE.match(line) or _BULLET_LIST_RE.match(line)
+            for label in _BOLD_FIELD_RE.findall(line)
+            if label.strip()
+        )
+    )
+    proposal_labels = {
+        label.strip() for label in _BOLD_FIELD_RE.findall(proposal_text)
+    }
+    if any(label not in proposal_labels for label in required_labels):
+        return "LABELED_FIELD_REMOVED"
+
+    original_table = [line for line in original_lines if line.strip().startswith("|")]
+    proposal_table = [line for line in proposal_lines if line.strip().startswith("|")]
+    if len(original_table) != len(proposal_table):
+        return "TABLE_ROW_COUNT_CHANGED"
+    if original_table and any(
+        original_row.count("|") != proposal_row.count("|")
+        for original_row, proposal_row in zip(original_table, proposal_table, strict=True)
+    ):
+        return "TABLE_COLUMN_COUNT_CHANGED"
+    return None
+
+
 def _drops_core_content(original: str, proposal: str) -> bool:
     """Detect loss of several independent clauses without relying on length."""
 
@@ -984,6 +1082,9 @@ def _deterministic_quality_result(
         if original_lines[0] not in (proposal or ""):
             return _ValidationResult("TITLE_REMOVED", "TITLE_REMOVED")
 
+    structure_issue = _markdown_structure_issue(original, proposal)
+    if structure_issue is not None:
+        return _ValidationResult("MALFORMED_STRUCTURE", structure_issue)
     if _drops_core_content(original, proposal):
         return _ValidationResult("CORE_CONTENT_DROPPED", "CORE_CONTENT_DROPPED")
     if _weakens_stricter_local_requirement(original, proposal):
@@ -1189,6 +1290,17 @@ def _remove_unsupported_units(
         )
     )
     if not atoms:
+        return None
+    # Never delete sentence-sized units from structured Markdown.  Earlier
+    # behavior could remove a whole bullet/list field merely because one added
+    # atom was unsupported, producing outputs such as an empty ``1.`` item.
+    # Structured candidates are rejected and handled by the complete-text
+    # fallback instead, which preserves every original item.
+    if (
+        _markdown_structure_issue(original, proposal) is not None
+        or _has_markdown_structure(original)
+        or _has_markdown_structure(proposal)
+    ):
         return None
     units = re.split(r"(?<=[。！？；.!?])|\n", proposal or "")
     kept: list[str] = []

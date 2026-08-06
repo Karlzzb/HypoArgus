@@ -303,13 +303,19 @@ async def _invoke_user_instruction(
 def _validate_user_instruction_rewrite(
     original: str,
     candidate: str,
+    quotes: list[str],
 ) -> tuple[bool, list[str]]:
-    if (
-        not candidate.strip()
-        or normalize_for_comparison(original)
-        == normalize_for_comparison(candidate)
+    candidate_normalized = normalize_for_comparison(candidate)
+    if not candidate_normalized:
+        return False, ["EMPTY_REWRITE"]
+    if normalize_for_comparison(original) == candidate_normalized:
+        return False, ["SAME_AS_PARAGRAPH_TEXT"]
+    if any(
+        quote.strip()
+        and normalize_for_comparison(quote) == candidate_normalized
+        for quote in quotes
     ):
-        return False, ["NO_OP_REWRITE"]
+        return False, ["SAME_AS_SELECTED_QUOTE"]
     review = quality_review(
         original,
         candidate,
@@ -389,6 +395,7 @@ async def run_user_instruction_revision(
                 valid, violations = _validate_user_instruction_rewrite(
                     row.paragraph_text,
                     candidate,
+                    row.quote,
                 )
                 if valid:
                     return UserInstructionRevisionItem(
@@ -415,6 +422,7 @@ async def run_user_instruction_revision(
                 valid, retry_violations = _validate_user_instruction_rewrite(
                     row.paragraph_text,
                     retry,
+                    row.quote,
                 )
                 if valid:
                     return UserInstructionRevisionItem(
@@ -435,6 +443,7 @@ async def run_user_instruction_revision(
                 valid, fallback_violations = _validate_user_instruction_rewrite(
                     row.paragraph_text,
                     fallback_text,
+                    row.quote,
                 )
                 if valid:
                     return UserInstructionRevisionItem(

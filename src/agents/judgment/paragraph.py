@@ -8,8 +8,10 @@ references into exactly one decision per paragraph.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -27,6 +29,9 @@ from domain import (
     SessionContext,
     TimeRange,
 )
+
+
+_logger = logging.getLogger(__name__)
 
 
 class ParagraphJudgmentLlmClient(Protocol):
@@ -1614,6 +1619,71 @@ def _max_workers() -> int:
         return 8
 
 
+def _failed_item_retry_count() -> int:
+    """Retries only paragraphs that failed with a transient provider error.
+
+    The first pass remains concurrent.  Failed items are retried sequentially
+    so a provider-side batching incident is not immediately reproduced by the
+    same burst.  This is not a KEEP/REWRITE fallback: a decision is returned
+    only after the Judgment model succeeds.
+    """
+
+    raw = os.getenv("HYPOARGUS_JUDGMENT_FAILED_ITEM_RETRY_COUNT", "2")
+    try:
+        return max(0, min(4, int(raw)))
+    except ValueError:
+        return 2
+
+
+def _retry_base_delay_seconds() -> float:
+    raw = os.getenv("HYPOARGUS_JUDGMENT_RETRY_BASE_DELAY_MS", "800")
+    try:
+        return max(0.0, min(10_000.0, float(raw))) / 1000.0
+    except ValueError:
+        return 0.8
+
+
+def _exception_chain_text(exc: BaseException) -> str:
+    parts: list[str] = []
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(f"{type(current).__name__}: {current}")
+        current = current.__cause__ or current.__context__
+    return " | ".join(parts).casefold()
+
+
+def _is_retryable_judgment_error(exc: BaseException) -> bool:
+    """Classify only transient transport/model-serving failures as retryable."""
+
+    status_code = getattr(exc, "status_code", None)
+    if status_code in {408, 409, 429, 500, 502, 503, 504}:
+        return True
+    text = _exception_chain_text(exc)
+    return any(
+        marker in text
+        for marker in (
+            "receive batching backend response failed",
+            "internalerror.algo",
+            "model serving",
+            "apitimeouterror",
+            "apiconnectionerror",
+            "connection reset",
+            "connection aborted",
+            "temporarily unavailable",
+            "service unavailable",
+            "gateway timeout",
+            "timed out",
+            "timeout",
+            "<500>",
+            "<502>",
+            "<503>",
+            "<504>",
+        )
+    )
+
+
 def judge_paragraphs(
     *,
     paragraph_list: list[ParagraphRecord],
@@ -1962,8 +2032,17 @@ def judge_paragraphs(
             }
         )
 
+    ordered: list[ParagraphJudgmentDecision | None] = [None] * len(paragraph_list)
+    retryable_failures: list[tuple[int, ParagraphRecord, BaseException]] = []
+
     if len(paragraph_list) <= 1 or _max_workers() == 1:
-        ordered = [judge_one(paragraph) for paragraph in paragraph_list]
+        for index, paragraph in enumerate(paragraph_list):
+            try:
+                ordered[index] = judge_one(paragraph)
+            except Exception as exc:  # noqa: BLE001
+                if not _is_retryable_judgment_error(exc):
+                    raise
+                retryable_failures.append((index, paragraph, exc))
     else:
         workers = min(_max_workers(), len(paragraph_list))
         with ThreadPoolExecutor(
@@ -1974,8 +2053,65 @@ def judge_paragraphs(
                 executor.submit(copy_context().run, judge_one, paragraph)
                 for paragraph in paragraph_list
             ]
-            ordered = [future.result() for future in futures]
-    decisions = {decision.paragraph_id: decision for decision in ordered}
+            # Resolve every submitted item independently.  A single transient
+            # provider 500 must not discard successful decisions from the same
+            # batch or abort before the failed paragraph can be retried.
+            for index, (paragraph, future) in enumerate(
+                zip(paragraph_list, futures, strict=True)
+            ):
+                try:
+                    ordered[index] = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    if not _is_retryable_judgment_error(exc):
+                        raise
+                    retryable_failures.append((index, paragraph, exc))
+
+    pending = retryable_failures
+    retry_count = _failed_item_retry_count()
+    base_delay = _retry_base_delay_seconds()
+    for retry_round in range(1, retry_count + 1):
+        if not pending:
+            break
+        next_pending: list[tuple[int, ParagraphRecord, BaseException]] = []
+        for position, (index, paragraph, previous_exc) in enumerate(pending):
+            delay = base_delay * retry_round + min(0.5, position * 0.05)
+            if delay > 0:
+                time.sleep(delay)
+            _logger.warning(
+                "paragraph Judgment transient provider failure; retrying "
+                "paragraph_id=%s retry=%d/%d previous=%s",
+                paragraph.paragraph_id,
+                retry_round,
+                retry_count,
+                _exception_chain_text(previous_exc)[:600],
+            )
+            try:
+                ordered[index] = judge_one(paragraph)
+            except Exception as exc:  # noqa: BLE001
+                if not _is_retryable_judgment_error(exc):
+                    raise
+                next_pending.append((index, paragraph, exc))
+        pending = next_pending
+
+    if pending:
+        failed_ids = [paragraph.paragraph_id for _, paragraph, _ in pending]
+        last_exc = pending[-1][2]
+        raise RuntimeError(
+            "paragraph Judgment provider remained unavailable after targeted "
+            f"retries; paragraph_ids={failed_ids}"
+        ) from last_exc
+
+    completed = [decision for decision in ordered if decision is not None]
+    if len(completed) != len(paragraph_list):
+        missing_ids = [
+            paragraph.paragraph_id
+            for paragraph, decision in zip(paragraph_list, ordered, strict=True)
+            if decision is None
+        ]
+        raise RuntimeError(
+            f"paragraph Judgment did not return all decisions: {missing_ids}"
+        )
+    decisions = {decision.paragraph_id: decision for decision in completed}
     return decisions
 
 

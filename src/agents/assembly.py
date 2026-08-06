@@ -1774,32 +1774,11 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 "retrieval_diagnostics": retrieval_diagnostics,
                 "timings_ms": timings,
             }
-        def judgment_fallback() -> dict[str, object]:
-            diagnostics = dict(state.get("retrieval_diagnostics") or {})
-            diagnostics.update(
-                {
-                    "judgment_decision_count": 0,
-                    "judgment_keep_count": 0,
-                    "judgment_rewrite_count": 0,
-                    "structured_judgment_selected_count": 0,
-                    "structured_final_snapshot_count": 0,
-                    "structured_snapshot_count": 0,
-                    "structured_snapshots": [],
-                }
-            )
-            return {
-                "judgment_decisions": {},
-                # Never carry provisional Structured rows into the public
-                # result when Judgment did not finalize/persist them.
-                "structured_snapshots": [],
-                "retrieval_diagnostics": diagnostics,
-            }
-
-        return _guarded(
-            "judgment",
-            body,
-            judgment_fallback,
-        )
+        # Judgment owns final KEEP/REWRITE decisions.  Provider/runtime errors
+        # are retried at paragraph granularity inside ``judge_paragraphs``; if
+        # those targeted retries are exhausted, fail the job visibly instead
+        # of publishing an empty/degraded Judgment result.
+        return body()
 
     return paragraph_judgment_node
 

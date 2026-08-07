@@ -173,13 +173,13 @@ def _post_to_parse(
     )
     resp.raise_for_status()
     markdown = _extract_markdown(resp)
-    # 剥离 MinerU 的图片文字 OCR 块（见 image_text_strip）：<details><summary>
-    # text_image</summary>…</details> 是图片内文字的 OCR 副本，非正文，整段删掉使其
-    # 不进段落表 / 终稿；图片引用 ![](images/...) 保留。仅 PDF→md 边界做一次，且在
-    # 标题归元化之前（避免对块内章节号行误补 ## ）。
-    from image_text_strip import strip_image_text_details
+    # 剥离 MinerU 的图片附属信息块（见 image_details_strip）：<details>…</details>
+    # 是图片附属信息（图片内文字 OCR / 图片描述 caption），非正文，整段删掉使其不进
+    # 段落表 / 终稿；图片引用 ![](images/...) 保留。仅 PDF→md 边界做一次，且在标题归元化
+    # 之前（避免对块内章节号行误补 ## ）。
+    from image_details_strip import strip_image_details
 
-    markdown = strip_image_text_details(markdown)
+    markdown = strip_image_details(markdown)
     # 补回 MinerU 漏发的章节标题前缀（见 heading_normalize）：纯文本章节号行 → ## ，
     # 避免 partition_sections 把整章并入相邻节、章节顺序断裂。仅 PDF→md 边界做一次。
     from heading_normalize import promote_chapter_headings

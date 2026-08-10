@@ -103,6 +103,18 @@ def _get_worker_loop() -> asyncio.AbstractEventLoop:
         return loop
 
 
+def get_worker_loop() -> asyncio.AbstractEventLoop:
+    """Public alias for :func:`_get_worker_loop`.
+
+    Shared with the structured-prefetch client (issue #15) so its Doris calls
+    reuse the same long-lived daemon loop that owns the retrieval async clients,
+    avoiding a second loop-bound client. The worker loop is the single owner of
+    loop-affine Doris/Redis resources in this process.
+    """
+
+    return _get_worker_loop()
+
+
 # --------------------------------------------------------------------------- #
 # 延迟单例 proxy：在 worker loop 上建 vendored SearchAgentRuntime（生产 runtime）
 # --------------------------------------------------------------------------- #

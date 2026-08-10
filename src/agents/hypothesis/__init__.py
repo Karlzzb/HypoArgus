@@ -20,6 +20,17 @@ from agents.hypothesis.contract import (
     HypothesisRelation,
     HypothesisStatus,
 )
+from agents.hypothesis.structured_prefetch import (
+    FakeStructuredPrefetchClient,
+    PrefetchOutcome,
+    PrefetchPlan,
+    StructuredPrefetchClient,
+    StructuredPrefetchSelector,
+    build_prefetch_plans,
+    build_prefetch_snapshot,
+    prefetch_grounding_ids,
+    render_anchor_segment,
+)
 
 __all__ = [
     "HypothesisRelation",
@@ -31,4 +42,13 @@ __all__ = [
     "HypothesisLlmClient",
     "FakeHypothesisLlmClient",
     "propose_hypotheses",
+    "StructuredPrefetchClient",
+    "StructuredPrefetchSelector",
+    "FakeStructuredPrefetchClient",
+    "PrefetchPlan",
+    "PrefetchOutcome",
+    "build_prefetch_plans",
+    "build_prefetch_snapshot",
+    "prefetch_grounding_ids",
+    "render_anchor_segment",
 ]

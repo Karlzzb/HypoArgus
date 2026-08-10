@@ -65,6 +65,7 @@ def test_e2e_pipeline_single_direction_no_reschedule(sample_doc):
     calls: dict[str, int] = {
         "parse": 0,
         "hitl1": 0,
+        "structured_prefetch": 0,
         "hypothesis_propose": 0,
         "retrieval": 0,
         "judgment": 0,
@@ -82,6 +83,7 @@ def test_e2e_pipeline_single_direction_no_reschedule(sample_doc):
     agents = Agents(
         parse=wrap("parse", base.parse),
         hitl1=wrap("hitl1", base.hitl1),
+        structured_prefetch=wrap("structured_prefetch", base.structured_prefetch),
         hypothesis_propose=wrap("hypothesis_propose", base.hypothesis_propose),
         retrieval=wrap("retrieval", base.retrieval),
         judgment=wrap("judgment", base.judgment),

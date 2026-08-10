@@ -46,8 +46,11 @@ from agents.hypothesis import (
     HypothesisCoverageError,
     HypothesisGenerationOutcome,
     HypothesisLlmClient,
+    PrefetchOutcome,
+    StructuredPrefetchClient,
 )
 from agents.hypothesis import propose_hypotheses as propose_hypotheses_fn
+from agents.hypothesis.structured_prefetch import StructuredPrefetchSelector
 from agents.judgment import (
     FakeParagraphJudgmentLlmClient,
     JudgmentOutcome,
@@ -86,6 +89,7 @@ from domain import (
     ParagraphJudgmentDecision,
     ParagraphJudgmentRewriteType,
     ParagraphRecord,
+    ProgramContext,
     RewriteEligibility,
     SearchRewriteDecision,
     SessionContext,
@@ -111,11 +115,13 @@ if TYPE_CHECKING:
     # RetrievalRuntime 仅类型——真实检索后端注入 seam；避免桩路径 eager import
     # vendored search_agent 栈（``create_real_agents(retrieval_runtime=...)`` 时才 lazy import）。
     from agents.retrieval import RetrievalOutcome, RetrievalRuntime
+    from api_layer.talent_models import StructuredSnapshotResult
     from runtime.orchestrator import NodeFn, PipelineState
 
 __all__ = [
     "ParseFn",
     "Hitl1Fn",
+    "StructuredPrefetchFn",
     "HypothesisProposeFn",
     "RetrievalFn",
     "JudgmentFn",
@@ -198,7 +204,26 @@ class HypothesisProposeFn(Protocol):
         paragraph_list: list[ParagraphRecord],
         *,
         session_context: SessionContext | None = None,
+        grounding_snapshots: list[StructuredSnapshotResult] | None = None,
     ) -> HypothesisGenerationOutcome: ...
+
+
+class StructuredPrefetchFn(Protocol):
+    """结构化预取（issue #15 · D2）：假说生成之前的确定性 program_context 预取。
+
+    接 ``program_context``（major/region/year）+ ``query_time_range``，跑一轮确定性场景
+    选择器，产 :class:`PrefetchOutcome`（``snapshots`` 注入六角度 prompt 作锚点段、
+    ``diagnostics`` 供观测）。无 DB / 失败 → 空锚点（grounding 留空、web_query 仍驱动检索），
+    不抛错、不阻塞假说生成。真实实现经 :class:`DorisStructuredPrefetchClient` 桥接
+    worker loop；桩返回空 outcome。
+    """
+
+    def __call__(
+        self,
+        program_context: ProgramContext | None,
+        query_time_range: TimeRange | None,
+        job_id: str,
+    ) -> PrefetchOutcome: ...
 
 
 class RetrievalFn(Protocol):
@@ -339,6 +364,7 @@ class Agents:
 
     parse: ParseFn
     hitl1: Hitl1Fn
+    structured_prefetch: StructuredPrefetchFn
     hypothesis_propose: HypothesisProposeFn
     retrieval: RetrievalFn
     judgment: JudgmentFn
@@ -435,6 +461,43 @@ def _stub_hypothesis_propose(
     """开药桩：不生成假设。"""
 
     return HypothesisGenerationOutcome(hypotheses={}, diagnostics={"stub": True})
+
+
+def _stub_structured_prefetch(
+    program_context: ProgramContext | None,
+    query_time_range: TimeRange | None,
+    job_id: str,
+) -> PrefetchOutcome:
+    """预取桩（issue #15）：不联网、产空锚点。
+
+    假说生成仍由 ``web_query`` 驱动检索（grounding 留空）。真实实现经
+    :class:`DorisStructuredPrefetchClient` 在 ``create_real_agents`` 注入。
+    """
+
+    return PrefetchOutcome(
+        snapshots=[],
+        diagnostics={"stub": True, "degraded": True, "reason": "STUB"},
+    )
+
+
+def _structured_prefetch_fn(
+    program_context: ProgramContext | None,
+    query_time_range: TimeRange | None,
+    job_id: str,
+    *,
+    client: StructuredPrefetchClient,
+) -> PrefetchOutcome:
+    """Manifest ``real`` body for the structured-prefetch stage (issue #15).
+
+    Wraps a :class:`StructuredPrefetchClient` in a :class:`StructuredPrefetchSelector`
+    so plan building + graceful degradation live in the provider-free selector
+    and this thin closure only binds the injected client. The selector never
+    raises; an unconfigured/failed client degrades to empty grounding.
+    """
+
+    return StructuredPrefetchSelector(client).select(
+        program_context, query_time_range, job_id=job_id
+    )
 
 
 def _stub_retrieval(
@@ -1105,6 +1168,54 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
     return decision_apply_node
 
 
+def _structured_prefetch_node(agents: Agents) -> NodeFn:
+    def structured_prefetch_node(state: PipelineState) -> dict[str, object]:
+        """结构化预取（issue #15 · D2）：假说生成之前的确定性 program_context 预取。
+
+        读 ``session_context.program_context`` + ``query_time_range``，调
+        ``agents.structured_prefetch`` 产 ``PrefetchOutcome``；``snapshots`` 序列化为
+        ``grounding_snapshots`` state channel（供 hypothesis 节点注入六角度 prompt），
+        ``diagnostics`` 落 ``prefetch_diagnostics``。异常 / 降级 → 空 grounding（不阻塞假说）。
+        """
+
+        session_context = state.get("session_context")
+        program_context = (
+            session_context.program_context if session_context is not None else None
+        )
+        query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
+        job_id = session_context.session_id if session_context is not None else ""
+        started = perf_counter()
+
+        def body() -> dict[str, object]:
+            outcome = agents.structured_prefetch(program_context, query_time_range, job_id)
+            return {
+                "grounding_snapshots": [
+                    snapshot.model_dump(mode="json") for snapshot in outcome.snapshots
+                ],
+                "prefetch_diagnostics": outcome.diagnostics,
+            }
+
+        patch = _guarded(
+            "structured_prefetch",
+            body,
+            lambda: {
+                "grounding_snapshots": [],
+                "prefetch_diagnostics": {
+                    "degraded": True,
+                    "reason": "PREFETCH_STAGE_FAILED",
+                },
+            },
+        )
+        return {
+            **patch,
+            "timings_ms": {
+                "structured_prefetch_ms": int((perf_counter() - started) * 1000)
+            },
+        }
+
+    return structured_prefetch_node
+
+
 def _hypothesis_propose_node(agents: Agents) -> NodeFn:
     def hypothesis_propose_node(state: PipelineState) -> dict[str, object]:
         """线路 2 · 开药（#5 · 重定义为仅 propose）。异常 → 记日志 + 无假设向前。
@@ -1113,6 +1224,9 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
         + ``summary`` 调 ``propose``（原文 / 摘要取自 ``paragraph_list``，不读 ``Argument`` 原文字段），
         产 pending 假设 partial。开药不持有节点 ``status``（只产 ``candidate_hypotheses``），整体
         异常即「本轮无假设」——不置节点 ``error``（避免覆盖体检判决），记日志、空 partial 向前。
+
+        issue #15：读前置 ``grounding_snapshots``（预取锚点），按 seam 签名注入 ``propose_hypotheses``
+        作 ``grounding_snapshots``（无锚点 / 降级时为 ``None``，prompt 走"留空数组"分支、web_query 驱动检索）。
         """
 
         argument_tree = state["argument_tree"]
@@ -1121,23 +1235,57 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
 
         def body() -> dict[str, object]:
             propose = agents.hypothesis_propose
+            grounding_rows = list(state.get("grounding_snapshots") or [])
+            grounding_snapshots = None
+            if grounding_rows:
+                # Local import: StructuredSnapshotResult lives in the API
+                # layer, which imports this module; a module-level import would
+                # cycle. By node-call time every module is initialized.
+                from api_layer.talent_models import StructuredSnapshotResult
+
+                grounding_snapshots = [
+                    StructuredSnapshotResult.model_validate(row)
+                    for row in grounding_rows
+                ]
             try:
                 parameters = signature(propose).parameters.values()
-                accepts_session_context = any(
+                param_names = {parameter.name for parameter in parameters}
+                accepts_var_kw = any(
                     parameter.kind is Parameter.VAR_KEYWORD
-                    or parameter.name == "session_context"
                     for parameter in parameters
                 )
             except (TypeError, ValueError):
                 # Built-in/third-party callables rarely expose a signature;
                 # treat them as current-contract implementations.
-                accepts_session_context = True
-            kwargs = (
-                {"session_context": state.get("session_context")}
-                if accepts_session_context
-                else {}
-            )
-            outcome = propose(argument_tree, paragraph_list, **kwargs)
+                param_names = {"session_context", "grounding_snapshots"}
+                accepts_var_kw = True
+            accepts_session = accepts_var_kw or "session_context" in param_names
+            accepts_grounding = accepts_var_kw or "grounding_snapshots" in param_names
+            # Conditional calls (not a **kwargs splat) keep mypy type-safe
+            # against the HypothesisProposeFn Protocol while still skipping
+            # ``session_context`` / ``grounding_snapshots`` for legacy adapters
+            # that predate those seams (runtime-introspected above).
+            if accepts_grounding and grounding_snapshots and accepts_session:
+                outcome = propose(
+                    argument_tree,
+                    paragraph_list,
+                    session_context=state.get("session_context"),
+                    grounding_snapshots=grounding_snapshots,
+                )
+            elif accepts_grounding and grounding_snapshots:
+                outcome = propose(
+                    argument_tree,
+                    paragraph_list,
+                    grounding_snapshots=grounding_snapshots,
+                )
+            elif accepts_session:
+                outcome = propose(
+                    argument_tree,
+                    paragraph_list,
+                    session_context=state.get("session_context"),
+                )
+            else:
+                outcome = propose(argument_tree, paragraph_list)
             if isinstance(outcome, dict):
                 # Keep legacy test/integration adapters usable while the
                 # built-in adapter exposes the richer outcome contract.
@@ -2161,6 +2309,7 @@ class RealDeps:
     search_rewrite_llm: Any | None = None
     hitl2_gate: Hitl2Gate | None = None
     retrieval_runtime: RetrievalRuntime | None = None
+    structured_prefetch_client: StructuredPrefetchClient | None = None
 
 
 def _real_retrieval_factory(deps: RealDeps) -> Any:
@@ -2283,6 +2432,25 @@ MANIFEST: tuple[AgentEntry, ...] = (
         interrupt=True,
     ),
     AgentEntry(
+        name="structured_prefetch",
+        field="structured_prefetch",
+        stub=_stub_structured_prefetch,
+        real=lambda d: (
+            partial(_structured_prefetch_fn, client=d.structured_prefetch_client)
+            if d.structured_prefetch_client is not None
+            else None
+        ),
+        deps=("hitl1",),
+        build=_structured_prefetch_node,
+        label="结构化预取",
+        node_type="structured_prefetch",
+        color="#5B8C5A",
+        desc=(
+            "假说前确定性 program_context 预取：复用 18 场景 Doris substrate 产锚点段"
+            "注入六角度 prompt；无 DB 优雅降级（grounding 留空）。"
+        ),
+    ),
+    AgentEntry(
         name="hypothesis_propose",
         field="hypothesis_propose",
         stub=_stub_hypothesis_propose,
@@ -2291,7 +2459,7 @@ MANIFEST: tuple[AgentEntry, ...] = (
             if d.hypothesis_llm is not None
             else None
         ),
-        deps=("hitl1",),
+        deps=("structured_prefetch",),
         build=_hypothesis_propose_node,
         label="假设生成",
         node_type="hypothesis",
@@ -2431,6 +2599,7 @@ def create_real_agents(
     search_rewrite_llm: Any | None = None,
     hitl2_gate: Hitl2Gate | None = None,
     retrieval_runtime: RetrievalRuntime | None = None,
+    structured_prefetch_client: StructuredPrefetchClient | None = None,
 ) -> Agents:
     """返回「真实解析 + 真实 HITL-1 +（可选）真实开药 + SearchAgent 裁决 +（可选）真实重写提议 +
     真实 HITL-2」的智能体组。
@@ -2473,6 +2642,7 @@ def create_real_agents(
         search_rewrite_llm=search_rewrite_llm,
         hitl2_gate=hitl2_gate,
         retrieval_runtime=retrieval_runtime,
+        structured_prefetch_client=structured_prefetch_client,
     )
     agents = create_stub_agents()
     patches: dict[str, Any] = {}

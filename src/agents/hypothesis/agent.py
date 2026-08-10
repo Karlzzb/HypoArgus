@@ -19,6 +19,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from typing import TYPE_CHECKING, cast
 
 from agents.hypothesis.contract import (
     HypothesisGenerationOutcome,
@@ -34,6 +35,10 @@ from agents.hypothesis.external import (
     six_angle_proposal_is_valid,
     target_bounds,
 )
+from agents.hypothesis.structured_prefetch import (
+    prefetch_grounding_ids,
+    render_anchor_segment,
+)
 from agents.judgment.claim_type import (
     classify_claim_type,
     select_verification_route,
@@ -45,8 +50,8 @@ from agents.judgment.rewrite_policy import (
 from domain import (
     Argument,
     ArgumentType,
-    ClaimType,
     ClaimProvenance,
+    ClaimType,
     EvidenceVerdict,
     Hypothesis,
     HypothesisOrigin,
@@ -57,6 +62,13 @@ from domain import (
     SessionContext,
     VerificationRoute,
 )
+
+if TYPE_CHECKING:
+    # ``StructuredSnapshotResult`` is the prefetched anchor model (issue #15).
+    # Imported only for typing: the hypothesis layer consumes anchors purely
+    # through the :mod:`agents.hypothesis.structured_prefetch` helpers, avoiding
+    # a runtime dependency on the API-layer DTO module.
+    from api_layer.talent_models import StructuredSnapshotResult
 
 __all__ = ["HypothesisCoverageError", "propose_hypotheses"]
 
@@ -250,23 +262,59 @@ def _hypothesis_id(owner_id: str, relation: HypothesisRelation, text: str) -> st
     return f"h-{digest}"
 
 
+def _accepted_kwargs(method: object) -> tuple[set[str], bool]:
+    """Return (accepted named params, has **kwargs) for a seam method."""
+
+    assert callable(method)
+    parameters = inspect.signature(method).parameters.values()
+    accepted = {parameter.name for parameter in parameters}
+    has_var_kw = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
+    )
+    return accepted, has_var_kw
+
+
 def _invoke_with_user_prompt(
     method: object,
     *args: object,
     user_prompt: str,
+    anchor_segment: str = "",
 ) -> object:
-    """Use the extended seam while retaining third-party/test adapter support."""
+    """Use the extended seam while retaining third-party/test adapter support.
 
-    assert callable(method)
-    parameters = inspect.signature(method).parameters.values()
-    accepts_prompt = any(
-        parameter.name == "user_prompt"
-        or parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters
-    )
-    if accepts_prompt:
-        return method(*args, user_prompt=user_prompt)
-    return method(*args)
+    ``user_prompt`` is forwarded when the method declares it (or accepts
+    ``**kwargs``); ``anchor_segment`` (issue #15 prefetched grounding) is
+    forwarded only when declared/variadic AND non-empty, so legacy adapters
+    that predate the prefetch seam — and the no-anchor degradation path — are
+    unaffected.
+    """
+
+    assert callable(method)  # narrows ``method`` for mypy before the call below
+    accepted, has_var_kw = _accepted_kwargs(method)
+    kwargs: dict[str, object] = {}
+    if has_var_kw or "user_prompt" in accepted:
+        kwargs["user_prompt"] = user_prompt
+    if anchor_segment and (has_var_kw or "anchor_segment" in accepted):
+        kwargs["anchor_segment"] = anchor_segment
+    return method(*args, **kwargs)
+
+
+def _invoke_batch(
+    method: object,
+    items: list[dict[str, str]],
+    *,
+    anchor_segment: str = "",
+) -> dict[str, list[HypothesisProposal]]:
+    """Invoke ``propose_batch`` forwarding ``anchor_segment`` when accepted."""
+
+    assert callable(method)  # narrows ``method`` for mypy before the call below
+    accepted, has_var_kw = _accepted_kwargs(method)
+    if anchor_segment and (has_var_kw or "anchor_segment" in accepted):
+        return cast(
+            "dict[str, list[HypothesisProposal]]",
+            method(items, anchor_segment=anchor_segment),
+        )
+    return cast("dict[str, list[HypothesisProposal]]", method(items))
 
 
 def _default_requirement() -> str:
@@ -322,6 +370,7 @@ def _coerce_proposal(
     origin: HypothesisOrigin,
     fallback_query: str,
     original_content: str,
+    valid_grounding_ids: frozenset[str] = frozenset(),
 ) -> Hypothesis | None:
     source_claim = _exact_source_claim(
         proposal.source_claim,
@@ -424,7 +473,9 @@ def _coerce_proposal(
         web_query=(proposal.web_query or "").strip(),
         angle=(proposal.angle or "").strip(),
         grounding_result_ids=[
-            rid for rid in (proposal.grounding_result_ids or []) if isinstance(rid, str) and rid
+            rid
+            for rid in (proposal.grounding_result_ids or [])
+            if isinstance(rid, str) and rid and rid in valid_grounding_ids
         ],
     )
 
@@ -438,6 +489,7 @@ def _best_proposal(
     origin: HypothesisOrigin,
     fallback_query: str,
     original_content: str,
+    valid_grounding_ids: frozenset[str] = frozenset(),
 ) -> tuple[Hypothesis | None, Counter[str]]:
     reasons: Counter[str] = Counter()
     accepted: list[Hypothesis] = []
@@ -451,6 +503,7 @@ def _best_proposal(
             origin=origin,
             fallback_query=fallback_query,
             original_content=original_content,
+            valid_grounding_ids=valid_grounding_ids,
         )
         if row is None:
             reasons["INVALID_OR_EMPTY_PROPOSAL"] += 1
@@ -481,6 +534,7 @@ def propose_hypotheses(
     *,
     max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
     session_context: SessionContext | None = None,
+    grounding_snapshots: list[StructuredSnapshotResult] | None = None,
 ) -> HypothesisGenerationOutcome:
     """Plan a complete external Search -> Judgment -> Rewrite candidate set.
 
@@ -489,10 +543,18 @@ def propose_hypotheses(
     enough independent external hypotheses that applying one primary hypothesis
     per selected paragraph lands inside the requested 60-80% hypothesis
     application range. No candidate created here can directly rewrite text.
+
+    ``grounding_snapshots`` (issue #15): prefetched ``StructuredSnapshotResult``
+    anchors rendered into the six-angle prompt as an anchor segment. Their ids
+    are the only grounding ids a hypothesis may cite (``valid_grounding_ids``);
+    empty/no-DB prefetch ⇒ empty anchors and ``web_query`` alone drives
+    retrieval.
     """
 
     content_rows = content_records(paragraph_list)
     user_prompt = (session_context.user_prompt if session_context is not None else "").strip()
+    anchor_segment = render_anchor_segment(grounding_snapshots)
+    valid_grounding_ids = prefetch_grounding_ids(grounding_snapshots)
     content_ids = {row.paragraph_id for row in content_rows}
     paragraph_by_id = {row.paragraph_id: row for row in paragraph_list}
     paragraph_by_argument_id = {
@@ -554,6 +616,8 @@ def propose_hypotheses(
         "user_prompt_present": bool(user_prompt),
         "user_prompt_length": len(user_prompt),
         "user_prompt_present_count": int(bool(user_prompt)),
+        "grounding_anchor_present": bool(anchor_segment),
+        "valid_grounding_id_count": len(valid_grounding_ids),
         "errors": [],
     }
     rejection_reasons: Counter[str] = Counter()
@@ -574,6 +638,7 @@ def propose_hypotheses(
                     record.summary,
                     record.original_content,
                     user_prompt=user_prompt,
+                    anchor_segment=anchor_segment,
                 )
             raw = list(raw or [])
             hypothesis, reasons = _best_proposal(
@@ -584,6 +649,7 @@ def propose_hypotheses(
                 origin=HypothesisOrigin.ARGUMENT,
                 fallback_query=argument.source_anchor or argument.source_text,
                 original_content=record.original_content,
+                valid_grounding_ids=valid_grounding_ids,
             )
             return argument, hypothesis, preset_error, len(raw), reasons
         except Exception as exc:  # noqa: BLE001
@@ -628,7 +694,7 @@ def propose_hypotheses(
                         }
                     )
                 try:
-                    return chunk, dict(batch_method(items) or {}), None
+                    return chunk, dict(_invoke_batch(batch_method, items, anchor_segment=anchor_segment) or {}), None
                 except Exception as exc:  # noqa: BLE001
                     return chunk, {}, f"{type(exc).__name__}: {exc}"
 
@@ -779,6 +845,7 @@ def propose_hypotheses(
                     else record.original_content[:300]
                 ),
                 original_content=record.original_content,
+                valid_grounding_ids=valid_grounding_ids,
             )
         elif callable(paragraph_method):
             try:
@@ -788,6 +855,7 @@ def propose_hypotheses(
                     record.summary,
                     record.original_content,
                     user_prompt=user_prompt,
+                    anchor_segment=anchor_segment,
                 )
                 hypothesis, reasons = _best_proposal(
                     raw,
@@ -801,6 +869,7 @@ def propose_hypotheses(
                         else record.original_content[:300]
                     ),
                     original_content=record.original_content,
+                    valid_grounding_ids=valid_grounding_ids,
                 )
             except Exception as exc:  # noqa: BLE001
                 error = f"{type(exc).__name__}: {exc}"
@@ -851,7 +920,7 @@ def propose_hypotheses(
                     for record in chunk
                 ]
                 try:
-                    return chunk, dict(batch_method(items) or {}), None
+                    return chunk, dict(_invoke_batch(batch_method, items, anchor_segment=anchor_segment) or {}), None
                 except Exception as exc:  # noqa: BLE001
                     return chunk, {}, f"{type(exc).__name__}: {exc}"
 

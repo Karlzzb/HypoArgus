@@ -24,7 +24,13 @@ from agents.hypothesis import (
     HypothesisStatus,
     propose_hypotheses,
 )
-from domain import Argument, ArgumentStatus, ArgumentType, ParagraphRecord
+from domain import (
+    Argument,
+    ArgumentStatus,
+    ArgumentType,
+    ClaimProvenance,
+    ParagraphRecord,
+)
 
 
 def _argument(
@@ -38,6 +44,12 @@ def _argument(
         paragraph_id=paragraph_id,
         source_anchor=content,
         argument_type=argument_type,
+        # Production only proposes for well-anchored content nodes
+        # (``_should_hypothesize``: alignment_confidence >= 0.72 and a
+        # non-UNMAPPED provenance). The stub parse sets VERBATIM/1.0; mirror
+        # that here so evidence/sub_claim fixtures are eligible.
+        alignment_confidence=1.0,
+        claim_provenance=ClaimProvenance.VERBATIM,
     )
     object.__setattr__(arg, "_test_content", content)
     return arg
@@ -97,13 +109,13 @@ def test_propose_single_evidence_yields_pending_hypothesis():
 
     llm = FakeHypothesisLlmClient(propose_factory=propose)
     summaries = _summaries(("p0001", "论据摘要"))
-    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, summaries), llm)
+    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, summaries), llm).hypotheses
 
     assert set(updates) == {"n0"}
     hypotheses = updates["n0"]
     assert len(hypotheses) == 1
     h = hypotheses[0]
-    assert h.text == "对立假设：数据应取次年口径"
+    assert h.text == "对立假设：数据应取次年口径。"  # #14 归一补句末标点
     assert h.relation is HypothesisRelation.OPPOSE
     assert h.status is HypothesisStatus.PENDING  # propose 期一律 pending（取证属 judgment·Slice 5）
     assert h.confidence == 0.8
@@ -122,8 +134,18 @@ def _full_tree() -> list[Argument]:
 
     nodes = [
         Argument(argument_id="m", argument_type=ArgumentType.MAIN_CLAIM),
-        Argument(argument_id="s", argument_type=ArgumentType.SUB_CLAIM),
-        Argument(argument_id="e", argument_type=ArgumentType.EVIDENCE),
+        Argument(
+            argument_id="s",
+            argument_type=ArgumentType.SUB_CLAIM,
+            alignment_confidence=1.0,
+            claim_provenance=ClaimProvenance.VERBATIM,
+        ),
+        Argument(
+            argument_id="e",
+            argument_type=ArgumentType.EVIDENCE,
+            alignment_confidence=1.0,
+            claim_provenance=ClaimProvenance.VERBATIM,
+        ),
         Argument(argument_id="q", argument_type=ArgumentType.QUALIFICATION),
         Argument(argument_id="b", argument_type=ArgumentType.BACKGROUND),
     ]
@@ -158,7 +180,7 @@ def test_propose_covers_evidence_and_sub_claim_skips_rest():
         ("p1", "主论点摘要"), ("p2", "分论点摘要"), ("p3", "论据摘要"),
         ("p4", "限定摘要"), ("p5", "背景摘要"),
     )
-    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, summaries), llm)
+    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, summaries), llm).hypotheses
     assert set(updates) == {"s", "e"}
     assert set(proposed) == {"s", "e"}  # 未对 m/q/b 调用 propose（并发下调用顺序不保证）
 
@@ -207,7 +229,7 @@ def test_propose_no_proposals_yields_empty_candidate_list():
 
     argument_tree = [_argument()]
     llm = FakeHypothesisLlmClient()  # 默认 propose → []
-    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, _summaries(("p0001", "摘要"))), llm)
+    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, _summaries(("p0001", "摘要"))), llm).hypotheses
     assert updates["n0"] == []
 
 
@@ -222,7 +244,7 @@ def test_propose_exception_yields_empty_no_hang():
     )
     updates = propose_hypotheses(
         argument_tree, _paragraph_list(argument_tree, _summaries(("p0001", "摘要"), ("p2", "摘要2"))), llm
-    )
+    ).hypotheses
     assert updates["n0"] == []
     assert updates["n1"] == []
 
@@ -261,31 +283,46 @@ def test_propose_does_not_mutate_input_tree():
 
 
 def test_propose_each_hypothesis_carries_single_relation():
-    """一假设一关系（ADR-0007）：混合意图以多条假设表达，各钉定单一 relation。"""
+    """一假设一关系（ADR-0007）：每段至多采纳一条假说（#14），该假说钉定单一 relation。
+
+    #14 起每段最多一条假说（``_best_proposal`` 取最高置信度者）。混合意图仍由
+    多条 proposal 表达、各钉单一 relation；采纳的那条只携带一个 relation（非混合）。
+    重复运行同输入产出稳定 hypothesis_id（可重算、幂等链前提）。
+    """
 
     argument_tree = [_argument()]
 
     def proposals(argument, summary, original_content):
         return [
-            HypothesisProposal(text="对立项", relation=HypothesisRelation.OPPOSE),
-            HypothesisProposal(text="递进项", relation=HypothesisRelation.ADVANCE),
-            HypothesisProposal(text="扩展项", relation=HypothesisRelation.EXPAND),
+            HypothesisProposal(
+                text="对立假设：原文数据口径存疑",
+                relation=HypothesisRelation.OPPOSE,
+                confidence=0.9,
+            ),
+            HypothesisProposal(
+                text="递进假设：需补充次年口径",
+                relation=HypothesisRelation.ADVANCE,
+                confidence=0.5,
+            ),
+            HypothesisProposal(
+                text="扩展假设：可补就业区域口径",
+                relation=HypothesisRelation.EXPAND,
+                confidence=0.1,
+            ),
         ]
 
     llm = FakeHypothesisLlmClient(propose_factory=proposals)
-    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, _summaries(("p0001", "摘要"))), llm)
-    relations = [h.relation for h in updates["n0"]]
-    assert relations == [
-        HypothesisRelation.OPPOSE,
-        HypothesisRelation.ADVANCE,
-        HypothesisRelation.EXPAND,
-    ]
+    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, _summaries(("p0001", "摘要"))), llm).hypotheses
+    hypotheses = updates["n0"]
+    # 每段至多一条（#14 契约）；采纳最高置信度者，其 relation 钉定为单一 oppose。
+    assert len(hypotheses) == 1
+    assert hypotheses[0].relation is HypothesisRelation.OPPOSE
     # hypothesis_id 稳定、同输入再跑一次结果一致（可重算、幂等链前提）。
     again = propose_hypotheses(
         argument_tree, _paragraph_list(argument_tree, _summaries(("p0001", "摘要"))), FakeHypothesisLlmClient(propose_factory=proposals)
-    )
+    ).hypotheses
     assert [h.hypothesis_id for h in again["n0"]] == [
-        h.hypothesis_id for h in updates["n0"]
+        h.hypothesis_id for h in hypotheses
     ]
 
 
@@ -302,7 +339,7 @@ def test_propose_pending_status_regardless_of_proposals():
         ]
 
     llm = FakeHypothesisLlmClient(propose_factory=proposals)
-    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, _summaries(("p0001", "摘要"))), llm)
+    updates = propose_hypotheses(argument_tree, _paragraph_list(argument_tree, _summaries(("p0001", "摘要"))), llm).hypotheses
     assert all(h.status is HypothesisStatus.PENDING for h in updates["n0"])
 
 
@@ -310,15 +347,22 @@ def test_propose_does_not_read_verification_status():
     """乐观并行（ADR-0002）：生成不读体检结论——节点 status 不影响生成。"""
 
     argument_tree = [
-        Argument(argument_id="ok", argument_type=ArgumentType.EVIDENCE),
+        Argument(
+            argument_id="ok",
+            argument_type=ArgumentType.EVIDENCE,
+            alignment_confidence=1.0,
+            claim_provenance=ClaimProvenance.VERBATIM,
+        ),
         Argument(
             argument_id="bad",
             argument_type=ArgumentType.EVIDENCE,
             status=ArgumentStatus.ERROR,  # 体检可能已判 error，但开药仍照常生成（不依赖该结论）
+            alignment_confidence=1.0,
+            claim_provenance=ClaimProvenance.VERBATIM,
         ),
     ]
     for n, pid, content in zip(
-        argument_tree, ["p1", "p2"], ["论据", "论据2"],
+        argument_tree, ["p1", "p2"], ["论据内容原文一", "论据内容原文二"],
         strict=True,
     ):
         n.paragraph_id = pid
@@ -330,14 +374,15 @@ def test_propose_does_not_read_verification_status():
         seen_arguments.append(argument.argument_id)
         return [
             HypothesisProposal(
-                text=f"h-{argument.argument_id}", relation=HypothesisRelation.OPPOSE
+                text=f"对立假设：节点{argument.argument_id}原文数据口径存疑",
+                relation=HypothesisRelation.OPPOSE,
             )
         ]
 
     llm = FakeHypothesisLlmClient(propose_factory=propose)
     updates = propose_hypotheses(
         argument_tree, _paragraph_list(argument_tree, _summaries(("p1", "摘要1"), ("p2", "摘要2"))), llm
-    )
+    ).hypotheses
     assert set(seen_arguments) == {"ok", "bad"}  # 并发下调用顺序不保证，仅断言集合
     for nid in ("ok", "bad"):
         assert updates[nid][0].status is HypothesisStatus.PENDING
@@ -356,7 +401,12 @@ def test_propose_seam_receives_paragraph_original_content():
     """
 
     argument_tree = [
-        Argument(argument_id="e", argument_type=ArgumentType.EVIDENCE),
+        Argument(
+            argument_id="e",
+            argument_type=ArgumentType.EVIDENCE,
+            alignment_confidence=1.0,
+            claim_provenance=ClaimProvenance.VERBATIM,
+        ),
     ]
     argument_tree[0].paragraph_id = "p1"
     argument_tree[0].source_anchor = "论据原文ABC"
@@ -386,21 +436,30 @@ def test_propose_fanout_overlaps_in_time():
     """
 
     argument_tree = [
-        _argument(argument_id=f"n{i}", paragraph_id=f"p{i}", content=f"c{i}")
+        _argument(
+            argument_id=f"n{i}",
+            paragraph_id=f"p{i}",
+            content=f"内容段{i}号原文数据",
+        )
         for i in range(6)
     ]
     barrier = threading.Barrier(2, timeout=2.0)
 
     def propose(argument, paragraph_summary, original_content):
         barrier.wait()  # 阻塞至 ≥2 个调用同时到达（证明重叠）
-        return [HypothesisProposal(text="x", relation=HypothesisRelation.OPPOSE)]
+        return [
+            HypothesisProposal(
+                text=f"对立假设：节点{argument.argument_id}原文数据口径存疑",
+                relation=HypothesisRelation.OPPOSE,
+            )
+        ]
 
     llm = FakeHypothesisLlmClient(propose_factory=propose)
     updates = propose_hypotheses(
         argument_tree,
         _paragraph_list(argument_tree, _summaries(*[(f"p{i}", "s") for i in range(6)])),
         llm,
-    )
+    ).hypotheses
     assert set(updates) == {f"n{i}" for i in range(6)}
     for hypotheses in updates.values():
         assert len(hypotheses) == 1
@@ -416,7 +475,11 @@ def test_propose_respects_max_concurrency_bound():
     """
 
     argument_tree = [
-        _argument(argument_id=f"n{i}", paragraph_id=f"p{i}", content=f"c{i}")
+        _argument(
+            argument_id=f"n{i}",
+            paragraph_id=f"p{i}",
+            content=f"内容段{i}号原文数据",
+        )
         for i in range(16)
     ]
     in_flight = 0
@@ -431,7 +494,12 @@ def test_propose_respects_max_concurrency_bound():
         time.sleep(0.05)  # 持有调用使在途计数可测
         with lock:
             in_flight -= 1
-        return [HypothesisProposal(text="x", relation=HypothesisRelation.OPPOSE)]
+        return [
+            HypothesisProposal(
+                text=f"对立假设：节点{argument.argument_id}原文数据口径存疑",
+                relation=HypothesisRelation.OPPOSE,
+            )
+        ]
 
     llm = FakeHypothesisLlmClient(propose_factory=propose)
     updates = propose_hypotheses(
@@ -439,7 +507,7 @@ def test_propose_respects_max_concurrency_bound():
         _paragraph_list(argument_tree, _summaries(*[(f"p{i}", "s") for i in range(16)])),
         llm,
         max_concurrency=4,
-    )
+    ).hypotheses
     assert set(updates) == {f"n{i}" for i in range(16)}
     assert max_in_flight <= 4  # 不超上限（有界）
     assert max_in_flight >= 2  # 且确有并发（未退化为串行）

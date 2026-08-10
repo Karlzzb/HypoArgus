@@ -174,6 +174,13 @@ class PipelineState(TypedDict, total=False):
     ai_search_bundles: Annotated[dict[str, AISearchEvidenceBundle], _merge_dict]
     search_rewrite_decisions: Annotated[dict[str, SearchRewriteDecision], _merge_dict]
     structured_snapshots: list[dict[str, object]]
+    # Prefetched grounding anchors (issue #15): job-scoped StructuredSnapshotResult
+    # dicts produced by the ``structured_prefetch`` stage before hypothesis_propose.
+    # ``paragraph_id``/``redis_key`` are empty (in-memory anchors, not per-paragraph
+    # retrieval artifacts), so the final result projector keeps them out of the
+    # public DTO; only the hypothesis prompt + ``valid_grounding_ids`` consume them.
+    grounding_snapshots: list[dict[str, object]]
+    prefetch_diagnostics: Annotated[dict[str, Any], _merge_dict]
     judgment_decisions: Annotated[dict[str, ParagraphJudgmentDecision], _merge_dict]
     hypothesis_generation_diagnostics: Annotated[dict[str, Any], _merge_dict]
     retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]

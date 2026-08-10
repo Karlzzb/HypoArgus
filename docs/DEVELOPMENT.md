@@ -16,7 +16,8 @@ HypoArgus 是论证驱动型文档修订多智能体系统：纯文本 → 段�
 START → parse+partition
           产 argument_tree + paragraph_list + query_time_range
         → hitl1                  （partition 人工确认关卡；可驳回重跑 parse+partition，有限次·ADR-0017）
-        → hypothesis_propose     （逐 argument 产候选假说，status=pending）
+        → structured_prefetch    （假说前确定性 program_context 预取；复用 18 场景 Doris substrate 产 StructuredSnapshotResult 锚点；无 DB 优雅降级·issue #15）
+        → hypothesis_propose     （逐 argument 产候选假说，status=pending；注入预取锚点段 + valid_grounding_ids·issue #15）
         → retrieval              （批量检索，统一返回 citations·真实后端可选注入·ADR-0026）
         → judgment               （LLM 依据引用判定 + 纯函数 merge/impact/consistency·ADR-0017）
         → rewrite_loop           （逐段 LLM 提议重写；未改写段逐字节复制·ADR-0017）
@@ -32,7 +33,8 @@ END
 |---|---|
 | `parse+partition` | 单一 `AgentEntry`，`deps=()` 接 START；partition 切分 + 字节自检，parse 建树（`Argument` 不存 `content` / `paragraph_id`，原句统一存于 `paragraph_list`），并产出 `query_time_range` / `paragraph_list`（摘要折叠进 `paragraph_list.summary`）。ADR-0017 / ADR-0025 |
 | `hitl1` | partition 人工确认关卡 + 有限次驳回重跑（ADR-0017）；动作集为「确认继续 / 驳回重跑」 |
-| `hypothesis_propose` | 逐 argument 调 `propose`（不做判定），产 pending 假说；读取 `paragraph_list`（取该段 `original_content` + `summary`）。ADR-0017 |
+| `structured_prefetch` | 假说生成前确定性 `program_context(major/region/year)` 预取（issue #15）：复用 18 场景 Doris substrate（`load_scenario_templates` + `DorisQueryClient`）产 `StructuredSnapshotResult` 锚点段写 `grounding_snapshots`；无 DB / 失败优雅降级（grounding 留空、不阻塞）。不复用 `StructuredIntentAgent`（其按段落、检索阶段语义不变）。 |
+| `hypothesis_propose` | 逐 argument 调 `propose`（不做判定），产 pending 假说；读取 `paragraph_list`（取该段 `original_content` + `summary`）+ 前置 `grounding_snapshots`（注入六角度 prompt 锚点段、`valid_grounding_ids` 过滤编造 id·issue #15）。ADR-0017 |
 | `retrieval` | 批量检索，统一返回 `citations`；真实后端为 vendored SearchAgent V12（ADR-0026），未注入 `retrieval_runtime` 时为占位实现（stub，产空 citations、不联网）。 |
 | `judgment` | 五合一节点（原 verification / hypothesis 判定 / merge / impact / consistency 合并为 1，见 ADR-0017）；merge/impact/consistency 纯函数由 judgment 按序串联调用。 |
 | `rewrite_loop` | 逐段 LLM 提议重写；产 `proposed_rewrites`。ADR-0017 |

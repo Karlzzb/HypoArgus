@@ -257,8 +257,26 @@ _SIX_ANGLE_INSTRUCTION = (
     "再给出 web_query：一条可直接上网检索的具体事实查询串，落点为具体实体+口径/数值/年份"
     "（如「武汉市 2024 年新能源汽车产量」），不超过 120 字，不是假说表述本身；"
     "假说为抽象/条件/反事实命题（网上无直接事实可检索）时给空串。"
-    "grounding_result_ids 留空数组（前置数据预取由后续注入）。\n"
 )
+
+
+def _grounding_clause(anchor_segment: str) -> str:
+    """Grounding instruction that adapts to prefetched anchors (issue #15).
+
+    With prefetched anchors the model may cite listed ``structured_result_id``
+    values; ids outside the prefetch are dropped by the structural-hygiene
+    parser regardless. Without anchors (no DB / prefetch degraded) the model
+    leaves ``grounding_result_ids`` empty and ``web_query`` alone drives
+    retrieval — the graceful-degradation form wired with #14.
+    """
+
+    if not anchor_segment:
+        return "grounding_result_ids 留空数组（前置数据预取未注入或降级留空）。\n"
+    return (
+        anchor_segment
+        + "从上方列出的 structured_result_id 中选取与该假说直接相关的填入 "
+        "grounding_result_ids；无相关者留空数组，不得编造未列出的 id。\n"
+    )
 
 
 def _build_propose_prompt(
@@ -266,6 +284,8 @@ def _build_propose_prompt(
     paragraph_summary: str,
     original_content: str,
     user_prompt: str = "",
+    *,
+    anchor_segment: str = "",
 ) -> str:
     """Build one executable, externally verifiable revision hypothesis."""
 
@@ -292,6 +312,7 @@ def _build_propose_prompt(
         "年份、人数和机构名称，禁止使用‘最新标准明确要求’‘官方推荐’等无来源归因。"
         "relation仅一种：oppose=原文可能需纠正，advance=在原意上深化，expand=补充经证据证明的缺失维度。\n"
         + _SIX_ANGLE_INSTRUCTION
+        + _grounding_clause(anchor_segment)
         + "\n用户修订指令只能用于确定核验重点，不能作为事实证据，不能授权修改受保护数值、"
         "规范强度或新增课程内容。\n"
         f"用户修订指令：{user_prompt or '（无）'}\n\n"
@@ -306,6 +327,8 @@ def _build_paragraph_propose_prompt(
     paragraph_summary: str,
     original_content: str,
     user_prompt: str = "",
+    *,
+    anchor_segment: str = "",
 ) -> str:
     """Build one paragraph-owned candidate that still requires external search."""
 
@@ -331,6 +354,7 @@ def _build_paragraph_propose_prompt(
         "普通正文也必须从时效、范围、口径或确定性中选择真实风险；只有标题、目录、纯编号、"
         "表头、图片标记或纯元数据才返回空列表。\n"
         + _SIX_ANGLE_INSTRUCTION
+        + _grounding_clause(anchor_segment)
         + "\n用户修订指令只影响问题相关性和核验重点，不是证据，也不得覆盖事实、保护值、"
         "规范强度和来源适用性约束。\n"
         f"用户修订指令：{user_prompt or '（无）'}\n"
@@ -340,7 +364,11 @@ def _build_paragraph_propose_prompt(
     )
 
 
-def _build_batch_propose_prompt(items: list[dict[str, str]]) -> str:
+def _build_batch_propose_prompt(
+    items: list[dict[str, str]],
+    *,
+    anchor_segment: str = "",
+) -> str:
     """Build a compact multi-owner hypothesis request.
 
     The previous production path repeated the complete system contract once
@@ -364,6 +392,7 @@ def _build_batch_propose_prompt(items: list[dict[str, str]]) -> str:
         "四种 action 必须分别说明支持、反驳、冲突、证据不足时如何修改正文；"
         "INCONCLUSIVE 只能收紧原文口径或删除无证据强归因，不得采用未证实新事实。"
         + _SIX_ANGLE_INSTRUCTION
+        + _grounding_clause(anchor_segment)
         + "每项 user_prompt 只用于确定该 owner 的核验重点，不是证据，不能授权修改保护值、"
         "规范强度或新增无依据课程内容。"
         "输出 items，且每项 owner_id 必须与输入完全一致，不得合并或遗漏 owner。\n\n"
@@ -767,6 +796,8 @@ class QwenHypothesisLlmClient:
     def propose_batch(
         self,
         items: list[dict[str, str]],
+        *,
+        anchor_segment: str = "",
     ) -> dict[str, list[HypothesisProposal]]:
         """Generate one bounded batch and repair only omitted owners.
 
@@ -779,7 +810,7 @@ class QwenHypothesisLlmClient:
 
         if not items:
             return {}
-        prompt = _build_batch_propose_prompt(items)
+        prompt = _build_batch_propose_prompt(items, anchor_segment=anchor_segment)
         value: Any = None
         structured_error: Exception | None = None
         try:
@@ -821,7 +852,7 @@ class QwenHypothesisLlmClient:
             try:
                 repaired_missing = _invoke_json_fallback(
                     self._chat,
-                    _build_batch_propose_prompt(missing_items),
+                    _build_batch_propose_prompt(missing_items, anchor_segment=anchor_segment),
                     _BatchProposalsEnvelope,
                 )
                 if isinstance(repaired_missing, _BatchProposalsEnvelope):
@@ -892,6 +923,7 @@ class QwenHypothesisLlmClient:
         original_content: str,
         *,
         user_prompt: str = "",
+        anchor_segment: str = "",
     ) -> list[HypothesisProposal]:
         return self._invoke_proposals(
             _build_propose_prompt(
@@ -899,6 +931,7 @@ class QwenHypothesisLlmClient:
                 paragraph_summary,
                 original_content,
                 user_prompt,
+                anchor_segment=anchor_segment,
             )
         )
 
@@ -909,6 +942,7 @@ class QwenHypothesisLlmClient:
         original_content: str,
         *,
         user_prompt: str = "",
+        anchor_segment: str = "",
     ) -> list[HypothesisProposal]:
         return self._invoke_proposals(
             _build_paragraph_propose_prompt(
@@ -916,6 +950,7 @@ class QwenHypothesisLlmClient:
                 paragraph_summary,
                 original_content,
                 user_prompt,
+                anchor_segment=anchor_segment,
             )
         )
 

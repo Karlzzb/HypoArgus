@@ -1,0 +1,479 @@
+{
+  "trace_id": "f699a11a6a094195a8a917f21134fcd0",
+  "trace_path": "logs/trace-f699a11a6a094195a8a917f21134fcd0.json",
+  "sample_size": 8,
+  "total_content_paragraphs": 80,
+  "thinking_off_model": "qwen-max",
+  "thinking_on_model": "qwen3-235b-a22b-instruct-2502",
+  "paragraph_runs": [],
+  "conflict_filter": {
+    "total_kept": 52,
+    "total_dropped": 10,
+    "drop_rate": 0.1613,
+    "by_paragraph": [
+      {
+        "paragraph_id": "1.1",
+        "total": 6,
+        "kept": 6,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "1.2",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "1.3",
+        "total": 2,
+        "kept": 2,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "2",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "2.1",
+        "total": 1,
+        "kept": 0,
+        "dropped": 1,
+        "drop_rate": 1.0
+      },
+      {
+        "paragraph_id": "3.2",
+        "total": 2,
+        "kept": 1,
+        "dropped": 1,
+        "drop_rate": 0.5
+      },
+      {
+        "paragraph_id": "4",
+        "total": 1,
+        "kept": 0,
+        "dropped": 1,
+        "drop_rate": 1.0
+      },
+      {
+        "paragraph_id": "4.2",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "5",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "7.3",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "8",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "8.3",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "9.1",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "9.1.2",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "9.4.1",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "10",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "10.2",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "10.3",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "10.4",
+        "total": 2,
+        "kept": 1,
+        "dropped": 1,
+        "drop_rate": 0.5
+      },
+      {
+        "paragraph_id": "11.1.1",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.1.3",
+        "total": 1,
+        "kept": 0,
+        "dropped": 1,
+        "drop_rate": 1.0
+      },
+      {
+        "paragraph_id": "11.2",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.3",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.3.1",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "11.3.2",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.4",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.4.1",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.4.2",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      }
+    ],
+    "dropped_samples_for_human_review": [
+      {
+        "paragraph_id": "1.2",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-4b01b430acd97be9434c",
+        "title": "软件技术-人工智能学院-广州松田职业学院",
+        "snippet": "【专业代码】 510203 【专业名称】 软件技术 【基本修业年限】 三年 【专业特色】 软件技术专业是广东省首批立项建设的高水平专业群中的核心专业之一。本专业培养思想政治坚定、德技并修,掌握扎实的科"
+      },
+      {
+        "paragraph_id": "2",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-df54689d1ec251d2b7db",
+        "title": "重庆市2023年高等职业教育分类考试招生工作实施办法_重庆市人民政府网",
+        "snippet": "为做好我市2023年高等职业教育分类考试招生(以下简称高职分类考试招生)工作,根据《教育部办公厅关于进一步完善高职院校分类考试工作的通知》《退役军人事务部等七部门关于全面做好退役士兵教育培训的指导意见"
+      },
+      {
+        "paragraph_id": "2.1",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-4721af9aa5fe306ba0d4",
+        "title": "关于2015年陕西省全面实施普通高等职业教育分类考试招生有关问题答记者问-陕西省教育考试院",
+        "snippet": "陕西省教育厅新闻发言人、副厅长蔡钊利答记者问(图/任小朋) 一、什么是分类考试招生(有哪几种形式)? 《国务院关于深化考试招生制度改革的实施意见》提出要加快推进高职院校分类考试,高职院校考试招生与"
+      },
+      {
+        "paragraph_id": "3.2",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-61ef26a8b2a0d264dbb0",
+        "title": "教育部等四部门印发《关于在院校实施“学历证书若干职业技能等级证书”制度试点方案》的通知-宁夏工商职业技术学院双高专题网站",
+        "snippet": "教职成〔 2019 〕 6 号 各省､自治区､直辖市教育厅 ( 教委 ) ､发展改革委､财政厅 ( 局 ) ､市场监管局,新疆生产建 设兵团教育局､发展改革委､财政局､市场监管局,有关单位: 为深入贯"
+      },
+      {
+        "paragraph_id": "4",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-d19914a59375fc97fab4",
+        "title": "【学府信息】清华大学:将实行弹性修业年限-西安电子科技大学新闻网",
+        "snippet": "高教视点 表格等宽内容时,请左右滑动 <> 【学府信息】清华大学:将实行弹性修业年限 来源:高教视点 点击: 525 2014年10月18日,《清华大学关于全面深化教育教学改革的若干意见》发布｡ 《意"
+      },
+      {
+        "paragraph_id": "9.1",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-b600151a7f2c7ece6ba2",
+        "title": "#微公告#教育部要求:职校双师型教师占... 来自山东发布 - 微博",
+        "snippet": "【教育部要求:职校“双师型”教师占比不低于50%】日前,教育部发布《关于进一步加强全国职业院校教师教学创新团队建设》的通知,要求各地职校要着力打造一批德技双馨､创新协作､结构合理的创新团队,加快职业教"
+      },
+      {
+        "paragraph_id": "10.2",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-a9b79fe814f0bf46a1ff",
+        "title": "1X书证融通等级对应---人才培养方案修订竞赛 - 学院新闻 - 车辆与交通学院 - 重庆机电职业技术大学",
+        "snippet": "1+X证书制度是《国家职业教育改革实施方案》贯彻全国教育大会精神,以提升职业教育质量为主线,提出了一系列针对性很强的改革举措之一;是将“学历证书”与“若干职业技能等级证书”有机衔接,按照高质量发展要求"
+      },
+      {
+        "paragraph_id": "10.4",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-9ea6de4e378f0a42f62c",
+        "title": "关于开展2023届毕业生培养质量评价的通知",
+        "snippet": "亲爱的 2023 届毕业生: 时光荏苒,岁月流金。亲爱的同学,此刻,你一定正在新的天地里搏击现实的严峻风涛,与你一样, 安徽三联学院 也正在启动新一轮改革,向着水平一流、特色鲜明的目标不断迈进。 我们"
+      },
+      {
+        "paragraph_id": "11.1.3",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-45756251e0902d403c30",
+        "title": "武汉大学课程建设的若干规定-武汉大学基础医学院",
+        "snippet": "课程是为实现学校专业培养目标而规定的教学科目及其目的､内容､范围和进程的总和,是全面提高人才培养质量的要素之一｡为加强课程建设工作,推进教学改革,完善课程体系,特制订本规定｡ 一､总体目标 根据学校有"
+      },
+      {
+        "paragraph_id": "11.3.1",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-aca6fda6e177ecafde25",
+        "title": "教育部办公厅关于做好职业教育“双师型”教师认定工作的通知 - 中华人民共和国教育部政府门户网站",
+        "snippet": "教育部办公厅发布《关于做好职业教育“双师型”教师认定工作的通知》。 教师厅〔2022〕2号 各省、自治区、直辖市教育厅(教委),新疆生产建设兵团教育局: 为贯彻党的二十大精神,落实新修订的《中华人民共"
+      }
+    ]
+  },
+  "arithmetic": {
+    "detected_count": 18,
+    "computable_count": 0,
+    "consistent_count": 0,
+    "inconsistent_count": 0,
+    "uncomputable_count": 18,
+    "map_entry_count": 0,
+    "map_entry_rate": 0.0,
+    "stability_pass": true,
+    "per_paragraph": [
+      {
+        "paragraph_id": "4.2",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "4.3",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "5.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "7",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "7.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "7.1.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "8.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "8.2",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "8.3",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "8.4",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.1.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.1.2",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.2.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.4.2",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "11.2.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "11.2.3",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "11.3.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      }
+    ]
+  },
+  "notes": [
+    "skip_llm=True：跳过六角度 + plan LLM 调用（仅跑确定性侧量）。"
+  ]
+}

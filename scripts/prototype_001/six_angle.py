@@ -34,8 +34,9 @@ _ANGLE_GUIDE = (
     "- 反事实：若论点为假，世界会呈现的样子。"
 )
 
-_DIGIT_OR_YEAR_RE = re.compile(r"\d")
-_YEAR_RE = re.compile(r"(19|20)\d{2}")
+_DIGIT_RE = re.compile(r"\d")
+_YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+_NUMERIC_WITH_UNIT_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|个|家|项|门|学分|学时|周|万|亿|元|吨|人|分)")
 _WEB_QUERY_MAX = 120
 
 
@@ -60,7 +61,7 @@ class FalsifiabilityCheck:
     web_query_present: bool
     web_query_within_120: bool
     web_query_not_self: bool
-    web_query_has_entity_or_metric: bool  # 含数字/年份（具体实体+口径+数值+年份的代理）
+    web_query_has_entity_or_metric: bool  # 含年份 或 数值+单位（具体实体+口径+数值+年份的代理）
 
     @property
     def is_falsifiable(self) -> bool:
@@ -80,6 +81,15 @@ class FalsifiabilityCheck:
             and self.web_query_has_entity_or_metric
         )
 
+    @property
+    def is_falsifiable_with_webquery(self) -> bool:
+        """#13 把 web_query 合规也计入「可证伪假说」口径——
+
+        结构卫生（refute_condition + angle）AND web_query 合规。供与「只结构卫生」
+        口径（``is_falsifiable``）并列报，让 keystone 决策看到两条口径的差。
+        """
+        return self.is_falsifiable and self.web_query_well_formed
+
 
 @dataclass
 class HypothesisMetrics:
@@ -88,13 +98,19 @@ class HypothesisMetrics:
     raw_count: int = 0  # LLM 原始返回条数
     parsed_count: int = 0  # 过结构卫生后条数
     falsifiable_count: int = 0  # refute_condition 非空 + angle 合法（== parsed_count）
+    falsifiable_with_webquery_count: int = 0  # 结构卫生 AND web_query 合规（#13 口径）
     web_query_well_formed_count: int = 0
     max_count: int = 0
 
     @property
     def yield_rate(self) -> float:
-        """可证伪假说产出率 = parsed / max_count（模型按配额产出的有效率）。"""
+        """可证伪假说产出率（结构卫生口径）= parsed / max_count。"""
         return (self.parsed_count / self.max_count) if self.max_count else 0.0
+
+    @property
+    def yield_rate_with_webquery(self) -> float:
+        """可证伪假说产出率（#13 口径，含 web_query 合规）= falsifiable_wq / max_count。"""
+        return (self.falsifiable_with_webquery_count / self.max_count) if self.max_count else 0.0
 
     @property
     def web_query_rate(self) -> float:
@@ -209,11 +225,19 @@ def parse_hypotheses(
 
 
 def check_falsifiability(h: ParsedHypothesis) -> FalsifiabilityCheck:
-    """机器可判的可证伪性代理量。"""
+    """机器可判的可证伪性代理量。
+
+    ``web_query_has_entity_or_metric``：含年份 OR 数值+单位（口径/数值/年份的代理），
+    比单「含数字」严——「同一句」无年份无数值+单位则不算。
+    """
+    from .util import normalize as _norm
+
     wq = h.web_query
     text_norm = _norm(h.text)
     wq_norm = _norm(wq)
-    has_entity_or_metric = bool(_DIGIT_OR_YEAR_RE.search(wq) or _YEAR_RE.search(wq))
+    has_entity_or_metric = bool(
+        _YEAR_RE.search(wq) or _NUMERIC_WITH_UNIT_RE.search(wq)
+    )
     return FalsifiabilityCheck(
         refute_condition_nonempty=bool(h.refute_condition.strip()),
         angle_legal=h.angle in HYPOTHESIS_ANGLES,
@@ -233,13 +257,11 @@ def measure_hypotheses(parsed: list[ParsedHypothesis], *, max_count: int) -> Hyp
         chk = check_falsifiability(h)
         if chk.is_falsifiable:
             metrics.falsifiable_count += 1
+        if chk.is_falsifiable_with_webquery:
+            metrics.falsifiable_with_webquery_count += 1
         if chk.web_query_well_formed:
             metrics.web_query_well_formed_count += 1
     return metrics
-
-
-def _norm(text: str) -> str:
-    return "".join(text.split()).casefold()
 
 
 def generate_six_angle(

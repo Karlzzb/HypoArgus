@@ -7,16 +7,19 @@ map 条 schema（决策级形状，见 PRD #12）::
       "defect":          "<该原句的缺陷陈述，非动作描述>",
       "action":          "<对该 span 的修订动作意图>",
       "evidence_kind":   "external_citation | internal_arithmetic",
-      "bound_evidence_id": "<allowed_citation_ids 内的 source_id；internal_arithmetic 时为 none>",
-      "delta_fact":      "<相对原文的新增量；external 须 ⊆ 该 evidence 的 snippet；internal 须 == 计算器重算值>",
-      "new_phrasing":    "<替换该 span 的新措辞，含 [[bound_evidence_id]] 标记（internal 无标记）>"
+      "bound_evidence_id": "<allowed_citation_ids 内的 source_id；
+                             internal_arithmetic 时为 none>",
+      "delta_fact":      "<相对原文的新增量；external 须 ⊆ 该 evidence 的 snippet；
+                          internal 须 == 计算器重算值>",
+      "new_phrasing":    "<替换该 span 的新措辞，含 [[bound_evidence_id]] 标记
+                          （internal 无标记）>"
     }
 
 合法性判据（机器可判）：
 - 6 字段 + evidence_kind 齐全非空（bound_evidence_id 对 internal_arithmetic 可为 ``none``）。
-- external_citation：bound_evidence_id ∈ allowed_citation_ids；delta_fact ⊆ snippet（token 子集）；
-  new_phrasing 含 ``[[bound_evidence_id]]`` 标记。
-- internal_arithmetic：bound_evidence_id == ``none``；delta_fact 非空（== 重算值由 arithmetic 模块对账）；
+- external_citation：bound_evidence_id ∈ allowed_citation_ids；delta_fact ⊆ snippet；
+  new_phrasing 含 ``[[bound_evidence_id]]`` 标记，且无其他 id 角标。
+- internal_arithmetic：bound_evidence_id == ``none``；delta_fact == 重算值（由本模块对账）；
   new_phrasing 无 ``[[...]]`` 标记。
 - 不变量①：未在 map 里出现的原句必须在 new_paragraph_text 中逐字保留。
 """
@@ -28,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .llm_json import JSON_ONLY_RULE, invoke_json
+from .util import normalize as _norm
 
 EVIDENCE_KINDS = ("external_citation", "internal_arithmetic")
 _CITATION_MARKER_RE = re.compile(r"\[\[([^\[\]]+?)\]\]")
@@ -177,8 +181,16 @@ def check_entry_legality(
     *,
     allowed_citation_ids: set[str],
     snippet_by_id: dict[str, str],
+    paragraph_text: str = "",
 ) -> MapEntryLegality:
-    """单条 map 合法性裁决。"""
+    """单条 map 合法性裁决。
+
+    external_citation：bound ∈ 池、delta ⊆ snippet、new_phrasing 的角标**全部**等于
+    bound_evidence_id（PRD Q5：每个 [[id]] 标记 = 该条 bound_evidence_id）。
+    internal_arithmetic：bound==none、无角标、且**重跑计算器**对账 delta == 重算值
+    （PRD Q9：validator 重跑计算器校验 map 声称值 == 重算值）；原文无算术错误或算不动
+    → 该条非法（LLM 不应凭空产 internal_arithmetic 条）。
+    """
     result = MapEntryLegality(legal=True)
 
     # 1. 字段齐全
@@ -196,12 +208,18 @@ def check_entry_legality(
     if entry.defect and entry.action and _norm(entry.defect) == _norm(entry.action):
         result = result.with_reason("defect 与 action 相同（defect 应陈述缺陷非动作）")
 
+    markers = _CITATION_MARKER_RE.findall(entry.new_phrasing)
+
     if entry.is_internal_arithmetic:
         # 3a. internal_arithmetic 分支
         if entry.bound_evidence_id != "none":
             result = result.with_reason("internal_arithmetic 的 bound_evidence_id 应为 none")
-        if _CITATION_MARKER_RE.search(entry.new_phrasing):
+        if markers:
             result = result.with_reason("internal_arithmetic 的 new_phrasing 不应含 [[...]] 角标")
+        # 重跑计算器对账（PRD Q9）。原文无算术错误 / 算不动 → 条非法。
+        recompute_ok, recompute_reason = _recompute_internal_claim(entry, paragraph_text)
+        if not recompute_ok:
+            result = result.with_reason(f"重跑计算器对账失败：{recompute_reason}")
     else:
         # 3b. external_citation 分支
         if entry.bound_evidence_id not in allowed_citation_ids:
@@ -212,16 +230,62 @@ def check_entry_legality(
             snippet = snippet_by_id.get(entry.bound_evidence_id, "")
             if not _delta_in_snippet(entry.delta_fact, snippet):
                 result = result.with_reason("delta_fact 不 ⊆ snippet")
-        markers = _CITATION_MARKER_RE.findall(entry.new_phrasing)
+        # PRD Q5：角标 = 该条 bound_evidence_id。须出现且**不得有**其它 id 角标。
         if entry.bound_evidence_id not in markers:
             result = result.with_reason(
                 f"new_phrasing 未含 [[{entry.bound_evidence_id}]] 角标"
             )
+        extra_markers = [m for m in markers if m != entry.bound_evidence_id]
+        if extra_markers:
+            result = result.with_reason(
+                f"new_phrasing 含非该条 bound 的角标：{extra_markers}"
+            )
     return result
 
 
+def _recompute_internal_claim(
+    entry: RewriteMapEntry, paragraph_text: str
+) -> tuple[bool, str]:
+    """重跑计算器对账 internal_arithmetic 条：delta 的数值 == 重算 expected_value。
+
+    原文必须真有算术错误（INCONSISTENT）且重算值与 delta_fact 中的数值一致；
+    CONSISTENT（无错）/ UNCOMPUTABLE（算不动）→ 条非法（LLM 不该凭空产算术条）。
+    """
+    delta_num = _extract_number(entry.delta_fact)
+    if delta_num is None:
+        return False, f"delta_fact 无可对账数值：{entry.delta_fact!r}"
+    if not paragraph_text:
+        paragraph_text = entry.original_span
+    # 局部导入避免在纯 checker 单测里强依赖生产包（arithmetic_map 已 import）。
+    from agents.verification.internal_calculator import calculate_internal_claim
+
+    result = calculate_internal_claim("recheck", entry.original_span, paragraph_text)
+    if result.status != "INCONSISTENT":
+        return False, f"原文非 INCONSISTENT（{result.status}），无算术错误可改"
+    if result.expected_value is None:
+        return False, "计算器未给出 expected_value"
+    if abs(float(result.expected_value) - delta_num) > 0.05:
+        return (
+            False,
+            f"delta={delta_num} ≠ 重算 expected={result.expected_value}",
+        )
+    return True, ""
+
+
+def _extract_number(text: str) -> float | None:
+    """从 delta_fact 抽首个数值（学分/占比等带单位的也能抽）。"""
+    import re
+
+    match = re.search(r"-?\d+(?:\.\d+)?", text or "")
+    return float(match.group(0)) if match else None
+
+
 def _delta_in_snippet(delta_fact: str, snippet: str) -> bool:
-    """delta_fact ⊆ snippet：先试规范化子串，再退到 token 子集（更宽松的「子集」语义）。"""
+    """delta_fact ⊆ snippet：先试规范化子串（严格），再退到有意义 token 子集。
+
+    token 子集用 ≥2 字符的连续字母数字段或 ≥2 字 CJK 段（而非单字符），避免
+    「25%」对任意含 2/5 的 snippet 蒙混过关。
+    """
     if not delta_fact:
         return False
     delta_norm = _norm(delta_fact)
@@ -230,24 +294,32 @@ def _delta_in_snippet(delta_fact: str, snippet: str) -> bool:
         return False
     if delta_norm in snippet_norm:
         return True
-    # token 子集：delta 的每个非空白 token 都出现在 snippet 中。
-    delta_tokens = [t for t in _norm_tokens(delta_fact) if t]
-    snippet_tokens = set(_norm_tokens(snippet))
+    delta_tokens = [t for t in _meaningful_tokens(delta_fact) if t]
+    snippet_tokens = set(_meaningful_tokens(snippet))
     if not delta_tokens:
         return False
     return all(tok in snippet_tokens for tok in delta_tokens)
 
 
-def _norm_tokens(text: str) -> list[str]:
-    """粗粒度 token 切分：中英文/数字混合按字符级 token（规范后）。
+def _meaningful_tokens(text: str) -> list[str]:
+    """切出有意义的 token：连续字母数字段（≥2）或 CJK 双字滑窗。
 
-    对中文 snippet，「子集」按字符级判定足够严（delta 的每个字符都在 snippet 中出现）。
+    单字符 token 会让子集判定过松（任何含该字的 snippet 都过），故 CJK 走双字滑窗、
+    字母数字走 ≥2 连续段。
     """
-    return list(_norm(text))
+    import re
 
-
-def _norm(text: str) -> str:
-    return "".join(text.split()).casefold()
+    tokens: list[str] = []
+    norm = _norm(text)
+    for match in re.finditer(r"[a-z0-9]{2,}", norm):
+        tokens.append(match.group(0))
+    # CJK 双字滑窗（norm 后非字母数字段）。
+    cjk = re.sub(r"[a-z0-9]+", "", norm)
+    for i in range(0, max(0, len(cjk) - 1)):
+        tokens.append(cjk[i : i + 2])
+    if not tokens and cjk:
+        tokens.append(cjk)  # 极短回退
+    return tokens
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -257,7 +329,12 @@ def _split_sentences(text: str) -> list[str]:
 
 
 def _span_covers_sentence(sentence: str, entries: list[RewriteMapEntry]) -> bool:
-    """该原句是否被某条 map 的 original_span 覆盖（互为子串，规范化后判）。"""
+    """该原句是否被某条 map 的 original_span 覆盖。
+
+    判定方向：span 是原文的逐字子串，故「span ⊆ sentence」即该 span 改的是本句
+    （`span_norm in s_norm`）。反向 `s_norm in span_norm` 仅在 span 足够长（≥4 字）
+    时采信，避免短 span 把无关原句误判为已覆盖、漏掉不变量①违 规。span==sentence 也算覆盖。
+    """
     s_norm = _norm(sentence)
     if not s_norm:
         return False
@@ -265,7 +342,10 @@ def _span_covers_sentence(sentence: str, entries: list[RewriteMapEntry]) -> bool
         span_norm = _norm(entry.original_span)
         if not span_norm:
             continue
-        if span_norm in s_norm or s_norm in span_norm:
+        if span_norm == s_norm or span_norm in s_norm:
+            return True
+        # span 比 sentence 长：只在 span 本身有相当长度时采信，防 1-2 字 span 误覆盖。
+        if len(span_norm) >= 4 and s_norm in span_norm:
             return True
     return False
 
@@ -294,18 +374,21 @@ def measure_map(
     original_content: str,
     new_paragraph_text: str,
 ) -> MapMetrics:
-    """聚合一段的 map 度量：合法条率 + 不变量① 违规数。"""
+    """聚合一段的 map 度量：合法条率 + 不变量① 违规数。
+
+    空 map（honest no-op → KEEP）也要查不变量①：new_paragraph_text 必须保留全部
+    原句逐字，否则记违规（与有 map 条时同一裁决）。
+    """
     metrics = MapMetrics()
     metrics.entry_count = len(entries)
     if not entries:
         metrics.honest_empty = True
-        # 空 map 时不变量①：new_paragraph_text 应等于原文逐字（否则违规）
-        return metrics
     for entry in entries:
         legality = check_entry_legality(
             entry,
             allowed_citation_ids=allowed_citation_ids,
             snippet_by_id=snippet_by_id,
+            paragraph_text=original_content,
         )
         if legality.legal:
             metrics.legal_entry_count += 1

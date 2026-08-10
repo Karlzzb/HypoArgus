@@ -9,7 +9,8 @@
 4. 顺带跑确定性侧量（无需 LLM）：准入错域过滤丢率 + 算术计算器稳定性 + map 条产出率。
 5. 落 results JSON + 打印摘要。
 
-thinking 旋钮：``infra.llm_adapters._thinking_extra_body(enable, None)`` + ``chat.bind(extra_body=...)``。
+thinking 旋钮：``infra.llm_adapters._thinking_extra_body(enable, None)`` +
+``chat.bind(extra_body=...)``。
 thinking-off 档用 ``DASHSCOPE_MODEL``（默认 qwen-max，非 thinking 模型）；thinking-on 档用
 ``PROTOTYPE_001_THINKING_MODEL``（默认 qwen3-235b-a22b-instruct-2502，支持 enable_thinking）。
 两档模型不同是必要的——qwen-max 不支持 enable_thinking；ADR-0006 成本逃生舱以 thinking-off 为基线。
@@ -113,7 +114,9 @@ def _run_six_angle_for_paragraph(
     return metrics, [p.text for p in parsed]
 
 
-def _run_plan_for_paragraph(chat, doc: TraceDoc, paragraph) -> tuple[MapMetrics, list[RewriteMapEntry], str]:
+def _run_plan_for_paragraph(
+    chat, doc: TraceDoc, paragraph
+) -> tuple[MapMetrics, list[RewriteMapEntry], str]:
     evidence = doc.evidence_for(paragraph.paragraph_id)
     evidence_pool = [
         {"source_id": e.source_id, "title": e.title, "snippet": e.snippet, "origin": e.origin}
@@ -259,7 +262,10 @@ def run_prototype(
         return results
 
     sampled = _sample_paragraphs(doc, sample_size)
-    chats = {tier: _build_chat(model, enable_thinking=enable) for tier, (model, enable) in tiers.items()}
+    chats = {
+        tier: _build_chat(model, enable_thinking=enable)
+        for tier, (model, enable) in tiers.items()
+    }
 
     for paragraph in sampled:
         run = ParagraphRun(
@@ -296,6 +302,7 @@ def run_prototype(
                                     for ev in doc.evidence_for(paragraph.paragraph_id)
                                 },
                                 snippet_by_id=doc.snippet_by_id(paragraph.paragraph_id),
+                                paragraph_text=paragraph.original_content,
                             ).legal,
                         }
                         for e in entries
@@ -340,8 +347,14 @@ def print_summary(results: PrototypeResults) -> str:
     """打印并返回人读摘要（含决策建议）。"""
     lines: list[str] = []
     lines.append("# prototype_001 keystone 门结果")
-    lines.append(f"trace={results.trace_id}  样本={results.sample_size}  实质段总数={results.total_content_paragraphs}")
-    lines.append(f"thinking_off 模型={results.thinking_off_model}  thinking_on 模型={results.thinking_on_model}")
+    lines.append(
+        f"trace={results.trace_id}  样本={results.sample_size}  "
+        f"实质段总数={results.total_content_paragraphs}"
+    )
+    lines.append(
+        f"thinking_off 模型={results.thinking_off_model}  "
+        f"thinking_on 模型={results.thinking_on_model}"
+    )
 
     # LLM 档聚合
     for tier in ("thinking_off", "thinking_on"):
@@ -361,10 +374,12 @@ def print_summary(results: PrototypeResults) -> str:
         lines.append("")
         lines.append(f"## {tier}")
         lines.append(
-            f"  六角度: 可证伪假说产出率={hy_yield:.2%}  段覆盖(≥1 假说)={cov:.2%}  web_query 合规率={hy_wq:.2%}"
+            f"  六角度: 可证伪假说产出率={hy_yield:.2%}  "
+            f"段覆盖(≥1 假说)={cov:.2%}  web_query 合规率={hy_wq:.2%}"
         )
         lines.append(
-            f"  plan map: 合法 map 条率={legal_rate:.2%}  map 条总数={entries_total}  不变量①违规句数={inv1}"
+            f"  plan map: 合法 map 条率={legal_rate:.2%}  "
+            f"map 条总数={entries_total}  不变量①违规句数={inv1}"
         )
         errs = [r.errors for r in runs if r.errors]
         if errs:
@@ -376,7 +391,8 @@ def print_summary(results: PrototypeResults) -> str:
     lines.append("")
     lines.append("## 确定性侧量（无 LLM）")
     lines.append(
-        f"  准入错域过滤: 丢 {cf.get('total_dropped',0)}/{cf.get('total_kept',0)+cf.get('total_dropped',0)}"
+        f"  准入错域过滤: 丢 {cf.get('total_dropped',0)}/"
+        f"{cf.get('total_kept',0)+cf.get('total_dropped',0)}"
         f" = {cf.get('drop_rate',0):.2%}（丢样见 results JSON 供人审）"
     )
     lines.append(

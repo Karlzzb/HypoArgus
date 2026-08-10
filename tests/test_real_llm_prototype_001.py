@@ -62,9 +62,9 @@ def test_keystone_two_tiers_produce_output(trace_doc):
     para = next(
         p for p in trace_doc.content_paragraphs() if trace_doc.evidence_for(p.paragraph_id)
     )
-    for tier, model, enable in [
-        ("thinking_off", DEFAULT_THINKING_OFF_MODEL, False),
-        ("thinking_on", DEFAULT_THINKING_ON_MODEL, True),
+    for model, enable in [
+        (DEFAULT_THINKING_OFF_MODEL, False),
+        (DEFAULT_THINKING_ON_MODEL, True),
     ]:
         chat = _build_chat(model, enable_thinking=enable)
         # 六角度：产出可证伪假说（至少结构卫生后 >=0 条；不卡率值）
@@ -77,4 +77,3 @@ def test_keystone_two_tiers_produce_output(trace_doc):
         # 不变量①：未在 map 的原句应逐字保留（honest-empty 时 new_text 应≈原文）
         if not entries:
             assert new_text.strip() == para.original_content.strip() or new_text
-        del tier  # 仅作标签

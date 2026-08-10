@@ -30,7 +30,9 @@ class Evidence:
     @property
     def snippet_norm(self) -> str:
         """规范化 snippet 用于 ``delta_fact ⊆ snippet`` 子串比对（去空白、统一大小写）。"""
-        return _normalize(self.snippet)
+        from .util import normalize
+
+        return normalize(self.snippet)
 
 
 @dataclass(frozen=True)
@@ -81,11 +83,6 @@ class TraceDoc:
     def content_paragraphs(self) -> list[Paragraph]:
         """非标题段（plan 调用只对实质段跑）。"""
         return [p for p in self.paragraphs if not p.is_heading and p.original_content.strip()]
-
-
-def _normalize(text: str) -> str:
-    """去所有空白字符、统一大小写，用于子串/子集比对。"""
-    return "".join(text.split()).casefold()
 
 
 def _coerce_str(value: object) -> str:

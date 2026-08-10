@@ -258,13 +258,21 @@ def test_check_entry_legality_external_missing_marker():
 
 
 def test_check_entry_legality_internal_arithmetic_legal():
+    # 提供真实 INCONSISTENT 场景：原 span「合计 12 学分」在原文里可算且错（3+6=9≠12）
     entry = _entry(
+        original_span="合计 12 学分",
         evidence_kind="internal_arithmetic",
         bound_evidence_id="none",
-        delta_fact="161.5学分",
-        new_phrasing="总学分为 161.5学分（经复核）",
+        delta_fact="9.0学分",  # 重算正确值
+        new_phrasing="合计 9.0 学分（经复核）",
     )
-    legal = check_entry_legality(entry, allowed_citation_ids=set(), snippet_by_id={})
+    paragraph_text = "必修 3 学分，选修 6 学分，合计 12 学分。"
+    legal = check_entry_legality(
+        entry,
+        allowed_citation_ids=set(),
+        snippet_by_id={},
+        paragraph_text=paragraph_text,
+    )
     assert legal.legal, legal.reasons
 
 
@@ -425,12 +433,18 @@ def test_build_map_entry_for_inconsistent():
         unit="学分",
         reason="文内分项加总为9学分，与列示合计12学分不一致",
     )
-    entry = _build_map_entry("p", "合计12学分", result, "必修3学分、选修6学分，合计12学分。")
+    entry = _build_map_entry("p", "合计12学分", result)
     assert entry.evidence_kind == "internal_arithmetic"
     assert entry.bound_evidence_id == "none"
     assert entry.delta_fact == "9.0学分"
     # 内部算术条不带角标
-    legal = check_entry_legality(entry, allowed_citation_ids=set(), snippet_by_id={})
+    paragraph_text = "必修3学分、选修6学分，合计12学分。"
+    legal = check_entry_legality(
+        entry,
+        allowed_citation_ids=set(),
+        snippet_by_id={},
+        paragraph_text=paragraph_text,
+    )
     assert legal.legal, legal.reasons
 
 

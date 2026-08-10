@@ -9,7 +9,8 @@
 设计约定：
 - checker 模块零三方依赖（仅 stdlib），保证可离线单测、不拉 langgraph/redis/torch。
 - LLM 调用收敛在 ``llm_json.invoke_json``（移植自 HypoArgus-Writer ``src/llm/llm_json.py``，
-  适配 langchain ``BaseChatModel``），thinking 旋钮复用 ``infra.llm_adapters._thinking_extra_body``。
+  适配 langchain ``BaseChatModel``），thinking 旋钮复用
+  ``infra.llm_adapters._thinking_extra_body``。
 - 真实 LLM 跑由 ``DASHSCOPE_API_KEY`` 网关（与 ``test_real_llm_*`` 同形），缺凭证整模块跳过。
 """
 

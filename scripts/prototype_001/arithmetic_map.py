@@ -77,7 +77,6 @@ def _build_map_entry(
     paragraph_id: str,
     claim_text: str,
     result: InternalCalculationResult,
-    original_content: str,
 ) -> RewriteMapEntry:
     """INCONSISTENT 时直产 internal_arithmetic map 条（delta_fact = 重算正确值）。"""
     delta = _format_delta(result)
@@ -148,9 +147,7 @@ def measure_arithmetic_stability(
         elif result.status == "INCONSISTENT":
             metrics.inconsistent_count += 1
             metrics.computable_count += 1
-            entry_result.map_entry = _build_map_entry(
-                paragraph_id, claim, result, paragraph_text
-            )
+            entry_result.map_entry = _build_map_entry(paragraph_id, claim, result)
             metrics.map_entry_count += 1
         else:
             metrics.uncomputable_count += 1

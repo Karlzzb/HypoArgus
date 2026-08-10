@@ -41,6 +41,10 @@ from agents.retrieval.contract import (
     map_decisions,
     map_retrieval_diagnostics,
 )
+from agents.retrieval.evidence_packet import (
+    build_verified_evidence_packet,
+    packet_metrics,
+)
 from agents.retrieval.source_quality import SourceFilterMetrics, filter_web_bundle_sources
 from domain import (
     AISearchEvidenceBundle,
@@ -795,6 +799,31 @@ def real_retrieval(
             else filtered
         )
     ai_search_bundles = curated_bundles
+    task_by_id = {
+        task.hypothesis_id: task
+        for rows in external_tasks.values()
+        for task in rows
+    }
+    verified_bundles: dict[str, AISearchEvidenceBundle] = {}
+    packets = []
+    for item_id, bundle in ai_search_bundles.items():
+        task = next(
+            (
+                task_by_id.get(candidate_id)
+                for candidate_id in (bundle.item_id, bundle.task_id, bundle.query_id)
+                if task_by_id.get(candidate_id) is not None
+            ),
+            None,
+        )
+        if task is None:
+            verified_bundles[item_id] = bundle
+            continue
+        packet = build_verified_evidence_packet(bundle, task)
+        packets.append(packet)
+        verified_bundles[item_id] = bundle.model_copy(
+            update={"verified_packet": packet}
+        )
+    ai_search_bundles = verified_bundles
     ai_search_bundles = {
         item_id: bundle
         for item_id, bundle in ai_search_bundles.items()
@@ -834,6 +863,9 @@ def real_retrieval(
     diagnostics.source_applicability_rejection_by_reason = (
         source_filter_metrics.source_applicability_rejection_by_reason
     )
+    for field, value in packet_metrics(packets).items():
+        setattr(diagnostics, field, value)
+    diagnostics.ai_search_native_include_task_count = len(packets)
     return RetrievalOutcome(
         citations=citations,
         decisions=decisions,

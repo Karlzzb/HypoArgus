@@ -119,6 +119,15 @@ def _merge_dict(
     return {**(left or {}), **(right or {})}
 
 
+def _replace_dict(
+    _left: dict[str, _T] | None,
+    right: dict[str, _T] | None,
+) -> dict[str, _T]:
+    """Replace one node's complete snapshot, including deliberate removals."""
+
+    return dict(right or {})
+
+
 def merge_paragraph_list(
     left: list[ParagraphRecord] | None,
     right: list[ParagraphRecord] | None,
@@ -189,8 +198,19 @@ class PipelineState(TypedDict, total=False):
     recovery_accepted_citation_count: int
     recovery_supported_decision_count: int
     rewrite_diagnostics: Annotated[dict[str, Any], _merge_dict]
-    proposed_rewrites: Annotated[dict[str, str], _merge_dict]
-    rewrite_metadata: Annotated[dict[str, Any], _merge_dict]
+    # Rewrite may execute again after bounded Evidence Repair.  Its output is
+    # a complete snapshot; merging would retain a first-pass proposal whose
+    # latest semantic contract is HARD_ERROR and make Result Projection fail.
+    proposed_rewrites: Annotated[dict[str, str], _replace_dict]
+    rewrite_metadata: Annotated[dict[str, Any], _replace_dict]
+    semantic_revision_contracts: Annotated[dict[str, Any], _replace_dict]
+    rewrite_route: Annotated[dict[str, str], _replace_dict]
+    validation_route: Annotated[dict[str, str], _replace_dict]
+    repair_reason_codes: Annotated[dict[str, list[str]], _replace_dict]
+    repair_action_ids: Annotated[dict[str, list[str]], _replace_dict]
+    repair_origin_task_ids: Annotated[dict[str, list[str]], _replace_dict]
+    rewrite_repair_attempt_count: int
+    evidence_repair_attempt_count: int
     partition_retry_count: int
     hitl1_route: str
     final_document: bytes

@@ -83,10 +83,14 @@ from domain import (
     EvidenceDecision,
     EvidenceVerdict,
     Hypothesis,
+    HypothesisAdmissionStatus,
+    HypothesisVerificationRoute,
     HypothesisOrigin,
     ParagraphJudgmentDecision,
+    ParagraphJudgmentDecisionKind,
     ParagraphJudgmentRewriteType,
     ParagraphRecord,
+    RewriteActionOrigin,
     RewriteEligibility,
     SearchRewriteDecision,
     SessionContext,
@@ -299,6 +303,8 @@ class ParagraphRewriteFn(Protocol):
         ai_search_bundles: dict[str, AISearchEvidenceBundle],
         session_context: SessionContext,
         query_time_range: TimeRange,
+        external_search_tasks: dict[str, list[Hypothesis]] | None = None,
+        evidence_repair: RewriteRecoveryFn | None = None,
     ) -> Any: ...
 
 
@@ -558,6 +564,8 @@ def _stub_paragraph_rewrite(
     ai_search_bundles: dict[str, AISearchEvidenceBundle],
     session_context: SessionContext,
     query_time_range: TimeRange,
+    external_search_tasks: dict[str, list[Hypothesis]] | None = None,
+    evidence_repair: RewriteRecoveryFn | None = None,
 ) -> Any:
     return rewrite_paragraphs(
         decisions=decisions,
@@ -567,6 +575,8 @@ def _stub_paragraph_rewrite(
         session_context=session_context,
         query_time_range=query_time_range,
         llm=FakeRewriteLlmClient(),
+        external_search_tasks=external_search_tasks,
+        evidence_repair=evidence_repair,
     )
 
 
@@ -774,11 +784,18 @@ def _repair_anchors_node(_agents: Agents) -> NodeFn:
     return repair_anchors_node
 
 
-def _configured_concurrency(environment_variable: str) -> int:
+def _configured_concurrency(
+    environment_variable: str,
+    *,
+    default: int = 8,
+) -> int:
     try:
-        return max(1, min(32, int(os.getenv(environment_variable, "8"))))
+        return max(
+            1,
+            min(32, int(os.getenv(environment_variable, str(default)))),
+        )
     except ValueError:
-        return 8
+        return default
 
 
 def _parse_output_patch(out: ParseOutput) -> dict[str, object]:
@@ -1240,10 +1257,25 @@ def _split_full_document_tasks(
     external_tasks: dict[str, list[Hypothesis]] = {}
     for owner_id, rows in hypotheses.items():
         internal = [
-            row for row in rows if row.verification_route is not VerificationRoute.EXTERNAL_SEARCH
+            row
+            for row in rows
+            if row.verification_route is not VerificationRoute.EXTERNAL_SEARCH
+            and row.contract is not None
+            and row.contract.admission_status
+            in {
+                HypothesisAdmissionStatus.ADMITTED,
+                HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+            }
         ]
         external = [
-            row for row in rows if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
+            row
+            for row in rows
+            if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
+            and row.contract is not None
+            and row.contract.verification_route
+            is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
+            and row.contract.admission_status is HypothesisAdmissionStatus.ADMITTED
+            and not row.contract.conflicts
         ]
         if internal:
             internal_claims[owner_id] = internal
@@ -1388,11 +1420,10 @@ def _parallel_retrieval_outcome_patch(
 ) -> dict[str, object]:
     diagnostics = outcome.diagnostics.model_dump(mode="json")
     diagnostics["web_search_success_count"] = int(
-        diagnostics.get("web_search_success_count", diagnostics.get("ai_search_success_count", 0))
+        diagnostics.get("web_search_success_count", 0)
     )
-    diagnostics["web_search_call_count"] = max(
-        int(diagnostics.get("web_search_call_count", 0)),
-        int(diagnostics["web_search_success_count"]),
+    diagnostics["web_search_call_count"] = int(
+        diagnostics.get("web_search_call_count", 0)
     )
     return {
         "internal_claims": internal_claims,
@@ -1490,7 +1521,7 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
     return parallel_retrieval_node
 
 
-def _paragraph_judgment_node(agents: Agents) -> NodeFn:
+def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
     """Aggregate once per paragraph; this node never produces prose."""
 
     def paragraph_judgment_node(state: PipelineState) -> dict[str, object]:
@@ -1513,11 +1544,11 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 for item_id in decision.internal_claim_ids
             }
             actionable_external_item_ids = {
-                item_id
+                action.origin_task_id
                 for decision in decisions.values()
                 if decision.rewrite_required
-                and bool(decision.source_ids or decision.structured_result_ids)
-                for item_id in decision.external_task_ids
+                for action in decision.actions
+                if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
             }
             provisional_results = list(state.get("structured_snapshots", []))
             selected_result_ids = list(
@@ -1677,9 +1708,9 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 for item_id in (
                     *decision.internal_claim_ids,
                     *(
-                        decision.external_task_ids
-                        if decision.source_ids or decision.structured_result_ids
-                        else []
+                        action.origin_task_id
+                        for action in decision.actions
+                        if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
                     ),
                 )
             }
@@ -1700,6 +1731,23 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
             actionable_item_ids = (
                 actionable_internal_item_ids | actionable_external_item_ids
             )
+            external_outcome_ids = {
+                task_id
+                for decision in decisions.values()
+                for task_id in decision.external_task_outcomes
+            }
+            external_action_ids = [
+                action.origin_task_id
+                for decision in decisions.values()
+                for action in decision.actions
+                if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
+            ]
+            expected_external_ids = {
+                task.hypothesis_id
+                for rows in state.get("external_search_tasks", {}).values()
+                for task in rows
+            }
+            external_planned_ids = set(external_action_ids)
             elapsed_ms = int((perf_counter() - started) * 1000)
             retrieval_diagnostics = dict(state.get("retrieval_diagnostics", {}))
             structured_warnings = list(persistence.get("warnings") or [])
@@ -1726,6 +1774,17 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                     "actionable_external_item_count": len(
                         actionable_external_item_ids
                     ),
+                    "external_task_outcome_count": len(external_outcome_ids),
+                    "external_task_action_count": len(external_action_ids),
+                    "external_task_applied_or_planned_count": len(
+                        external_planned_ids
+                    ),
+                    "external_task_drop_count": len(
+                        expected_external_ids - external_planned_ids
+                    ),
+                    "external_task_dropped_ids": sorted(
+                        expected_external_ids - external_planned_ids
+                    ),
                     "actionable_item_to_rewrite_paragraph_count": sum(
                         decision.rewrite_required
                         and bool(
@@ -1741,6 +1800,36 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                         "HYPOARGUS_JUDGMENT_CONCURRENCY"
                     ),
                     "judgment_ms": elapsed_ms,
+                    **{
+                        field: sum(
+                            int(decision.metadata.get(field, 0) or 0)
+                            for decision in decisions.values()
+                        )
+                        for field in (
+                            "query_restatement_used_as_evidence_count",
+                            "scope_mismatch_used_as_writable_count",
+                            "scope_mismatch_citation_obligation_count",
+                            "ungrounded_external_claim_used_count",
+                            "judgment_problem_pass_conflict_count",
+                            "evidence_action_conflict_count",
+                            "external_factual_action_missing_url_count",
+                            "external_factual_action_count",
+                        )
+                    },
+                    "grounded_external_task_count": len(
+                        {
+                            task_id
+                            for decision in decisions.values()
+                            for task_id in decision.metadata.get(
+                                "grounded_external_task_ids", []
+                            )
+                        }
+                    ),
+                    "citation_obligation_count": sum(
+                        len(decision.semantic_contract.plan.citation_obligations)
+                        for decision in decisions.values()
+                        if decision.semantic_contract is not None
+                    ),
                     "structured_judgment_selected_count": int(
                         persistence.get("selected_count", len(selected_result_ids))
                     ),
@@ -1783,6 +1872,201 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
     return paragraph_judgment_node
 
 
+def _paragraph_judgment_node(agents: Agents) -> NodeFn:
+    """Invoke paragraph-wide LLM Judgment and project only deterministic metadata."""
+
+    def paragraph_judgment_node(state: PipelineState) -> dict[str, object]:
+        if agents.paragraph_judgment is None:
+            raise RuntimeError("production paragraph Judgment capability is required")
+        started = perf_counter()
+        decisions = agents.paragraph_judgment(
+            paragraph_list=state.get("paragraph_list", []),
+            internal_claims=state.get("internal_claims", {}),
+            external_search_tasks=state.get("external_search_tasks", {}),
+            ai_search_bundles=state.get("ai_search_bundles", {}),
+            structured_snapshots=state.get("structured_snapshots", []),
+            session_context=state["session_context"],
+            query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+        )
+
+        selected_result_ids = list(
+            dict.fromkeys(
+                result_id
+                for decision in decisions.values()
+                for result_id in decision.structured_result_ids
+            )
+        )
+        persistence: dict[str, Any] = {
+            "selected_count": len(selected_result_ids),
+            "attempt_count": 0,
+            "success_count": 0,
+            "failure_count": 0,
+            "final_snapshots": [],
+            "warnings": [],
+        }
+        if selected_result_ids:
+            if agents.structured_selection_persist is None:
+                persistence.update(
+                    {
+                        "attempt_count": len(selected_result_ids),
+                        "failure_count": len(selected_result_ids),
+                        "warnings": [
+                            f"STRUCTURED_REDIS_NOT_CONFIGURED:{result_id}"
+                            for result_id in selected_result_ids
+                        ],
+                    }
+                )
+            else:
+                try:
+                    persistence = agents.structured_selection_persist(
+                        job_id=str(state["session_context"].session_id),
+                        provisional_results=list(state.get("structured_snapshots", [])),
+                        selected_result_ids=selected_result_ids,
+                    )
+                except Exception as exc:  # persistence is not semantic Judgment
+                    persistence.update(
+                        {
+                            "attempt_count": len(selected_result_ids),
+                            "failure_count": len(selected_result_ids),
+                            "warnings": [
+                                f"STRUCTURED_REDIS_WRITE_FAILED:{result_id}:{type(exc).__name__}"
+                                for result_id in selected_result_ids
+                            ],
+                        }
+                    )
+
+        expected_internal_ids = {
+            item.hypothesis_id
+            for rows in state.get("internal_claims", {}).values()
+            for item in rows
+        }
+        expected_external_ids = {
+            item.hypothesis_id
+            for rows in state.get("external_search_tasks", {}).values()
+            for item in rows
+        }
+        represented_item_ids = {
+            str(item_id)
+            for decision in decisions.values()
+            for item_id in dict(decision.metadata.get("item_ref_map") or {}).values()
+        }
+        external_outcome_ids = {
+            task_id
+            for decision in decisions.values()
+            for task_id in decision.external_task_outcomes
+        }
+        external_action_ids = [
+            action.origin_task_id
+            for decision in decisions.values()
+            for action in decision.actions
+            if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
+        ]
+        final_snapshots = list(persistence.get("final_snapshots") or [])
+        elapsed_ms = int((perf_counter() - started) * 1000)
+        retrieval_diagnostics = dict(state.get("retrieval_diagnostics", {}))
+        structured_warnings = list(persistence.get("warnings") or [])
+        rejected_judgments = {
+            paragraph_id: {
+                "code": str(
+                    decision.metadata.get("judgment_contract_error_code") or ""
+                ),
+                "detail": str(
+                    decision.metadata.get("judgment_contract_error_detail") or ""
+                ),
+                "llm_reported_decision": str(
+                    decision.metadata.get("llm_reported_decision") or ""
+                ),
+            }
+            for paragraph_id, decision in decisions.items()
+            if decision.metadata.get("judgment_contract_rejected")
+        }
+        retrieval_diagnostics.update(
+            {
+                "internal_claim_count": len(expected_internal_ids),
+                "external_search_task_count": len(expected_external_ids),
+                "judgment_decision_count": len(decisions),
+                "judgment_call_count": len(decisions),
+                "judgment_keep_count": sum(
+                    decision.decision is ParagraphJudgmentDecisionKind.KEEP
+                    and not decision.metadata.get("judgment_contract_rejected")
+                    for decision in decisions.values()
+                ),
+                "judgment_rewrite_count": sum(
+                    decision.rewrite_required for decision in decisions.values()
+                ),
+                "judgment_contract_rejected_count": len(rejected_judgments),
+                "judgment_contract_rejected_paragraph_ids": list(
+                    rejected_judgments
+                ),
+                "judgment_contract_rejections": rejected_judgments,
+                "actionable_internal_item_count": len(expected_internal_ids),
+                "actionable_external_item_count": len(expected_external_ids),
+                "external_task_outcome_count": len(external_outcome_ids),
+                "external_task_action_count": len(external_action_ids),
+                # A task-level LLM item decision, not a Python-forced Action,
+                # is the new no-drop unit.
+                "external_task_applied_or_planned_count": len(external_outcome_ids),
+                "external_task_drop_count": len(
+                    expected_external_ids - external_outcome_ids
+                ),
+                "external_task_dropped_ids": sorted(
+                    expected_external_ids - external_outcome_ids
+                ),
+                "actionable_item_to_rewrite_paragraph_count": sum(
+                    decision.rewrite_required
+                    and bool(decision.internal_claim_ids or decision.external_task_ids)
+                    for decision in decisions.values()
+                ),
+                "judgment_actionable_item_drop_count": len(
+                    (expected_internal_ids | expected_external_ids)
+                    - represented_item_ids
+                ),
+                "judgment_max_concurrency": _configured_concurrency(
+                    "HYPOARGUS_JUDGMENT_CONCURRENCY"
+                ),
+                "judgment_ms": elapsed_ms,
+                "citation_obligation_count": sum(
+                    len(decision.semantic_contract.plan.citation_obligations)
+                    for decision in decisions.values()
+                    if decision.semantic_contract is not None
+                ),
+                "structured_judgment_selected_count": int(
+                    persistence.get("selected_count", len(selected_result_ids))
+                ),
+                "structured_redis_write_attempt_count": int(
+                    persistence.get("attempt_count", 0)
+                ),
+                "structured_redis_write_success_count": int(
+                    persistence.get("success_count", 0)
+                ),
+                "structured_redis_write_failure_count": int(
+                    persistence.get("failure_count", 0)
+                ),
+                "structured_final_snapshot_count": len(final_snapshots),
+                "structured_snapshot_count": len(final_snapshots),
+                "structured_snapshots": final_snapshots,
+                "warnings": list(
+                    dict.fromkeys(
+                        [
+                            *list(retrieval_diagnostics.get("warnings") or []),
+                            *structured_warnings,
+                        ]
+                    )
+                ),
+            }
+        )
+        timings = dict(state.get("timings_ms", {}))
+        timings["judgment_ms"] = elapsed_ms
+        return {
+            "judgment_decisions": decisions,
+            "structured_snapshots": final_snapshots,
+            "retrieval_diagnostics": retrieval_diagnostics,
+            "timings_ms": timings,
+        }
+
+    return paragraph_judgment_node
+
+
 def _rewrite_node(agents: Agents) -> NodeFn:
     """The only full-document prose generation node (one call per paragraph)."""
 
@@ -1793,7 +2077,7 @@ def _rewrite_node(agents: Agents) -> NodeFn:
             started = perf_counter()
             decisions = state.get("judgment_decisions", {})
             paragraph_list = state.get("paragraph_list", [])
-            outcome = rewrite(
+            rewrite_kwargs: dict[str, Any] = dict(
                 decisions=decisions,
                 paragraph_list=paragraph_list,
                 argument_tree=state.get("argument_tree", []),
@@ -1801,6 +2085,18 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
             )
+            parameters = signature(rewrite).parameters.values()
+            accepts_extra = any(
+                parameter.kind is Parameter.VAR_KEYWORD for parameter in parameters
+            )
+            parameter_names = {parameter.name for parameter in parameters}
+            if accepts_extra or "external_search_tasks" in parameter_names:
+                rewrite_kwargs["external_search_tasks"] = state.get(
+                    "external_search_tasks", {}
+                )
+            if accepts_extra or "evidence_repair" in parameter_names:
+                rewrite_kwargs["evidence_repair"] = agents.rewrite_recovery
+            outcome = rewrite(**rewrite_kwargs)
             outcome = ensure_zero_drop_rewrites(
                 outcome,
                 decisions=decisions,
@@ -1841,9 +2137,13 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                     "internal_claim_count": sum(
                         len(rows) for rows in state.get("internal_claims", {}).values()
                     ),
-                    "repair_call_count": 0,
+                    "repair_call_count": int(
+                        outcome.diagnostics.get("rewrite_repair_call_count", 0)
+                    ),
                     "legacy_draft_call_count": 0,
-                    "action_executor_call_count": 0,
+                    "action_executor_call_count": int(
+                        outcome.diagnostics.get("action_executor_call_count", 0)
+                    ),
                     "safe_editorial_call_count": 0,
                     "unified_first_apply_count": 0,
                     "rewrite_ms": elapsed_ms,
@@ -1857,11 +2157,25 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                     key: value.model_dump(mode="json")
                     for key, value in outcome.rewrite_metadata.items()
                 },
+                "semantic_revision_contracts": {
+                    key: value.semantic_contract.model_dump(mode="json")
+                    for key, value in outcome.rewrite_metadata.items()
+                    if value.semantic_contract is not None
+                },
+                "rewrite_route": dict(outcome.rewrite_route),
+                "validation_route": dict(outcome.validation_route),
+                "repair_reason_codes": dict(outcome.repair_reason_codes),
+                "repair_action_ids": dict(outcome.repair_action_ids),
+                "repair_origin_task_ids": dict(outcome.repair_origin_task_ids),
+                "rewrite_repair_attempt_count": outcome.rewrite_repair_attempt_count,
+                "evidence_repair_attempt_count": outcome.evidence_repair_attempt_count,
                 "rewrite_diagnostics": diagnostics,
                 "timings_ms": timings,
             }
             if outcome.errors:
                 patch["errors"] = list(outcome.errors)
+            if outcome.recovered_citations:
+                patch["citations"] = dict(outcome.recovered_citations)
             return patch
 
         def zero_drop_fallback() -> dict[str, object]:
@@ -1889,12 +2203,30 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                 **dict(state.get("retrieval_diagnostics", {})),
                 **outcome.diagnostics,
             }
+            hard_routes = {
+                paragraph_id: "HARD_ERROR"
+                for paragraph_id in outcome.rewrite_metadata
+            }
             return {
                 "proposed_rewrites": outcome.proposed_rewrites,
                 "rewrite_metadata": {
                     key: value.model_dump(mode="json")
                     for key, value in outcome.rewrite_metadata.items()
                 },
+                "rewrite_route": hard_routes,
+                "validation_route": hard_routes,
+                "repair_reason_codes": {
+                    paragraph_id: ["ASSEMBLY_MISSING_REWRITE_RESULT"]
+                    for paragraph_id in outcome.rewrite_metadata
+                },
+                "repair_action_ids": {},
+                "repair_origin_task_ids": {
+                    paragraph_id: list(decisions[paragraph_id].external_task_ids)
+                    for paragraph_id in outcome.rewrite_metadata
+                    if paragraph_id in decisions
+                },
+                "rewrite_repair_attempt_count": 0,
+                "evidence_repair_attempt_count": 0,
                 "rewrite_diagnostics": diagnostics,
             }
 
@@ -2073,6 +2405,58 @@ def _rewrite_loop_node(agents: Agents) -> NodeFn:
                 "generated_internal_hypothesis_count",
                 "generated_internal_hypothesis_paragraph_count",
                 "proposal_rejection_reason_counts",
+                "proposal_candidate_count",
+                "candidate_count",
+                "atomic_candidate_count",
+                "atomic_candidate_created_count",
+                "relation_preserved_candidate_count",
+                "relation_lost_candidate_count",
+                "keyword_only_candidate_count",
+                "internal_candidate_count",
+                "external_candidate_count",
+                "multi_intent_candidate_count",
+                "multi_intent_split_success_count",
+                "multi_intent_split_failure_count",
+                "internal_atomic_candidate_count",
+                "external_atomic_candidate_count",
+                "no_actionable_candidate_count",
+                "invalid_atomic_candidate_count",
+                "invalid_candidate_count",
+                "raw_query_rejection_count",
+                "html_query_rejection_count",
+                "writing_instruction_query_rejection_count",
+                "predecided_answer_rejection_count",
+                "hypothesis_candidate_count",
+                "internal_hypothesis_count",
+                "external_hypothesis_candidate_count",
+                "external_hypothesis_admitted_count",
+                "external_hypothesis_rejected_count",
+                "external_hypothesis_admission_rate",
+                "external_contract_count",
+                "external_hypotheses_per_eligible_paragraph",
+                "paragraph_external_coverage_rate",
+                "paragraph_with_internal_contract_count",
+                "paragraph_with_external_contract_count",
+                "paragraph_with_mixed_contract_count",
+                "paragraph_no_actionable_defect_count",
+                "paragraph_invalid_unrecoverable_count",
+                "paragraph_unclassified_count",
+                "paragraph_no_candidate_count",
+                "paragraph_no_actionable_count",
+                "paragraph_invalid_count",
+                "paragraph_resolution_reasons",
+                "hypothesis_external_recall_collapse_count",
+                "no_actionable_defect_count",
+                "invalid_hypothesis_count",
+                "hypothesis_rerouted_to_internal_count",
+                "query_raw_copy_rejection_count",
+                "query_html_rejection_count",
+                "query_writing_instruction_rejection_count",
+                "query_multi_intent_rejection_count",
+                "missing_verification_question_count",
+                "missing_scope_constraint_count",
+                "missing_outcome_action_count",
+                "hypothesis_contract_pass_count",
             ):
                 if field in hypothesis_generation_diagnostics:
                     diagnostics[field] = hypothesis_generation_diagnostics[field]
@@ -2296,7 +2680,14 @@ MANIFEST: tuple[AgentEntry, ...] = (
         field="hypothesis_propose",
         stub=_stub_hypothesis_propose,
         real=lambda d: (
-            partial(propose_hypotheses_fn, llm=d.hypothesis_llm)
+            partial(
+                propose_hypotheses_fn,
+                llm=d.hypothesis_llm,
+                max_concurrency=_configured_concurrency(
+                    "HYPOARGUS_HYPOTHESIS_CONCURRENCY",
+                    default=2,
+                ),
+            )
             if d.hypothesis_llm is not None
             else None
         ),
@@ -2498,4 +2889,8 @@ def create_real_agents(
     )
     if structured_persist is not None:
         patches["structured_selection_persist"] = structured_persist
+    if retrieval_runtime is not None:
+        from agents.retrieval import build_real_rewrite_recovery
+
+        patches["rewrite_recovery"] = build_real_rewrite_recovery(retrieval_runtime)
     return replace(agents, **patches)

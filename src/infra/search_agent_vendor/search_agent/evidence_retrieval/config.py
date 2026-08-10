@@ -19,10 +19,10 @@ class EvidenceRetrievalConfig(BaseModel):
 
     # === 外部服务地址与凭据（只能由系统环境配置，请求不可覆盖） ===
     web_search_provider: Literal["bocha", "volcano"] = "bocha"
-    # Bocha is the preferred discovery provider.  A document job must not
-    # collapse when its account is temporarily unavailable or out of quota, so
-    # an already configured Volcano client is used as the runtime fallback.
-    web_search_fallback_enabled: bool = True
+    # Compatibility fields retained for existing environment files. Runtime
+    # external discovery is Bocha AI Search only; these values do not select a
+    # conventional Web/Volcano fallback.
+    web_search_fallback_enabled: bool = False
     bocha_base_url: str = "https://api.bochaai.com"
     bocha_search_path: str = "/v1/web-search"
     bocha_api_key: SecretStr | None = Field(default=None, repr=False)
@@ -116,9 +116,8 @@ class EvidenceRetrievalConfig(BaseModel):
     # One focused initial query per task.  The task-local ReAct continuation
     # may add a genuinely different query only when the aggregate Judge still
     # reports a concrete evidence gap.
-    # One proposition-focused query plus one authority-oriented variant. AI
-    # Search is attempted first for each query; conventional Web Search is
-    # called only when AI Search fails or returns neither answer nor sources.
+    # One proposition-focused query plus one authority-oriented variant. Each
+    # external query is dispatched to Bocha AI Search only.
     initial_query_count: int = Field(default=2, ge=1, le=10)
     web_doc_count: int = Field(default=12, ge=1, le=50)
     web_max_snippet_length: int = Field(default=300, ge=50, le=2000)

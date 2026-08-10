@@ -11,9 +11,17 @@ ADR-0014 子包拆分：``contract.py`` 放 Protocol + Fake 桩 + proposal 模�
 """
 
 from agents.hypothesis.agent import HypothesisCoverageError, propose_hypotheses
+from agents.hypothesis.admission import (
+    admit_hypothesis_contract,
+    normalize_and_atomize_proposal,
+    summarize_step1_contracts,
+)
 from agents.hypothesis.contract import (
+    AtomicCandidate,
+    CandidateIssue,
     FakeHypothesisLlmClient,
     Hypothesis,
+    HypothesisContract,
     HypothesisGenerationOutcome,
     HypothesisLlmClient,
     HypothesisProposal,
@@ -25,10 +33,16 @@ __all__ = [
     "HypothesisRelation",
     "HypothesisStatus",
     "Hypothesis",
+    "HypothesisContract",
+    "CandidateIssue",
+    "AtomicCandidate",
     "HypothesisProposal",
     "HypothesisGenerationOutcome",
     "HypothesisCoverageError",
     "HypothesisLlmClient",
     "FakeHypothesisLlmClient",
+    "admit_hypothesis_contract",
+    "normalize_and_atomize_proposal",
+    "summarize_step1_contracts",
     "propose_hypotheses",
 ]

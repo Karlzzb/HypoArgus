@@ -81,14 +81,47 @@ class StructuredToolCallingSubgraph:
 
         async def structured_intent_agent(state: StructuredSubgraphState):
             started = time.monotonic()
-            intent = StructuredIntentAgent(self.model, registry, self.config)
-            calls, warnings = await intent.select(
-                state["paragraph_text"],
-                state["tasks"],
-                feedback=state.get("repair_feedback") or None,
-                organization_context=state.get("organization_context", {}),
-                excluded_tool_names=set(state.get("attempted_tool_names", [])),
-            )
+            trace_input = {
+                "request_id": state["request_id"],
+                "paragraph_id": state["paragraph_id"],
+                "paragraph_text": state["paragraph_text"],
+                "task_ids": [task.task_id for task in state["tasks"]],
+                "task_count": len(state["tasks"]),
+                "available_tool_count": len(registry),
+                "tool_choice": "required",
+                "parallel_tool_calls": True,
+            }
+            async with self.trace.span("structured.intent", trace_input) as span:
+                intent = StructuredIntentAgent(
+                    self.model,
+                    registry,
+                    self.config,
+                    trace=self.trace,
+                    trace_context={
+                        "request_id": state["request_id"],
+                        "paragraph_id": state["paragraph_id"],
+                    },
+                )
+                calls, warnings = await intent.select(
+                    state["paragraph_text"],
+                    state["tasks"],
+                    feedback=state.get("repair_feedback") or None,
+                    organization_context=state.get("organization_context", {}),
+                    excluded_tool_names=set(state.get("attempted_tool_names", [])),
+                )
+                span["output"] = {
+                    "tool_call_count": len(calls),
+                    "tool_names": [call.tool_name for call in calls],
+                    "tool_calls": [
+                        {
+                            "tool_call_id": call.tool_call_id,
+                            "tool_name": call.tool_name,
+                            "arguments": call.arguments,
+                        }
+                        for call in calls
+                    ],
+                    "warnings": warnings,
+                }
             message = AIMessage(
                 content="",
                 tool_calls=[{
@@ -99,17 +132,6 @@ class StructuredToolCallingSubgraph:
                 } for call in calls],
             )
             elapsed = int((time.monotonic() - started) * 1000)
-            async with self.trace.span("structured.intent", {
-                "request_id": state["request_id"],
-                "paragraph_id": state["paragraph_id"],
-                "task_count": len(state["tasks"]),
-                "available_tool_count": len(registry),
-                "tool_call_count": len(calls),
-                "tool_names": [call.tool_name for call in calls],
-                "tool_choice": "required",
-                "parallel_tool_calls": True,
-            }):
-                pass
             metrics = dict(state.get("metrics", {}))
             metrics["intent_elapsed_ms"] = metrics.get("intent_elapsed_ms", 0) + elapsed
             llm_no_match = "STRUCTURED_LLM_NO_MATCH" in warnings

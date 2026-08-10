@@ -19,9 +19,19 @@ class RequestedToolCall:
 
 
 class StructuredIntentAgent:
-    def __init__(self, model: Any, registry: dict[str, StructuredToolDefinition], config: Any = None):
+    def __init__(
+        self,
+        model: Any,
+        registry: dict[str, StructuredToolDefinition],
+        config: Any = None,
+        *,
+        trace: Any = None,
+        trace_context: dict[str, Any] | None = None,
+    ):
         self.model = model
         self.registry = registry
+        self.trace = trace
+        self.trace_context = dict(trace_context or {})
         self.by_name = {definition.tool.name: definition for definition in registry.values()}
         self.min_tool_calls = getattr(config, "structured_min_tool_calls", 1) if config else 1
         self.max_tool_calls = getattr(config, "structured_max_tool_calls", 3) if config else 3
@@ -112,6 +122,7 @@ class StructuredIntentAgent:
             )
         return calls
 
+    ## 结构化查询提示词
     @staticmethod
     def build_prompt(paragraph_text: str, tasks: list[Any], organization_context: dict[str, Any] | None = None, min_tool_calls: int = 1, max_tool_calls: int = 5) -> str:
         task_payload = [{
@@ -246,7 +257,56 @@ class StructuredIntentAgent:
         warnings: list[str] = []
         best_real_calls: list[RequestedToolCall] = []
         for attempt in range(self.repair_count + 1):
-            response = await bound.ainvoke(prompt)
+            if self.trace is None:
+                response = await bound.ainvoke(prompt)
+            else:
+                model_name = str(
+                    getattr(self.model, "model_name", None)
+                    or getattr(self.model, "model", None)
+                    or type(self.model).__name__
+                )
+                async with self.trace.generation(
+                    "structured.intent.llm",
+                    {
+                        **self.trace_context,
+                        "prompt": prompt,
+                        "task_ids": task_ids,
+                        "attempt": attempt + 1,
+                        "available_tools": sorted(
+                            definition.tool.name
+                            for definition in model_registry.values()
+                        ),
+                    },
+                    model=model_name,
+                    provider="openai_compatible",
+                ) as generation:
+                    response = await bound.ainvoke(prompt)
+                    raw_output_calls = list(
+                        getattr(response, "tool_calls", []) or []
+                    )
+                    generation["output_summary"] = json.dumps(
+                        {
+                            "content": str(getattr(response, "content", "")),
+                            "tool_calls": raw_output_calls,
+                        },
+                        ensure_ascii=False,
+                    )
+                    response_metadata = dict(
+                        getattr(response, "response_metadata", {}) or {}
+                    )
+                    generation["usage"] = dict(
+                        getattr(response, "usage_metadata", {})
+                        or response_metadata.get("token_usage")
+                        or {}
+                    )
+                    generation["model"] = str(
+                        response_metadata.get("model_name") or model_name
+                    )
+                    generation["finish_reason"] = str(
+                        response_metadata.get("finish_reason")
+                        or response_metadata.get("stop_reason")
+                        or ""
+                    )
             raw_calls = list(getattr(response, "tool_calls", []) or [])
             calls: list[RequestedToolCall] = []
             invalid: list[str] = []

@@ -19,31 +19,93 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from domain import (
     Argument,
     ClaimType,
     Hypothesis,
+    HypothesisAuthorityPolicy,
+    HypothesisContract,
+    HypothesisProblemAtom,
+    HypothesisQueryPlan,
     HypothesisRelation,
+    HypothesisScope,
     HypothesisStatus,
+    HypothesisTargetSpan,
+    HypothesisVerificationRoute,
     RewritePolicy,
 )
 
 __all__ = [
+    "BOUNDED_UNRESOLVED_OWNER_REPAIR",
     "HypothesisRelation",
     "HypothesisStatus",
     "Hypothesis",
     "HypothesisProposal",
+    "HypothesisContract",
+    "CandidateIssue",
+    "AtomicCandidate",
     "HypothesisGenerationOutcome",
     "HypothesisLlmClient",
     "FakeHypothesisLlmClient",
 ]
 
 
+BOUNDED_UNRESOLVED_OWNER_REPAIR = "BOUNDED_UNRESOLVED_OWNER_REPAIR"
+NO_ACTION_RELATION_SENTINEL_NORMALIZED = (
+    "NO_ACTION_RELATION_SENTINEL_NORMALIZED"
+)
+EMPTY_AUTHORITY_POLICY_NORMALIZED = "EMPTY_AUTHORITY_POLICY_NORMALIZED"
+EMPTY_FORBIDDEN_SCOPE_NORMALIZED = "EMPTY_FORBIDDEN_SCOPE_NORMALIZED"
+RELATION_ROUTE_SENTINEL_NORMALIZED = "RELATION_ROUTE_SENTINEL_NORMALIZED"
+NON_EXTERNAL_AUTHORITY_ATOM_NORMALIZED = (
+    "NON_EXTERNAL_AUTHORITY_ATOM_NORMALIZED"
+)
+INTERNAL_CONSISTENCY_ATOM_NORMALIZED = (
+    "INTERNAL_CONSISTENCY_ATOM_NORMALIZED"
+)
+
+
 # --------------------------------------------------------------------------- #
 # proposal 模型（投机生成 seam 的产出）
 # --------------------------------------------------------------------------- #
+
+
+class CandidateIssue(BaseModel):
+    """Raw proposal intent retained before deterministic normalization."""
+
+    candidate_id: str
+    paragraph_id: str
+    raw_problem: str = ""
+    raw_target: str = ""
+    raw_verification_intent: str = ""
+    raw_query: str = ""
+    raw_scope: HypothesisScope = Field(default_factory=HypothesisScope)
+    raw_action_hint: str = ""
+
+
+class AtomicCandidate(BaseModel):
+    """One normalized, single-intent candidate consumed by admission."""
+
+    atomic_candidate_id: str
+    paragraph_id: str
+    problem_atom: HypothesisProblemAtom
+    target_span: HypothesisTargetSpan
+    raw_fact_atom: str = ""
+    target_fact_atom: str
+    semantic_subject: str = ""
+    semantic_relation: str = ""
+    semantic_object: str = ""
+    relation_preserved: bool = False
+    keyword_only: bool = False
+    verification_route: HypothesisVerificationRoute
+    verification_question: str = ""
+    required_scope: HypothesisScope = Field(default_factory=HypothesisScope)
+    authority_policy: HypothesisAuthorityPolicy
+    query_terms: HypothesisQueryPlan = Field(default_factory=HypothesisQueryPlan)
+    outcome_action_family: str = "STANDARD_EXTERNAL_OUTCOMES"
+    normalization_reasons: list[str] = Field(default_factory=list)
 
 
 class HypothesisProposal(BaseModel):
@@ -65,6 +127,169 @@ class HypothesisProposal(BaseModel):
     claim_type_hint: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
     rewrite_risk: str = ""
     expected_policy_if_inconclusive: RewritePolicy = RewritePolicy.PRESERVE_AND_CLARIFY
+    verification_route: HypothesisVerificationRoute | None = None
+    problem_atoms: list[HypothesisProblemAtom] = Field(default_factory=list)
+    verification_question: str = ""
+    target_fact_atoms: list[str] = Field(default_factory=list)
+    required_scope: HypothesisScope = Field(default_factory=HypothesisScope)
+    forbidden_scope: list[str] = Field(default_factory=list)
+    authority_policy: HypothesisAuthorityPolicy | None = None
+    query_terms: HypothesisQueryPlan = Field(default_factory=HypothesisQueryPlan)
+    normalization_reasons: list[str] = Field(default_factory=list)
+    semantic_subject: str = ""
+    semantic_relation: str = ""
+    semantic_object: str = ""
+    relation_preserved: bool = False
+    keyword_only: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_internal_consistency_atom(cls, value: object) -> object:
+        """Map Qwen's generic internal-consistency atom to the closed enum."""
+
+        if not isinstance(value, dict):
+            return value
+        route = str(value.get("verification_route") or "").strip().upper()
+        raw_atoms = value.get("problem_atoms")
+        if (
+            route != HypothesisVerificationRoute.DOCUMENT_INTERNAL.value
+            or not isinstance(raw_atoms, list)
+            or "INTERNAL_CONSISTENCY" not in raw_atoms
+        ):
+            return value
+        normalized = dict(value)
+        normalized["problem_atoms"] = [
+            (
+                HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT.value
+                if atom == "INTERNAL_CONSISTENCY"
+                else atom
+            )
+            for atom in raw_atoms
+        ]
+        raw_reasons = normalized.get("normalization_reasons")
+        reasons = raw_reasons if isinstance(raw_reasons, list) else []
+        normalized["normalization_reasons"] = list(
+            dict.fromkeys([*reasons, INTERNAL_CONSISTENCY_ATOM_NORMALIZED])
+        )
+        return normalized
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_non_external_authority_atom(cls, value: object) -> object:
+        """Remove an authority-policy sentinel from non-external problem atoms.
+
+        ``NO_EXTERNAL_AUTHORITY_REQUIRED`` is a valid authority policy, never a
+        problem atom. Qwen has emitted it in ``problem_atoms`` for INTERNAL and
+        NO_ACTION routes. Remove only that exact misplaced value on those two
+        routes. An EXTERNAL proposal with the same malformed atom remains invalid.
+        """
+
+        if not isinstance(value, dict):
+            return value
+        route = str(value.get("verification_route") or "").strip().upper()
+        if route not in {
+            HypothesisVerificationRoute.DOCUMENT_INTERNAL.value,
+            HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT.value,
+        }:
+            return value
+        raw_atoms = value.get("problem_atoms")
+        if not isinstance(raw_atoms, list):
+            return value
+        sentinel = HypothesisAuthorityPolicy.NO_EXTERNAL_AUTHORITY_REQUIRED.value
+        if sentinel not in raw_atoms:
+            return value
+        normalized = dict(value)
+        normalized["problem_atoms"] = [
+            atom for atom in raw_atoms if atom != sentinel
+        ]
+        raw_reasons = normalized.get("normalization_reasons")
+        reasons = raw_reasons if isinstance(raw_reasons, list) else []
+        normalized["normalization_reasons"] = list(
+            dict.fromkeys([*reasons, NON_EXTERNAL_AUTHORITY_ATOM_NORMALIZED])
+        )
+        return normalized
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_empty_forbidden_scope(cls, value: object) -> object:
+        """Normalize only Qwen's empty-object spelling of an empty list."""
+
+        if not isinstance(value, dict) or value.get("forbidden_scope") != {}:
+            return value
+        normalized = dict(value)
+        normalized["forbidden_scope"] = []
+        raw_reasons = normalized.get("normalization_reasons")
+        reasons = raw_reasons if isinstance(raw_reasons, list) else []
+        normalized["normalization_reasons"] = list(
+            dict.fromkeys([*reasons, EMPTY_FORBIDDEN_SCOPE_NORMALIZED])
+        )
+        return normalized
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_empty_authority_policy(cls, value: object) -> object:
+        """Treat an empty provider enum value as the existing unspecified state.
+
+        Qwen occasionally emits ``authority_policy=""`` even though this field
+        is optional.  The existing admission layer already derives the safe
+        route-specific policy when the value is ``None``.  Normalize only the
+        empty surface form; non-empty unknown enum values remain invalid.
+        """
+
+        if not isinstance(value, dict):
+            return value
+        raw_policy = value.get("authority_policy")
+        if raw_policy is None or not isinstance(raw_policy, str):
+            return value
+        if raw_policy.strip():
+            return value
+        normalized = dict(value)
+        normalized["authority_policy"] = None
+        raw_reasons = normalized.get("normalization_reasons")
+        reasons = raw_reasons if isinstance(raw_reasons, list) else []
+        normalized["normalization_reasons"] = list(
+            dict.fromkeys([*reasons, EMPTY_AUTHORITY_POLICY_NORMALIZED])
+        )
+        return normalized
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_explicit_no_action_relation(cls, value: object) -> object:
+        """Repair only the current route sentinel misplaced in ``relation``.
+
+        Qwen can copy the selected route into both the route and relation fields.
+        The route is semantically complete, while relation still has to satisfy
+        the closed domain enum. Convert only an exact paired shape to the
+        prompt-prescribed neutral ``advance`` value. The same sentinel on any
+        other route remains invalid.
+        """
+
+        if not isinstance(value, dict):
+            return value
+        route = str(value.get("verification_route") or "").strip().upper()
+        relation = str(value.get("relation") or "").strip().upper()
+        route_sentinels = {
+            HypothesisVerificationRoute.DOCUMENT_INTERNAL.value,
+            HypothesisVerificationRoute.EXTERNAL_VERIFICATION.value,
+            HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT.value,
+        }
+        if route in route_sentinels and relation == route:
+            normalized = dict(value)
+            normalized["relation"] = HypothesisRelation.ADVANCE.value
+            raw_reasons = normalized.get("normalization_reasons")
+            reasons = raw_reasons if isinstance(raw_reasons, list) else []
+            reason = (
+                NO_ACTION_RELATION_SENTINEL_NORMALIZED
+                if route == HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT.value
+                else RELATION_ROUTE_SENTINEL_NORMALIZED
+            )
+            normalized["normalization_reasons"] = list(
+                dict.fromkeys(
+                    [*reasons, reason]
+                )
+            )
+            return normalized
+        return value
 
     @field_validator("relation", mode="before")
     @classmethod
@@ -99,6 +324,7 @@ class HypothesisProposal(BaseModel):
             "strengthen": HypothesisRelation.ADVANCE.value,
             "deepen": HypothesisRelation.ADVANCE.value,
             "confirm": HypothesisRelation.ADVANCE.value,
+            "preserve_and_clarify": HypothesisRelation.ADVANCE.value,
             "递进": HypothesisRelation.ADVANCE.value,
             "支持": HypothesisRelation.ADVANCE.value,
             "深化": HypothesisRelation.ADVANCE.value,
@@ -113,11 +339,37 @@ class HypothesisProposal(BaseModel):
         }
         return aliases.get(raw, value)
 
+    @field_validator("problem_atoms", mode="before")
+    @classmethod
+    def normalize_explicit_no_action_atoms(
+        cls,
+        value: object,
+        info: ValidationInfo,
+    ) -> object:
+        """Drop only Qwen's redundant no-action sentinel from the atom list.
+
+        ``NO_ACTIONABLE_DEFECT`` is a resolution route, not a problem atom.  A
+        real batch response placed that same sentinel in both fields.  Preserve
+        the explicit route while keeping the atom enum strict; all other invalid
+        atom values continue to fail normal Pydantic validation.
+        """
+
+        route = info.data.get("verification_route")
+        if (
+            route is HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT
+            and value == [HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT.value]
+        ):
+            return []
+        return value
+
 
 class HypothesisGenerationOutcome(BaseModel):
     """Hypothesis node result plus auditable generation diagnostics."""
 
     hypotheses: dict[str, list[Hypothesis]] = Field(default_factory=dict)
+    contracts: list[HypothesisContract] = Field(default_factory=list)
+    candidate_issues: list[CandidateIssue] = Field(default_factory=list)
+    atomic_candidates: list[AtomicCandidate] = Field(default_factory=list)
     diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 

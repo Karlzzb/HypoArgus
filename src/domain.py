@@ -12,7 +12,7 @@ from datetime import date, datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ArgumentType(StrEnum):
@@ -197,6 +197,21 @@ class ParagraphJudgmentRewriteType(StrEnum):
     EDITORIAL_REWRITE = "EDITORIAL_REWRITE"
 
 
+class ParagraphJudgmentDecisionKind(StrEnum):
+    """Canonical paragraph-level semantic decision owned by the Judgment LLM."""
+
+    KEEP = "KEEP"
+    REWRITE = "REWRITE"
+
+
+class ParagraphJudgmentItemOrigin(StrEnum):
+    """Origin of one LLM-owned item decision."""
+
+    INTERNAL_ISSUE = "INTERNAL_ISSUE"
+    EXTERNAL_EVIDENCE = "EXTERNAL_EVIDENCE"
+    PARAGRAPH_DIRECT = "PARAGRAPH_DIRECT"
+
+
 class AISearchEvidenceType(StrEnum):
     MULTI_SOURCE_SYNTHESIS = "MULTI_SOURCE_SYNTHESIS"
     AI_SYNTHESIS_ANSWER_ONLY = "AI_SYNTHESIS_ANSWER_ONLY"
@@ -271,6 +286,496 @@ class EvidenceRole(StrEnum):
     DIRECT_SUPPORT = "DIRECT_SUPPORT"
     RATIONALE_SUPPORT = "RATIONALE_SUPPORT"
     CONTEXT_ONLY = "CONTEXT_ONLY"
+
+
+class EvidenceClaimAdmission(StrEnum):
+    """Whether one source-grounded claim may change document prose."""
+
+    WRITABLE = "WRITABLE"
+    SUPPORT_ONLY = "SUPPORT_ONLY"
+    REFERENCE_ONLY = "REFERENCE_ONLY"
+    REJECTED = "REJECTED"
+
+
+class EvidenceDerivedFrom(StrEnum):
+    """Auditable origin of one verified external Claim."""
+
+    ANSWER_AND_SOURCE_SUMMARY = "ANSWER_AND_SOURCE_SUMMARY"
+    SOURCE_SUMMARY_ONLY = "SOURCE_SUMMARY_ONLY"
+    ANSWER_ONLY = "ANSWER_ONLY"
+
+
+class EvidenceOutcome(StrEnum):
+    """Deterministic relationship between admitted evidence and the original."""
+
+    SUPPORTS_HYPOTHESIS = "SUPPORTS_HYPOTHESIS"
+    REFUTES_HYPOTHESIS = "REFUTES_HYPOTHESIS"
+    SUPPORTS_ORIGINAL = "SUPPORTS_ORIGINAL"
+    ORIGINAL_ALREADY_STRICTER = "ORIGINAL_ALREADY_STRICTER"
+    PARTIALLY_SUPPORTS = "PARTIALLY_SUPPORTS"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    NO_ADMISSIBLE_DIRECT_CLAIM = "NO_ADMISSIBLE_DIRECT_CLAIM"
+    # Backward-compatible values retained for persisted Step 2 checkpoints.
+    CONTRADICTS_ORIGINAL = "CONTRADICTS_ORIGINAL"
+    SUPPORTS_ADDITION = "SUPPORTS_ADDITION"
+    INSUFFICIENT = "INSUFFICIENT"
+    SCOPE_MISMATCH = "SCOPE_MISMATCH"
+    # Internal and direct paragraph findings use the same item-decision
+    # transport as external evidence.  This is the only additional semantic
+    # value required by the unified Judgment output contract.
+    CONFIRMED = "CONFIRMED"
+
+
+class HypothesisVerificationRoute(StrEnum):
+    """Canonical Step 1 route; legacy ``VerificationRoute`` remains an adapter."""
+
+    DOCUMENT_INTERNAL = "DOCUMENT_INTERNAL"
+    EXTERNAL_VERIFICATION = "EXTERNAL_VERIFICATION"
+    NO_ACTIONABLE_DEFECT = "NO_ACTIONABLE_DEFECT"
+    INVALID_HYPOTHESIS = "INVALID_HYPOTHESIS"
+
+
+class HypothesisProblemAtom(StrEnum):
+    """Machine-verifiable defect atoms admitted by the Step 1 planner."""
+
+    EXACT_TYPO = "EXACT_TYPO"
+    EXACT_DUPLICATION = "EXACT_DUPLICATION"
+    INTERNAL_ARITHMETIC_CONFLICT = "INTERNAL_ARITHMETIC_CONFLICT"
+    INTERNAL_CONFIGURATION_CONFLICT = "INTERNAL_CONFIGURATION_CONFLICT"
+    INCONSISTENT_TERM = "INCONSISTENT_TERM"
+    STRUCTURE_DEFECT = "STRUCTURE_DEFECT"
+    UNSUPPORTED_EXTERNAL_ASSERTION = "UNSUPPORTED_EXTERNAL_ASSERTION"
+    POSSIBLY_OUTDATED_NORMATIVE_REQUIREMENT = "POSSIBLY_OUTDATED_NORMATIVE_REQUIREMENT"
+    POSSIBLE_SCOPE_MISMATCH = "POSSIBLE_SCOPE_MISMATCH"
+    MISSING_APPLICABLE_AUTHORITY = "MISSING_APPLICABLE_AUTHORITY"
+
+
+class HypothesisAuthorityPolicy(StrEnum):
+    HARD_OFFICIAL = "HARD_OFFICIAL"
+    OFFICIAL_OR_TARGET_INSTITUTION = "OFFICIAL_OR_TARGET_INSTITUTION"
+    EDUCATION_RESEARCH = "EDUCATION_RESEARCH"
+    INDUSTRY_AUTHORITATIVE = "INDUSTRY_AUTHORITATIVE"
+    NO_EXTERNAL_AUTHORITY_REQUIRED = "NO_EXTERNAL_AUTHORITY_REQUIRED"
+
+
+class HypothesisAdmissionStatus(StrEnum):
+    ADMITTED = "ADMITTED"
+    REROUTED_TO_INTERNAL = "REROUTED_TO_INTERNAL"
+    NO_ACTIONABLE_DEFECT = "NO_ACTIONABLE_DEFECT"
+    REJECTED = "REJECTED"
+
+
+class HypothesisAdmissionConflict(StrEnum):
+    RAW_TEXT_QUERY_COPY = "RAW_TEXT_QUERY_COPY"
+    HTML_OR_TABLE_QUERY = "HTML_OR_TABLE_QUERY"
+    WRITING_INSTRUCTION_IN_QUERY = "WRITING_INSTRUCTION_IN_QUERY"
+    MULTI_INTENT_QUERY = "MULTI_INTENT_QUERY"
+    MISSING_VERIFICATION_QUESTION = "MISSING_VERIFICATION_QUESTION"
+    MISSING_TARGET_SPAN = "MISSING_TARGET_SPAN"
+    MISSING_REQUIRED_SCOPE = "MISSING_REQUIRED_SCOPE"
+    MISSING_OUTCOME_ACTION = "MISSING_OUTCOME_ACTION"
+    INTERNAL_ISSUE_SENT_TO_EXTERNAL_SEARCH = "INTERNAL_ISSUE_SENT_TO_EXTERNAL_SEARCH"
+    PREDECIDED_EVIDENCE_OUTCOME = "PREDECIDED_EVIDENCE_OUTCOME"
+    NO_MEANINGFUL_DOCUMENT_ACTION = "NO_MEANINGFUL_DOCUMENT_ACTION"
+
+
+class HypothesisEvidenceOutcome(StrEnum):
+    SUPPORTS_ORIGINAL = "SUPPORTS_ORIGINAL"
+    REFUTES_ORIGINAL = "REFUTES_ORIGINAL"
+    ORIGINAL_ALREADY_STRICTER = "ORIGINAL_ALREADY_STRICTER"
+    PARTIALLY_SUPPORTS = "PARTIALLY_SUPPORTS"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    SCOPE_MISMATCH = "SCOPE_MISMATCH"
+    NO_ADMISSIBLE_CLAIM = "NO_ADMISSIBLE_CLAIM"
+
+
+class HypothesisScope(BaseModel):
+    """Applicability constraints carried to Step 2 without query bloating."""
+
+    education_level: str = "ANY"
+    institution_type: str = "ANY"
+    target_institution: str = "ANY"
+    professional_field: str = "ANY"
+    region: str = "ANY"
+    authority_type: str = "ANY"
+    time_scope: str = "CURRENT"
+    document_type: str = "ANY"
+
+
+class HypothesisQueryPlan(BaseModel):
+    core_terms: list[str] = Field(default_factory=list)
+    scope_terms: list[str] = Field(default_factory=list)
+    authority_terms: list[str] = Field(default_factory=list)
+    exclusions: list[str] = Field(default_factory=list)
+    final_query: str = ""
+
+
+class HypothesisTargetSpan(BaseModel):
+    span_id: str
+    anchor_text: str
+    surrounding_context: str = ""
+    occurrence: int = Field(default=1, ge=1)
+    target_fact_atoms: list[str] = Field(default_factory=list)
+
+
+class HypothesisContract(BaseModel):
+    """Single authoritative Step 1 hypothesis and search-task contract."""
+
+    hypothesis_id: str
+    paragraph_id: str
+    origin: HypothesisOrigin
+    verification_route: HypothesisVerificationRoute
+    problem_atoms: list[HypothesisProblemAtom] = Field(default_factory=list)
+    target_spans: list[HypothesisTargetSpan] = Field(default_factory=list)
+    verification_question: str = ""
+    target_fact_atoms: list[str] = Field(default_factory=list)
+    required_scope: HypothesisScope = Field(default_factory=HypothesisScope)
+    forbidden_scope: list[str] = Field(default_factory=list)
+    authority_policy: HypothesisAuthorityPolicy = (
+        HypothesisAuthorityPolicy.NO_EXTERNAL_AUTHORITY_REQUIRED
+    )
+    search_query: str = ""
+    query_terms: HypothesisQueryPlan = Field(default_factory=HypothesisQueryPlan)
+    outcome_actions: dict[HypothesisEvidenceOutcome, str] = Field(default_factory=dict)
+    admission_status: HypothesisAdmissionStatus = HypothesisAdmissionStatus.REJECTED
+    admission_reasons: list[str] = Field(default_factory=list)
+    conflicts: list[HypothesisAdmissionConflict] = Field(default_factory=list)
+
+
+class RewriteActionType(StrEnum):
+    """Closed set of executable or protective paragraph rewrite operations."""
+
+    FIX_TYPO = "FIX_TYPO"
+    REMOVE_DUPLICATION = "REMOVE_DUPLICATION"
+    RESTRUCTURE_SENTENCE = "RESTRUCTURE_SENTENCE"
+    NORMALIZE_TERM = "NORMALIZE_TERM"
+    REPAIR_STRUCTURE = "REPAIR_STRUCTURE"
+    RESOLVE_INTERNAL_CONFLICT = "RESOLVE_INTERNAL_CONFLICT"
+    FACT_CORRECTION = "FACT_CORRECTION"
+    INSERT_EVIDENCE = "INSERT_EVIDENCE"
+    STRENGTHEN_WITH_EVIDENCE = "STRENGTHEN_WITH_EVIDENCE"
+    PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS = "PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS"
+    PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT = "PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT"
+    NARROW_CLAIM = "NARROW_CLAIM"
+    STATE_EVIDENCE_BOUNDARY = "STATE_EVIDENCE_BOUNDARY"
+    ADD_SCOPE_BOUNDARY = "ADD_SCOPE_BOUNDARY"
+    QUALIFY_UNSUPPORTED_ASSERTION = "QUALIFY_UNSUPPORTED_ASSERTION"
+    LINK_EXISTING_REQUIREMENTS = "LINK_EXISTING_REQUIREMENTS"
+    PRESERVE_VALUE = "PRESERVE_VALUE"
+    PRESERVE_COURSE_ATTRIBUTE = "PRESERVE_COURSE_ATTRIBUTE"
+    PROTECT_FIELD = "PROTECT_FIELD"
+
+
+class RewriteActionOrigin(StrEnum):
+    DOCUMENT_INTERNAL = "DOCUMENT_INTERNAL"
+    EXTERNAL_SEARCH = "EXTERNAL_SEARCH"
+    PROTECTION = "PROTECTION"
+
+
+class RewriteActionPriority(StrEnum):
+    PRIMARY = "PRIMARY"
+    SECONDARY = "SECONDARY"
+    PROTECTION = "PROTECTION"
+
+
+class SemanticPredicateType(StrEnum):
+    """Closed, machine-verifiable predicates for one revision contract."""
+
+    EXACT_REPLACEMENT = "EXACT_REPLACEMENT"
+    OLD_TEXT_ABSENT = "OLD_TEXT_ABSENT"
+    NEW_TEXT_PRESENT = "NEW_TEXT_PRESENT"
+    COUNT_EQUALS = "COUNT_EQUALS"
+    NUMERIC_SUM_EQUALS = "NUMERIC_SUM_EQUALS"
+    FACT_ATOM_PRESERVED = "FACT_ATOM_PRESERVED"
+    FACT_ATOM_ADDED_WITH_CLAIM = "FACT_ATOM_ADDED_WITH_CLAIM"
+    FACT_ATOM_REMOVED_WITH_AUTHORIZATION = "FACT_ATOM_REMOVED_WITH_AUTHORIZATION"
+    CLAIM_MATERIALIZED = "CLAIM_MATERIALIZED"
+    NO_UNPLANNED_DIFF = "NO_UNPLANNED_DIFF"
+    STRUCTURE_PRESERVED = "STRUCTURE_PRESERVED"
+    MINIMUM_MATERIALITY = "MINIMUM_MATERIALITY"
+    NORMATIVE_STRENGTH_PRESERVED = "NORMATIVE_STRENGTH_PRESERVED"
+    EXISTING_RELATION_LINKED = "EXISTING_RELATION_LINKED"
+
+
+class SemanticMateriality(StrEnum):
+    PRESERVATION_ONLY = "PRESERVATION_ONLY"
+    EXACT_FIX = "EXACT_FIX"
+    COUNT_CHANGE = "COUNT_CHANGE"
+    FACTUAL_CHANGE = "FACTUAL_CHANGE"
+    CLAIM_GROUNDED_CHANGE = "CLAIM_GROUNDED_CHANGE"
+    STRUCTURAL_CHANGE = "STRUCTURAL_CHANGE"
+    PRESERVATION_WITH_GROUNDED_CONTEXT = "PRESERVATION_WITH_GROUNDED_CONTEXT"
+
+
+class SemanticVerificationStatus(StrEnum):
+    PLANNED = "PLANNED"
+    ACCEPT = "ACCEPT"
+    ACCEPT_WITH_WARNING = "ACCEPT_WITH_WARNING"
+    REPAIR_REWRITE = "REPAIR_REWRITE"
+    REPAIR_EVIDENCE = "REPAIR_EVIDENCE"
+    HARD_ERROR = "HARD_ERROR"
+
+
+class EvidenceClaim(BaseModel):
+    """One source claim after authority, applicability and transfer admission."""
+
+    claim_id: str
+    origin_task_id: str = ""
+    source_id: str = ""
+    source_url: str = ""
+    source_title: str = ""
+    source_summary: str = ""
+    derived_from: EvidenceDerivedFrom = EvidenceDerivedFrom.SOURCE_SUMMARY_ONLY
+    claim_text: str = ""
+    atomic_claim_text: str = ""
+    subject: str = ""
+    relation: str = ""
+    object: str = ""
+    value: str = ""
+    unit: str = ""
+    authority_type: str = "OTHER"
+    education_level: str = ""
+    region: str = ""
+    institution_type: str = ""
+    entity_scope: str = ""
+    professional_scope: str = ""
+    time_scope: str = "UNKNOWN"
+    normative_strength: str = "CASE"
+    admission: EvidenceClaimAdmission = EvidenceClaimAdmission.REJECTED
+    claim_class: EvidenceClaimAdmission = EvidenceClaimAdmission.REJECTED
+    allowed_operations: list[RewriteActionType] = Field(default_factory=list)
+    citation_required: bool = False
+    target_subject: str = ""
+    target_relation: str = ""
+    admission_reasons: list[str] = Field(default_factory=list)
+    scope_mismatch_dimensions: list[str] = Field(default_factory=list)
+    rejection_reason: str = ""
+
+    @model_validator(mode="after")
+    def normalize_atomic_contract(self) -> EvidenceClaim:
+        self.atomic_claim_text = self.atomic_claim_text or self.claim_text
+        self.claim_text = self.claim_text or self.atomic_claim_text
+        self.subject = self.subject or self.target_subject
+        self.target_subject = self.target_subject or self.subject
+        self.object = self.object or self.atomic_claim_text
+        self.entity_scope = self.entity_scope or self.institution_type
+        self.claim_class = self.admission
+        # SUPPORT_ONLY may preserve context, but it never authorises new body
+        # facts.  In particular a scope-mismatched Claim must not create a
+        # citation obligation merely because it remains useful for audit.
+        self.citation_required = self.admission is EvidenceClaimAdmission.WRITABLE
+        self.admission_reasons = list(
+            dict.fromkeys(
+                [*self.admission_reasons, *([self.rejection_reason] if self.rejection_reason else [])]
+            )
+        )
+        return self
+
+
+class VerifiedEvidencePacket(BaseModel):
+    """Compact task-level evidence passed from AI Search to Judgment."""
+
+    packet_id: str
+    task_id: str
+    paragraph_id: str = ""
+    query: str = ""
+    target_text: str = ""
+    answer: str = ""
+    answer_status: str = "UNVERIFIED"
+    claims: list[EvidenceClaim] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
+    source_urls: list[str] = Field(default_factory=list)
+    verification_notes: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def normalize_packet(self) -> VerifiedEvidencePacket:
+        self.source_ids = list(
+            dict.fromkeys(claim.source_id for claim in self.claims if claim.source_id)
+        )
+        self.source_urls = list(
+            dict.fromkeys(claim.source_url for claim in self.claims if claim.source_url)
+        )
+        return self
+
+
+class RewriteActionContract(BaseModel):
+    """Exact, validator-observable operation authorised by Judgment."""
+
+    action_id: str
+    action_type: RewriteActionType
+    origin_task_id: str = ""
+    origin_type: RewriteActionOrigin = RewriteActionOrigin.DOCUMENT_INTERNAL
+    evidence_outcome: EvidenceOutcome | None = None
+    priority: RewriteActionPriority = RewriteActionPriority.SECONDARY
+    target_text: str = ""
+    expected_change: str = ""
+    must_preserve: list[str] = Field(default_factory=list)
+    forbidden_changes: list[str] = Field(default_factory=list)
+    selected_claim_ids: list[str] = Field(default_factory=list)
+    selected_source_ids: list[str] = Field(default_factory=list)
+    selected_source_urls: list[str] = Field(default_factory=list)
+    required_atoms: list[str] = Field(default_factory=list)
+    document_patch_required: bool = True
+
+    @model_validator(mode="after")
+    def validate_evidence_authorization(self) -> RewriteActionContract:
+        if (
+            self.action_type
+            in {RewriteActionType.FACT_CORRECTION, RewriteActionType.INSERT_EVIDENCE}
+            and not self.selected_claim_ids
+        ):
+            raise ValueError(
+                f"{self.action_type.value} requires at least one writable claim id"
+            )
+        if self.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH:
+            if not self.origin_task_id:
+                raise ValueError("external rewrite action requires origin_task_id")
+            if self.evidence_outcome is None:
+                raise ValueError("external rewrite action requires evidence_outcome")
+            if not self.target_text.strip() or not self.expected_change.strip():
+                raise ValueError("external rewrite action requires an exact target and change")
+        return self
+
+
+class SemanticTargetSpan(BaseModel):
+    """One editable anchor in the immutable paragraph source."""
+
+    span_id: str
+    anchor: str
+    occurrence: int = Field(default=1, ge=1)
+    prefix_context: str = ""
+    suffix_context: str = ""
+    action_ids: list[str] = Field(default_factory=list)
+
+
+class SemanticAcceptancePredicate(BaseModel):
+    """A deterministic assertion evaluated from the applied patch and final diff."""
+
+    predicate_id: str
+    predicate_type: SemanticPredicateType
+    action_id: str = ""
+    span_id: str = ""
+    old_text: str = ""
+    new_text: str = ""
+    claim_id: str = ""
+    expected_count: int | None = Field(default=None, ge=0)
+    expected_value: str = ""
+    component_values: list[str] = Field(default_factory=list)
+    unit: str = ""
+    required_atoms: list[str] = Field(default_factory=list)
+
+
+class SemanticCitationObligation(BaseModel):
+    """Required final-text materialization for one external Claim."""
+
+    obligation_id: str
+    action_id: str
+    claim_id: str
+    source_id: str
+    span_id: str
+
+
+class SemanticSpanPatch(BaseModel):
+    """Only prose-generating output accepted from Rewrite or Rewrite Repair."""
+
+    patch_id: str
+    span_id: str
+    action_ids: list[str] = Field(default_factory=list)
+    claim_ids: list[str] = Field(default_factory=list)
+    replacement_text: str
+
+
+class SemanticPatchEnvelope(BaseModel):
+    """Strict transport envelope returned by Rewrite; contains no full paragraph."""
+
+    patches: list[SemanticSpanPatch] = Field(default_factory=list)
+
+
+class SemanticRevisionPlan(BaseModel):
+    """The sole executable plan joining diagnosis, evidence and Actions."""
+
+    contract_id: str
+    paragraph_id: str
+    diagnosis_ids: list[str] = Field(default_factory=list)
+    origin_task_ids: list[str] = Field(default_factory=list)
+    problem_atoms: list[str] = Field(default_factory=list)
+    exact_target_spans: list[SemanticTargetSpan] = Field(default_factory=list)
+    required_effects: list[SemanticAcceptancePredicate] = Field(default_factory=list)
+    forbidden_effects: list[str] = Field(default_factory=list)
+    preserved_fact_atoms: list[str] = Field(default_factory=list)
+    materiality_requirement: SemanticMateriality = SemanticMateriality.STRUCTURAL_CHANGE
+    external_task_outcomes: dict[str, EvidenceOutcome] = Field(default_factory=dict)
+    authorized_claims: list[EvidenceClaim] = Field(default_factory=list)
+    claim_allowed_operations: dict[str, list[RewriteActionType]] = Field(default_factory=dict)
+    citation_obligations: list[SemanticCitationObligation] = Field(default_factory=list)
+    ordered_actions: list[RewriteActionContract] = Field(default_factory=list)
+    action_acceptance_predicates: dict[
+        str, list[SemanticAcceptancePredicate]
+    ] = Field(default_factory=dict)
+    locked_structure: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_executable_closure(self) -> SemanticRevisionPlan:
+        action_ids = {action.action_id for action in self.ordered_actions}
+        span_action_ids = {
+            action_id for span in self.exact_target_spans for action_id in span.action_ids
+        }
+        if not action_ids:
+            raise ValueError("semantic revision plan requires at least one Action")
+        if not action_ids.issubset(set(self.action_acceptance_predicates)):
+            raise ValueError("every Action requires deterministic acceptance predicates")
+        executable_ids = {
+            action.action_id
+            for action in self.ordered_actions
+            if action.origin_type is not RewriteActionOrigin.PROTECTION
+            and action.document_patch_required
+        }
+        if not executable_ids.issubset(span_action_ids):
+            raise ValueError("every executable Action requires an exact target span")
+        claim_ids = {claim.claim_id for claim in self.authorized_claims}
+        if any(item.claim_id not in claim_ids for item in self.citation_obligations):
+            raise ValueError("citation obligation references an unauthorized Claim")
+        return self
+
+
+class SemanticRevisionExecution(BaseModel):
+    """Python-derived patch application record; model declarations are not proof."""
+
+    deterministic_patches: list[SemanticSpanPatch] = Field(default_factory=list)
+    semantic_span_patches: list[SemanticSpanPatch] = Field(default_factory=list)
+    applied_patch_order: list[str] = Field(default_factory=list)
+    actual_final_text: str = ""
+    actual_diff_atoms: list[dict[str, Any]] = Field(default_factory=list)
+    action_materializations: list[dict[str, str]] = Field(default_factory=list)
+    claim_materializations: list[dict[str, str]] = Field(default_factory=list)
+    citation_materializations: list[dict[str, str]] = Field(default_factory=list)
+
+
+class SemanticRevisionVerification(BaseModel):
+    """Final acceptance record derived only from original text and actual execution."""
+
+    verified_action_results: dict[str, bool] = Field(default_factory=dict)
+    diagnosis_satisfied_by_id: dict[str, bool] = Field(default_factory=dict)
+    all_required_effects_present: bool = False
+    all_forbidden_effects_absent: bool = False
+    all_preserved_atoms_preserved: bool = False
+    materiality_satisfied: bool = False
+    citation_grounded: bool = False
+    unplanned_diff_atoms: list[dict[str, Any]] = Field(default_factory=list)
+    structure_preserved: bool = False
+    final_status: SemanticVerificationStatus = SemanticVerificationStatus.PLANNED
+    failure_reasons: list[str] = Field(default_factory=list)
+    warning_reasons: list[str] = Field(default_factory=list)
+
+
+class SemanticRevisionContract(BaseModel):
+    """Canonical production contract for Diagnosis through final projection."""
+
+    plan: SemanticRevisionPlan
+    execution: SemanticRevisionExecution = Field(default_factory=SemanticRevisionExecution)
+    verification: SemanticRevisionVerification = Field(
+        default_factory=SemanticRevisionVerification
+    )
 
 
 class EvidenceAtomicClaimDecision(BaseModel):
@@ -445,7 +950,10 @@ class AISearchSource(BaseModel):
     snippet: str = ""
     summary: str = ""
     site_name: str = ""
+    display_url: str = ""
+    site_icon: str = ""
     published_at: str | None = None
+    crawled_at: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -462,6 +970,7 @@ class AISearchEvidenceBundle(BaseModel):
     source_urls: list[str] = Field(default_factory=list)
     source_confidence: AISearchSourceConfidence = AISearchSourceConfidence.UNKNOWN
     evidence_type: AISearchEvidenceType = AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
+    verified_packet: VerifiedEvidencePacket | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -531,18 +1040,164 @@ class SearchRewriteDecision(BaseModel):
 
 
 class ParagraphRewriteText(str):
-    """Internal string-compatible Rewrite output with an accepted-change summary."""
+    """String-compatible Rewrite output plus concise execution evidence."""
 
     applied_change_summary: str
+    applied_action_ids: list[str]
+    uncompleted_action_ids: list[str]
+    action_materializations: list[dict[str, str]]
+    claim_materializations: list[dict[str, str]]
+    preserved_items: list[str]
+    self_check: dict[str, bool]
 
     def __new__(
         cls,
         proposed_text: str,
         applied_change_summary: str = "",
+        *,
+        applied_action_ids: list[str] | None = None,
+        uncompleted_action_ids: list[str] | None = None,
+        action_materializations: list[dict[str, str]] | None = None,
+        claim_materializations: list[dict[str, str]] | None = None,
+        preserved_items: list[str] | None = None,
+        self_check: dict[str, bool] | None = None,
     ) -> ParagraphRewriteText:
         value = super().__new__(cls, proposed_text)
         value.applied_change_summary = applied_change_summary.strip()
+        value.applied_action_ids = list(applied_action_ids or [])
+        value.uncompleted_action_ids = list(uncompleted_action_ids or [])
+        value.action_materializations = [dict(row) for row in action_materializations or []]
+        value.claim_materializations = [dict(row) for row in claim_materializations or []]
+        value.preserved_items = list(preserved_items or [])
+        value.self_check = dict(self_check or {})
         return value
+
+
+class ParagraphJudgmentDiagnosis(BaseModel):
+    """The sole user-facing diagnosis authored by paragraph Judgment."""
+
+    title: str
+    content: str
+
+    @field_validator("title", "content", mode="before")
+    @classmethod
+    def _non_empty_text(cls, value: Any) -> str:
+        text = "" if value is None else str(value).strip()
+        if not text:
+            raise ValueError("Judgment diagnosis title/content must be non-empty")
+        return text
+
+
+class ParagraphJudgmentAction(BaseModel):
+    """Canonical semantic action selected by the Judgment LLM."""
+
+    type: RewriteActionType = Field(
+        description=(
+            "具体的段落操作，不是段落级 rewrite_type。EVIDENCE_ENHANCEMENT 和 "
+            "EDITORIAL_REWRITE 不是有效 Action type；证据增强必须选择 Schema 中的具体操作，"
+            "例如 INSERT_EVIDENCE、STRENGTHEN_WITH_EVIDENCE、NARROW_CLAIM 或 "
+            "ADD_SCOPE_BOUNDARY。"
+        )
+    )
+    target_text: str = Field(
+        description="必须是 paragraph.content 中可直接定位的连续原文片段。"
+    )
+    instruction: str = Field(
+        description="只描述该 target_text 要执行的具体改动及边界，不输出最终改写段落。"
+    )
+    used_claim_refs: list[str] = Field(
+        default_factory=list,
+        description="仅填写输入中实际采用的 C 前缀短引用；未采用 Claim 时为空。",
+    )
+    used_structured_refs: list[str] = Field(
+        default_factory=list,
+        description="仅填写输入中实际采用的 R 前缀短引用；未采用结构化结果时为空。",
+    )
+
+    @field_validator("target_text", "instruction", mode="before")
+    @classmethod
+    def _required_text(cls, value: Any) -> str:
+        text = "" if value is None else str(value).strip()
+        if not text:
+            raise ValueError("Judgment action target_text/instruction must be non-empty")
+        return text
+
+    @field_validator("used_claim_refs", "used_structured_refs", mode="before")
+    @classmethod
+    def _reference_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        values = value if isinstance(value, (list, tuple, set)) else [value]
+        return list(
+            dict.fromkeys(
+                str(item).strip()
+                for item in values
+                if item is not None and str(item).strip()
+            )
+        )
+
+
+class ParagraphJudgmentItemDecision(BaseModel):
+    """One LLM-owned decision for an input item or a direct paragraph finding."""
+
+    item_ref: str | None = Field(
+        default=None,
+        description=(
+            "逐字复制 required_item_refs 中的 I/E ref；仅额外的 PARAGRAPH_DIRECT 发现使用 null。"
+        ),
+    )
+    origin: ParagraphJudgmentItemOrigin = Field(
+        description="I ref 使用 INTERNAL_ISSUE，E ref 使用 EXTERNAL_EVIDENCE；不得改写来源。"
+    )
+    outcome: EvidenceOutcome = Field(
+        description=(
+            "该事项相对段落与准入证据的语义结论；内部或直接确认的问题可用 CONFIRMED，"
+            "外部事项按证据支持、反驳、范围和充分性选择。"
+        )
+    )
+    supporting_claim_refs: list[str] = Field(
+        default_factory=list,
+        description=(
+            "支撑该 EvidenceOutcome 的同一 Evidence Item 准入 Claim 短引用。"
+            "凡声称证据支持、反驳或部分支持某项关系时至少填写一项；"
+            "证据不足、无准入直接 Claim 或范围不符时可为空。"
+        ),
+    )
+    action: ParagraphJudgmentAction | None = Field(
+        default=None,
+        description="需要具体操作时填写 Action；无需操作时为 null。",
+    )
+
+
+class ParagraphJudgmentRewritePlan(BaseModel):
+    """Canonical paragraph rewrite rationale and preservation boundary."""
+
+    reason: str
+    basis: str
+    must_preserve: list[str] = Field(default_factory=list)
+    forbidden_changes: list[str] = Field(default_factory=list)
+
+    @field_validator("reason", "basis", mode="before")
+    @classmethod
+    def _required_text(cls, value: Any) -> str:
+        text = "" if value is None else str(value).strip()
+        if not text:
+            raise ValueError("Judgment rewrite plan reason/basis must be non-empty")
+        return text
+
+    @field_validator("must_preserve", "forbidden_changes", mode="before")
+    @classmethod
+    def _string_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        values = value if isinstance(value, (list, tuple, set)) else [value]
+        return list(
+            dict.fromkeys(
+                str(item).strip()
+                for item in values
+                if item is not None and str(item).strip()
+            )
+        )
 
 
 class ParagraphJudgmentDecision(BaseModel):
@@ -555,6 +1210,10 @@ class ParagraphJudgmentDecision(BaseModel):
     """
 
     paragraph_id: str
+    decision: ParagraphJudgmentDecisionKind = ParagraphJudgmentDecisionKind.KEEP
+    diagnosis: ParagraphJudgmentDiagnosis | None = None
+    item_decisions: list[ParagraphJudgmentItemDecision] = Field(default_factory=list)
+    rewrite_plan: ParagraphJudgmentRewritePlan | None = None
     rewrite_required: bool = False
     rewrite_type: ParagraphJudgmentRewriteType | None = None
     diagnosis_title: str = ""
@@ -573,7 +1232,64 @@ class ParagraphJudgmentDecision(BaseModel):
     structured_result_ids: list[str] = Field(default_factory=list)
     evidence_type: AISearchEvidenceType | None = None
     source_confidence: AISearchSourceConfidence = AISearchSourceConfidence.UNKNOWN
+    evidence_outcome: EvidenceOutcome = EvidenceOutcome.INSUFFICIENT
+    external_task_outcomes: dict[str, EvidenceOutcome] = Field(default_factory=dict)
+    evidence_claims: list[EvidenceClaim] = Field(default_factory=list)
+    actions: list[RewriteActionContract] = Field(default_factory=list)
+    semantic_contract: SemanticRevisionContract | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_canonical_judgment(self) -> ParagraphJudgmentDecision:
+        """Validate the LLM decision without deriving a second semantic answer."""
+
+        if self.diagnosis is None:
+            if self.diagnosis_title.strip() and self.diagnosis_content.strip():
+                # Backward-compatible construction for persisted checkpoints and
+                # older focused tests. Production adapters always set diagnosis.
+                self.diagnosis = ParagraphJudgmentDiagnosis(
+                    title=self.diagnosis_title,
+                    content=self.diagnosis_content,
+                )
+            elif self.metadata.get("canonical_judgment_v2"):
+                raise ValueError("every paragraph Judgment requires a diagnosis")
+        if self.diagnosis is not None:
+            self.diagnosis_title = self.diagnosis.title
+            self.diagnosis_content = self.diagnosis.content
+        if self.metadata.get("judgment_contract_rejected"):
+            # Preserve the LLM's reported semantic decision and diagnosis, but
+            # make an invalid tool payload non-executable. This is a safety
+            # state, not a Python-authored KEEP/REWRITE replacement.
+            self.rewrite_required = False
+            self.rewrite_type = None
+            self.rewrite_plan = None
+            self.item_decisions = []
+            self.actions = []
+            self.semantic_contract = None
+            return self
+        if not self.metadata.get("canonical_judgment_v2"):
+            # Persisted checkpoints and the existing test surface remain
+            # readable. Only the production v2 adapter opts into the canonical
+            # invariants below.
+            self.decision = (
+                ParagraphJudgmentDecisionKind.REWRITE
+                if self.rewrite_required and self.rewrite_type is not None
+                else ParagraphJudgmentDecisionKind.KEEP
+            )
+            return self
+        if self.decision is ParagraphJudgmentDecisionKind.REWRITE:
+            if self.rewrite_type is None:
+                raise ValueError("REWRITE Judgment requires rewrite_type")
+            if self.rewrite_plan is None:
+                raise ValueError("REWRITE Judgment requires rewrite_plan")
+            if not any(item.action is not None for item in self.item_decisions):
+                raise ValueError("REWRITE Judgment requires at least one canonical Action")
+            self.rewrite_required = True
+        else:
+            if self.rewrite_type is not None or self.rewrite_plan is not None:
+                raise ValueError("KEEP Judgment cannot carry rewrite_type/rewrite_plan")
+            self.rewrite_required = False
+        return self
 
     @field_validator(
         "paragraph_id",
@@ -672,6 +1388,7 @@ class Hypothesis(BaseModel):
     claim_type_hint: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
     rewrite_risk: str = ""
     expected_policy_if_inconclusive: RewritePolicy = RewritePolicy.PRESERVE_AND_CLARIFY
+    contract: HypothesisContract | None = None
 
 
 class Argument(BaseModel):

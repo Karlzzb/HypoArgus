@@ -1240,41 +1240,7 @@ def _deterministic_quality_error(
     ).reason
 
 
-def _deterministic_safe_fallback(original: str) -> str:
-    """Produce a complete, fact-preserving editorial fallback without an LLM."""
-
-    if not original:
-        return "修订文本。"
-    lines = original.splitlines(keepends=True)
-    for index, line in enumerate(lines):
-        ending = "\n" if line.endswith("\n") else ""
-        body = line[:-1] if ending else line
-        stripped = body.strip()
-        if not stripped or stripped.startswith("#") or stripped.startswith("|"):
-            continue
-        prefix = body[: len(body) - len(body.lstrip())]
-        content = body.lstrip()
-        bullet = ""
-        match = re.match(r"(?:[-*+]\s+|\d+[.)、]\s*)", content)
-        if match:
-            bullet = match.group(0)
-            content = content[match.end() :]
-        if "；" in content:
-            revised = content.replace("；", "。", 1)
-        elif "，" in content:
-            revised = content.replace("，", "；", 1)
-        elif re.search(r"[\u4e00-\u9fff]", content):
-            revised = f"具体而言，{content}"
-        elif re.search(r"[A-Za-z]", content):
-            revised = f"Specifically, {content}"
-        else:
-            continue
-        lines[index] = f"{prefix}{bullet}{revised}{ending}"
-        candidate = "".join(lines)
-        if candidate != original:
-            return candidate
-    return original
-
+# _deterministic_safe_fallback removed (issue #14): empty output → KEEP, no secret punctuation backfill.
 
 def _remove_unsupported_units(
     original: str,
@@ -1426,54 +1392,6 @@ def _fallback_rewrite_metadata(
         direct_decision_source="PARAGRAPH_JUDGMENT",
     )
 
-
-def ensure_zero_drop_rewrites(
-    outcome: ParagraphRewriteOutcome,
-    *,
-    decisions: dict[str, ParagraphJudgmentDecision],
-    paragraph_list: list[ParagraphRecord],
-) -> ParagraphRewriteOutcome:
-    """Assembly boundary: every final REWRITE owns exactly one non-empty proposal."""
-
-    paragraphs = {row.paragraph_id: row for row in paragraph_list}
-    required = {
-        paragraph_id: decision
-        for paragraph_id, decision in decisions.items()
-        if decision.rewrite_required and decision.rewrite_type is not None
-    }
-    missing = [
-        paragraph_id
-        for paragraph_id in required
-        if not str(outcome.proposed_rewrites.get(paragraph_id) or "").strip()
-    ]
-    for paragraph_id in missing:
-        decision = required[paragraph_id]
-        original = paragraphs.get(paragraph_id)
-        original_text = original.original_content if original is not None else ""
-        final_text = _deterministic_safe_fallback(original_text)
-        outcome.proposed_rewrites[paragraph_id] = final_text
-        outcome.rewrite_metadata[paragraph_id] = _fallback_rewrite_metadata(
-            decision,
-            original_text=original_text,
-            final_text=final_text,
-            warning="ASSEMBLY_ZERO_DROP_FALLBACK",
-            corrected=False,
-        )
-    diagnostics = outcome.diagnostics
-    diagnostics["rewrite_zero_drop_invariant_violation_count"] = int(
-        diagnostics.get("rewrite_zero_drop_invariant_violation_count", 0)
-    ) + len(missing)
-    diagnostics["rewrite_fallback_count"] = int(
-        diagnostics.get("rewrite_fallback_count", 0)
-    ) + len(missing)
-    diagnostics["rewrite_call_count"] = len(required)
-    diagnostics["rewrite_success_count"] = len(required)
-    diagnostics["generated_rewrite_count"] = len(required)
-    diagnostics["rewrite_result_drop_count"] = sum(
-        not str(outcome.proposed_rewrites.get(paragraph_id) or "").strip()
-        for paragraph_id in required
-    )
-    return outcome
 
 
 def rewrite_paragraphs(
@@ -1732,19 +1650,13 @@ def rewrite_paragraphs(
                     if proposal_text
                     else None
                 )
-                if corrected_text:
-                    if corrected_text == paragraph.original_content:
-                        final_text = _deterministic_safe_fallback(
-                            paragraph.original_content
-                        )
-                        fallback_applied = True
-                    else:
-                        final_text = corrected_text
-                        corrected = True
+                if corrected_text and corrected_text != paragraph.original_content:
+                    final_text = corrected_text
+                    corrected = True
                 else:
-                    final_text = _deterministic_safe_fallback(
-                        paragraph.original_content
-                    )
+                    # Empty or corrected-to-original → downgrade to KEEP (issue #14).
+                    # No secret punctuation fallback (_deterministic_safe_fallback removed).
+                    final_text = None
                     fallback_applied = True
         validation_diagnostic = {
             "validator_subrule": validation.subrule,
@@ -1769,6 +1681,16 @@ def rewrite_paragraphs(
             "candidate_corrected": corrected,
             "candidate_preserved_after_warning": candidate_preserved,
         }
+        if final_text is None:
+            # Downgraded to KEEP (issue #14): no proposal, no metadata, no secret fallback.
+            return (
+                paragraph.paragraph_id,
+                None,
+                None,
+                warning or "REWRITE_DOWNGRADED_TO_KEEP",
+                called,
+                validation_diagnostic,
+            )
         if warning:
             metadata = _fallback_rewrite_metadata(
                 decision,
@@ -1943,7 +1865,12 @@ def rewrite_paragraphs(
                     "rewrite_candidate_preserved_after_warning_count"
                 ]
             ) + 1
-        assert proposal is not None and metadata is not None
+        if proposal is None:
+            # Downgrade REWRITE→KEEP: empty output, no secret punctuation fallback (issue #14).
+            outcome.diagnostics["rewrite_downgraded_to_keep_count"] = int(
+                outcome.diagnostics.get("rewrite_downgraded_to_keep_count", 0)
+            ) + 1
+            continue
         outcome.proposed_rewrites[paragraph_id] = proposal
         outcome.rewrite_metadata[paragraph_id] = metadata
         if metadata.applied_change_summary_fallback:
@@ -1960,15 +1887,10 @@ def rewrite_paragraphs(
         outcome.diagnostics["rewrite_success_count"] = (
             int(outcome.diagnostics["rewrite_success_count"]) + 1
         )
-    return ensure_zero_drop_rewrites(
-        outcome,
-        decisions=decisions,
-        paragraph_list=paragraph_list,
-    )
+    return outcome
 
 
 __all__ = [
     "ParagraphRewriteOutcome",
-    "ensure_zero_drop_rewrites",
     "rewrite_paragraphs",
 ]

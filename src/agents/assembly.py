@@ -61,7 +61,6 @@ from agents.parser.contract import ParseOutput
 from agents.rewrite import rewrite_paragraphs
 from agents.rewrite.agent import (
     ParagraphRewriteOutcome,
-    ensure_zero_drop_rewrites,
 )
 from agents.rewrite_loop import (
     FakeRewriteLlmClient,
@@ -1801,11 +1800,7 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
             )
-            outcome = ensure_zero_drop_rewrites(
-                outcome,
-                decisions=decisions,
-                paragraph_list=paragraph_list,
-            )
+            # No ensure_zero_drop_rewrites call (issue #14): empty output → KEEP, not secret backfill.
             elapsed_ms = int((perf_counter() - started) * 1000)
             diagnostics = dict(state.get("retrieval_diagnostics", {}))
             diagnostics.update(outcome.diagnostics)
@@ -1865,25 +1860,21 @@ def _rewrite_node(agents: Agents) -> NodeFn:
             return patch
 
         def zero_drop_fallback() -> dict[str, object]:
-            decisions = state.get("judgment_decisions", {})
-            paragraph_list = state.get("paragraph_list", [])
-            outcome = ensure_zero_drop_rewrites(
-                ParagraphRewriteOutcome(
-                    diagnostics={
-                        "rewrite_llm_call_count": 0,
-                        "rewrite_call_count": 0,
-                        "rewrite_success_count": 0,
-                        "rewrite_validation_rejection_count": 0,
-                        "rewrite_result_drop_count": 0,
-                        "rewrite_fallback_count": 0,
-                        "rewrite_validator_warning_count": 0,
-                        "rewrite_candidate_corrected_count": 0,
-                        "rewrite_candidate_preserved_after_warning_count": 0,
-                        "rewrite_zero_drop_invariant_violation_count": 0,
-                    }
-                ),
-                decisions=decisions,
-                paragraph_list=paragraph_list,
+            # Empty outcome — no secret punctuation fallback (issue #14).
+            # Paragraphs without a proposal remain as KEEP (not in proposed_rewrites).
+            outcome = ParagraphRewriteOutcome(
+                diagnostics={
+                    "rewrite_llm_call_count": 0,
+                    "rewrite_call_count": 0,
+                    "rewrite_success_count": 0,
+                    "rewrite_validation_rejection_count": 0,
+                    "rewrite_result_drop_count": 0,
+                    "rewrite_fallback_count": 0,
+                    "rewrite_validator_warning_count": 0,
+                    "rewrite_candidate_corrected_count": 0,
+                    "rewrite_candidate_preserved_after_warning_count": 0,
+                    "rewrite_zero_drop_invariant_violation_count": 0,
+                }
             )
             diagnostics = {
                 **dict(state.get("retrieval_diagnostics", {})),

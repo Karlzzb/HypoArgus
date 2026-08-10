@@ -30,8 +30,8 @@ from agents.hypothesis.external import (
     content_records,
     paragraph_owner_key,
     paragraph_verifiability_score,
-    rule_based_external_hypotheses,
     select_for_target,
+    six_angle_proposal_is_valid,
     target_bounds,
 )
 from agents.judgment.claim_type import (
@@ -336,6 +336,19 @@ def _coerce_proposal(
     query = (proposal.verification_query or fallback_query or raw_text or text).strip()
     if len(_norm(text)) < 8 or len(_norm(query)) < 4 or len(_norm(source_claim)) < 4:
         return None
+    # Six-angle structural sanity (issue #14): a proposal that declares an
+    # ``angle`` (claims six-angle provenance) must carry a non-empty
+    # refute_condition, a legal angle, and evidence_retrievable=True. This is
+    # structural hygiene — not a quality judge — and runs on the production
+    # path so the spec's "结构卫生 parse 生效" holds, not only in tests.
+    # Legacy proposals (blank ``angle``) are unaffected.
+    if proposal.angle and not six_angle_proposal_is_valid(
+        text=text,
+        refute_condition=proposal.refute_condition,
+        angle=proposal.angle,
+        evidence_retrievable=proposal.evidence_retrievable,
+    ):
+        return None
     if original_content.count(source_claim) != 1:
         return None
     # A retrieval question about Docker/semester 8 must not be attached to an
@@ -405,6 +418,14 @@ def _coerce_proposal(
             or claim_type_decision.rationale
         ),
         expected_policy_if_inconclusive=expected_policy,
+        # Six-angle generator fields (issue #14): pass through proposal's
+        # refute_condition / web_query / angle / grounding_result_ids.
+        refute_condition=(proposal.refute_condition or "").strip(),
+        web_query=(proposal.web_query or "").strip(),
+        angle=(proposal.angle or "").strip(),
+        grounding_result_ids=[
+            rid for rid in (proposal.grounding_result_ids or []) if isinstance(rid, str) and rid
+        ],
     )
 
 
@@ -710,11 +731,8 @@ def propose_hypotheses(
         *grouped_argument_candidates.keys(),
         *(row.paragraph_id for row in selection.selected),
     }
-    if len(selected_paragraph_ids) != paragraph_target:
-        raise HypothesisCoverageError(
-            "unable to select target external-hypothesis paragraphs: "
-            f"selected={len(selected_paragraph_ids)}, target={paragraph_target}"
-        )
+    # No hard coverage enforcement (issue #14): deleted "每段必有假说" quota.
+    # Paragraphs without a hypothesis will be downgraded to KEEP at rewrite time.
 
     # Candidate registry: paragraph -> [(owner_key, hypothesis)]. Start with the
     # strongest Argument candidate for each covered paragraph.
@@ -745,11 +763,8 @@ def propose_hypotheses(
         hypothesis: Hypothesis | None = None
         reasons: Counter[str] = Counter()
         error: str | None = preset_error
-        deterministic = rule_based_external_hypotheses(record, limit=1)
-        # Do not decide the verification route from one rule-selected anchor
-        # before the paragraph proposal model sees the full paragraph.  That
-        # shortcut collapsed externally verifiable facts into local editorial
-        # tasks and made coverage look healthy while Search was bypassed.
+        # No rule-based fallback (issue #14): if LLM produces nothing, the paragraph
+        # gets no hypothesis — empty output is downgraded to KEEP at rewrite time.
         if raw_override is not None:
             raw = list(raw_override)
             hypothesis, reasons = _best_proposal(
@@ -790,17 +805,16 @@ def propose_hypotheses(
             except Exception as exc:  # noqa: BLE001
                 error = f"{type(exc).__name__}: {exc}"
         used_llm = hypothesis is not None
+        # No rule-based fallback (issue #14): empty LLM output means no hypothesis.
+        # The paragraph will be downgraded to KEEP at rewrite time.
         if hypothesis is None:
-            fallback = deterministic or rule_based_external_hypotheses(record, limit=1)
-            if not fallback:
-                return (
-                    record,
-                    None,
-                    False,
-                    error or "NO_EXACT_UNIQUE_EXTERNAL_VERIFICATION_CLAIM",
-                    reasons,
-                )
-            hypothesis = fallback[0]
+            return (
+                record,
+                None,
+                False,
+                error or "NO_LLM_HYPOTHESIS_PRODUCED",
+                reasons,
+            )
         return record, hypothesis, used_llm, error, reasons
 
     uncovered = [
@@ -892,13 +906,7 @@ def propose_hypotheses(
                 diagnostics["paragraph_proposal_llm_accepted_count"] = int(
                     diagnostics["paragraph_proposal_llm_accepted_count"]
                 ) + 1
-            else:
-                diagnostics["paragraph_rule_fallback_count"] = int(
-                    diagnostics["paragraph_rule_fallback_count"]
-                ) + 1
-                diagnostics["paragraph_rule_primary_fallback_count"] = int(
-                    diagnostics["paragraph_rule_primary_fallback_count"]
-                ) + 1
+            # No rule-based fallback path remains (issue #14).
             candidates_by_paragraph[record.paragraph_id] = [
                 (paragraph_owner_key(record.paragraph_id), hypothesis)
             ]

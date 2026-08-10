@@ -1,40 +1,20 @@
 """Externally verified paragraph-level revision hypotheses.
 
-This module never rewrites source text. It selects the paragraphs that must be
-covered by the Search -> Judgment -> Rewrite chain and can create conservative
-search candidates from exact source claims when the hypothesis LLM returns no
-usable proposal.
-
-Every eligible content paragraph receives one primary external hypothesis.
-The 60-80% target applies to quality-passing rewrites, not to candidate
-generation; shrinking the candidate denominator hides Search/Judgment failures.
+This module never rewrites source text.
+It selects the paragraphs that must be covered by the Search → Judgment → Rewrite chain.
+The six-angle generator produces falsifiable hypotheses for each paragraph;
+the echo factory (rule-based backfill) has been removed (issue #14).
 """
 
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import dataclass
+from typing import Any
 
-from agents.judgment.claim_type import (
-    classify_claim_type,
-    select_verification_route,
-)
-from agents.judgment.rewrite_policy import (
-    inconclusive_action_for_policy,
-    select_rewrite_policy,
-)
 from agents.rewrite_loop.quality import content_paragraph
 from domain import (
-    ClaimType,
-    EvidenceVerdict,
-    Hypothesis,
-    HypothesisOrigin,
-    HypothesisRelation,
-    HypothesisStatus,
-    HypothesisType,
     ParagraphRecord,
-    VerificationRoute,
 )
 
 PARAGRAPH_OWNER_PREFIX = "paragraph-external:"
@@ -152,157 +132,107 @@ def claim_anchors(text: str, *, limit: int = 2) -> list[str]:
     return candidates
 
 
-def _hypothesis_id(paragraph_id: str, query: str) -> str:
-    digest = hashlib.blake2b(
-        f"paragraph-external|{paragraph_id}|{query}".encode(),
-        digest_size=6,
-    ).hexdigest()
-    return f"peh-{digest}"
+
+# ---------------------------------------------------------------------------
+# Six-angle generator (issue #14): constants + structural sanity parse.
+# Six angles: 假设 / 失效模式 / 边界条件 / 竞争解释 / 预言 / 反事实.
+# Structural sanity only — no quality-filter judge (issue #14 spec).
+# ---------------------------------------------------------------------------
+
+HYPOTHESIS_ANGLES: tuple[str, ...] = (
+    "假设",
+    "失效模式",
+    "边界条件",
+    "竞争解释",
+    "预言",
+    "反事实",
+)
+
+VALID_HYPOTHESIS_ANGLES: frozenset[str] = frozenset(HYPOTHESIS_ANGLES)
 
 
-def _rule_relation(claim_type: ClaimType, anchor: str) -> HypothesisRelation:
-    """Choose a conservative revision relation instead of defaulting to OPPOSE."""
-
-    if claim_type in {
-        ClaimType.EMPIRICAL_OUTCOME,
-        ClaimType.EXTERNAL_COMPLIANCE,
-        ClaimType.CAUSAL_CLAIM,
-        ClaimType.EXTERNAL_QUANTIFIED_CLAIM,
-    }:
-        return HypothesisRelation.OPPOSE
-    if claim_type in {
-        ClaimType.NORMATIVE_REQUIREMENT,
-        ClaimType.PROGRAM_CONFIGURATION,
-        ClaimType.METADATA_FACT,
-        ClaimType.FORM_FIELD,
-        ClaimType.INTERNAL_ARITHMETIC,
-        ClaimType.INTERNAL_CONSISTENCY,
-    }:
-        return HypothesisRelation.ADVANCE
-    if re.search(r"(?:缺少|未说明|未明确|范围|口径|条件|适用)", anchor or ""):
-        return HypothesisRelation.EXPAND
-    return HypothesisRelation.ADVANCE
-
-
-def _rule_candidate(record: ParagraphRecord, anchor: str) -> Hypothesis:
-    query = anchor or record.summary or record.original_content[:300]
-    # ``Hypothesis.text`` is the proposition decided by Evidence Judge, never
-    # a search instruction.  The retrieval-oriented wording belongs solely in
-    # ``verification_query``.
-    preliminary_text = anchor
-    claim_type_decision = classify_claim_type(
-        anchor,
-        paragraph_text=record.original_content,
-        hypothesis_text=preliminary_text,
-        paragraph_id=record.paragraph_id,
-    )
-    relation = _rule_relation(claim_type_decision.claim_type, anchor)
-    route = select_verification_route(
-        claim_type_decision.claim_type,
-        relation=relation,
-    )
-    internal_hypotheses = {
-        ClaimType.INTERNAL_ARITHMETIC: (
-            f"原文“{anchor}”中的分项、合计或占比应与当前文档可复算结果一致。"
-        ),
-        ClaimType.NORMATIVE_REQUIREMENT: (
-            f"原文“{anchor}”可在保持义务主体、动作和规范强度不变的前提下优化表达结构。"
-        ),
-        ClaimType.PROGRAM_CONFIGURATION: (
-            f"原文“{anchor}”可在锁定学制、学位、学分、学时、周数和课程属性后规范表述。"
-        ),
-        ClaimType.METADATA_FACT: (
-            f"原文“{anchor}”可在锁定字段和值后进行等义格式规范。"
-        ),
-        ClaimType.FORM_FIELD: (
-            f"原文“{anchor}”可在锁定表单字段和办理要求后进行等义格式规范。"
-        ),
-        ClaimType.DESCRIPTIVE_CONTENT: (
-            f"原文“{anchor}”可在不增加事实的前提下拆分长句、压缩重复并改善逻辑衔接。"
-        ),
-    }
-    text = (
-        internal_hypotheses.get(claim_type_decision.claim_type, preliminary_text)
-        if route is VerificationRoute.DOCUMENT_INTERNAL
-        else preliminary_text
-    )
-    expected_policy = select_rewrite_policy(
-        EvidenceVerdict.INCONCLUSIVE,
-        claim_type_decision.claim_type,
-    )
-    supported_action = (
-        f"定位原文主张‘{anchor}’，在不改变主体、数字和制度强度的前提下优化结构与限定口径。"
-        if relation is HypothesisRelation.ADVANCE
-        else f"定位原文主张‘{anchor}’，仅补充检索证据能够直接证明的缺失背景或适用边界，并绑定真实Citation。"
-        if relation is HypothesisRelation.EXPAND
-        else f"定位原文主张‘{anchor}’并完成证据增强：保留证据能够直接支持的事实，在对应句紧贴真实准入Citation；证据给出时间、范围或统计口径时同步补充限定。不得只原样返回原文。"
-    )
-    return Hypothesis(
-        hypothesis_id=_hypothesis_id(record.paragraph_id, query),
-        argument_id="",
-        paragraph_id=record.paragraph_id,
-        text=text,
-        relation=relation,
-        status=HypothesisStatus.PENDING,
-        confidence=0.65,
-        hypothesis_type=HypothesisType.PARAGRAPH_EVIDENCE_REVISION,
-        origin=HypothesisOrigin.PARAGRAPH,
-        verification_route=route,
-        source_claim=anchor,
-        verification_query=query,
-        evidence_requirement=(
-            "能够直接对应原文主体、对象、数值、时间或制度口径的官方文件、专业标准、"
-            "学校公开材料、合作主体公开信息或其他可追溯一手来源。"
-        ),
-        supported_action=supported_action,
-        refuted_action=(
-            f"定位并纠正原文主张“{anchor}”：仅采用反驳证据能够直接证明的主体、对象、"
-            "关系、范围和口径，删除被证据否定的内容并紧贴真实Citation。"
-        ),
-        conflict_action=(
-            f"定位原文主张“{anchor}”，改写为分口径、分条件或存在证据差异的平衡表述，"
-            "分别绑定支持与反驳Citation，不作唯一确定结论。"
-        ),
-        inconclusive_action=inconclusive_action_for_policy(expected_policy, anchor),
-        generation_method="RULE_BASED_EXTERNAL_CANDIDATE",
-        claim_type_hint=claim_type_decision.claim_type,
-        rewrite_risk=claim_type_decision.rationale,
-        expected_policy_if_inconclusive=expected_policy,
-    )
-
-
-def rule_based_external_hypotheses(
-    record: ParagraphRecord,
+def six_angle_proposal_is_valid(
     *,
-    limit: int = 2,
-    exclude_queries: set[str] | None = None,
-) -> list[Hypothesis]:
-    """Create search candidates only; never create rewrite authorization."""
+    text: str,
+    refute_condition: str,
+    angle: str,
+    evidence_retrievable: bool,
+) -> bool:
+    """Structural sanity for a six-angle hypothesis proposal (issue #14).
 
-    excluded = {
-        _SPACE_RE.sub("", value or "").casefold() for value in (exclude_queries or set())
-    }
-    rows: list[Hypothesis] = []
-    for anchor in claim_anchors(record.original_content, limit=max(limit * 2, 2)):
-        key = _SPACE_RE.sub("", anchor).casefold()
-        if key in excluded:
+    Discard (return False) when:
+    - ``text`` or ``refute_condition`` is blank (no falsification condition
+      => an opinion, not a hypothesis);
+    - ``angle`` is non-empty but not one of HYPOTHESIS_ANGLES (illegal angle);
+    - ``evidence_retrievable`` is not True.
+
+    A proposal with a blank ``angle`` is treated as a non-six-angle (legacy)
+    proposal and passes this check — the six-angle fields are optional for the
+    legacy LLM path. This is structural hygiene, not a quality judge.
+    """
+
+    if not (isinstance(text, str) and text.strip()):
+        return False
+    if not (isinstance(refute_condition, str) and refute_condition.strip()):
+        return False
+    if evidence_retrievable is not True:
+        return False
+    if angle and angle not in VALID_HYPOTHESIS_ANGLES:
+        return False
+    return True
+
+
+def parse_six_angle_hypotheses(
+    payload: list[Any],
+    *,
+    max_count: int = 6,
+    valid_grounding_ids: frozenset[str] = frozenset(),
+) -> list[dict[str, object]]:
+    """Parse a raw LLM JSON array into validated six-angle hypothesis dicts.
+
+    Applies :func:`six_angle_proposal_is_valid` per item (structural sanity
+    only — no quality-filter judge). For six-angle (raw-JSON) payloads every
+    item must carry a non-empty ``angle``; items missing ``text`` /
+    ``refute_condition``, with ``evidence_retrievable != True``, or an illegal
+    ``angle`` are discarded.
+
+    ``grounding_result_ids``: retain only ids present in ``valid_grounding_ids``
+    (filters LLM hallucinations); empty set => all ids filtered (graceful
+    degradation, no prefetched anchors).
+    ``web_query``: non-string/blank falls back to empty string; never discards.
+    """
+
+    results: list[dict[str, object]] = []
+    for item in payload:
+        if not isinstance(item, dict):
             continue
-        rows.append(_rule_candidate(record, anchor))
-        excluded.add(key)
-        if len(rows) >= max(0, limit):
-            break
-    return rows
-
-
-def rule_based_external_hypothesis(record: ParagraphRecord) -> Hypothesis:
-    """Backward-compatible single-candidate wrapper."""
-
-    rows = rule_based_external_hypotheses(record, limit=1)
-    if not rows:
-        # content_records should already exclude empty/non-content rows, but keep
-        # this wrapper total for isolated unit tests.
-        return _rule_candidate(record, (record.summary or record.original_content)[:300])
-    return rows[0]
+        angle = item.get("angle")
+        if not six_angle_proposal_is_valid(
+            text=item.get("text") or "",
+            refute_condition=item.get("refute_condition") or "",
+            angle=angle if isinstance(angle, str) else "",
+            evidence_retrievable=item.get("evidence_retrievable") is True,
+        ):
+            continue
+        # Filter grounding ids — only retain those present in valid_grounding_ids.
+        raw_ids = item.get("grounding_result_ids")
+        grounding_ids: list[str] = []
+        if isinstance(raw_ids, list):
+            for rid in raw_ids:
+                if isinstance(rid, str) and rid in valid_grounding_ids:
+                    grounding_ids.append(rid)
+        raw_web_query = item.get("web_query")
+        web_query = raw_web_query.strip() if isinstance(raw_web_query, str) else ""
+        results.append(
+            {
+                "text": str(item.get("text") or "").strip(),
+                "refute_condition": str(item.get("refute_condition") or "").strip(),
+                "angle": angle if isinstance(angle, str) else "",
+                "grounding_result_ids": grounding_ids,
+                "web_query": web_query,
+            }
+        )
+    return results[:max_count]
 
 
 @dataclass(frozen=True)
@@ -329,15 +259,17 @@ def select_for_target(
 
 
 __all__ = [
+    "HYPOTHESIS_ANGLES",
     "PARAGRAPH_OWNER_PREFIX",
     "ParagraphCandidateSelection",
+    "VALID_HYPOTHESIS_ANGLES",
+    "six_angle_proposal_is_valid",
     "claim_anchors",
     "content_records",
     "is_paragraph_owner_key",
     "paragraph_owner_key",
     "paragraph_verifiability_score",
-    "rule_based_external_hypothesis",
-    "rule_based_external_hypotheses",
+    "parse_six_angle_hypotheses",
     "select_for_target",
     "target_bounds",
 ]

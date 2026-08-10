@@ -246,6 +246,21 @@ def _build_summaries_prompt(batch: list[ParagraphView]) -> str:
     )
 
 
+# Six-angle generator instruction (issue #14): appended to hypothesis propose
+# prompts so the structured output carries refute_condition / angle / web_query /
+# grounding_result_ids — the six-angle fields the retrieval three-way split and
+# downstream KEEP-downgrade depend on. Replaces the echo-factory framing.
+_SIX_ANGLE_INSTRUCTION = (
+    "\n六角度假说：必须从假设/失效模式/边界条件/竞争解释/预言/反事实中选一个角度，"
+    "填入 angle；每条假说必须可证伪并声明具体 refute_condition——"
+    "没有失效条件的命题是观点而非假说，必须锐化或舍弃。"
+    "再给出 web_query：一条可直接上网检索的具体事实查询串，落点为具体实体+口径/数值/年份"
+    "（如「武汉市 2024 年新能源汽车产量」），不超过 120 字，不是假说表述本身；"
+    "假说为抽象/条件/反事实命题（网上无直接事实可检索）时给空串。"
+    "grounding_result_ids 留空数组（前置数据预取由后续注入）。\n"
+)
+
+
 def _build_propose_prompt(
     argument: Argument,
     paragraph_summary: str,
@@ -275,8 +290,9 @@ def _build_propose_prompt(
         "REFUTED不得采用假说。"
         "禁止在原文未出现时自行命名政策、标准、指导意见、机构文件，禁止新增精确学分、学时、比例、"
         "年份、人数和机构名称，禁止使用‘最新标准明确要求’‘官方推荐’等无来源归因。"
-        "relation仅一种：oppose=原文可能需纠正，advance=在原意上深化，expand=补充经证据证明的缺失维度。\n\n"
-        "用户修订指令只能用于确定核验重点，不能作为事实证据，不能授权修改受保护数值、"
+        "relation仅一种：oppose=原文可能需纠正，advance=在原意上深化，expand=补充经证据证明的缺失维度。\n"
+        + _SIX_ANGLE_INSTRUCTION
+        + "\n用户修订指令只能用于确定核验重点，不能作为事实证据，不能授权修改受保护数值、"
         "规范强度或新增课程内容。\n"
         f"用户修订指令：{user_prompt or '（无）'}\n\n"
         f"节点类型：{argument.argument_type.value}\n"
@@ -313,8 +329,9 @@ def _build_paragraph_propose_prompt(
         "原意基本成立、主要需要收紧范围、澄清逻辑或改善结构时优先使用advance；"
         "仅当外部证据可证明原文缺失的重要背景或适用边界时使用expand。不要默认oppose。"
         "普通正文也必须从时效、范围、口径或确定性中选择真实风险；只有标题、目录、纯编号、"
-        "表头、图片标记或纯元数据才返回空列表。\n\n"
-        "用户修订指令只影响问题相关性和核验重点，不是证据，也不得覆盖事实、保护值、"
+        "表头、图片标记或纯元数据才返回空列表。\n"
+        + _SIX_ANGLE_INSTRUCTION
+        + "\n用户修订指令只影响问题相关性和核验重点，不是证据，也不得覆盖事实、保护值、"
         "规范强度和来源适用性约束。\n"
         f"用户修订指令：{user_prompt or '（无）'}\n"
         f"paragraph_id={paragraph_id}\n"
@@ -346,7 +363,8 @@ def _build_batch_propose_prompt(items: list[dict[str, str]]) -> str:
         "有证据可补充缺失维度时使用 expand，不要机械地全部输出 oppose。"
         "四种 action 必须分别说明支持、反驳、冲突、证据不足时如何修改正文；"
         "INCONCLUSIVE 只能收紧原文口径或删除无证据强归因，不得采用未证实新事实。"
-        "每项 user_prompt 只用于确定该 owner 的核验重点，不是证据，不能授权修改保护值、"
+        + _SIX_ANGLE_INSTRUCTION
+        + "每项 user_prompt 只用于确定该 owner 的核验重点，不是证据，不能授权修改保护值、"
         "规范强度或新增无依据课程内容。"
         "输出 items，且每项 owner_id 必须与输入完全一致，不得合并或遗漏 owner。\n\n"
         "输入：\n"

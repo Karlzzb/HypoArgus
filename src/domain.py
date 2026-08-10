@@ -672,6 +672,15 @@ class Hypothesis(BaseModel):
     claim_type_hint: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
     rewrite_risk: str = ""
     expected_policy_if_inconclusive: RewritePolicy = RewritePolicy.PRESERVE_AND_CLARIFY
+    # Six-angle generator fields (issue #14)
+    refute_condition: str = ""
+    """证伪条件：六角度假说必须声明；空字符串表示非六角度路径产出。"""
+    web_query: str = ""
+    """可直接上网检索的具体事实查询串（具体实体+口径+数值+年份，≤120字，非假说表述本身）。"""
+    angle: str = ""
+    """六角度之一：假设/失效模式/边界条件/竞争解释/预言/反事实；空字符串表示非六角度路径。"""
+    grounding_result_ids: list[str] = Field(default_factory=list)
+    """前置数据预取结果 id 列表；锚定不到任何前置数据时为空数组。"""
 
 
 class Argument(BaseModel):

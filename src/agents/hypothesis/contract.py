@@ -65,6 +65,18 @@ class HypothesisProposal(BaseModel):
     claim_type_hint: ClaimType = ClaimType.DESCRIPTIVE_CONTENT
     rewrite_risk: str = ""
     expected_policy_if_inconclusive: RewritePolicy = RewritePolicy.PRESERVE_AND_CLARIFY
+    # Six-angle generator fields (issue #14):
+    # ``refute_condition`` 证伪条件；``web_query`` 具体事实检索串（非假说表述）；
+    # ``angle`` 六角度之一；``grounding_result_ids`` 前置数据预取 id。
+    # 旧 echo 工厂回填路径产出的 proposal 这四字段留空——结构卫生 parse 据此可区分。
+    refute_condition: str = ""
+    web_query: str = ""
+    angle: str = ""
+    grounding_result_ids: list[str] = Field(default_factory=list)
+    # ``evidence_retrievable``: six-angle self-assessment of whether public
+    # web/literature evidence exists for this hypothesis (issue #14). Default
+    # True so legacy proposals (which do not emit this field) are not discarded.
+    evidence_retrievable: bool = True
 
     @field_validator("relation", mode="before")
     @classmethod

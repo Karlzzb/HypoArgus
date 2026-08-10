@@ -765,6 +765,21 @@ def _time_boundary(query_time_range: TimeRange | None) -> str | None:
     return value or None
 
 
+def _reverse_retrieval_query(hypothesis: Hypothesis) -> str:
+    """Reverse-retrieval query for a hypothesis (issue #14 three-way split).
+
+    Reverse retrieval opposes the hypothesis's ``refute_condition`` (searching
+    for evidence that the falsification condition holds => refuting evidence),
+    not the hypothesis statement itself. Falls back to ``verification_query``
+    then ``text`` for non-six-angle hypotheses (graceful degradation).
+    """
+
+    return (
+        hypothesis.refute_condition
+        or hypothesis.verification_query
+        or hypothesis.text
+    )
+
 
 def _forward_target_text(argument: Argument, paragraph: ParagraphRecord) -> str:
     """Return only source-grounded text for forward verification.
@@ -894,9 +909,9 @@ def build_search_agent_payload(
                         f"{record.paragraph_id!r}"
                     )
                 adjudication_claim = hypothesis.text
-                retrieval_query = (
-                    hypothesis.verification_query or hypothesis.text
-                )
+                # Three-way split (issue #14): reverse retrieval opposes the
+                # refute_condition, not the hypothesis statement.
+                retrieval_query = _reverse_retrieval_query(hypothesis)
                 reverse_items.append(
                     ReverseItem(
                         item_id=hypothesis.hypothesis_id,
@@ -924,7 +939,9 @@ def build_search_agent_payload(
                         f"argument_id={hypothesis.argument_id!r}"
                     )
             adjudication_claim = hypothesis.text
-            retrieval_query = hypothesis.verification_query or hypothesis.text
+            # Three-way split (issue #14): reverse retrieval opposes the
+            # refute_condition, not the hypothesis statement.
+            retrieval_query = _reverse_retrieval_query(hypothesis)
             reverse_items.append(
                 ReverseItem(
                     item_id=hypothesis.hypothesis_id,

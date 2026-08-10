@@ -17,6 +17,7 @@ T-02 取代原先每个节点各拷一份的 ``Argument.content``）+ 段内 ``A
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -29,11 +30,16 @@ from domain import (
     ClaimDirection,
     ClaimType,
     EvidenceVerdict,
+    EvidenceOutcome,
     ParagraphRole,
     RewriteCertainty,
     RewriteExecutionKind,
     RewriteMode,
     RewritePolicy,
+    RewriteActionType,
+    RewriteActionOrigin,
+    RewriteActionPriority,
+    SemanticRevisionContract,
     SessionContext,
     TimeRange,
 )
@@ -50,6 +56,11 @@ __all__ = [
     "RewriteActionUnit",
     "JudgmentActionExecutionEnvelope",
     "EpistemicOperation",
+    "RewriteRepairSettings",
+    "ValidationRoute",
+    "ValidationAffectedSpan",
+    "ValidationRouterResult",
+    "RewriteRepairRequest",
 ]
 
 
@@ -73,6 +84,74 @@ class EpistemicOperation(StrEnum):
     NO_SAFE_OPERATION = "NO_SAFE_OPERATION"
 
 
+class ValidationRoute(StrEnum):
+    """Bounded disposition produced by the universal paragraph validator."""
+
+    ACCEPT = "ACCEPT"
+    ACCEPT_WITH_WARNING = "ACCEPT_WITH_WARNING"
+    REPAIR_REWRITE = "REPAIR_REWRITE"
+    REPAIR_EVIDENCE = "REPAIR_EVIDENCE"
+    HARD_ERROR = "HARD_ERROR"
+
+
+class RewriteRepairSettings(BaseModel):
+    """Typed, bounded repair budgets; V1 Rewrite/Search are not attempts."""
+
+    rewrite_repair_max_attempts: int = Field(default=1, ge=0, le=2)
+    evidence_repair_max_attempts: int = Field(default=1, ge=0, le=2)
+
+    @classmethod
+    def from_env(cls) -> RewriteRepairSettings:
+        def read_int(name: str, default: int) -> int:
+            raw = os.environ.get(name)
+            if raw is None or not raw.strip():
+                return default
+            try:
+                return int(raw)
+            except ValueError as exc:
+                raise ValueError(f"{name} must be an integer between 0 and 2") from exc
+
+        return cls(
+            rewrite_repair_max_attempts=read_int("REWRITE_REPAIR_MAX_ATTEMPTS", 1),
+            evidence_repair_max_attempts=read_int("EVIDENCE_REPAIR_MAX_ATTEMPTS", 1),
+        )
+
+
+class ValidationAffectedSpan(BaseModel):
+    original_text: str = ""
+    candidate_text: str = ""
+
+
+class ValidationRouterResult(BaseModel):
+    """No-chain-of-thought routing record for one candidate."""
+
+    route: ValidationRoute
+    reason_codes: list[str] = Field(default_factory=list)
+    failed_action_ids: list[str] = Field(default_factory=list)
+    affected_spans: list[ValidationAffectedSpan] = Field(default_factory=list)
+    protected_items_to_restore: list[str] = Field(default_factory=list)
+    missing_claim_ids: list[str] = Field(default_factory=list)
+    evidence_problem: str | None = None
+    repair_instruction: str = ""
+
+
+class RewriteRepairRequest(BaseModel):
+    """Exact input sent to the single allowed targeted Rewrite Repair."""
+
+    original_paragraph: str
+    action_plan: list[dict[str, object]] = Field(default_factory=list)
+    previous_candidate: str = ""
+    validation_reason_codes: list[str] = Field(default_factory=list)
+    failed_action_ids: list[str] = Field(default_factory=list)
+    affected_spans: list[ValidationAffectedSpan] = Field(default_factory=list)
+    protected_items_to_restore: list[str] = Field(default_factory=list)
+    locked_structure: list[str] = Field(default_factory=list)
+    # Claim payloads include typed operation lists and other structured fields;
+    # constraining every value to str makes a valid semantic repair unbuildable.
+    authorized_claims: list[dict[str, object]] = Field(default_factory=list)
+    repair_instruction: str = ""
+
+
 class RewriteActionUnit(BaseModel):
     """One searched and judged, exact-target rewrite action."""
 
@@ -82,7 +161,19 @@ class RewriteActionUnit(BaseModel):
     effective_verdict: EvidenceVerdict
     rewrite_mode: RewriteMode
     selected_action: str
+    action_type: RewriteActionType | None = None
+    origin_task_id: str = ""
+    origin_type: RewriteActionOrigin = RewriteActionOrigin.DOCUMENT_INTERNAL
+    evidence_outcome: EvidenceOutcome | None = None
+    priority: RewriteActionPriority = RewriteActionPriority.SECONDARY
     rewrite_instruction: str = ""
+    expected_change: str = ""
+    expected_text: str = ""
+    completion_test: str = ""
+    depends_on_action_ids: list[str] = Field(default_factory=list)
+    deterministically_applied: bool = False
+    must_preserve: list[str] = Field(default_factory=list)
+    selected_claim_ids: list[str] = Field(default_factory=list)
     replacement_fact: str = ""
     allowed_assertions: list[str] = Field(default_factory=list)
     forbidden_assertions: list[str] = Field(default_factory=list)
@@ -129,6 +220,11 @@ class ParagraphRewritePlan(BaseModel):
     conflicting_citation_ids: list[str] = Field(default_factory=list)
     related_citation_ids: list[str] = Field(default_factory=list)
     action_units: list[RewriteActionUnit] = Field(default_factory=list)
+    action_order: list[str] = Field(default_factory=list)
+    preapplied_action_ids: list[str] = Field(default_factory=list)
+    preapplied_materializations: list[dict[str, str]] = Field(default_factory=list)
+    protected_content: list[str] = Field(default_factory=list)
+    structure_locks: list[str] = Field(default_factory=list)
     rejected_hypothesis_ids: list[str] = Field(default_factory=list)
     allowed_assertions: list[str] = Field(default_factory=list)
     forbidden_assertions: list[str] = Field(default_factory=list)
@@ -165,6 +261,18 @@ class RewriteMetadata(BaseModel):
     revision_basis: str = ""
     applied_change_summary: str = ""
     applied_change_summary_fallback: bool = False
+    applied_action_ids: list[str] = Field(default_factory=list)
+    uncompleted_action_ids: list[str] = Field(default_factory=list)
+    action_materializations: list[dict[str, str]] = Field(default_factory=list)
+    claim_materializations: list[dict[str, str]] = Field(default_factory=list)
+    rewrite_self_check: dict[str, bool] = Field(default_factory=dict)
+    validation_route: ValidationRoute = ValidationRoute.ACCEPT
+    initial_validation_route: ValidationRoute = ValidationRoute.ACCEPT
+    repair_reason_codes: list[str] = Field(default_factory=list)
+    repair_action_ids: list[str] = Field(default_factory=list)
+    repair_origin_task_ids: list[str] = Field(default_factory=list)
+    rewrite_repair_attempt_count: int = 0
+    evidence_repair_attempt_count: int = 0
     hypothesis_ids: list[str] = Field(default_factory=list)
     diagnosis_ids: list[str] = Field(default_factory=list)
     source_ids: list[str] = Field(default_factory=list)
@@ -194,6 +302,11 @@ class RewriteMetadata(BaseModel):
     evidence_type: str = ""
     source_confidence: str = ""
     direct_decision_source: str = ""
+    semantic_contract: SemanticRevisionContract | None = None
+    verified_reason: str = ""
+    verified_basis: str = ""
+    actual_diff_atoms: list[dict[str, object]] = Field(default_factory=list)
+    citation_materializations: list[dict[str, str]] = Field(default_factory=list)
 
 
 class RewriteLoopOutcome(BaseModel):
@@ -474,6 +587,18 @@ class RewriteLlmClient(Protocol):
         comment: str,
         quotes: list[str],
     ) -> str | None: ...
+
+    def rewrite_paragraph(
+        self,
+        *,
+        paragraph: object,
+        decision: object,
+        sources: list[Source],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+        rewrite_plan: ParagraphRewritePlan | None = None,
+        repair_request: RewriteRepairRequest | None = None,
+    ) -> str: ...
 
 
 @dataclass(frozen=True)

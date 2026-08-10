@@ -1,13 +1,9 @@
 """Externally verified paragraph-level revision hypotheses.
 
-This module never rewrites source text. It selects the paragraphs that must be
-covered by the Search -> Judgment -> Rewrite chain and can create conservative
-search candidates from exact source claims when the hypothesis LLM returns no
-usable proposal.
-
-Every eligible content paragraph receives one primary external hypothesis.
-The 60-80% target applies to quality-passing rewrites, not to candidate
-generation; shrinking the candidate denominator hides Search/Judgment failures.
+This module retains paragraph/anchor helpers and a compatibility-only legacy
+candidate factory. Production Search admission is exclusively owned by
+``agents.hypothesis.admission``; a legacy candidate has no
+``HypothesisContract`` and therefore cannot pass ``batch_prepare``.
 """
 
 from __future__ import annotations
@@ -277,7 +273,12 @@ def rule_based_external_hypotheses(
     limit: int = 2,
     exclude_queries: set[str] | None = None,
 ) -> list[Hypothesis]:
-    """Create search candidates only; never create rewrite authorization."""
+    """Create compatibility candidates that are not admitted Search tasks.
+
+    The production hypothesis node no longer invokes this fallback.  Callers
+    needing an executable task must pass a proposal through the canonical
+    Step 1 admission gate.
+    """
 
     excluded = {
         _SPACE_RE.sub("", value or "").casefold() for value in (exclude_queries or set())

@@ -257,11 +257,59 @@ def build_evidence_retrieval_graph(
         structured_healthy = bool(
             state.get("shared_resources", {}).get("structured_healthy", False)
         )
-        results, metrics = await flow.run(
-            tasks,
-            scenarios,
-            structured_healthy=structured_healthy,
+        request_id = tasks[0].request_id if tasks else ""
+        parent_metadata = {
+            "request_id": request_id,
+            "task_count": len(tasks),
+            "flow_mode": "parallel_sources",
+        }
+        structured_parent = await trace.start_span(
+            "StructuredEvidenceRetrieval", parent_metadata
         )
+        search_parent = await trace.start_span(
+            "SearchEvidenceRetrieval", parent_metadata
+        )
+        trace.register_business_parent(
+            request_id, "structured", structured_parent["_child_id"]
+        )
+        trace.register_business_parent(
+            request_id, "search", search_parent["_child_id"]
+        )
+        try:
+            results, metrics = await flow.run(
+                tasks,
+                scenarios,
+                structured_healthy=structured_healthy,
+            )
+        except Exception as exc:
+            await trace.end_span(structured_parent, error=exc)
+            await trace.end_span(search_parent, error=exc)
+            raise
+        else:
+            structured_metrics = dict(metrics.get("structured") or {})
+            calls = dict(metrics.get("call_counts") or {})
+            await trace.end_span(
+                structured_parent,
+                output={
+                    "intent_call_count": int(
+                        structured_metrics.get("intent_llm_call_count", 0)
+                    ),
+                    "tool_call_count": int(
+                        structured_metrics.get("tool_call_count", 0)
+                    ),
+                },
+            )
+            await trace.end_span(
+                search_parent,
+                output={
+                    "task_count": len(results),
+                    "ai_search_call_count": int(calls.get("ai_search", 0)),
+                    "web_search_call_count": int(calls.get("web_search", 0)),
+                },
+            )
+        finally:
+            trace.unregister_business_parent(request_id, "structured")
+            trace.unregister_business_parent(request_id, "search")
         return {
             "task_results": [result.model_dump(mode="json") for result in results],
             "flow_metrics": metrics,

@@ -44,12 +44,15 @@ from domain import (
     HypothesisOrigin,
     ParagraphRecord,
     ParagraphJudgmentDecision,
+    ParagraphJudgmentDecisionKind,
     ParagraphJudgmentRewriteType,
     ProgramContext,
     RewriteEligibility,
     RewriteExecutionKind,
     SearchRewriteDecision,
     SearchRewriteType,
+    SemanticRevisionContract,
+    SemanticVerificationStatus,
 )
 from infra.retrieval import RetrievalKind, Source
 
@@ -342,6 +345,36 @@ def _hypothesis_owner_map(
                     f"Hypothesis {hypothesis.hypothesis_id} 存在多个归属"
                 )
             owners[hypothesis.hypothesis_id] = owner
+    return owners
+
+
+def _semantic_contract_owner_map(
+    state: dict[str, Any],
+    paragraphs: list[ParagraphRecord],
+) -> dict[str, tuple[str | None, str]]:
+    """Expose deterministic contract diagnoses as paragraph-owned hypotheses."""
+
+    paragraph_ids = {row.paragraph_id for row in paragraphs}
+    owners: dict[str, tuple[str | None, str]] = {}
+    for paragraph_id, raw in dict(
+        state.get("semantic_revision_contracts") or {}
+    ).items():
+        contract = (
+            raw
+            if isinstance(raw, SemanticRevisionContract)
+            else SemanticRevisionContract.model_validate(raw)
+        )
+        owner_paragraph_id = str(paragraph_id)
+        if contract.plan.paragraph_id != owner_paragraph_id:
+            raise ResultProjectionError(
+                f"Semantic contract {contract.plan.contract_id} paragraph ownership mismatch"
+            )
+        if owner_paragraph_id not in paragraph_ids:
+            raise ResultProjectionError(
+                f"Semantic contract {contract.plan.contract_id} references unknown paragraph"
+            )
+        for diagnosis_id in contract.plan.diagnosis_ids:
+            owners[str(diagnosis_id)] = (None, owner_paragraph_id)
     return owners
 
 
@@ -1452,6 +1485,60 @@ def _warnings_from_state(state: dict[str, Any]) -> list[ResultWarning]:
         dict.fromkeys(diagnostics.get("fallback_generated_paragraph_ids") or [])
     )
     warnings: list[ResultWarning] = []
+    judgment_rejections: dict[str, dict[str, str]] = {}
+    for paragraph_id, raw in dict(state.get("judgment_decisions") or {}).items():
+        try:
+            decision = (
+                raw
+                if isinstance(raw, ParagraphJudgmentDecision)
+                else ParagraphJudgmentDecision.model_validate(raw)
+            )
+        except Exception:
+            continue
+        if not decision.metadata.get("judgment_contract_rejected"):
+            continue
+        judgment_rejections[str(paragraph_id)] = {
+            "code": str(
+                decision.metadata.get("judgment_contract_error_code") or ""
+            ),
+            "detail": str(
+                decision.metadata.get("judgment_contract_error_detail") or ""
+            ),
+            "llm_reported_decision": str(
+                decision.metadata.get("llm_reported_decision") or ""
+            ),
+        }
+    if judgment_rejections:
+        warnings.append(
+            ResultWarning(
+                code="JUDGMENT_CONTRACT_REJECTED",
+                message=(
+                    f"{len(judgment_rejections)}个段落的单次 LLM Judgment 输出未满足结构化契约；"
+                    "相关 Action 已禁止执行，其余段落继续处理。"
+                ),
+                paragraph_ids=list(judgment_rejections),
+                details={"rejections": judgment_rejections},
+            )
+        )
+    semantic_failures: dict[str, list[str]] = {}
+    for paragraph_id, raw in dict(state.get("rewrite_metadata") or {}).items():
+        try:
+            metadata = (
+                raw if isinstance(raw, RewriteMetadata) else RewriteMetadata.model_validate(raw)
+            )
+        except Exception:  # noqa: BLE001 - malformed metadata is surfaced elsewhere
+            continue
+        if metadata.quality_status == "FAILED":
+            semantic_failures[str(paragraph_id)] = list(metadata.quality_violations)
+    if semantic_failures:
+        warnings.append(
+            ResultWarning(
+                code="SEMANTIC_REVISION_HARD_ERROR",
+                message=f"{len(semantic_failures)}个计划修订未通过语义闭环，未生成虚假 Revision。",
+                paragraph_ids=list(semantic_failures),
+                details={"failure_reasons": semantic_failures},
+            )
+        )
     if retry_ids:
         recovered_retry_ids = [
             paragraph_id for paragraph_id in retry_ids if paragraph_id in fallback_ids
@@ -1543,6 +1630,10 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
     owner_by_hypothesis = _hypothesis_owner_map(
         state_hypotheses, arguments, state_paragraphs
     )
+    for hypothesis_id, owner in _semantic_contract_owner_map(
+        state, state_paragraphs
+    ).items():
+        owner_by_hypothesis.setdefault(hypothesis_id, owner)
     for argument in arguments:
         for hypothesis in argument.candidate_hypotheses:
             owner_by_hypothesis.setdefault(
@@ -1821,6 +1912,10 @@ class DiagnosisResultProjector:
         hypothesis_owner = _hypothesis_owner_map(
             hypotheses_by_argument, arguments, paragraphs
         )
+        for hypothesis_id, owner in _semantic_contract_owner_map(
+            state, paragraphs
+        ).items():
+            hypothesis_owner.setdefault(hypothesis_id, owner)
         for argument in arguments:
             for hypothesis in argument.candidate_hypotheses:
                 hypothesis_by_id.setdefault(hypothesis.hypothesis_id, hypothesis)
@@ -1918,7 +2013,7 @@ class DiagnosisResultProjector:
                 if paragraph_judgment is not None
                 else ""
             )
-            if _is_generic_explanation(semantic_content):
+            if not semantic_content:
                 generic_diagnosis_fallback_count += 1
                 content = _public_diagnosis_content(
                     decision,
@@ -1966,6 +2061,8 @@ class DiagnosisResultProjector:
         revision_by_paragraph: dict[str, str] = {}
         revision_text_by_paragraph: dict[str, str] = {}
         legacy_revision_paragraph_ids: set[str] = set()
+        explicit_failed_rewrite_ids: set[str] = set()
+        verified_preservation_ids: set[str] = set()
         for paragraph in paragraphs:
             paragraph_id = paragraph.paragraph_id
             is_mandatory_rewrite = bool(
@@ -1976,8 +2073,61 @@ class DiagnosisResultProjector:
             proposed_text = _sanitize_public_rewrite_text(
                 proposed.get(paragraph_id) or ""
             )
+            metadata = rewrite_metadata.get(paragraph_id)
+            if proposed_text:
+                if metadata is None or metadata.semantic_contract is None:
+                    raise ResultProjectionError(
+                        f"修订段落 {paragraph_id} 缺少 canonical semantic contract"
+                    )
+                contract = metadata.semantic_contract
+                if (
+                    contract.verification.final_status
+                    is not SemanticVerificationStatus.ACCEPT
+                ):
+                    # Defense in depth for a stale reducer/checkpoint value:
+                    # never project an unverified Revision, while allowing
+                    # other independently verified paragraphs to return.
+                    explicit_failed_rewrite_ids.add(paragraph_id)
+                    continue
+                if _sanitize_public_rewrite_text(
+                    contract.execution.actual_final_text
+                ) != proposed_text:
+                    raise ResultProjectionError(
+                        f"修订段落 {paragraph_id} 的投影文本与 verified final diff 不一致"
+                    )
+                if contract.verification.unplanned_diff_atoms:
+                    raise ResultProjectionError(
+                        f"修订段落 {paragraph_id} 含未授权 Diff"
+                    )
             if not proposed_text:
                 if is_mandatory_rewrite:
+                    # Evidence Repair may deterministically reclassify an
+                    # initial REWRITE as preservation-only.  Accept that route
+                    # only when the canonical contract verifies an empty Diff;
+                    # never project unchanged text as a fake Revision.
+                    if (
+                        metadata is not None
+                        and metadata.quality_status == "PASSED_PRESERVATION"
+                        and metadata.semantic_contract is not None
+                        and metadata.semantic_contract.verification.final_status
+                        is SemanticVerificationStatus.ACCEPT
+                        and not metadata.semantic_contract.execution.actual_diff_atoms
+                        and _sanitize_public_rewrite_text(
+                            metadata.semantic_contract.execution.actual_final_text
+                        )
+                        == _sanitize_public_rewrite_text(paragraph.original_content)
+                    ):
+                        verified_preservation_ids.add(paragraph_id)
+                        continue
+                    # A failed candidate remains explicit and auditable, but is
+                    # not projected as punctuation or original-text Revision.
+                    if (
+                        metadata is not None
+                        and metadata.quality_status == "FAILED"
+                        and bool(metadata.quality_violations)
+                    ):
+                        explicit_failed_rewrite_ids.add(paragraph_id)
+                        continue
                     raise ResultProjectionError(
                         f"Judgment REWRITE 段落缺少零丢失 Rewrite 结果: {paragraph_id}"
                     )
@@ -1989,7 +2139,6 @@ class DiagnosisResultProjector:
                 paragraph.original_content
             ) == _normalized_rewrite_text(proposed_text) and not is_mandatory_rewrite:
                 continue
-            metadata = rewrite_metadata.get(paragraph_id)
             is_direct_rewrite = bool(
                 metadata is not None
                 and (
@@ -2041,7 +2190,10 @@ class DiagnosisResultProjector:
             # sources. Direct rewrites use Bocha bundle sources and therefore
             # bypass that gate by design.
             allowed_source_ids = (
-                set(direct_source_by_id)
+                set(direct_source_by_id) | set(admitted_source_by_id)
+                if metadata is not None
+                and metadata.direct_decision_source == "SEMANTIC_REVISION_CONTRACT"
+                else set(direct_source_by_id)
                 if is_direct_rewrite
                 else set(admitted_source_by_id)
             )
@@ -2126,22 +2278,14 @@ class DiagnosisResultProjector:
                     f"修订段落 {paragraph_id} 的 Hypothesis {hypothesis_id} 归属错误"
                 )
             paragraph_judgment = paragraph_judgments.get(paragraph_id)
-            reason, reason_fallback = _revision_reason(
-                metadata,
-                paragraph_judgment,
-                paragraph.original_content,
-                proposed_text,
-            )
-            basis, basis_fallback = _revision_basis(
-                metadata=metadata,
-                judgment=paragraph_judgment,
-                rewrite_type=rewrite_type,
-                paragraph=paragraph,
-                source_ids=source_ids,
-                source_by_id=renderable_source_by_id,
-                structured_result_ids=structured_result_ids,
-                structured_by_id=structured_by_id,
-            )
+            reason = metadata.verified_reason if metadata is not None else ""
+            basis = metadata.verified_basis if metadata is not None else ""
+            if not reason or not basis:
+                raise ResultProjectionError(
+                    f"修订段落 {paragraph_id} 缺少 verified Reason/Basis"
+                )
+            reason_fallback = False
+            basis_fallback = False
             generic_revision_reason_fallback_count += int(reason_fallback)
             generic_revision_basis_fallback_count += int(basis_fallback)
             revision_id = f"rev_{len(revisions) + 1:03d}"
@@ -2157,7 +2301,11 @@ class DiagnosisResultProjector:
                     hypothesis_id=hypothesis_id,
                     rewrite_type=rewrite_type,
                     action=RevisionAction.REPLACE,
-                    target=f"完整段落 {paragraph_id}",
+                    target="；".join(
+                        str(row.get("before_text") or "")[:120]
+                        for row in (metadata.actual_diff_atoms if metadata else [])[:3]
+                    )
+                    or f"段落 {paragraph_id} 的授权 span",
                     original_text=paragraph.original_content,
                     proposed_text=proposed_text,
                     reason=clean_reason(reason),
@@ -2175,6 +2323,8 @@ class DiagnosisResultProjector:
         }
         missing_revision_ids = mandatory_rewrite_ids.difference(
             revision_by_paragraph
+        ).difference(explicit_failed_rewrite_ids).difference(
+            verified_preservation_ids
         )
         if missing_revision_ids:
             raise ResultProjectionError(
@@ -2241,9 +2391,11 @@ class DiagnosisResultProjector:
             semantic_content = (
                 paragraph_judgment.diagnosis_content.strip()
                 if paragraph_judgment is not None
+                else f"{revision.reason}；{revision.basis}"
+                if revision.reason and revision.basis
                 else ""
             )
-            if _is_generic_explanation(semantic_content):
+            if not semantic_content:
                 generic_diagnosis_fallback_count += 1
                 semantic_content = (
                     f"原文“{_explanation_excerpt(target_text, 92)}”存在需要处理的具体问题。"
@@ -2327,8 +2479,14 @@ class DiagnosisResultProjector:
             revision = revision_by_paragraph_id.get(paragraph_id)
             is_rewrite = bool(
                 judgment is not None
-                and judgment.rewrite_required
-                and judgment.rewrite_type is not None
+                and (
+                    (
+                        judgment.rewrite_required
+                        and judgment.rewrite_type is not None
+                    )
+                    or judgment.metadata.get("judgment_contract_rejected")
+                    and judgment.decision is ParagraphJudgmentDecisionKind.REWRITE
+                )
             )
             is_fix = bool(
                 is_rewrite
@@ -2339,7 +2497,7 @@ class DiagnosisResultProjector:
             semantic_content = (
                 judgment.diagnosis_content.strip() if judgment is not None else ""
             )
-            if _is_generic_explanation(semantic_content):
+            if not semantic_content:
                 generic_diagnosis_fallback_count += 1
                 if not is_rewrite:
                     fallback_title, semantic_content = _fallback_pass_diagnosis(paragraph)
@@ -2374,9 +2532,17 @@ class DiagnosisResultProjector:
                 if judgment is not None and judgment.diagnosis_title
                 else fallback_title
             )
+            verified_metadata = rewrite_metadata.get(paragraph_id)
             selected_source_ids = [
                 value
-                for value in (judgment.source_ids if judgment is not None else [])
+                for value in (
+                    verified_metadata.source_ids
+                    if verified_metadata is not None
+                    and verified_metadata.semantic_contract is not None
+                    else judgment.source_ids
+                    if judgment is not None
+                    else []
+                )
                 if value in renderable_source_by_id
             ]
             has_structured = bool(
@@ -2615,9 +2781,12 @@ class DiagnosisResultProjector:
                 generic_revision_basis_fallback_count=generic_revision_basis_fallback_count,
                 internal_claim_count=int(flow_metrics.get("internal_claim_count", 0)),
                 external_search_task_count=int(flow_metrics.get("external_search_task_count", 0)),
+                ai_search_call_count=int(flow_metrics.get("ai_search_call_count", 0)),
+                ai_search_success_count=int(flow_metrics.get("ai_search_success_count", 0)),
+                ai_search_failure_count=int(flow_metrics.get("ai_search_failure_count", 0)),
                 web_search_call_count=int(flow_metrics.get("web_search_call_count", 0)),
                 web_search_success_count=int(
-                    flow_metrics.get("web_search_success_count", flow_metrics.get("ai_search_success_count", 0))
+                    flow_metrics.get("web_search_success_count", 0)
                 ),
                 structured_scene_llm_call_count=int(flow_metrics.get("structured_scene_llm_call_count", 0)),
                 structured_tool_call_count=int(flow_metrics.get("structured_tool_call_count", 0)),
@@ -2634,6 +2803,9 @@ class DiagnosisResultProjector:
                 judgment_decision_count=int(flow_metrics.get("judgment_decision_count", 0)),
                 judgment_keep_count=int(flow_metrics.get("judgment_keep_count", 0)),
                 judgment_rewrite_count=int(flow_metrics.get("judgment_rewrite_count", 0)),
+                judgment_contract_rejected_count=int(
+                    flow_metrics.get("judgment_contract_rejected_count", 0)
+                ),
                 actionable_internal_item_count=int(
                     flow_metrics.get("actionable_internal_item_count", 0)
                 ),
@@ -2717,7 +2889,11 @@ class DiagnosisResultProjector:
                 hypothesis_paragraph_coverage=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_paragraph_coverage", 0.0)),
                 hypothesis_content_coverage=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_content_coverage", 0.0)),
                 substantive_without_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("substantive_without_hypothesis_count", 0)),
-                substantive_rewrite_count=len(revisions),
+                substantive_rewrite_count=int(
+                    dict(state.get("rewrite_diagnostics") or {}).get(
+                        "substantive_rewrite_count", 0
+                    )
+                ),
                 rewrite_coverage_rate=(
                     len(revisions) / len(result_paragraphs)
                     if result_paragraphs
@@ -2773,6 +2949,54 @@ class DiagnosisResultProjector:
                         "web_citation_to_rewrite_rate", 0.0
                     )
                 ),
+                planned_revision_count=int(flow_metrics.get("planned_revision_count", 0)),
+                accepted_revision_count=int(flow_metrics.get("accepted_revision_count", 0)),
+                failed_revision_count=int(flow_metrics.get("failed_revision_count", 0)),
+                rewrite_result_drop_count=int(flow_metrics.get("rewrite_result_drop_count", 0)),
+                rewrite_zero_drop_invariant_violation_count=int(
+                    flow_metrics.get("rewrite_zero_drop_invariant_violation_count", 0)
+                ),
+                external_task_planned_count=int(flow_metrics.get("external_task_planned_count", 0)),
+                external_task_grounded_count=int(flow_metrics.get("external_task_grounded_count", 0)),
+                external_task_resolved_count=int(flow_metrics.get("external_task_resolved_count", 0)),
+                external_task_drop_count=int(flow_metrics.get("external_task_drop_count", 0)),
+                diagnosis_contract_count=int(flow_metrics.get("diagnosis_contract_count", 0)),
+                diagnosis_satisfied_count=int(flow_metrics.get("diagnosis_satisfied_count", 0)),
+                unplanned_diff_count=int(flow_metrics.get("unplanned_diff_count", 0)),
+                citation_obligation_count=int(flow_metrics.get("citation_obligation_count", 0)),
+                citation_materialized_count=int(flow_metrics.get("citation_materialized_count", 0)),
+                claim_materialization_required_count=int(flow_metrics.get("claim_materialization_required_count", 0)),
+                claim_materialization_success_count=int(flow_metrics.get("claim_materialization_success_count", 0)),
+                claim_materialization_failure_count=int(flow_metrics.get("claim_materialization_failure_count", 0)),
+                citation_materialization_required_count=int(flow_metrics.get("citation_materialization_required_count", 0)),
+                citation_materialization_success_count=int(flow_metrics.get("citation_materialization_success_count", 0)),
+                citation_materialization_failure_count=int(flow_metrics.get("citation_materialization_failure_count", 0)),
+                external_factual_revision_missing_url_after_final=int(flow_metrics.get("external_factual_revision_missing_url_after_final", 0)),
+                rewrite_v1_call_count=int(flow_metrics.get("rewrite_v1_call_count", 0)),
+                rewrite_v1_accept_count=int(flow_metrics.get("rewrite_v1_accept_count", 0)),
+                rewrite_repair_call_count=int(flow_metrics.get("rewrite_repair_call_count", 0)),
+                rewrite_repair_success_count=int(flow_metrics.get("rewrite_repair_success_count", 0)),
+                rewrite_repair_failure_count=int(flow_metrics.get("rewrite_repair_failure_count", 0)),
+                validator_pass_count=int(flow_metrics.get("validator_pass_count", 0)),
+                validator_accept_with_warning_count=int(flow_metrics.get("validator_accept_with_warning_count", 0)),
+                validator_hard_failure_count=int(flow_metrics.get("validator_hard_failure_count", 0)),
+                validator_soft_defect_count=int(flow_metrics.get("validator_soft_defect_count", 0)),
+                span_overlap_detected_count=int(flow_metrics.get("span_overlap_detected_count", 0)),
+                span_overlap_merged_count=int(flow_metrics.get("span_overlap_merged_count", 0)),
+                span_overlap_unresolved_count=int(flow_metrics.get("span_overlap_unresolved_count", 0)),
+                required_effect_missing_after_final=int(flow_metrics.get("required_effect_missing_after_final", 0)),
+                hard_protected_fact_violation_after_final=int(flow_metrics.get("hard_protected_fact_violation_after_final", 0)),
+                hard_unplanned_fact_diff_after_final=int(flow_metrics.get("hard_unplanned_fact_diff_after_final", 0)),
+                external_claim_required_but_not_materialized_after_final=int(flow_metrics.get("external_claim_required_but_not_materialized_after_final", 0)),
+                reason_final_diff_mismatch_count=int(flow_metrics.get("reason_final_diff_mismatch_count", 0)),
+                basis_unused_source_count=int(flow_metrics.get("basis_unused_source_count", 0)),
+                exact_fix_revision_count=int(flow_metrics.get("exact_fix_revision_count", 0)),
+                minor_editorial_revision_count=int(flow_metrics.get("minor_editorial_revision_count", 0)),
+                substantive_internal_revision_count=int(flow_metrics.get("substantive_internal_revision_count", 0)),
+                substantive_evidence_revision_count=int(flow_metrics.get("substantive_evidence_revision_count", 0)),
+                substantive_structure_revision_count=int(flow_metrics.get("substantive_structure_revision_count", 0)),
+                preservation_contract_count=int(flow_metrics.get("preservation_contract_count", 0)),
+                preservation_contract_satisfied_count=int(flow_metrics.get("preservation_contract_satisfied_count", 0)),
                 document_constrained_rewrite_count=actual_document_constrained_count,
                 internal_calculation_rewrite_count=actual_internal_calculation_count,
                 safe_rewrite_limit_reached=bool(dict(state.get("rewrite_diagnostics") or {}).get("safe_rewrite_limit_reached", False)),

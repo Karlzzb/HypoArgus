@@ -376,10 +376,15 @@ def create_app(
 
             has_file = file is not None
             has_text = bool(text and text.strip())
-            if has_file == has_text:
+            if has_file and has_text:
                 raise ApiError(
                     ErrorCode.PARAM_ERROR,
-                    "file 与 text 必须且只能传一个",
+                    "file 与 text 不能同时传；请只保留一种输入方式",
+                )
+            if not has_file and not has_text:
+                raise ApiError(
+                    ErrorCode.PARAM_ERROR,
+                    "未收到 file 或 text；文件模式请确认 multipart/form-data 中已启用并实际发送 file",
                 )
             if has_file and (
                 not all(values.values()) or enrollment_year is None

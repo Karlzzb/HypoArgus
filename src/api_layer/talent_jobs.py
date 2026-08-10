@@ -546,8 +546,18 @@ class TalentProgramJobService:
         if not user_id.strip():
             raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
         # 路由层负责用户输入校验；服务层仍保持严格二选一，防止其他调用方绕过契约。
-        if bool(file_bytes) == bool(markdown.strip()):
-            raise ApiError(ErrorCode.PARAM_ERROR, "file 与 text 必须且只能传一个")
+        has_file = bool(file_bytes)
+        has_text = bool(markdown.strip())
+        if has_file and has_text:
+            raise ApiError(
+                ErrorCode.PARAM_ERROR,
+                "file 与 text 不能同时传；请只保留一种输入方式",
+            )
+        if not has_file and not has_text:
+            raise ApiError(
+                ErrorCode.PARAM_ERROR,
+                "未收到 file 或 text；文件模式请确认 multipart/form-data 中已发送有效文件内容",
+            )
         if markdown and looks_like_binary_document_text(markdown):
             raise ApiError(
                 ErrorCode.UNSUPPORTED_FILE_TYPE,

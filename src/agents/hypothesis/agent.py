@@ -21,17 +21,23 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 
 from agents.hypothesis.contract import (
+    AtomicCandidate,
+    CandidateIssue,
     HypothesisGenerationOutcome,
     HypothesisLlmClient,
     HypothesisProposal,
+)
+from agents.hypothesis.admission import (
+    admit_hypothesis_contract,
+    external_source_claim_is_substantive,
+    normalize_and_atomize_proposal,
+    summarize_step1_contracts,
 )
 from agents.hypothesis.external import (
     claim_anchors,
     content_records,
     paragraph_owner_key,
     paragraph_verifiability_score,
-    rule_based_external_hypotheses,
-    select_for_target,
     target_bounds,
 )
 from agents.judgment.claim_type import (
@@ -49,10 +55,14 @@ from domain import (
     ClaimProvenance,
     EvidenceVerdict,
     Hypothesis,
+    HypothesisAdmissionStatus,
+    HypothesisContract,
     HypothesisOrigin,
+    HypothesisProblemAtom,
     HypothesisRelation,
     HypothesisStatus,
     HypothesisType,
+    HypothesisVerificationRoute,
     ParagraphRecord,
     SessionContext,
     VerificationRoute,
@@ -61,7 +71,12 @@ from domain import (
 __all__ = ["HypothesisCoverageError", "propose_hypotheses"]
 
 _DEFAULT_MAX_CONCURRENCY = 8
-_HYPOTHESIS_BATCH_SIZE = 8
+# Real qwen-max traces show that 5-8 full owner contracts can produce very
+# large tool arguments and an otherwise complete response may lose a closing
+# brace.  Keep batches small and use the existing bounded concurrency instead:
+# this reduces both output-token pressure and fallback latency without changing
+# owner coverage, admission, or the number of downstream Search tasks.
+_HYPOTHESIS_BATCH_SIZE = 3
 _HYPOTHESIS_TYPES = frozenset({ArgumentType.EVIDENCE, ArgumentType.SUB_CLAIM})
 _SPACE_RE = re.compile(r"\s+")
 _QUESTION_END_RE = re.compile(r"[?？]+\s*$")
@@ -86,18 +101,41 @@ _GENERIC_QUERY_TERMS = (
 )
 _EXTERNAL_SOFT_MIN_PERCENT = 50
 _EXTERNAL_SOFT_MAX_PERCENT = 70
-_EXTERNAL_PROMOTION_MIN_SIGNAL_SCORE = 6
-_INTERNAL_ONLY_CLAIM_TYPES = frozenset(
-    {
-        ClaimType.INTERNAL_ARITHMETIC,
-        ClaimType.INTERNAL_CONSISTENCY,
-        ClaimType.FORM_FIELD,
-    }
+_PRIMARY_COVERAGE_FLOOR_PERCENT = 50
+_EXTERNAL_SHARE_OF_COVERAGE_FLOOR_PERCENT = 50
+_COVERAGE_FLOOR_MIN_CONTENT_PARAGRAPHS = 8
+_NUMBER_ATOM_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?\s*(?:%|学分|学时|课时|小时|周|月|年|人|次|项|门)?",
+    re.I,
 )
+_COURSE_ATTRIBUTE_RE = re.compile(r"(?:必修|选修|限选|任选|required|elective)", re.I)
+_COURSE_ATTRIBUTE_CHANGE_RE = re.compile(
+    r"(?:改为|调整为|设为|设置为|变更为|部分|转为|change|convert|make).{0,24}"
+    r"(?:必修|选修|限选|任选|required|elective)",
+    re.I,
+)
+_UNSUPPORTED_INTERNAL_ADDITION_RE = re.compile(
+    r"(?:新增|增设|增加|补充|引入|建立|设置|填入|填写|add|introduce|create|establish|fill)"
+    r".{0,40}(?:课程|政策|制度|机制|机构|岗位|角色|能力|要求|比例|学分|学时|日期|签名|签字|盖章|审批|"
+    r"类型|方法|流程|步骤|措施|标准)",
+    re.I,
+)
+_PROTECTED_FORM_FIELD_RE = re.compile(
+    r"(?:签名|签字|盖章|印章|审批|审核|负责人|日期|年\s*月\s*日)\s*[:：]?\s*"
+    r"(?:[_＿—\-\s]{2,}|[|｜]\s*[|｜]|$)",
+    re.I | re.M,
+)
+_PROGRAM_MAJOR_RE = re.compile(
+    r"([\u4e00-\u9fffA-Za-z0-9·]{2,32})专业(?=人才培养方案|名称|[，,。；;：:]|$)"
+)
+_PROGRAM_REGION_RE = re.compile(
+    r"(?:立足|服务于|面向|具有)([\u4e00-\u9fff]{2,12}?)(?:产业|实际|特色|区域|地区)"
+)
+_PROGRAM_YEAR_RE = re.compile(r"(20\d{2})\s*年.{0,24}(?:培养方案|方案)")
 
 
 class HypothesisCoverageError(RuntimeError):
-    """Raised when the production node cannot create the minimum external set."""
+    """Raised when an eligible content owner remains semantically unresolved."""
 
 
 def _should_hypothesize(argument: Argument) -> bool:
@@ -121,58 +159,6 @@ def _external_soft_bounds(eligible_content_count: int) -> tuple[int, int]:
         eligible_content_count * _EXTERNAL_SOFT_MAX_PERCENT // 100,
     )
     return minimum, maximum
-
-
-def _external_promotion_score(hypothesis: Hypothesis) -> int | None:
-    """Return an existing claim's external-verifiability score, if justified."""
-
-    if (
-        hypothesis.verification_route is not VerificationRoute.DOCUMENT_INTERNAL
-        or hypothesis.claim_type_hint in _INTERNAL_ONLY_CLAIM_TYPES
-    ):
-        return None
-    score = paragraph_verifiability_score(hypothesis.source_claim)
-    return score if score >= _EXTERNAL_PROMOTION_MIN_SIGNAL_SCORE else None
-
-
-def _promote_external_candidates(
-    updates: dict[str, list[Hypothesis]],
-    *,
-    target_count: int,
-) -> int:
-    """Promote only existing, externally verifiable primary candidates."""
-
-    external_count = sum(
-        hypothesis.verification_route is VerificationRoute.EXTERNAL_SEARCH
-        for rows in updates.values()
-        for hypothesis in rows
-    )
-    candidates: list[tuple[int, str, str, str, int]] = []
-    for owner_key, rows in updates.items():
-        for index, hypothesis in enumerate(rows):
-            score = _external_promotion_score(hypothesis)
-            if score is not None:
-                candidates.append(
-                    (
-                        -score,
-                        hypothesis.paragraph_id,
-                        hypothesis.hypothesis_id,
-                        owner_key,
-                        index,
-                    )
-                )
-
-    promoted_count = 0
-    for _negative_score, _paragraph_id, _hypothesis_id, owner_key, index in sorted(candidates):
-        if external_count >= target_count:
-            break
-        hypothesis = updates[owner_key][index]
-        updates[owner_key][index] = hypothesis.model_copy(
-            update={"verification_route": VerificationRoute.EXTERNAL_SEARCH}
-        )
-        external_count += 1
-        promoted_count += 1
-    return promoted_count
 
 
 def _norm(value: str) -> str:
@@ -250,6 +236,30 @@ def _hypothesis_id(owner_id: str, relation: HypothesisRelation, text: str) -> st
     return f"h-{digest}"
 
 
+def _number_atoms(value: str) -> set[str]:
+    return {
+        re.sub(r"\s+", "", match.group(0)).casefold()
+        for match in _NUMBER_ATOM_RE.finditer(value or "")
+        if match.group(0).strip()
+    }
+
+
+def _neutral_external_verification(source_claim: str) -> tuple[str, str, str]:
+    """Return target-free external hypothesis fields tied to the original claim."""
+
+    return (
+        source_claim,
+        (
+            f"核验“{source_claim}”的当前适用要求，并判断原文表述是得到支持、被否定，"
+            "还是已经严于适用的最低要求。"
+        ),
+        (
+            "比较适用的可写证据与原文；仅在证据直接证明原文矛盾时纠正，"
+            "证据支持原文或原文更严格时保持原文。"
+        ),
+    )
+
+
 def _invoke_with_user_prompt(
     method: object,
     *args: object,
@@ -269,6 +279,88 @@ def _invoke_with_user_prompt(
     return method(*args)
 
 
+def _program_context_payload(
+    session_context: SessionContext | None,
+) -> dict[str, object]:
+    program = session_context.program_context if session_context else None
+    if program is None:
+        return {}
+    return {
+        key: value
+        for key, value in program.model_dump(
+            include={
+                "scheme_name",
+                "major_name",
+                "enrollment_year",
+                "employment_region",
+            }
+        ).items()
+        if value not in (None, "")
+    }
+
+
+def _invoke_batch_with_context(
+    method: object,
+    items: list[dict[str, str]],
+    *,
+    program_context: dict[str, object],
+) -> object:
+    """Pass shared context only when an adapter supports the compatibility seam."""
+
+    assert callable(method)
+    parameters = inspect.signature(method).parameters.values()
+    accepts_context = any(
+        parameter.name == "program_context"
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+    if accepts_context:
+        return method(items, program_context=program_context)
+    return method(items)
+
+
+def _program_context_conflict_fields(
+    record: ParagraphRecord,
+    session_context: SessionContext | None,
+) -> list[str]:
+    """Detect only explicit slot-value conflicts worth semantic reinspection."""
+
+    program = session_context.program_context if session_context else None
+    if program is None:
+        return []
+    text = record.original_content or ""
+    conflicts: list[str] = []
+    if program.major_name and program.major_name not in text:
+        candidates = {
+            match.group(1).strip("#* _")
+            for match in _PROGRAM_MAJOR_RE.finditer(text)
+        }
+        if any(
+            candidate
+            and candidate not in {"本", "该"}
+            and _norm(candidate) != _norm(program.major_name)
+            for candidate in candidates
+        ):
+            conflicts.append("major_name")
+    if program.employment_region and program.employment_region not in text:
+        expected = re.sub(r"(?:省|市|区|县)$", "", program.employment_region)
+        candidates = {match.group(1) for match in _PROGRAM_REGION_RE.finditer(text)}
+        if any(_norm(candidate) != _norm(expected) for candidate in candidates):
+            conflicts.append("employment_region")
+    if program.enrollment_year is not None:
+        years = {int(match.group(1)) for match in _PROGRAM_YEAR_RE.finditer(text)}
+        if years and program.enrollment_year not in years:
+            conflicts.append("enrollment_year")
+    if (
+        program.scheme_name
+        and "方案" in text
+        and program.scheme_name not in text
+        and re.search(r"(?m)^\s*#{1,6}.*方案", text)
+    ):
+        conflicts.append("scheme_name")
+    return conflicts
+
+
 def _default_requirement() -> str:
     return (
         "能够直接对应当前主体、对象、数值、制度口径或课程能力要求的官方文件、专业标准、"
@@ -281,6 +373,8 @@ def _exact_source_claim(
     *,
     fallback: str,
     original_content: str,
+    verification_route: HypothesisVerificationRoute | None = None,
+    verification_intent: str = "",
 ) -> str:
     """Return an exact, locatable source claim for the Rewrite stage.
 
@@ -291,18 +385,37 @@ def _exact_source_claim(
     """
 
     original = (original_content or "").strip()
+    external = (
+        verification_route is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
+    )
+    invalid_external_exact = ""
     for value in (proposed, fallback):
         candidate = (value or "").strip().strip("“”\"' ")
-        if candidate and original.count(candidate) == 1:
+        if candidate and len(candidate) <= 300 and original.count(candidate) >= 1:
+            if external and not external_source_claim_is_substantive(
+                candidate,
+                original_content=original,
+            ):
+                invalid_external_exact = invalid_external_exact or candidate
+                continue
             return candidate
     anchors = [
         anchor
         for anchor in claim_anchors(original, limit=8)
         if original.count(anchor) == 1
     ]
+    if external:
+        anchors = [
+            anchor
+            for anchor in anchors
+            if external_source_claim_is_substantive(
+                anchor,
+                original_content=original,
+            )
+        ]
     if not anchors:
-        return original[:300].strip()
-    hint = proposed or fallback
+        return invalid_external_exact if external else original[:300].strip()
+    hint = verification_intent or proposed or fallback
     anchors.sort(
         key=lambda anchor: (
             _claim_query_overlap(anchor, hint),
@@ -310,7 +423,26 @@ def _exact_source_claim(
         ),
         reverse=True,
     )
+    if external and hint and _claim_query_overlap(anchors[0], hint) < 0.05:
+        return invalid_external_exact
     return anchors[0]
+
+
+def _reject_admitted_contract(
+    contract: HypothesisContract,
+    reason: str,
+) -> HypothesisContract:
+    """Make a post-admission safety denial part of the final contract truth."""
+
+    return contract.model_copy(
+        update={
+            "verification_route": HypothesisVerificationRoute.INVALID_HYPOTHESIS,
+            "admission_status": HypothesisAdmissionStatus.REJECTED,
+            "admission_reasons": list(
+                dict.fromkeys([*contract.admission_reasons, reason])
+            ),
+        }
+    )
 
 
 def _coerce_proposal(
@@ -322,11 +454,22 @@ def _coerce_proposal(
     origin: HypothesisOrigin,
     fallback_query: str,
     original_content: str,
-) -> Hypothesis | None:
+    session_context: SessionContext | None = None,
+    rejection_reasons: Counter[str] | None = None,
+) -> tuple[Hypothesis | None, HypothesisContract | None]:
     source_claim = _exact_source_claim(
         proposal.source_claim,
         fallback=fallback_query,
         original_content=original_content,
+        verification_route=proposal.verification_route,
+        verification_intent=" ".join(
+            [
+                proposal.text,
+                proposal.verification_question,
+                proposal.verification_query,
+                *proposal.target_fact_atoms,
+            ]
+        ),
     )
     raw_text = (proposal.text or "").strip()
     text = _normalize_hypothesis_statement(
@@ -334,17 +477,28 @@ def _coerce_proposal(
         source_claim=source_claim,
     )
     query = (proposal.verification_query or fallback_query or raw_text or text).strip()
-    if len(_norm(text)) < 8 or len(_norm(query)) < 4 or len(_norm(source_claim)) < 4:
-        return None
-    if original_content.count(source_claim) != 1:
-        return None
+    if len(_norm(text)) < 2 or len(_norm(query)) < 2 or len(_norm(source_claim)) < 2:
+        return None, None
+    if original_content.count(source_claim) < 1:
+        return None, None
     # A retrieval question about Docker/semester 8 must not be attached to an
     # unrelated source sentence merely because both occur in one paragraph.
     if (
         len(_norm(original_content)) >= 30
+        and not set(proposal.problem_atoms)
+        & {
+            HypothesisProblemAtom.EXACT_TYPO,
+            HypothesisProblemAtom.EXACT_DUPLICATION,
+            HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT,
+            HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT,
+            HypothesisProblemAtom.INCONSISTENT_TERM,
+            HypothesisProblemAtom.STRUCTURE_DEFECT,
+        }
+        and "MULTI_INTENT_ATOMIZED" not in proposal.normalization_reasons
+        and "BROAD_TARGET_REDUCED" not in proposal.normalization_reasons
         and _claim_query_overlap(source_claim, f"{text} {query}") < 0.05
     ):
-        return None
+        return None, None
 
     supported = (proposal.supported_action or "").strip() or (
         "仅在准入证据直接支持的范围内采用该假说，并保留原文中未被证据触及的内容。"
@@ -355,6 +509,65 @@ def _coerce_proposal(
     conflict = (proposal.conflict_action or "").strip() or (
         "按不同口径、适用条件或证据分歧进行并列和平衡表述，不作唯一结论。"
     )
+    # A request to add operational facts that do not already exist in the
+    # paragraph is not a closed-world editorial repair.  Route it to the same
+    # External Verification capability used by every other factual addition;
+    # Rewrite may materialize details only after Search supplies a Claim.
+    internal_fact_expansion = bool(
+        proposal.verification_route
+        is HypothesisVerificationRoute.DOCUMENT_INTERNAL
+        and (
+            bool(
+                set(proposal.problem_atoms)
+                & {
+                    HypothesisProblemAtom.UNSUPPORTED_EXTERNAL_ASSERTION,
+                    HypothesisProblemAtom.POSSIBLY_OUTDATED_NORMATIVE_REQUIREMENT,
+                    HypothesisProblemAtom.POSSIBLE_SCOPE_MISMATCH,
+                    HypothesisProblemAtom.MISSING_APPLICABLE_AUTHORITY,
+                }
+            )
+            or _UNSUPPORTED_INTERNAL_ADDITION_RE.search(
+                " ".join(
+                    [
+                        raw_text,
+                        supported,
+                        proposal.verification_question,
+                        proposal.verification_query,
+                        *proposal.target_fact_atoms,
+                    ]
+                )
+            )
+        )
+    )
+    if internal_fact_expansion:
+        text, query, supported = _neutral_external_verification(source_claim)
+        proposal = proposal.model_copy(
+            update={
+                "text": text,
+                "verification_route": (
+                    HypothesisVerificationRoute.EXTERNAL_VERIFICATION
+                ),
+                "verification_question": query,
+                "verification_query": query,
+                "problem_atoms": list(
+                    dict.fromkeys(
+                        [
+                            *proposal.problem_atoms,
+                            HypothesisProblemAtom.UNSUPPORTED_EXTERNAL_ASSERTION,
+                        ]
+                    )
+                ),
+                "supported_action": supported,
+                "normalization_reasons": list(
+                    dict.fromkeys(
+                        [
+                            *proposal.normalization_reasons,
+                            "INTERNAL_FACT_EXPANSION_REROUTED_TO_EXTERNAL",
+                        ]
+                    )
+                ),
+            }
+        )
     claim_type_decision = classify_claim_type(
         source_claim,
         paragraph_text=original_content,
@@ -367,9 +580,104 @@ def _coerce_proposal(
         claim_type_decision.claim_type,
     )
     inconclusive = inconclusive_action_for_policy(expected_policy, source_claim)
+    candidate_id = _hypothesis_id(
+        owner_id,
+        proposal.relation,
+        "|".join(
+            [
+                text,
+                source_claim,
+                proposal.verification_route.value
+                if proposal.verification_route is not None
+                else "AUTO",
+                *[atom.value for atom in proposal.problem_atoms],
+                *proposal.target_fact_atoms,
+            ]
+        ),
+    )
+    contract = admit_hypothesis_contract(
+        proposal,
+        hypothesis_id=candidate_id,
+        paragraph_id=paragraph_id,
+        origin=origin,
+        source_claim=source_claim,
+        original_content=original_content,
+        session_context=session_context,
+    )
+    if contract.admission_status not in {
+        HypothesisAdmissionStatus.ADMITTED,
+        HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+    }:
+        if rejection_reasons is not None:
+            rejection_reasons[contract.admission_status.value] += 1
+            rejection_reasons.update(reason for reason in contract.admission_reasons)
+        return None, contract
+    verification_route = (
+        VerificationRoute.EXTERNAL_SEARCH
+        if contract.verification_route
+        is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
+        else VerificationRoute.DOCUMENT_INTERNAL
+    )
+    combined_action = " ".join(
+        value
+        for value in (
+            raw_text,
+            query,
+            supported,
+            proposal.refuted_action,
+            proposal.conflict_action,
+        )
+        if value
+    )
+    proposed_numbers = _number_atoms(combined_action) - _number_atoms(source_claim)
+    if (
+        verification_route is VerificationRoute.DOCUMENT_INTERNAL
+        and proposed_numbers
+    ):
+        if rejection_reasons is not None:
+            rejection_reasons["INTERNAL_UNSUPPORTED_NEW_NUMBER"] += 1
+        return None, _reject_admitted_contract(
+            contract,
+            "INTERNAL_UNSUPPORTED_NEW_NUMBER",
+        )
+    if (
+        verification_route is VerificationRoute.DOCUMENT_INTERNAL
+        and _COURSE_ATTRIBUTE_RE.search(original_content)
+        and _COURSE_ATTRIBUTE_CHANGE_RE.search(combined_action)
+    ):
+        if rejection_reasons is not None:
+            rejection_reasons["INTERNAL_COURSE_ATTRIBUTE_CHANGE"] += 1
+        return None, _reject_admitted_contract(
+            contract,
+            "INTERNAL_COURSE_ATTRIBUTE_CHANGE",
+        )
+    if (
+        verification_route is VerificationRoute.DOCUMENT_INTERNAL
+        and _UNSUPPORTED_INTERNAL_ADDITION_RE.search(combined_action)
+    ):
+        if rejection_reasons is not None:
+            rejection_reasons["INTERNAL_FACT_CLOSED_NEW_FACT"] += 1
+        return None, _reject_admitted_contract(
+            contract,
+            "INTERNAL_FACT_CLOSED_NEW_FACT",
+        )
+    if (
+        claim_type_decision.claim_type is ClaimType.FORM_FIELD
+        or _PROTECTED_FORM_FIELD_RE.search(original_content)
+    ):
+        if rejection_reasons is not None:
+            rejection_reasons["PROTECTED_FORM_FIELD"] += 1
+        return None, _reject_admitted_contract(
+            contract,
+            "PROTECTED_FORM_FIELD",
+        )
+    generation_method = "LLM_NORMALIZED" if _norm(text) != _norm(raw_text) else "LLM"
+    if verification_route is VerificationRoute.EXTERNAL_SEARCH and proposed_numbers:
+        text, query, supported = _neutral_external_verification(source_claim)
+        generation_method = "LLM_NEUTRALIZED_TARGET_ASSUMPTION"
 
     return Hypothesis(
-        hypothesis_id=_hypothesis_id(owner_id, proposal.relation, text),
+        hypothesis_id=candidate_id,
         argument_id=argument_id,
         paragraph_id=paragraph_id,
         text=text,
@@ -382,22 +690,24 @@ def _coerce_proposal(
             else HypothesisType.PARAGRAPH_EVIDENCE_REVISION
         ),
         origin=origin,
-        verification_route=select_verification_route(
-            claim_type_decision.claim_type,
-            relation=proposal.relation,
-        ),
+        verification_route=verification_route,
         source_claim=source_claim,
-        verification_query=query,
+        verification_query=(
+            contract.search_query
+            if verification_route is VerificationRoute.EXTERNAL_SEARCH
+            else ""
+        ),
         evidence_requirement=(proposal.evidence_requirement or "").strip()
         or _default_requirement(),
         supported_action=supported,
         refuted_action=refuted,
         conflict_action=conflict,
         inconclusive_action=inconclusive,
-        generation_method=(
-            "LLM_NORMALIZED"
-            if _norm(text) != _norm(raw_text)
-            else "LLM"
+        generation_method=generation_method,
+        internal_diagnostics=(
+            ["EXTERNAL_TARGET_ASSUMPTION_NEUTRALIZED"]
+            if generation_method == "LLM_NEUTRALIZED_TARGET_ASSUMPTION"
+            else []
         ),
         claim_type_hint=claim_type_decision.claim_type,
         rewrite_risk=(
@@ -405,7 +715,8 @@ def _coerce_proposal(
             or claim_type_decision.rationale
         ),
         expected_policy_if_inconclusive=expected_policy,
-    )
+        contract=contract,
+    ), contract
 
 
 def _best_proposal(
@@ -417,31 +728,97 @@ def _best_proposal(
     origin: HypothesisOrigin,
     fallback_query: str,
     original_content: str,
-) -> tuple[Hypothesis | None, Counter[str]]:
+    session_context: SessionContext | None = None,
+) -> tuple[
+    list[Hypothesis],
+    Counter[str],
+    list[HypothesisContract],
+    Counter[str],
+    list[CandidateIssue],
+    list[AtomicCandidate],
+]:
     reasons: Counter[str] = Counter()
+    normalization_metrics: Counter[str] = Counter()
+    issues: list[CandidateIssue] = []
+    atomic_candidates: list[AtomicCandidate] = []
     accepted: list[Hypothesis] = []
-    seen: set[str] = set()
-    for proposal in proposals or []:
-        row = _coerce_proposal(
+    contracts: list[HypothesisContract] = []
+    seen: set[tuple[str, str, str, tuple[str, ...], tuple[str, ...]]] = set()
+    for proposal_index, proposal in enumerate(proposals or [], start=1):
+        candidate_source = _exact_source_claim(
+            proposal.source_claim,
+            fallback=fallback_query,
+            original_content=original_content,
+            verification_route=proposal.verification_route,
+            verification_intent=" ".join(
+                [
+                    proposal.text,
+                    proposal.verification_question,
+                    proposal.verification_query,
+                    *proposal.target_fact_atoms,
+                ]
+            ),
+        )
+        candidate_id = _hypothesis_id(
+            owner_id,
+            proposal.relation,
+            f"candidate:{proposal_index}:{proposal.text}:{candidate_source}",
+        )
+        issue, normalized, atom_metrics = normalize_and_atomize_proposal(
             proposal,
-            owner_id=owner_id,
+            candidate_id=candidate_id,
             paragraph_id=paragraph_id,
-            argument_id=argument_id,
             origin=origin,
-            fallback_query=fallback_query,
+            source_claim=candidate_source,
             original_content=original_content,
         )
-        if row is None:
-            reasons["INVALID_OR_EMPTY_PROPOSAL"] += 1
-            continue
-        key = _norm(row.text)
-        if key in seen:
-            reasons["DUPLICATE_PROPOSAL"] += 1
-            continue
-        seen.add(key)
-        accepted.append(row)
-    if not accepted:
-        return None, reasons
+        issues.append(issue)
+        normalization_metrics.update(atom_metrics)
+        for atomic, normalized_proposal in normalized:
+            if atomic is not None:
+                atomic_candidates.append(atomic)
+            row, contract = _coerce_proposal(
+                normalized_proposal,
+                owner_id=owner_id,
+                paragraph_id=paragraph_id,
+                argument_id=argument_id,
+                origin=origin,
+                fallback_query=candidate_source or fallback_query,
+                original_content=original_content,
+                session_context=session_context,
+                rejection_reasons=reasons,
+            )
+            if contract is not None:
+                contracts.append(contract)
+            if row is None:
+                if not any(
+                    key
+                    for key in reasons
+                    if key
+                    in {
+                        "INTERNAL_UNSUPPORTED_NEW_NUMBER",
+                        "INTERNAL_COURSE_ATTRIBUTE_CHANGE",
+                        "INTERNAL_FACT_CLOSED_NEW_FACT",
+                        "PROTECTED_FORM_FIELD",
+                    }
+                ):
+                    reasons["INVALID_OR_EMPTY_PROPOSAL"] += 1
+                continue
+            key = (
+                _norm(row.text),
+                row.verification_route.value,
+                _norm(row.source_claim),
+                tuple(
+                    atom.value
+                    for atom in (row.contract.problem_atoms if row.contract else [])
+                ),
+                tuple(row.contract.target_fact_atoms if row.contract else []),
+            )
+            if key in seen:
+                reasons["DUPLICATE_PROPOSAL"] += 1
+                continue
+            seen.add(key)
+            accepted.append(row)
     accepted.sort(
         key=lambda row: (
             row.confidence,
@@ -450,7 +827,14 @@ def _best_proposal(
         ),
         reverse=True,
     )
-    return accepted[0], reasons
+    return (
+        accepted,
+        reasons,
+        contracts,
+        normalization_metrics,
+        issues,
+        atomic_candidates,
+    )
 
 
 def propose_hypotheses(
@@ -461,17 +845,15 @@ def propose_hypotheses(
     max_concurrency: int = _DEFAULT_MAX_CONCURRENCY,
     session_context: SessionContext | None = None,
 ) -> HypothesisGenerationOutcome:
-    """Plan a complete external Search -> Judgment -> Rewrite candidate set.
+    """Generate atomic contracts and expose only deterministically admitted tasks.
 
-    The planner first chooses the distinct content paragraphs required to make
-    60-80% full-document and content rewrite coverage possible. It then creates
-    enough independent external hypotheses that applying one primary hypothesis
-    per selected paragraph lands inside the requested 60-80% hypothesis
-    application range. No candidate created here can directly rewrite text.
+    Candidate coverage is diagnostic only. No internal candidate is promoted
+    and no rule fallback is fabricated to meet an external-task quota.
     """
 
     content_rows = content_records(paragraph_list)
     user_prompt = (session_context.user_prompt if session_context is not None else "").strip()
+    shared_program_context = _program_context_payload(session_context)
     content_ids = {row.paragraph_id for row in content_rows}
     paragraph_by_id = {row.paragraph_id: row for row in paragraph_list}
     paragraph_by_argument_id = {
@@ -505,6 +887,29 @@ def propose_hypotheses(
         "argument_candidate_trimmed_count": 0,
         "paragraph_proposal_attempted_count": 0,
         "paragraph_proposal_llm_accepted_count": 0,
+        "paragraph_resolution_repair_attempted_count": 0,
+        "paragraph_resolution_repair_resolved_count": 0,
+        "paragraph_resolution_repair_unresolved_ids": [],
+        "no_action_challenge_candidate_count": 0,
+        "no_action_challenge_call_count": 0,
+        "no_action_challenge_changed_count": 0,
+        "coverage_floor_count": (
+            (len(content_rows) * _PRIMARY_COVERAGE_FLOOR_PERCENT + 99) // 100
+            if len(content_rows) >= _COVERAGE_FLOOR_MIN_CONTENT_PARAGRAPHS
+            else 0
+        ),
+        "coverage_floor_challenge_candidate_count": 0,
+        "coverage_floor_challenge_call_count": 0,
+        "coverage_floor_challenge_changed_count": 0,
+        "external_search_floor_count": 0,
+        "external_coverage_closure_candidate_count": 0,
+        "external_coverage_closure_call_count": 0,
+        "external_coverage_closure_changed_count": 0,
+        "coverage_target_met": False,
+        "coverage_target_shortfall_count": 0,
+        "external_coverage_target_shortfall_count": 0,
+        "coverage_floor_contract_met": False,
+        "program_context_conflict_candidate_count": 0,
         "paragraph_rule_fallback_count": 0,
         "paragraph_rule_primary_fallback_count": 0,
         "content_paragraph_count": len(content_rows),
@@ -518,7 +923,6 @@ def propose_hypotheses(
         "external_soft_target_max_count": external_soft_max,
         "external_candidate_promotion_count": 0,
         "external_soft_target_unmet_count": 0,
-        "external_primary_hypothesis_rate": 0.0,
         "primary_hypothesis_count": 0,
         "primary_external_hypothesis_count": 0,
         "primary_eligible_paragraph_count": len(content_rows),
@@ -533,18 +937,45 @@ def propose_hypotheses(
         "user_prompt_present": bool(user_prompt),
         "user_prompt_length": len(user_prompt),
         "user_prompt_present_count": int(bool(user_prompt)),
+        "hypothesis_batch_size": _HYPOTHESIS_BATCH_SIZE,
+        "hypothesis_max_concurrency": max(1, max_concurrency),
         "errors": [],
     }
     rejection_reasons: Counter[str] = Counter()
+    normalization_metrics: Counter[str] = Counter()
+    candidate_issues: list[CandidateIssue] = []
+    atomic_candidates: list[AtomicCandidate] = []
+
+    admitted_contracts: list[HypothesisContract] = []
 
     def propose_argument_from_raw(
         argument: Argument,
         raw: list[HypothesisProposal] | None,
         preset_error: str | None = None,
-    ) -> tuple[Argument, Hypothesis | None, str | None, int, Counter[str]]:
+    ) -> tuple[
+        Argument,
+        list[Hypothesis],
+        str | None,
+        int,
+        Counter[str],
+        list[HypothesisContract],
+        Counter[str],
+        list[CandidateIssue],
+        list[AtomicCandidate],
+    ]:
         record = paragraph_by_argument_id.get(argument.argument_id)
         if record is None:
-            return argument, None, "ARGUMENT_OWNER_NOT_FOUND", 0, Counter()
+            return (
+                argument,
+                [],
+                "ARGUMENT_OWNER_NOT_FOUND",
+                0,
+                Counter(),
+                [],
+                Counter(),
+                [],
+                [],
+            )
         try:
             if raw is None and preset_error is None:
                 raw = _invoke_with_user_prompt(
@@ -555,7 +986,14 @@ def propose_hypotheses(
                     user_prompt=user_prompt,
                 )
             raw = list(raw or [])
-            hypothesis, reasons = _best_proposal(
+            (
+                hypotheses,
+                reasons,
+                contracts,
+                atom_metrics,
+                issues,
+                atomics,
+            ) = _best_proposal(
                 raw,
                 owner_id=argument.argument_id,
                 paragraph_id=record.paragraph_id,
@@ -563,16 +1001,47 @@ def propose_hypotheses(
                 origin=HypothesisOrigin.ARGUMENT,
                 fallback_query=argument.source_anchor or argument.source_text,
                 original_content=record.original_content,
+                session_context=session_context,
             )
-            return argument, hypothesis, preset_error, len(raw), reasons
+            return (
+                argument,
+                hypotheses,
+                preset_error,
+                len(raw),
+                reasons,
+                contracts,
+                atom_metrics,
+                issues,
+                atomics,
+            )
         except Exception as exc:  # noqa: BLE001
-            return argument, None, f"{type(exc).__name__}: {exc}", 0, Counter()
+            return (
+                argument,
+                [],
+                f"{type(exc).__name__}: {exc}",
+                0,
+                Counter(),
+                [],
+                Counter(),
+                [],
+                [],
+            )
 
     argument_candidates: list[tuple[Argument, Hypothesis]] = []
     if eligible:
         batch_method = getattr(llm, "propose_batch", None)
         argument_results: list[
-            tuple[Argument, Hypothesis | None, str | None, int, Counter[str]]
+            tuple[
+                Argument,
+                list[Hypothesis],
+                str | None,
+                int,
+                Counter[str],
+                list[HypothesisContract],
+                Counter[str],
+                list[CandidateIssue],
+                list[AtomicCandidate],
+            ]
         ] = []
         if callable(batch_method):
             chunks = [
@@ -607,7 +1076,18 @@ def propose_hypotheses(
                         }
                     )
                 try:
-                    return chunk, dict(batch_method(items) or {}), None
+                    return (
+                        chunk,
+                        dict(
+                            _invoke_batch_with_context(
+                                batch_method,
+                                items,
+                                program_context=shared_program_context,
+                            )
+                            or {}
+                        ),
+                        None,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     return chunk, {}, f"{type(exc).__name__}: {exc}"
 
@@ -641,11 +1121,25 @@ def propose_hypotheses(
                 ]
                 argument_results = [future.result() for future in futures]
 
-        for argument, hypothesis, error, raw_count, reasons in argument_results:
+        for (
+            argument,
+            hypotheses,
+            error,
+            raw_count,
+            reasons,
+            contracts,
+            atom_metrics,
+            issues,
+            atomics,
+        ) in argument_results:
             diagnostics["argument_proposal_raw_count"] = int(
                 diagnostics["argument_proposal_raw_count"]
             ) + raw_count
             rejection_reasons.update(reasons)
+            admitted_contracts.extend(contracts)
+            normalization_metrics.update(atom_metrics)
+            candidate_issues.extend(issues)
+            atomic_candidates.extend(atomics)
             if error:
                 diagnostics["argument_proposal_error_count"] = int(
                     diagnostics["argument_proposal_error_count"]
@@ -654,13 +1148,10 @@ def propose_hypotheses(
                     *list(diagnostics["errors"]),
                     {"owner_id": argument.argument_id, "error": error},
                 ]
-            if hypothesis is not None:
-                argument_candidates.append((argument, hypothesis))
+            argument_candidates.extend((argument, hypothesis) for hypothesis in hypotheses)
 
-    # Rank all Argument candidates and retain only the strongest candidate per
-    # paragraph.  Additional proposals are audit diagnostics, not executable
-    # alternatives and therefore never enter Search/Judgment or the KPI
-    # denominator.
+    # Rank Argument candidates, retaining separate atomic targets.  A mixed
+    # paragraph may legitimately own one internal and one external contract.
     grouped_argument_candidates: dict[str, list[tuple[Argument, Hypothesis]]] = {}
     for argument, hypothesis in argument_candidates:
         grouped_argument_candidates.setdefault(hypothesis.paragraph_id, []).append(
@@ -702,29 +1193,32 @@ def propose_hypotheses(
             if paragraph_id in retained
         }
 
-    selection = select_for_target(
-        paragraph_list,
-        covered_paragraph_ids=set(grouped_argument_candidates),
-    )
-    selected_paragraph_ids = {
-        *grouped_argument_candidates.keys(),
-        *(row.paragraph_id for row in selection.selected),
-    }
-    if len(selected_paragraph_ids) != paragraph_target:
-        raise HypothesisCoverageError(
-            "unable to select target external-hypothesis paragraphs: "
-            f"selected={len(selected_paragraph_ids)}, target={paragraph_target}"
-        )
-
-    # Candidate registry: paragraph -> [(owner_key, hypothesis)]. Start with the
-    # strongest Argument candidate for each covered paragraph.
+    # Candidate registry: paragraph -> [(owner_key, hypothesis)].
     candidates_by_paragraph: dict[str, list[tuple[str, Hypothesis]]] = {}
     for paragraph_id, values in grouped_argument_candidates.items():
-        argument, hypothesis = values[0]
-        candidates_by_paragraph[paragraph_id] = [(argument.argument_id, hypothesis)]
-        diagnostics["argument_candidate_trimmed_count"] = int(
-            diagnostics["argument_candidate_trimmed_count"]
-        ) + max(0, len(values) - 1)
+        seen_atomic_targets: set[
+            tuple[str, str, tuple[str, ...], tuple[str, ...]]
+        ] = set()
+        retained: list[tuple[str, Hypothesis]] = []
+        for argument, hypothesis in values:
+            contract = hypothesis.contract
+            atomic_key = (
+                hypothesis.verification_route.value,
+                _norm(hypothesis.source_claim),
+                tuple(
+                    atom.value
+                    for atom in (contract.problem_atoms if contract else [])
+                ),
+                tuple(contract.target_fact_atoms if contract else []),
+            )
+            if atomic_key in seen_atomic_targets:
+                diagnostics["argument_candidate_trimmed_count"] = int(
+                    diagnostics["argument_candidate_trimmed_count"]
+                ) + 1
+                continue
+            seen_atomic_targets.add(atomic_key)
+            retained.append((argument.argument_id, hypothesis))
+        candidates_by_paragraph[paragraph_id] = retained
     diagnostics["argument_proposal_accepted_count"] = sum(
         len(values) for values in candidates_by_paragraph.values()
     )
@@ -737,22 +1231,36 @@ def propose_hypotheses(
         preset_error: str | None = None,
     ) -> tuple[
         ParagraphRecord,
-        Hypothesis | None,
+        list[Hypothesis],
         bool,
         str | None,
         Counter[str],
+        list[HypothesisContract],
+        Counter[str],
+        list[CandidateIssue],
+        list[AtomicCandidate],
     ]:
-        hypothesis: Hypothesis | None = None
+        hypotheses: list[Hypothesis] = []
+        contracts: list[HypothesisContract] = []
         reasons: Counter[str] = Counter()
+        atom_metrics: Counter[str] = Counter()
+        issues: list[CandidateIssue] = []
+        atomics: list[AtomicCandidate] = []
         error: str | None = preset_error
-        deterministic = rule_based_external_hypotheses(record, limit=1)
         # Do not decide the verification route from one rule-selected anchor
         # before the paragraph proposal model sees the full paragraph.  That
         # shortcut collapsed externally verifiable facts into local editorial
         # tasks and made coverage look healthy while Search was bypassed.
         if raw_override is not None:
             raw = list(raw_override)
-            hypothesis, reasons = _best_proposal(
+            (
+                hypotheses,
+                reasons,
+                contracts,
+                atom_metrics,
+                issues,
+                atomics,
+            ) = _best_proposal(
                 raw,
                 owner_id=paragraph_owner_key(record.paragraph_id),
                 paragraph_id=record.paragraph_id,
@@ -764,6 +1272,7 @@ def propose_hypotheses(
                     else record.original_content[:300]
                 ),
                 original_content=record.original_content,
+                session_context=session_context,
             )
         elif callable(paragraph_method):
             try:
@@ -774,7 +1283,14 @@ def propose_hypotheses(
                     record.original_content,
                     user_prompt=user_prompt,
                 )
-                hypothesis, reasons = _best_proposal(
+                (
+                    hypotheses,
+                    reasons,
+                    contracts,
+                    atom_metrics,
+                    issues,
+                    atomics,
+                ) = _best_proposal(
                     raw,
                     owner_id=paragraph_owner_key(record.paragraph_id),
                     paragraph_id=record.paragraph_id,
@@ -786,28 +1302,46 @@ def propose_hypotheses(
                         else record.original_content[:300]
                     ),
                     original_content=record.original_content,
+                    session_context=session_context,
                 )
             except Exception as exc:  # noqa: BLE001
                 error = f"{type(exc).__name__}: {exc}"
-        used_llm = hypothesis is not None
-        if hypothesis is None:
-            fallback = deterministic or rule_based_external_hypotheses(record, limit=1)
-            if not fallback:
-                return (
-                    record,
-                    None,
-                    False,
-                    error or "NO_EXACT_UNIQUE_EXTERNAL_VERIFICATION_CLAIM",
-                    reasons,
-                )
-            hypothesis = fallback[0]
-        return record, hypothesis, used_llm, error, reasons
+        used_llm = bool(hypotheses)
+        if not hypotheses:
+            explicitly_no_action = any(
+                contract.admission_status
+                is HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT
+                for contract in contracts
+            )
+            return (
+                record,
+                [],
+                False,
+                None
+                if explicitly_no_action and error is None
+                else error or "NO_ADMITTED_HYPOTHESIS_CONTRACT",
+                reasons,
+                contracts,
+                atom_metrics,
+                issues,
+                atomics,
+            )
+        return (
+            record,
+            hypotheses,
+            used_llm,
+            error,
+            reasons,
+            contracts,
+            atom_metrics,
+            issues,
+            atomics,
+        )
 
-    uncovered = [
-        paragraph_by_id[paragraph_id]
-        for paragraph_id in selected_paragraph_ids
-        if paragraph_id not in candidates_by_paragraph
-    ]
+    # Paragraph proposals run once for each content paragraph even when an
+    # Argument proposal exists, because the two may expose different atomic
+    # routes in a mixed paragraph. Deterministic de-duplication happens below.
+    uncovered = list(content_rows)
     if uncovered:
         batch_method = getattr(llm, "propose_batch", None)
         if callable(batch_method):
@@ -818,6 +1352,10 @@ def propose_hypotheses(
 
             def propose_paragraph_batch(
                 chunk: list[ParagraphRecord],
+                *,
+                resolution_repair: bool = False,
+                no_action_challenge: bool = False,
+                external_coverage_closure: bool = False,
             ) -> tuple[
                 list[ParagraphRecord],
                 dict[str, list[HypothesisProposal]],
@@ -833,11 +1371,38 @@ def propose_hypotheses(
                         "source_anchor": "",
                         "original_content": record.original_content,
                         "user_prompt": user_prompt,
+                        "resolution_repair": "true" if resolution_repair else "false",
+                        "no_action_challenge": (
+                            "true" if no_action_challenge else "false"
+                        ),
+                        "external_coverage_closure": (
+                            "true" if external_coverage_closure else "false"
+                        ),
+                        "skip_unresolved_owner_repair": (
+                            "true"
+                            if (
+                                resolution_repair
+                                or no_action_challenge
+                                or external_coverage_closure
+                            )
+                            else "false"
+                        ),
                     }
                     for record in chunk
                 ]
                 try:
-                    return chunk, dict(batch_method(items) or {}), None
+                    return (
+                        chunk,
+                        dict(
+                            _invoke_batch_with_context(
+                                batch_method,
+                                items,
+                                program_context=shared_program_context,
+                            )
+                            or {}
+                        ),
+                        None,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     return chunk, {}, f"{type(exc).__name__}: {exc}"
 
@@ -873,35 +1438,413 @@ def propose_hypotheses(
                     for record in uncovered
                 ]
                 results = [future.result() for future in futures]
-        for record, hypothesis, used_llm, error, reasons in results:
-            diagnostics["paragraph_proposal_attempted_count"] = int(
-                diagnostics["paragraph_proposal_attempted_count"]
-            ) + 1
-            rejection_reasons.update(reasons)
-            if error:
-                diagnostics["errors"] = [
-                    *list(diagnostics["errors"]),
-                    {
-                        "owner_id": paragraph_owner_key(record.paragraph_id),
-                        "error": error,
-                    },
-                ]
-            if hypothesis is None:
-                continue
-            if used_llm:
-                diagnostics["paragraph_proposal_llm_accepted_count"] = int(
-                    diagnostics["paragraph_proposal_llm_accepted_count"]
-                ) + 1
-            else:
-                diagnostics["paragraph_rule_fallback_count"] = int(
-                    diagnostics["paragraph_rule_fallback_count"]
-                ) + 1
-                diagnostics["paragraph_rule_primary_fallback_count"] = int(
-                    diagnostics["paragraph_rule_primary_fallback_count"]
-                ) + 1
-            candidates_by_paragraph[record.paragraph_id] = [
-                (paragraph_owner_key(record.paragraph_id), hypothesis)
+        paragraph_candidate_ids: set[str] = set()
+
+        def consume_paragraph_results(
+            paragraph_results: list[tuple],
+            *,
+            count_primary_attempt: bool,
+        ) -> None:
+            for (
+                record,
+                hypotheses,
+                used_llm,
+                error,
+                reasons,
+                contracts,
+                atom_metrics,
+                issues,
+                atomics,
+            ) in paragraph_results:
+                if count_primary_attempt:
+                    diagnostics["paragraph_proposal_attempted_count"] = int(
+                        diagnostics["paragraph_proposal_attempted_count"]
+                    ) + 1
+                if issues:
+                    paragraph_candidate_ids.add(record.paragraph_id)
+                rejection_reasons.update(reasons)
+                admitted_contracts.extend(contracts)
+                normalization_metrics.update(atom_metrics)
+                candidate_issues.extend(issues)
+                atomic_candidates.extend(atomics)
+                if error:
+                    diagnostics["errors"] = [
+                        *list(diagnostics["errors"]),
+                        {
+                            "owner_id": paragraph_owner_key(record.paragraph_id),
+                            "error": error,
+                        },
+                    ]
+                if not hypotheses:
+                    continue
+                if used_llm:
+                    diagnostics["paragraph_proposal_llm_accepted_count"] = int(
+                        diagnostics["paragraph_proposal_llm_accepted_count"]
+                    ) + 1
+                existing = candidates_by_paragraph.setdefault(record.paragraph_id, [])
+                existing_keys = {
+                    (
+                        row.verification_route.value,
+                        _norm(row.source_claim),
+                        tuple(
+                            atom.value
+                            for atom in (
+                                row.contract.problem_atoms if row.contract else []
+                            )
+                        ),
+                        tuple(row.contract.target_fact_atoms if row.contract else []),
+                    )
+                    for _, row in existing
+                }
+                for hypothesis in hypotheses:
+                    atomic_key = (
+                        hypothesis.verification_route.value,
+                        _norm(hypothesis.source_claim),
+                        tuple(
+                            atom.value
+                            for atom in (
+                                hypothesis.contract.problem_atoms
+                                if hypothesis.contract
+                                else []
+                            )
+                        ),
+                        tuple(
+                            hypothesis.contract.target_fact_atoms
+                            if hypothesis.contract
+                            else []
+                        ),
+                    )
+                    if atomic_key in existing_keys:
+                        continue
+                    existing.append(
+                        (paragraph_owner_key(record.paragraph_id), hypothesis)
+                    )
+                    existing_keys.add(atomic_key)
+
+        consume_paragraph_results(results, count_primary_attempt=True)
+
+        if callable(batch_method):
+            actionable_paragraph_ids = {
+                contract.paragraph_id
+                for contract in admitted_contracts
+                if contract.admission_status
+                in {
+                    HypothesisAdmissionStatus.ADMITTED,
+                    HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+                }
+            }
+            external_actionable_paragraph_ids = {
+                contract.paragraph_id
+                for contract in admitted_contracts
+                if contract.admission_status is HypothesisAdmissionStatus.ADMITTED
+                and contract.verification_route
+                is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
+            }
+            explicit_no_action_ids = {
+                contract.paragraph_id
+                for contract in admitted_contracts
+                if contract.admission_status
+                is HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT
+            }
+            context_conflicts = {
+                record.paragraph_id: _program_context_conflict_fields(
+                    record,
+                    session_context,
+                )
+                for record in content_rows
+                if record.paragraph_id not in external_actionable_paragraph_ids
+            }
+            challenge_rows = [
+                record
+                for record in content_rows
+                if record.paragraph_id not in external_actionable_paragraph_ids
+                and (
+                    (
+                        record.paragraph_id in explicit_no_action_ids
+                        and record.paragraph_id not in actionable_paragraph_ids
+                        and paragraph_verifiability_score(record.original_content) >= 6
+                    )
+                    or bool(context_conflicts.get(record.paragraph_id))
+                )
             ]
+            diagnostics["program_context_conflict_candidate_count"] = sum(
+                bool(values) for values in context_conflicts.values()
+            )
+            diagnostics["no_action_challenge_candidate_count"] = len(challenge_rows)
+            if challenge_rows:
+                challenge_chunks = [
+                    challenge_rows[index : index + _HYPOTHESIS_BATCH_SIZE]
+                    for index in range(
+                        0,
+                        len(challenge_rows),
+                        _HYPOTHESIS_BATCH_SIZE,
+                    )
+                ]
+                diagnostics["no_action_challenge_call_count"] = len(
+                    challenge_chunks
+                )
+                challenge_results = []
+                workers = min(max(1, max_concurrency), len(challenge_chunks))
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    futures = [
+                        executor.submit(
+                            copy_context().run,
+                            propose_paragraph_batch,
+                            chunk,
+                            no_action_challenge=True,
+                        )
+                        for chunk in challenge_chunks
+                    ]
+                    for future in futures:
+                        chunk, values, error = future.result()
+                        challenge_results.extend(
+                            propose_paragraph_record(
+                                record,
+                                values.get(
+                                    paragraph_owner_key(record.paragraph_id),
+                                    [],
+                                ),
+                                error,
+                            )
+                            for record in chunk
+                        )
+                consume_paragraph_results(
+                    challenge_results,
+                    count_primary_attempt=False,
+                )
+                diagnostics["no_action_challenge_changed_count"] = sum(
+                    bool(candidates_by_paragraph.get(record.paragraph_id))
+                    for record in challenge_rows
+                )
+
+            resolved_paragraph_ids = {
+                contract.paragraph_id
+                for contract in admitted_contracts
+                if contract.admission_status
+                in {
+                    HypothesisAdmissionStatus.ADMITTED,
+                    HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+                    HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT,
+                }
+            }
+            semantic_unresolved = [
+                record
+                for record in content_rows
+                if record.paragraph_id not in resolved_paragraph_ids
+            ]
+            # Large-document coverage is closed below by the bounded primary and
+            # External coverage passes.  The legacy all-unresolved repair has
+            # repeatedly resolved zero owners in real traces while adding one
+            # large, slow model call and a noisy JSON fallback.  Keep it only for
+            # small documents, where the coverage-closure contract is disabled.
+            run_resolution_repair = int(diagnostics["coverage_floor_count"]) == 0
+            diagnostics["paragraph_resolution_repair_attempted_count"] = (
+                len(semantic_unresolved) if run_resolution_repair else 0
+            )
+            if semantic_unresolved and run_resolution_repair:
+                repair_chunks = [
+                    semantic_unresolved[index : index + _HYPOTHESIS_BATCH_SIZE]
+                    for index in range(0, len(semantic_unresolved), _HYPOTHESIS_BATCH_SIZE)
+                ]
+                repair_results = []
+                workers = min(max(1, max_concurrency), len(repair_chunks))
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    futures = [
+                        executor.submit(
+                            copy_context().run,
+                            propose_paragraph_batch,
+                            chunk,
+                            resolution_repair=True,
+                        )
+                        for chunk in repair_chunks
+                    ]
+                    for future in futures:
+                        chunk, values, error = future.result()
+                        repair_results.extend(
+                            propose_paragraph_record(
+                                record,
+                                values.get(
+                                    paragraph_owner_key(record.paragraph_id),
+                                    [],
+                                ),
+                                error,
+                            )
+                            for record in chunk
+                        )
+                consume_paragraph_results(
+                    repair_results,
+                    count_primary_attempt=False,
+                )
+                repaired_resolution_ids = {
+                    contract.paragraph_id
+                    for contract in admitted_contracts
+                    if contract.admission_status
+                    in {
+                        HypothesisAdmissionStatus.ADMITTED,
+                        HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+                        HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT,
+                    }
+                }
+                still_unresolved = [
+                    record.paragraph_id
+                    for record in semantic_unresolved
+                    if record.paragraph_id not in repaired_resolution_ids
+                ]
+                diagnostics["paragraph_resolution_repair_resolved_count"] = (
+                    len(semantic_unresolved) - len(still_unresolved)
+                )
+                diagnostics["paragraph_resolution_repair_unresolved_ids"] = (
+                    still_unresolved
+                )
+            elif semantic_unresolved:
+                diagnostics["paragraph_resolution_repair_unresolved_ids"] = [
+                    record.paragraph_id for record in semantic_unresolved
+                ]
+
+            def admitted_actionable_paragraph_ids() -> set[str]:
+                return {
+                    contract.paragraph_id
+                    for contract in admitted_contracts
+                    if contract.admission_status
+                    in {
+                        HypothesisAdmissionStatus.ADMITTED,
+                        HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+                    }
+                }
+
+            def admitted_external_paragraph_ids() -> set[str]:
+                return {
+                    contract.paragraph_id
+                    for contract in admitted_contracts
+                    if contract.admission_status is HypothesisAdmissionStatus.ADMITTED
+                    and contract.verification_route
+                    is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
+                }
+
+            def run_coverage_closure(
+                rows: list[ParagraphRecord],
+                *,
+                external_only: bool,
+            ) -> tuple[int, int]:
+                if not rows:
+                    return 0, 0
+                chunks = [
+                    rows[index : index + _HYPOTHESIS_BATCH_SIZE]
+                    for index in range(0, len(rows), _HYPOTHESIS_BATCH_SIZE)
+                ]
+                closure_results = []
+                workers = min(max(1, max_concurrency), len(chunks))
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    futures = [
+                        executor.submit(
+                            copy_context().run,
+                            propose_paragraph_batch,
+                            chunk,
+                            no_action_challenge=not external_only,
+                            external_coverage_closure=external_only,
+                        )
+                        for chunk in chunks
+                    ]
+                    for future in futures:
+                        chunk, values, error = future.result()
+                        closure_results.extend(
+                            propose_paragraph_record(
+                                record,
+                                values.get(
+                                    paragraph_owner_key(record.paragraph_id),
+                                    [],
+                                ),
+                                error,
+                            )
+                            for record in chunk
+                        )
+                consume_paragraph_results(
+                    closure_results,
+                    count_primary_attempt=False,
+                )
+                changed = sum(
+                    bool(candidates_by_paragraph.get(record.paragraph_id))
+                    for record in rows
+                )
+                return len(chunks), changed
+
+            coverage_floor = int(diagnostics["coverage_floor_count"])
+            external_floor = (
+                coverage_floor * _EXTERNAL_SHARE_OF_COVERAGE_FLOOR_PERCENT + 99
+            ) // 100
+            diagnostics["external_search_floor_count"] = external_floor
+
+            actionable_ids = admitted_actionable_paragraph_ids()
+            primary_needed = max(0, coverage_floor - len(actionable_ids))
+            if primary_needed:
+                primary_candidates = sorted(
+                    (
+                        record
+                        for record in content_rows
+                        if record.paragraph_id not in actionable_ids
+                        and paragraph_verifiability_score(record.original_content) > 0
+                    ),
+                    key=lambda record: (
+                        -paragraph_verifiability_score(record.original_content),
+                        record.paragraph_id,
+                    ),
+                )[: primary_needed + 2]
+                diagnostics["coverage_floor_challenge_candidate_count"] = len(
+                    primary_candidates
+                )
+                call_count, changed_count = run_coverage_closure(
+                    primary_candidates,
+                    external_only=False,
+                )
+                diagnostics["coverage_floor_challenge_call_count"] = call_count
+                diagnostics["coverage_floor_challenge_changed_count"] = changed_count
+
+            actionable_ids = admitted_actionable_paragraph_ids()
+            external_ids = admitted_external_paragraph_ids()
+            external_needed = max(0, external_floor - len(external_ids))
+            if external_needed:
+                external_candidates = sorted(
+                    (
+                        record
+                        for record in content_rows
+                        if record.paragraph_id not in actionable_ids
+                        and paragraph_verifiability_score(record.original_content) > 0
+                    ),
+                    key=lambda record: (
+                        -paragraph_verifiability_score(record.original_content),
+                        record.paragraph_id,
+                    ),
+                )[: external_needed + 2]
+                diagnostics["external_coverage_closure_candidate_count"] = len(
+                    external_candidates
+                )
+                call_count, changed_count = run_coverage_closure(
+                    external_candidates,
+                    external_only=True,
+                )
+                diagnostics["external_coverage_closure_call_count"] = call_count
+                diagnostics["external_coverage_closure_changed_count"] = changed_count
+
+            actionable_ids = admitted_actionable_paragraph_ids()
+            external_ids = admitted_external_paragraph_ids()
+            coverage_met = (
+                len(actionable_ids) >= coverage_floor
+                and len(external_ids) >= external_floor
+            )
+            diagnostics["coverage_target_met"] = coverage_met
+            diagnostics["coverage_target_shortfall_count"] = max(
+                0,
+                coverage_floor - len(actionable_ids),
+            )
+            diagnostics["external_coverage_target_shortfall_count"] = max(
+                0,
+                external_floor - len(external_ids),
+            )
+            # Compatibility alias for existing trace consumers.  The percentage
+            # is a planning/observability target, not a universal semantic
+            # contract: documents differ, and admitted hypotheses must continue
+            # to Search even when a bounded LLM closure lands slightly below it.
+            diagnostics["coverage_floor_contract_met"] = coverage_met
 
     updates: dict[str, list[Hypothesis]] = {
         row.argument_id: [] for row in eligible
@@ -914,10 +1857,8 @@ def propose_hypotheses(
             seen_hypothesis_ids.add(hypothesis.hypothesis_id)
             updates.setdefault(owner_key, []).append(hypothesis)
 
-    diagnostics["external_candidate_promotion_count"] = _promote_external_candidates(
-        updates,
-        target_count=external_soft_min,
-    )
+    # Admission quality, never a quota, decides whether Search receives a task.
+    diagnostics["external_candidate_promotion_count"] = 0
 
     external_rows = [
         hypothesis
@@ -936,9 +1877,10 @@ def propose_hypotheses(
     covered = {row.paragraph_id for row in all_rows}
     diagnostics["generated_external_hypothesis_count"] = len(external_rows)
     diagnostics["target_external_hypothesis_count"] = len(external_rows)
-    diagnostics["external_primary_hypothesis_rate"] = (
+    diagnostics["external_hypotheses_per_eligible_paragraph"] = (
         len(external_rows) / len(content_rows) if content_rows else 0.0
     )
+    diagnostics["external_contract_count"] = len(external_rows)
     diagnostics["external_soft_target_unmet_count"] = max(
         0,
         external_soft_min - len(external_rows),
@@ -947,6 +1889,8 @@ def propose_hypotheses(
         {row.paragraph_id for row in external_rows}
     )
     diagnostics["generated_internal_hypothesis_count"] = len(internal_rows)
+    diagnostics["executable_internal_hypothesis_count"] = len(internal_rows)
+    diagnostics["executable_external_hypothesis_count"] = len(external_rows)
     diagnostics["generated_internal_hypothesis_paragraph_count"] = len(
         {row.paragraph_id for row in internal_rows}
     )
@@ -956,14 +1900,199 @@ def propose_hypotheses(
     uncovered_ids = sorted(content_ids - covered)
     diagnostics["primary_uncovered_paragraph_count"] = len(uncovered_ids)
     diagnostics["primary_uncovered_paragraph_ids"] = uncovered_ids
-    diagnostics["primary_uncovered_reasons"] = {
-        paragraph_id: "NO_EXACT_UNIQUE_VERIFICATION_CLAIM"
-        for paragraph_id in uncovered_ids
-    }
     diagnostics["alternative_external_hypothesis_count"] = 0
     diagnostics["proposal_rejection_reason_counts"] = dict(rejection_reasons)
+    diagnostics.update(summarize_step1_contracts(admitted_contracts))
+
+    normalization_names = (
+        "proposal_candidate_count",
+        "atomic_candidate_count",
+        "relation_preserved_candidate_count",
+        "relation_lost_candidate_count",
+        "keyword_only_candidate_count",
+        "internal_candidate_count",
+        "external_candidate_count",
+        "multi_intent_candidate_count",
+        "multi_intent_split_success_count",
+        "multi_intent_split_failure_count",
+        "internal_atomic_candidate_count",
+        "external_atomic_candidate_count",
+        "no_actionable_candidate_count",
+        "invalid_atomic_candidate_count",
+        "raw_query_rejection_count",
+        "html_query_rejection_count",
+        "writing_instruction_query_rejection_count",
+        "predecided_answer_rejection_count",
+        "relation_false_split_rejection_count",
+    )
+    for name in normalization_names:
+        diagnostics[name] = int(normalization_metrics.get(name, 0))
+    # Kept as an explicit alias for trace consumers introduced by Step 1.1.
+    diagnostics["atomic_candidate_created_count"] = diagnostics[
+        "atomic_candidate_count"
+    ]
+    diagnostics["candidate_count"] = diagnostics["proposal_candidate_count"]
+    diagnostics["invalid_candidate_count"] = diagnostics[
+        "invalid_atomic_candidate_count"
+    ]
+
+    contracts_by_paragraph: dict[str, list[HypothesisContract]] = {}
+    for contract in admitted_contracts:
+        contracts_by_paragraph.setdefault(contract.paragraph_id, []).append(contract)
+    proposal_paragraph_ids = {issue.paragraph_id for issue in candidate_issues}
+    executable_paragraph_ids = {row.paragraph_id for row in all_rows}
+    admitted_actionable_paragraph_ids = {
+        contract.paragraph_id
+        for contract in admitted_contracts
+        if contract.admission_status
+        in {
+            HypothesisAdmissionStatus.ADMITTED,
+            HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+        }
+    }
+    admitted_without_executable_ids = sorted(
+        admitted_actionable_paragraph_ids - executable_paragraph_ids
+    )
+    diagnostics["admitted_without_executable_hypothesis_count"] = len(
+        admitted_without_executable_ids
+    )
+    diagnostics["admitted_without_executable_hypothesis_ids"] = (
+        admitted_without_executable_ids
+    )
+    paragraph_resolution: dict[str, str] = {}
+    paragraph_metric_counts: Counter[str] = Counter()
+    unresolved_ids: list[str] = []
+    for paragraph_id in sorted(content_ids):
+        rows = contracts_by_paragraph.get(paragraph_id, [])
+        has_internal = any(
+            row.verification_route is HypothesisVerificationRoute.DOCUMENT_INTERNAL
+            and row.admission_status
+            in {
+                HypothesisAdmissionStatus.ADMITTED,
+                HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+            }
+            for row in rows
+        )
+        has_external = any(
+            row.verification_route is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
+            and row.admission_status is HypothesisAdmissionStatus.ADMITTED
+            for row in rows
+        )
+        has_no_action = any(
+            row.verification_route is HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT
+            or row.admission_status is HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT
+            for row in rows
+        )
+        has_invalid = any(
+            row.verification_route is HypothesisVerificationRoute.INVALID_HYPOTHESIS
+            or "INVALID_UNRECOVERABLE_PROPOSAL" in row.admission_reasons
+            for row in rows
+        )
+        if has_internal:
+            paragraph_metric_counts["paragraph_with_internal_contract_count"] += 1
+        if has_external:
+            paragraph_metric_counts["paragraph_with_external_contract_count"] += 1
+        if has_internal and has_external:
+            status = "HAS_MIXED_CONTRACTS"
+            paragraph_metric_counts["paragraph_with_mixed_contract_count"] += 1
+        elif has_external:
+            status = "HAS_EXTERNAL_CONTRACT"
+        elif has_internal:
+            status = "HAS_INTERNAL_CONTRACT"
+        elif has_no_action:
+            status = "NO_ACTIONABLE_DEFECT"
+            paragraph_metric_counts["paragraph_no_actionable_count"] += 1
+        elif has_invalid or paragraph_id in proposal_paragraph_ids:
+            status = "INVALID_UNRECOVERABLE"
+            paragraph_metric_counts["paragraph_invalid_count"] += 1
+            unresolved_ids.append(paragraph_id)
+        else:
+            status = "NO_CANDIDATE"
+            paragraph_metric_counts["paragraph_no_candidate_count"] += 1
+            unresolved_ids.append(paragraph_id)
+        paragraph_resolution[paragraph_id] = status
+    for name in (
+        "paragraph_with_internal_contract_count",
+        "paragraph_with_external_contract_count",
+        "paragraph_with_mixed_contract_count",
+        "paragraph_no_candidate_count",
+        "paragraph_no_actionable_count",
+        "paragraph_invalid_count",
+        "paragraph_unclassified_count",
+    ):
+        diagnostics[name] = int(paragraph_metric_counts.get(name, 0))
+    diagnostics["paragraph_no_actionable_defect_count"] = diagnostics[
+        "paragraph_no_actionable_count"
+    ]
+    diagnostics["paragraph_invalid_unrecoverable_count"] = diagnostics[
+        "paragraph_invalid_count"
+    ]
+    diagnostics["paragraph_explicitly_resolved_count"] = (
+        len(content_ids) - len(unresolved_ids)
+    )
+    diagnostics["paragraph_unresolved_count"] = len(unresolved_ids)
+    diagnostics["paragraph_unresolved_ids"] = unresolved_ids
+    diagnostics["paragraph_resolution_reasons"] = paragraph_resolution
+    diagnostics["primary_uncovered_reasons"] = {
+        paragraph_id: paragraph_resolution[paragraph_id]
+        for paragraph_id in uncovered_ids
+    }
+
+    # Coverage gaps are paragraph-local after the single bounded recovery.
+    # Preserve every valid hypothesis and the rejected/unresolved contracts so
+    # Search can process the good owners and the common Paragraph Judgment can
+    # still diagnose every paragraph.  Escalating one model-owned omission to a
+    # graph-level exception discarded all valid work and made the entire job
+    # depend on perfect coverage from one completion.
+    diagnostics["hypothesis_coverage_complete"] = not unresolved_ids
+    diagnostics["hypothesis_coverage_degraded_count"] = int(bool(unresolved_ids))
+    if unresolved_ids:
+        diagnostics["errors"] = [
+            *list(diagnostics["errors"]),
+            {
+                "error": "HYPOTHESIS_COVERAGE_INCOMPLETE_AFTER_BOUNDED_RECOVERY",
+                "owner_ids": list(unresolved_ids),
+                "owner_reasons": {
+                    paragraph_id: paragraph_resolution[paragraph_id]
+                    for paragraph_id in unresolved_ids
+                },
+            },
+        ]
+
+    external_candidate_count = int(
+        diagnostics.get("external_hypothesis_candidate_count", 0)
+    )
+    external_admitted_count = int(
+        diagnostics.get("external_hypothesis_admitted_count", 0)
+    )
+    diagnostics["external_hypothesis_admission_rate"] = (
+        external_admitted_count / external_candidate_count
+        if external_candidate_count
+        else 0.0
+    )
+    diagnostics["paragraph_external_coverage_rate"] = (
+        int(diagnostics["paragraph_with_external_contract_count"])
+        / len(content_rows)
+        if content_rows
+        else 0.0
+    )
+    recall_collapse = int(
+        external_candidate_count > 0 and external_admitted_count == 0
+    )
+    diagnostics["hypothesis_external_recall_collapse_count"] = recall_collapse
+    if recall_collapse:
+        diagnostics["errors"] = [
+            *list(diagnostics["errors"]),
+            {
+                "error": "HYPOTHESIS_EXTERNAL_RECALL_COLLAPSE",
+                "external_hypothesis_candidate_count": external_candidate_count,
+            },
+        ]
 
     return HypothesisGenerationOutcome(
         hypotheses=updates,
+        contracts=admitted_contracts,
+        candidate_issues=candidate_issues,
+        atomic_candidates=atomic_candidates,
         diagnostics=diagnostics,
     )

@@ -201,18 +201,26 @@ def build_node_chat_model(
     """
 
     cfg = resolve_node_llm(node)
+    node_name = node.upper()
     resolved_key = api_key or cfg.api_key
     if not resolved_key:
         raise RuntimeError(
             f"{node.upper()}_LLM_KEY / DASHSCOPE_API_KEY 均未设置,请检查 .env"
             f"(子智能体 {node.upper()} 经 resolve_node_llm 回退主智能体 key)"
         )
+    resolved_timeout = timeout
+    if node_name == "HYPOTHESIS" and timeout == 120.0:
+        raw_timeout = os.environ.get("HYPOTHESIS_LLM_TIMEOUT_SECONDS", "300")
+        try:
+            resolved_timeout = max(300.0, float(raw_timeout))
+        except ValueError:
+            resolved_timeout = 300.0
     kwargs: dict[str, Any] = {
         "model": _normalize_model_name(model or cfg.model),
         "base_url": base_url or cfg.base_url,
         "api_key": SecretStr(resolved_key),
         "temperature": temperature,
-        "timeout": timeout,
+        "timeout": resolved_timeout,
         "max_retries": max_retries,
     }
     if max_tokens is not None:

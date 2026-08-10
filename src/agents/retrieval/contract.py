@@ -113,6 +113,7 @@ class RetrievalDiagnostics(BaseModel):
     ai_search_source_bundle_count: int = 0
     ai_search_fallback_web_count: int = 0
     ai_search_unbundled_success_count: int = 0
+    ai_search_native_include_task_count: int = 0
     ai_search_provider_errors: list[dict[str, Any]] = Field(default_factory=list)
     search_rewrite_bundle_count: int = 0
     retrieval_internal_judgment_call_count: int = 0
@@ -144,6 +145,22 @@ class RetrievalDiagnostics(BaseModel):
     blacklisted_source_rejection_count: int = 0
     source_applicability_rejection_count: int = 0
     source_applicability_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
+    verified_evidence_packet_count: int = 0
+    verified_claim_count: int = 0
+    writable_claim_count: int = 0
+    support_only_claim_count: int = 0
+    reference_only_claim_count: int = 0
+    rejected_claim_count: int = 0
+    source_summary_claim_count: int = 0
+    answer_supported_claim_count: int = 0
+    query_restatement_rejected_count: int = 0
+    query_restatement_used_as_evidence_count: int = 0
+    scope_mismatch_used_as_writable_count: int = 0
+    scope_mismatch_citation_obligation_count: int = 0
+    ungrounded_external_claim_used_count: int = 0
+    judgment_problem_pass_conflict_count: int = 0
+    evidence_action_conflict_count: int = 0
+    external_factual_action_missing_url_count: int = 0
     judge_batch_count: int = 0
     legacy_judge_call_count: int = 0
     gap_retrieval_count: int = 0
@@ -580,10 +597,11 @@ def map_retrieval_diagnostics(
         search_rewrite_bundle_count=int(
             metrics.get("search_rewrite_bundle_count", 0)
         ),
+        # Public compatibility field: only a real conventional Web provider
+        # call may increment it. Bocha AI Search is never projected as Web.
         web_search_call_count=max(
             int(calls.get("web_search", 0)),
             int(metrics.get("web_search_call_count", 0)),
-            int(metrics.get("ai_search_success_count", 0)),
         ),
         web_fetch_call_count=int(calls.get("web_fetch", 0)),
         kb_call_count=int(calls.get("public_kb_retrieve", 0))
@@ -790,6 +808,57 @@ def _forward_target_text(argument: Argument, paragraph: ParagraphRecord) -> str:
         return anchor
     return ""
 
+def _external_verification_query(hypothesis: Hypothesis) -> str:
+    """Build the provider query from the External Hypothesis contract.
+
+    ``source_claim`` remains the proposition Judgment must decide.  It must not
+    displace the separately generated verification question at the provider
+    boundary, otherwise long paragraphs degrade into truncated keyword lists.
+    """
+
+    contract = hypothesis.contract
+    question = (
+        str(contract.verification_question or "").strip()
+        if contract is not None
+        else ""
+    )
+    seed = (
+        str(contract.search_query or "").strip()
+        if contract is not None and contract.search_query
+        else str(hypothesis.verification_query or "").strip()
+    )
+    scope_values: list[str] = []
+    if contract is not None:
+        scope = contract.required_scope
+        for field in (
+            "region",
+            "professional_field",
+            "education_level",
+            "institution_type",
+            "document_type",
+        ):
+            value = str(getattr(scope, field, "") or "").strip()
+            if value and value.casefold() != "any" and value not in scope_values:
+                scope_values.append(value)
+    measures = list(
+        dict.fromkeys(
+            re.findall(
+                r"\d+(?:\.\d+)?\s*(?:%|学分|学时|课时|小时|周|月|年|人|次)",
+                hypothesis.source_claim or hypothesis.text,
+                re.I,
+            )
+        )
+    )
+    if not question:
+        question = seed or str(hypothesis.verification_query or hypothesis.text).strip()
+    details = " ".join([*scope_values, *measures, seed]).strip()
+    query = question.rstrip("。！？? ") + "？"
+    if details:
+        query += f" 核验范围与检索线索：{details}。"
+    query += " 请直接返回可核验事实和权威来源，不要反问。"
+    return re.sub(r"\s+", " ", query).strip()[:500]
+
+
 def build_search_agent_payload(
     argument_tree: list[Argument],
     hypotheses: dict[str, list[Hypothesis]],
@@ -894,9 +963,7 @@ def build_search_agent_payload(
                         f"{record.paragraph_id!r}"
                     )
                 adjudication_claim = hypothesis.text
-                retrieval_query = (
-                    hypothesis.verification_query or hypothesis.text
-                )
+                retrieval_query = _external_verification_query(hypothesis)
                 reverse_items.append(
                     ReverseItem(
                         item_id=hypothesis.hypothesis_id,
@@ -924,7 +991,7 @@ def build_search_agent_payload(
                         f"argument_id={hypothesis.argument_id!r}"
                     )
             adjudication_claim = hypothesis.text
-            retrieval_query = hypothesis.verification_query or hypothesis.text
+            retrieval_query = _external_verification_query(hypothesis)
             reverse_items.append(
                 ReverseItem(
                     item_id=hypothesis.hypothesis_id,

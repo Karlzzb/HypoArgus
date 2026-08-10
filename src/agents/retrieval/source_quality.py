@@ -13,7 +13,13 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from domain import AISearchEvidenceBundle, ParagraphRecord, SessionContext
+from domain import (
+    AISearchEvidenceBundle,
+    ClaimType,
+    EvidenceClaimAdmission,
+    ParagraphRecord,
+    SessionContext,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +93,24 @@ _LOWER_EDUCATION_MARKERS = (
     "bachelor degree",
 )
 _OFFICIAL_DOMAIN_SUFFIXES = (".gov.cn", ".edu.cn")
+_QUESTION_ANSWER_MARKERS = (
+    "查看答案",
+    "点击查看答案",
+    "搜题",
+    "相关的问题",
+    "题库",
+    "试题答案",
+    "question and answer",
+    "answer key",
+)
+_NORMATIVE_CLAIM_TYPES = frozenset(
+    {
+        ClaimType.EXTERNAL_COMPLIANCE,
+        ClaimType.NORMATIVE_REQUIREMENT,
+        ClaimType.PROGRAM_CONFIGURATION,
+        ClaimType.EXTERNAL_QUANTIFIED_CLAIM,
+    }
+)
 
 
 def _normalized(value: object) -> str:
@@ -129,7 +153,62 @@ def web_source_blacklist_reason(source: Any) -> str | None:
     for value in WEB_SOURCE_BLACKLIST["title_keywords"]:
         if _normalized(value) and _normalized(value) in title:
             return f"TITLE_KEYWORD:{_normalized(value)}"
+    body = _source_text(source)
+    matched_qa_markers = sum(marker in body for marker in _QUESTION_ANSWER_MARKERS)
+    if matched_qa_markers >= 2:
+        return "CONTENT_TYPE:QUESTION_ANSWER"
     return None
+
+
+def source_authority_type(source: Any) -> str:
+    """Classify source authority without treating a suffix as sufficient proof."""
+
+    host = _source_host(source)
+    text = _source_text(source)
+    if host == "gov.cn" or host.endswith(".gov.cn"):
+        return "MINISTRY" if any(x in text for x in ("教育部", "国务院", "部委")) else "LOCAL_AUTHORITY"
+    if host == "edu.cn" or host.endswith(".edu.cn"):
+        return "UNIVERSITY"
+    if any(marker in text for marker in ("国家标准", "行业标准", "标准化管理委员会")):
+        return "STANDARD_BODY"
+    if any(marker in text for marker in ("官方文档", "技术文档", "产品文档")):
+        return "FIRST_PARTY"
+    return "OTHER"
+
+
+def source_claim_admission(
+    source: Any,
+    *,
+    claim_type: ClaimType,
+) -> tuple[EvidenceClaimAdmission, str, str]:
+    """Return claim-level write admission, authority type and stable reason."""
+
+    blacklist_reason = web_source_blacklist_reason(source)
+    authority = source_authority_type(source)
+    if blacklist_reason is not None:
+        return EvidenceClaimAdmission.REJECTED, authority, blacklist_reason
+    text = _source_text(source)
+    if any(marker in text for marker in ("广告", "营销", "推广", "软文")):
+        return EvidenceClaimAdmission.REFERENCE_ONLY, authority, "MARKETING_OR_PROMOTIONAL"
+    if claim_type in _NORMATIVE_CLAIM_TYPES and authority not in {
+        "MINISTRY",
+        "LOCAL_AUTHORITY",
+        "UNIVERSITY",
+        "STANDARD_BODY",
+    }:
+        return (
+            EvidenceClaimAdmission.REFERENCE_ONLY,
+            authority,
+            "INSUFFICIENT_AUTHORITY_FOR_NORMATIVE_CHANGE",
+        )
+    if claim_type is ClaimType.EMPIRICAL_OUTCOME and authority == "OTHER":
+        scholarly = any(
+            marker in text
+            for marker in ("doi", "期刊", "学报", "研究院", "研究所", "论文")
+        )
+        if not scholarly:
+            return EvidenceClaimAdmission.REFERENCE_ONLY, authority, "NO_PRIMARY_ACADEMIC_SOURCE"
+    return EvidenceClaimAdmission.WRITABLE, authority, "ADMITTED"
 
 
 def source_applicability_reason(
@@ -274,6 +353,8 @@ __all__ = [
     "WEB_SOURCE_BLACKLIST",
     "SourceFilterMetrics",
     "filter_web_bundle_sources",
+    "source_authority_type",
+    "source_claim_admission",
     "source_applicability_reason",
     "web_source_blacklist_reason",
 ]

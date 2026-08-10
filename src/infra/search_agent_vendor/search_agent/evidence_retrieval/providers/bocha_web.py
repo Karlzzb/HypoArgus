@@ -27,6 +27,17 @@ from ..schemas import (
 )
 
 
+AI_SEARCH_ALLOWED_INCLUDE = (
+    "gov.cn", "政务", "edu.cn", "ac.cn", "org.cn", "mil.cn", "net.cn", "公益",
+    "bj.cn", "sh.cn", "tj.cn", "cq.cn", "he.cn", "sx.cn", "nm.cn", "ln.cn",
+    "jl.cn", "hl.cn", "js.cn", "zj.cn", "ah.cn", "fj.cn", "jx.cn", "sd.cn",
+    "ha.cn", "hb.cn", "hn.cn", "gd.cn", "hi.cn", "sc.cn", "gz.cn", "yn.cn",
+    "sn.cn", "gs.cn", "qh.cn", "tw.cn", "gx.cn", "xz.cn", "nx.cn", "xj.cn",
+    "hk.cn", "mo.cn",
+)
+AI_SEARCH_INCLUDE = "|".join(AI_SEARCH_ALLOWED_INCLUDE)
+
+
 class BochaWebSearchClient:
     """Use conventional Bocha Web Search only as the AI-empty/error fallback."""
 
@@ -441,8 +452,10 @@ class BochaWebSearchClient:
                     # search snippet, while still bounding prompt size.
                     content=content[: self.config.bocha_summary_max_chars],
                     metadata={
+                        "provider_source_id": str(row.get("id") or "").strip(),
                         "rank": rank,
                         "site_name": str(row.get("siteName") or "").strip(),
+                        "site_icon": str(row.get("siteIcon") or row.get("icon") or "").strip(),
                         "published_at": row.get("datePublished")
                         or row.get("published_at"),
                         "crawled_at": row.get("dateLastCrawled")
@@ -655,6 +668,7 @@ class BochaAISearchClient(BochaWebSearchClient):
             "count": self.config.bocha_ai_search_count,
             "answer": self.config.bocha_ai_search_answer,
             "stream": False,
+            "include": AI_SEARCH_INCLUDE,
         }
         base_diagnostic: dict[str, Any] = {
             "provider": "bocha_ai",
@@ -664,6 +678,8 @@ class BochaAISearchClient(BochaWebSearchClient):
             "ai_search_failure": True,
             "request_path": self.config.bocha_ai_search_path,
             "answer_requested": bool(self.config.bocha_ai_search_answer),
+            "ai_search_include_applied": True,
+            "ai_search_include_entry_count": len(AI_SEARCH_ALLOWED_INCLUDE),
         }
         response: httpx.Response | None = None
         last_error: Exception | None = None
@@ -835,6 +851,9 @@ class BochaAISearchClient(BochaWebSearchClient):
                 "site_name": row.metadata.get("site_name", ""),
                 "published_at": row.metadata.get("published_at"),
                 "crawled_at": row.metadata.get("crawled_at"),
+                "display_url": row.metadata.get("display_url", ""),
+                "site_icon": row.metadata.get("site_icon", ""),
+                "provider_source_id": row.metadata.get("provider_source_id", ""),
             }
             source_rows.append(source_row)
             row.metadata.update(
@@ -872,6 +891,8 @@ class BochaAISearchClient(BochaWebSearchClient):
             "ai_search_answer_only": bool(answer and not normalized),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
             "provider_availability": "AVAILABLE",
+            "ai_search_include_applied": True,
+            "ai_search_include_entry_count": len(AI_SEARCH_ALLOWED_INCLUDE),
         }
         self.diagnostics_by_query[diagnostic_key] = diagnostic
         return normalized

@@ -12,6 +12,7 @@ __all__ = [
     "InternalCalculationResult",
     "InternalCalculationStatus",
     "calculate_internal_claim",
+    "format_corrected_value",
 ]
 
 
@@ -241,3 +242,22 @@ def calculate_internal_claim(
         status=InternalCalculationStatus.UNCOMPUTABLE,
         reason="当前段落缺少可唯一确定的分项、合计或计算口径",
     )
+
+
+def format_corrected_value(result: InternalCalculationResult) -> str:
+    """Format the deterministically recomputed correct value for a map entry's ``delta_fact``.
+
+    Returns an empty string when the result is not INCONSISTENT or has no
+    ``expected_value`` (UNCOMPUTABLE path).  The caller should only call this
+    for INCONSISTENT results; the guard is a safety belt.
+    """
+
+    if result.status is not InternalCalculationStatus.INCONSISTENT:
+        return ""
+    expected = result.expected_value
+    if expected is None:
+        return ""
+    unit = result.unit or ""
+    if unit:
+        return f"{expected:g}{unit}"
+    return f"{expected:g}"

@@ -17,6 +17,11 @@ from agents.rewrite_loop.contract import (
     RewriteMapEvidenceKind,
     RewriteMetadata,
 )
+from agents.verification.internal_calculator import (
+    InternalCalculationStatus,
+    calculate_internal_claim,
+    format_corrected_value,
+)
 from domain import (
     AISearchEvidenceBundle,
     Argument,
@@ -390,6 +395,33 @@ def _markers(text: str) -> set[str]:
     return {match.group(1) for match in _CITATION_MARKER_RE.finditer(text or "")}
 
 
+def _arithmetic_delta_matches(
+    delta_fact: str,
+    calc_result: "InternalCalculationResult",
+) -> bool:
+    """Return True when ``delta_fact`` encodes the same numeric value as the
+    calculator's ``expected_value``.
+
+    Uses numeric comparison (abs_tol=0.05) rather than substring search to
+    avoid false positives such as "9学分" ⊆ "99学分".
+    Returns True (conservative pass) when either value cannot be extracted.
+    """
+
+    import math as _math
+
+    expected = calc_result.expected_value
+    if expected is None:
+        return True
+    number_match = re.search(r"(\d+(?:\.\d+)?)", delta_fact)
+    if number_match is None:
+        return True
+    try:
+        stated = float(number_match.group(1))
+    except ValueError:
+        return True
+    return _math.isclose(expected, stated, abs_tol=0.05)
+
+
 def _entry_is_trivial(entry: RewriteMapEntry) -> bool:
     """A trivial entry changes nothing (no delta and no real rephrasing)."""
 
@@ -405,6 +437,7 @@ def _validate_rewrite_map(
     *,
     decision: ParagraphJudgmentDecision,
     sources: list[Source],
+    paragraph_text: str = "",
 ) -> _GateResult:
     """Plan-gate: forward-check the declared map against the eligibility boundary.
 
@@ -442,10 +475,35 @@ def _validate_rewrite_map(
                     bound_evidence_id=entry.bound_evidence_id,
                     delta_fact=entry.delta_fact,
                 )
-        else:  # INTERNAL_ARITHMETIC — stub branch (issue #17 fills the calculator).
-            # internal entries carry no citation marker.
+        else:  # INTERNAL_ARITHMETIC (issue #17): rerun calculator to verify delta_fact.
+            # internal entries must carry no citation marker.
             if _markers(entry.new_phrasing):
                 return _GateResult("MARKER_MISMATCH", "INTERNAL_HAS_MARKER")
+            # Rerun the deterministic calculator to verify map声称值 == 重算值.
+            # Skip when delta_fact is empty (UNCOMPUTABLE path accepted as-is).
+            if entry.delta_fact.strip() and paragraph_text:
+                calc = calculate_internal_claim(
+                    rewrite_map.paragraph_id,
+                    entry.original_span,
+                    paragraph_text,
+                )
+                if calc.status is InternalCalculationStatus.INCONSISTENT:
+                    # Compare numerically: extract the leading float from both strings
+                    # so that "9学分" ≠ "99学分" (substring check is unreliable here).
+                    if not _arithmetic_delta_matches(entry.delta_fact, calc):
+                        return _GateResult(
+                            "DELTA_NOT_IN_SNIPPET",
+                            "ARITHMETIC_DELTA_MISMATCH",
+                            delta_fact=entry.delta_fact,
+                        )
+                elif calc.status is InternalCalculationStatus.CONSISTENT:
+                    # Map claims an arithmetic fix but calculator says it's consistent
+                    # — the entry is fabricated; reject it.
+                    return _GateResult(
+                        "DELTA_NOT_IN_SNIPPET",
+                        "ARITHMETIC_CONSISTENT_NO_FIX_NEEDED",
+                        delta_fact=entry.delta_fact,
+                    )
     # ⑥ at least one non-trivial entry.
     if not any(not _entry_is_trivial(entry) for entry in rewrite_map.entries):
         return _GateResult("MAP_INSUBSTANTIVE", "MAP_INSUBSTANTIVE")
@@ -876,7 +934,10 @@ def rewrite_paragraphs(
                 if rewrite_map.honest_empty or not rewrite_map.entries:
                     return _downgrade("HONEST_EMPTY_KEEP", called_flag=True)
                 gate = _validate_rewrite_map(
-                    rewrite_map, decision=decision, sources=sources
+                    rewrite_map,
+                    decision=decision,
+                    sources=sources,
+                    paragraph_text=paragraph.original_content,
                 )
                 if gate.reason is None:
                     approved_map = rewrite_map

@@ -525,6 +525,8 @@ def apply_evidence_decisions(
     citations: dict[str, list[Source]],
     decisions: dict[str, EvidenceDecision],
     paragraph_list: list[ParagraphRecord],
+    *,
+    session_context: SessionContext | None = None,
 ) -> JudgmentOutcome:
     """Deterministically apply SearchAgent decisions, then Merge/Impact/Consistency.
 
@@ -814,6 +816,9 @@ def apply_evidence_decisions(
         updated_decisions,
         paragraph_list,
         all_hypotheses=updated_hypotheses,
+        program_context=(
+            session_context.program_context if session_context is not None else None
+        ),
     )
     return JudgmentOutcome(
         argument_tree=final,

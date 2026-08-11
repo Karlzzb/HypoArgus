@@ -49,6 +49,7 @@ from domain import (
     RewriteMode,
     RewritePolicy,
     VerificationRoute,
+    ProgramContext,
 )
 from infra.retrieval import Source
 
@@ -83,6 +84,158 @@ def _accepted_sources(sources: list[Source]) -> dict[str, Source]:
         for source in sources
         if source.admission_status == "ACCEPTED"
     }
+
+
+# ---------------------------------------------------------------------------
+# #18: 确定性错域过滤
+# 只丢冲突型错域；不要求"必须提及实体"（防饿死）。
+# 三类：教育层次冲突（本科 query 撞明显中职/专科口径）、
+#        地区冲突（employment_region 有值且结果明确属他地）、
+#        法律咨询/民事诉讼站点。
+# ---------------------------------------------------------------------------
+
+# 明显中职/专科关键词（仅当本段文档为本科且结果以这些词开头/主讲时才丢）
+_LOWER_EDU_LEVEL_TOKENS: frozenset[str] = frozenset(
+    {
+        "中职", "中等职业", "职业技术学校", "技工学校", "技工院校",
+        "高职", "高等职业", "专科", "专科学校",
+    }
+)
+
+# 法律咨询/民事诉讼站点（hostname 关键词，精确匹配，不误杀法学院）
+_LEGAL_CONSULT_HOSTS: frozenset[str] = frozenset(
+    {
+        "64365.com", "law110.com", "lawtime.cn", "110.com",
+        "lawyers.com.cn", "chinacourt.org",
+        "itslaw.com", "lawyee.com",
+    }
+)
+
+# 法律咨询 URL path 关键词（宽松止损：只丢明确的咨询/律所路径）
+_LEGAL_CONSULT_PATH_TOKENS: frozenset[str] = frozenset(
+    {"zixun", "律师", "法律咨询", "民事诉讼"}
+)
+
+# 已知的"本科"文档标识词；presence in snippet/title 视为本科口径结果
+_UG_LEVEL_TOKENS: frozenset[str] = frozenset({"本科", "普通本科", "学士"})
+
+
+def _text_has_any(text: str, tokens: frozenset[str]) -> bool:
+    return any(tok in text for tok in tokens)
+
+
+def _is_conflicting_domain_source(
+    source: Source,
+    *,
+    program_context: ProgramContext | None,
+) -> bool:
+    """Return True when the source conflicts with the document's domain context.
+
+    Rules (all deterministic, no LLM):
+
+    1. **Legal-consult sites** — hostname or path contains a legal-consult
+       marker.  These never belong in curriculum-revision evidence.
+
+    2. **Education-level clash** — if the document is a undergraduate programme
+       (``program_context`` present and ``major_name`` / ``scheme_name`` does
+       NOT explicitly say 中职/专科), and the source snippet/title *primarily*
+       describes 中职/专科/技工 content (i.e., the token appears at the very
+       start or dominates the title), discard it.
+       Guard: if the token also co-occurs with 本科/普通本科, assume the source
+       is comparing the two tiers and keep it (比较语境).
+
+    3. **Region clash** — if ``program_context.employment_region`` is set and
+       the snippet/title's first clause explicitly names a *different* province
+       or city (exact token match), discard it.
+       Guard: keep sources that do NOT mention any region (region-neutral).
+    """
+    snippet = (source.snippet or "").strip()
+    title = (source.title or "").strip()
+    locator = (source.locator or "").strip()
+    combined_text = f"{title} {snippet}"
+
+    # ── Rule 1: legal-consult hostname / path ─────────────────────────────
+    host = (urlparse(locator).hostname or "").casefold()
+    path = (urlparse(locator).path or "").casefold()
+    if any(lh in host for lh in _LEGAL_CONSULT_HOSTS):
+        return True
+    # Path-token check only applies to non-authoritative hosts: edu.cn / gov.cn
+    # sites may legitimately contain legal-topic paths (e.g., law school courses).
+    _is_edu_gov = host.endswith(".edu.cn") or host.endswith(".gov.cn")
+    if not _is_edu_gov and _text_has_any(path, _LEGAL_CONSULT_PATH_TOKENS):
+        return True
+    if "法律咨询" in combined_text and "律师" in combined_text and not _is_edu_gov:
+        return True
+
+    # ── Rule 2: education-level clash ─────────────────────────────────────
+    # Only apply when the document is plausibly undergraduate.
+    is_ug_doc = program_context is not None and not _text_has_any(
+        (program_context.scheme_name or "") + (program_context.major_name or ""),
+        _LOWER_EDU_LEVEL_TOKENS,
+    )
+    if is_ug_doc:
+        for tok in _LOWER_EDU_LEVEL_TOKENS:
+            if tok in combined_text:
+                # Guard: comparative context — result also mentions 本科
+                if _text_has_any(combined_text, _UG_LEVEL_TOKENS):
+                    break  # keep — it's comparing tiers
+                # The token must be prominent (title or first 80 chars of snippet)
+                prominent_text = title + " " + snippet[:80]
+                if tok in prominent_text:
+                    return True
+
+    # ── Rule 3: region clash ──────────────────────────────────────────────
+    region = (
+        (program_context.employment_region or "").strip()
+        if program_context is not None
+        else ""
+    )
+    if region:
+        # Extract first 100 chars of snippet for region signal
+        lead = snippet[:100]
+        lead_title = title
+        # Known province/city abbreviations to check against
+        # Only discard when region tokens from *another* region appear prominently
+        # and our own region is NOT present.
+        # Simple heuristic: pick single-char province abbreviations from the
+        # region string vs the snippet — too fragile.  Instead: if the snippet
+        # clearly starts with "XX省" / "XX市" and that province/city is NOT
+        # a substring of `region`, mark conflicting.
+        import re as _re
+        region_lead_match = _re.match(r"^([^\s，、。：:（(]{2,4}(?:省|市|自治区|特别行政区))", lead)
+        title_region_match = _re.match(r"^([^\s，、。：:（(]{2,4}(?:省|市|自治区|特别行政区))", lead_title)
+        for rm in (region_lead_match, title_region_match):
+            if rm:
+                found_region = rm.group(1)
+                # If found region is not a substring of our employment_region, it's foreign
+                if found_region not in region and region not in found_region:
+                    return True
+
+    return False
+
+
+def _apply_domain_filter(
+    sources: list[Source],
+    *,
+    program_context: ProgramContext | None,
+) -> tuple[list[Source], int]:
+    """Return (kept_sources, filtered_count).
+
+    Filtered sources are those identified as conflicting-domain by
+    ``_is_conflicting_domain_source``.  They are excluded from the returned
+    list; their count is reported for trace/audit purposes.
+    """
+    if program_context is None and True:
+        # Still apply Rule 1 (legal-consult) even without program_context.
+        pass
+    kept: list[Source] = []
+    filtered = 0
+    for src in sources:
+        if _is_conflicting_domain_source(src, program_context=program_context):
+            filtered += 1
+        else:
+            kept.append(src)
+    return kept, filtered
 
 
 def _authoritative_source(source: Source) -> bool:
@@ -860,6 +1013,7 @@ def compute_rewrite_eligibilities(
     paragraph_list: list[ParagraphRecord],
     *,
     all_hypotheses: dict[str, list[Hypothesis]] | None = None,
+    program_context: ProgramContext | None = None,
 ) -> tuple[list[RewriteEligibility], RewriteEligibilitySummary]:
     """Build the single hypothesis-driven rewrite plan.
 
@@ -869,7 +1023,26 @@ def compute_rewrite_eligibilities(
     inconclusive verdict selects a pre-declared source-closed cautious action.
     Refuted hypotheses remain auditable negative constraints.  No synthetic
     editorial rows or post-hoc coverage quota are created here.
+
+    ``program_context`` is used by the #18 conflicting-domain filter to
+    deterministically remove sources whose education level or region is
+    incompatible with the document being edited.  The filtered count is
+    reported in ``RewriteEligibilitySummary.domain_filtered_source_count``
+    for trace-level auditing.
     """
+
+    # ── #18: pre-filter citations for conflicting domain ──────────────────
+    total_domain_filtered = 0
+    if citations:
+        filtered_citations: dict[str, list[Source]] = {}
+        for key, srcs in citations.items():
+            kept, n_filtered = _apply_domain_filter(
+                srcs, program_context=program_context
+            )
+            filtered_citations[key] = kept
+            total_domain_filtered += n_filtered
+        citations = filtered_citations
+    # ──────────────────────────────────────────────────────────────────────
 
     paragraph_by_id = {row.paragraph_id: row for row in paragraph_list}
     heading_paths: dict[str, str] = {}
@@ -961,6 +1134,7 @@ def compute_rewrite_eligibilities(
         blocked_reason_counts=dict(blocked_counts),
         rewrite_mode_counts=dict(mode_counts),
         claim_direction_counts=dict(direction_counts),
+        domain_filtered_source_count=total_domain_filtered,
     )
 
 

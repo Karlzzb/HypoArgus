@@ -436,6 +436,8 @@ class RewriteEligibilitySummary(BaseModel):
     blocked_reason_counts: dict[str, int] = Field(default_factory=dict)
     rewrite_mode_counts: dict[str, int] = Field(default_factory=dict)
     claim_direction_counts: dict[str, int] = Field(default_factory=dict)
+    # #18: 确定性错域过滤计数——供 trace 文档量损失、决策是否升 LLM judge。
+    domain_filtered_source_count: int = 0
 
 
 class AISearchSource(BaseModel):

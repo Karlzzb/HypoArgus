@@ -1656,13 +1656,13 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
             actionable_internal_item_ids = {
                 item_id
                 for decision in decisions.values()
-                if decision.rewrite_required
+                if decision.rewrite_type is not None
                 for item_id in decision.internal_claim_ids
             }
             actionable_external_item_ids = {
                 item_id
                 for decision in decisions.values()
-                if decision.rewrite_required
+                if decision.rewrite_type is not None
                 and bool(decision.source_ids or decision.structured_result_ids)
                 for item_id in decision.external_task_ids
             }
@@ -1820,7 +1820,7 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
             surviving_actionable_item_ids = {
                 item_id
                 for decision in decisions.values()
-                if decision.rewrite_required
+                if decision.rewrite_type is not None
                 for item_id in (
                     *decision.internal_claim_ids,
                     *(
@@ -1862,10 +1862,10 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                     "judgment_decision_count": len(decisions),
                     "judgment_call_count": len(decisions),
                     "judgment_keep_count": sum(
-                        not decision.rewrite_required for decision in decisions.values()
+                        decision.rewrite_type is None for decision in decisions.values()
                     ),
                     "judgment_rewrite_count": sum(
-                        decision.rewrite_required for decision in decisions.values()
+                        decision.rewrite_type is not None for decision in decisions.values()
                     ),
                     "actionable_internal_item_count": len(
                         actionable_internal_item_ids
@@ -1874,7 +1874,7 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                         actionable_external_item_ids
                     ),
                     "actionable_item_to_rewrite_paragraph_count": sum(
-                        decision.rewrite_required
+                        (decision.rewrite_type is not None)
                         and bool(
                             set(decision.internal_claim_ids)
                             | set(decision.external_task_ids)

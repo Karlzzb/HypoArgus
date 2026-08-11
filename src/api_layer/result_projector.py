@@ -1968,26 +1968,17 @@ class DiagnosisResultProjector:
         legacy_revision_paragraph_ids: set[str] = set()
         for paragraph in paragraphs:
             paragraph_id = paragraph.paragraph_id
-            is_mandatory_rewrite = bool(
-                (judgment := paragraph_judgments.get(paragraph_id)) is not None
-                and judgment.rewrite_required
-                and judgment.rewrite_type is not None
-            )
             proposed_text = _sanitize_public_rewrite_text(
                 proposed.get(paragraph_id) or ""
             )
             if not proposed_text:
-                if is_mandatory_rewrite:
-                    raise ResultProjectionError(
-                        f"Judgment REWRITE 段落缺少零丢失 Rewrite 结果: {paragraph_id}"
-                    )
                 continue
             # Persisted jobs may contain proposals created before the current
             # quality gate. Never expose unchanged or punctuation-only text as
             # a user-visible revision, and never count it as successful.
             if _normalized_rewrite_text(
                 paragraph.original_content
-            ) == _normalized_rewrite_text(proposed_text) and not is_mandatory_rewrite:
+            ) == _normalized_rewrite_text(proposed_text):
                 continue
             metadata = rewrite_metadata.get(paragraph_id)
             is_direct_rewrite = bool(
@@ -2168,17 +2159,13 @@ class DiagnosisResultProjector:
                 )
             )
 
-        mandatory_rewrite_ids = {
-            paragraph_id
-            for paragraph_id, judgment in paragraph_judgments.items()
-            if judgment.rewrite_required and judgment.rewrite_type is not None
-        }
+        mandatory_rewrite_ids = set(proposed.keys())
         missing_revision_ids = mandatory_rewrite_ids.difference(
             revision_by_paragraph
         )
         if missing_revision_ids:
             raise ResultProjectionError(
-                "零丢失 Rewrite 不变量未闭合，缺少 Revision: "
+                "零丢失：proposed_rewrites 中的段落未生成 revision: "
                 f"{sorted(missing_revision_ids)}"
             )
 
@@ -2327,7 +2314,6 @@ class DiagnosisResultProjector:
             revision = revision_by_paragraph_id.get(paragraph_id)
             is_rewrite = bool(
                 judgment is not None
-                and judgment.rewrite_required
                 and judgment.rewrite_type is not None
             )
             is_fix = bool(
@@ -2466,7 +2452,7 @@ class DiagnosisResultProjector:
             if (
                 paragraph is None
                 or judgment is None
-                or judgment.rewrite_required
+                or judgment.rewrite_type is not None
             ):
                 continue
             title, content, used_fallback = _judgment_repair_pass_explanation(

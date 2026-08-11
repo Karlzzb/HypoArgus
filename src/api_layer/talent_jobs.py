@@ -1346,7 +1346,7 @@ class TalentProgramJobService:
             },
         )
         eligible_paragraphs = sum(
-            int(bool(getattr(value, "rewrite_required", False) if not isinstance(value, dict) else value.get("rewrite_required")))
+            int(bool(getattr(value, "rewrite_type", None) if not isinstance(value, dict) else value.get("rewrite_type")))
             for value in decisions.values()
         )
         planned = len(decisions)

@@ -557,7 +557,6 @@ class ParagraphJudgmentDecision(BaseModel):
     """
 
     paragraph_id: str
-    rewrite_required: bool = False
     rewrite_type: ParagraphJudgmentRewriteType | None = None
     diagnosis_title: str = ""
     diagnosis_content: str = ""

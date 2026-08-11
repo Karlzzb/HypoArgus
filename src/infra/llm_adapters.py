@@ -3211,13 +3211,7 @@ class QwenParagraphJudgmentLlmClient:
             if raw_type in {item.value for item in ParagraphJudgmentRewriteType}
             else None
         )
-        rewrite_required = str(row.get("rewrite_required") or "").lower() in {
-            "true",
-            "1",
-            "yes",
-        }
-        if raw_type == "KEEP" or rewrite_type is None:
-            rewrite_required = False
+        if raw_type == "KEEP":
             rewrite_type = None
 
         def values(value: Any) -> list[str]:
@@ -3253,7 +3247,6 @@ class QwenParagraphJudgmentLlmClient:
         has_answer = any((bundle.answer or "").strip() for bundle in ai_search_bundles)
         return ParagraphJudgmentDecision(
             paragraph_id=paragraph.paragraph_id,
-            rewrite_required=rewrite_required,
             rewrite_type=rewrite_type,
             diagnosis_title=str(row.get("diagnosis_title") or "").strip(),
             diagnosis_content=str(row.get("diagnosis_content") or "").strip(),

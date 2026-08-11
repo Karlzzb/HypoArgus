@@ -741,7 +741,6 @@ def rewrite_paragraphs(
         for paragraph in paragraph_list
         if (
             (decision := decisions.get(paragraph.paragraph_id)) is not None
-            and decision.rewrite_required
             and decision.rewrite_type is not None
         )
     ]

@@ -97,7 +97,6 @@ class FakeParagraphJudgmentLlmClient:
             )
         return ParagraphJudgmentDecision(
             paragraph_id=paragraph.paragraph_id,
-            rewrite_required=rewrite_type is not None,
             rewrite_type=rewrite_type,
             diagnosis_title=title,
             diagnosis_content=content,
@@ -1573,7 +1572,6 @@ def _fallback_decision(
         ) = _rewrite_explanation(paragraph, internal_claims, bundles, snapshots)
     return ParagraphJudgmentDecision(
         paragraph_id=paragraph.paragraph_id,
-        rewrite_required=rewrite_type is not None,
         rewrite_type=rewrite_type,
         diagnosis_title=diagnosis_title,
         diagnosis_content=diagnosis_content,
@@ -1775,7 +1773,7 @@ def judge_paragraphs(
             session_context=session_context,
         )
         rewrite_type = decision.rewrite_type
-        rewrite_required = bool(decision.rewrite_required and rewrite_type is not None)
+        rewrite_required = rewrite_type is not None
         decision_reason = decision.reason
         decision_basis = decision.basis
         has_selected_external_evidence = bool(
@@ -1801,7 +1799,6 @@ def judge_paragraphs(
             # that can leave a source-backed external task unchanged.  A model
             # may retain FACT_CORRECTION only for a clear contradiction; every
             # other source-backed external decision remains evidence-based.
-            rewrite_required = True
             rewrite_type = (
                 ParagraphJudgmentRewriteType.FACT_CORRECTION
                 if rewrite_type is ParagraphJudgmentRewriteType.FACT_CORRECTION
@@ -1820,7 +1817,6 @@ def judge_paragraphs(
             # cancel a final Search-backed REWRITE obligation.  Keep the
             # external route and let the single Rewrite call produce a
             # document-constrained candidate/fallback.
-            rewrite_required = True
             rewrite_type = (
                 rewrite_type
                 if rewrite_type
@@ -1846,9 +1842,8 @@ def judge_paragraphs(
             # For an EXTERNAL_SEARCH task, answer-only/filtered-out evidence
             # cannot authorize factual prose changes. It must not erase an
             # independent paragraph-internal item targeting the same paragraph.
-            if not rewrite_required and claims:
+            if rewrite_type is None and claims:
                 rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-                rewrite_required = True
             reason = " | ".join(
                 part
                 for part in (
@@ -1859,7 +1854,7 @@ def judge_paragraphs(
                     and rewrite_type
                     is ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
                     else "SAFE_REWRITE_WITH_EVIDENCE_WARNING"
-                    if rewrite_required
+                    if rewrite_type is not None
                     else "",
                 )
                 if part
@@ -1876,7 +1871,7 @@ def judge_paragraphs(
         ):
             # AI Search answer-only is a successful retrieval signal, but it
             # is not source-backed evidence for a factual rewrite.
-            if rewrite_required:
+            if rewrite_type is not None:
                 reason = " | ".join(
                     part
                     for part in (decision_reason, "NO_EXTERNAL_EVIDENCE_SAFE_REWRITE")
@@ -1885,14 +1880,12 @@ def judge_paragraphs(
                 rewrite_instruction = decision.rewrite_instruction
             elif claims:
                 rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-                rewrite_required = True
                 reason = " | ".join(
                     part for part in (decision_reason, "NO_EXTERNAL_EVIDENCE") if part
                 )
                 rewrite_instruction = decision.rewrite_instruction
             else:
                 rewrite_type = None
-                rewrite_required = False
                 reason = " | ".join(
                     part for part in (decision_reason, "NO_EXTERNAL_EVIDENCE") if part
                 )
@@ -1902,7 +1895,7 @@ def judge_paragraphs(
             rewrite_instruction = decision.rewrite_instruction
         internal_instruction_conflict_ids: list[str] = []
         non_executable_internal_claim_ids: list[str] = []
-        if rewrite_required:
+        if rewrite_type is not None:
             if bool(scope_contract.get("fact_closed")):
                 rewrite_instruction, internal_instruction_conflict_ids = (
                     _normalize_fact_closed_instruction(
@@ -1928,7 +1921,7 @@ def judge_paragraphs(
                     rewrite_instruction,
                     claims,
                 )
-        if rewrite_required:
+        if rewrite_type is not None:
             rewrite_instruction = " ".join(
                 part
                 for part in (
@@ -1937,7 +1930,7 @@ def judge_paragraphs(
                 )
                 if part
             )
-        if not rewrite_required:
+        if rewrite_type is None:
             # PASS explanation is downstream metadata for an already frozen
             # KEEP result; it is never an input to the decision.
             diagnosis_title, diagnosis_content, _ = _repair_pass_explanation(
@@ -2014,8 +2007,7 @@ def judge_paragraphs(
         return decision.model_copy(
             update={
                 "paragraph_id": paragraph_id,
-                "rewrite_required": rewrite_required,
-                "rewrite_type": rewrite_type if rewrite_required else None,
+                "rewrite_type": rewrite_type,
                 "diagnosis_title": diagnosis_title,
                 "diagnosis_content": diagnosis_content,
                 "revision_reason_plan": revision_reason_plan,

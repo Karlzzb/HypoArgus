@@ -1965,15 +1965,15 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                     ),
                     "judgment_decision_count": len(decisions),
                     "rewrite_required_paragraph_count": sum(
-                        int(value.rewrite_required) for value in decisions.values()
+                        int(value.rewrite_type is not None) for value in decisions.values()
                     ),
                     "external_evidence_rewrite_count": sum(
-                        value.rewrite_required
+                        (value.rewrite_type is not None)
                         and bool(value.source_ids or value.structured_result_ids)
                         for value in decisions.values()
                     ),
                     "internal_claim_rewrite_count": sum(
-                        value.rewrite_required
+                        (value.rewrite_type is not None)
                         and bool(value.internal_claim_ids)
                         and not bool(value.source_ids or value.structured_result_ids)
                         for value in decisions.values()

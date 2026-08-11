@@ -21,7 +21,6 @@ dependencies = [
     "requests",
     "ddgs",
     "python-dotenv",
-    "sentence-transformers>=3,<4",
     "pypdf>=4",
     "pyyaml>=6.0",
     "sqlalchemy>=2.0,<3",
@@ -50,7 +49,6 @@ dev = [
     "requests",
     "ddgs",
     "python-dotenv",
-    "sentence-transformers>=3,<4",
     "pypdf>=4",
     "pyyaml>=6.0",
     "sqlalchemy>=2.0,<3",
@@ -74,7 +72,16 @@ dev = [
 package-dir = {"" = "src"}
 include-package-data = true
 # 顶层裸模块（domain core 平铺于 src/ 根，不入子包）。
-py-modules = ["domain", "original_paragraphs", "partition", "status_machine", "tree_invariants"]
+py-modules = [
+    "domain",
+    "heading_normalize",
+    "image_details_strip",
+    "image_text_strip",
+    "original_paragraphs",
+    "partition",
+    "status_machine",
+    "tree_invariants",
+]
 
 [tool.setuptools.packages.find]
 # `src/` 发现主仓顶层裸包；`src/infra/search_agent_vendor/` 让 vendored 子智能体

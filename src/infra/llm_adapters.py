@@ -43,6 +43,8 @@ from agents.parser import (
 from agents.rewrite_loop.contract import (
     JudgmentActionExecutionEnvelope,
     ParagraphRewritePlan,
+    RewriteMap,
+    RewriteMapEnvelope,
 )
 from agents.rewrite_loop.loop import (
     AuditEnvelope,
@@ -3284,163 +3286,132 @@ class QwenParagraphJudgmentLlmClient:
 
 
 class QwenParagraphRewriteLlmClient:
-    """Single-call prose adapter for the simplified full-document Rewrite node."""
+    """plan→write split adapter for the simplified full-document Rewrite node.
+
+    Issue #16 splits the rewrite stage into two LLM calls:
+
+    * ``plan_rewrite`` — the **plan** call. Structured output
+      (``RewriteMapEnvelope``) via ``with_structured_output``; the thinking knob
+      (``enable_thinking`` / ``thinking_budget``) may be enabled on this call
+      because it carries the reasoning load.
+    * ``write_rewrite`` — the **write** call. Plain ``chat.invoke`` (no
+      structured output, thinking always off — ADR-0006 cost escape hatch).
+      Mechanically substitutes the approved map into the original paragraph.
+
+    ``rewrite_paragraph`` is kept as a binary-compatible single-pass wrapper
+    (plan→write, no retries) so legacy call sites that have not migrated to the
+    explicit plan/write seam keep working; the production orchestrator
+    (``rewrite_one``) calls ``plan_rewrite`` / ``write_rewrite`` directly so it
+    owns the plan-gate / write-gate retry loop.
+    """
 
     def __init__(
         self,
         chat_model: BaseChatModel,
         *,
+        enable_thinking: bool = False,
+        thinking_budget: int | None = None,
+        method: str = "function_calling",
         callbacks: list[Any] | None = None,
         metadata: dict[str, Any] | None = None,
         run_name: str = "paragraph_rewrite",
     ) -> None:
         self._chat = chat_model
+        self._enable_thinking = enable_thinking
+        self._thinking_budget = thinking_budget
+        self._method = method
         self._callbacks = list(callbacks) if callbacks else []
         self._metadata = dict(metadata) if metadata else {}
         self._run_name = run_name.strip() or "paragraph_rewrite"
+        self._plan_chain: Any = None
+        self._write_chain: Any = None
 
-    def rewrite_paragraph(
+    def _invoke_config(self, operation: str) -> dict[str, Any]:
+        config: dict[str, Any] = {}
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
+        if self._metadata:
+            config["metadata"] = self._metadata
+        config["run_name"] = f"{self._run_name}-{operation}"
+        return config
+
+    def _get_plan_chain(self) -> Any:
+        # Plan carries the reasoning load; thinking may be enabled.
+        if self._plan_chain is None:
+            bound: Any = self._chat
+            thinking = _thinking_extra_body(self._enable_thinking, self._thinking_budget)
+            if thinking is not None:
+                bound = bound.bind(extra_body=thinking)
+            self._plan_chain = bound.with_structured_output(
+                RewriteMapEnvelope, method=self._method
+            )
+        return self._plan_chain
+
+    def _get_write_chain(self) -> BaseChatModel:
+        # Write is mechanical execution; thinking is always off (ADR-0006).
+        return self._chat
+
+    def plan_rewrite(
         self,
         *,
         paragraph: ParagraphRecord,
         decision: ParagraphJudgmentDecision,
         sources: list[Source],
         session_context: SessionContext,
-        query_time_range: TimeRange,
-    ) -> str:
-        scope_contract = dict(
-            decision.metadata.get("evidence_scope_contract") or {}
+    ) -> RewriteMapEnvelope | None:
+        """Plan call: emit a structured ``RewriteMap`` for the paragraph.
+
+        Returns ``None`` only on a transport-level failure the caller treats as
+        an honest no-op (degrade to KEEP). An honest-empty map is an envelope
+        with ``map.honest_empty=True`` (or empty ``entries``), NOT ``None``.
+        """
+
+        # Deferred import avoids an import cycle between the rewrite package
+        # (whose ``__init__`` eagerly imports ``rewrite_paragraphs``) and this
+        # adapter module.
+        from agents.rewrite.plan_prompt import build_plan_prompt
+
+        prompt = build_plan_prompt(
+            paragraph=paragraph,
+            decision=decision,
+            sources=sources,
+            session_context=session_context,
         )
-        admitted_claims = [
-            dict(row)
-            for row in scope_contract.get("admitted_claims", [])
-            if isinstance(row, dict) and row.get("claim") and row.get("writable", True)
-        ]
-        claims_by_source: dict[str, list[str]] = {}
-        for row in admitted_claims:
-            source_id = str(row.get("source_id") or "")
-            if source_id:
-                claims_by_source.setdefault(source_id, []).append(
-                    str(row.get("claim") or "")
-                )
-        prompt = (
-            "You are the sole final Rewrite node. Your primary task is to produce one complete "
-            "revised Markdown paragraph, not a changed fragment, commentary, citations, URLs, or "
-            "analysis. Form the entire proposed_text first. It must retain the complete original "
-            "paragraph container and apply only the requested changes. Preserve the original "
-            "Markdown heading exactly, including its # markers, numbering, text, and line break, "
-            "unless the Judgment instruction explicitly requires a heading change. Preserve every "
-            "unaffected sentence, list item, table row/column, subsection, and their original order. "
-            "Do not shorten the paragraph by deleting unrelated content, and never return only the "
-            "edited sentence or item. Preserve list, table, and section structure unless a specific "
-            "structural change is requested. The edit must be substantive "
-            "and follow the judgment instruction. Preserve every protected constraint. Do not "
-            "invent facts not present in the provided evidence. Apply this precedence: hard "
-            "facts and API constraints; evidence and protected constraints; the accepted "
-            "Judgment decision; user_prompt; default editorial guidance. user_prompt is an "
-            "objective, never evidence. Only add facts stated in evidence_map or selected "
-            "structured_evidence and permitted by evidence_scope_contract; do not "
-            "extrapolate, turn general recommendations into mandatory local requirements, or "
-            "use unrelated evidence to change course configuration. Preserve factual attribution: "
-            "a source-specific institution, programme, population, regional policy, outcome, rate, "
-            "ratio, value, or requirement must remain attached to that source subject. Use it as "
-            "an external reference, comparative example, benchmark, or minimum unless the source "
-            "explicitly establishes the current programme, current region, or applicable national "
-            "scope. Do not turn another subject's result into this programme's achievement or local "
-            "mandatory requirement. An external procedure is only a reference practice and actual "
-            "implementation must follow the current institution's rules. Keep external numbers, "
-            "rates, ratios, thresholds, credits, class hours, durations, and staffing values attached "
-            "to their source case; do not make them local targets, minima, or obligations, and do not "
-            "weaken a stricter original local value. A national source supports only a national "
-            "requirement unless it explicitly establishes local applicability. One external case is "
-            "a reference, not proof of universal effectiveness. Keep the edit narrowly focused, and "
-            "Treat every forbidden_transfer and forbidden_atom in evidence_scope_contract as a hard "
-            "constraint. For a fact-closed DOCUMENT_INTERNAL rewrite, add no date, number, threshold, "
-            "region, education-level rule, institution, policy, management mechanism, or procedure "
-            "that is absent from the original paragraph. Structured evidence authorizes only its "
-            "returned_dimensions and allowed summaries; never infer an unreturned category or population. "
-            "emit no raw or empty citation placeholders in proposed_text such as [引用:1], 【引用2】, [Source: ], "
-            "（来源： ）, or 来源：. Only after the complete proposed_text has been formed, write a "
-            "secondary applied_change_summary in fluent Simplified Chinese that concisely describes "
-            "the changes actually present in proposed_text and the important content preserved. The "
-            "summary must normally be 80-180 Chinese characters, must not replace, "
-            "shorten, or compete with proposed_text and must not merely repeat the Judgment plan. "
-            "Use completed-action language only; do not write future plans such as 计划、建议后续、"
-            "拟通过 or 可考虑, and do not expose internal item numbers, hypothesis/task ids, "
-            "scenario/tool names, Redis keys, raw JSON, test-document names, or internal scheme "
-            "labels in applied_change_summary. Do not mention 候选、撤回高风险改动、Validator、"
-            "fallback、fact_closed、告警 or 校验子规则. Describe the final emitted text, not the "
-            "candidate-recovery path. Do not claim a heading/title changed unless proposed_text "
-            "actually changes it; do not claim supplementation, deletion, sentence splitting, number "
-            "restoration, or evidence insertion unless that operation is visible in proposed_text. "
-            "Return one strict JSON object with exactly proposed_text and applied_change_summary; "
-            "do not use a Markdown code block.\n\n"
-            + json.dumps(
-                {
-                    "paragraph": paragraph.original_content,
-                    "rewrite_type": decision.rewrite_type.value if decision.rewrite_type else "KEEP",
-                    "instruction": decision.rewrite_instruction,
-                    "basis": decision.basis,
-                    "diagnosis_title": decision.diagnosis_title,
-                    "diagnosis_content": decision.diagnosis_content,
-                    "revision_reason_plan": decision.revision_reason_plan,
-                    "revision_basis": decision.revision_basis,
-                    "protected_constraints": decision.protected_constraints,
-                    "sources": [
-                        {
-                            "source_id": source.source_id,
-                            "title": source.title,
-                            "admitted_claims": claims_by_source.get(source.source_id, []),
-                            "reference_only": not bool(
-                                claims_by_source.get(source.source_id)
-                            ),
-                            "url": source.locator,
-                        }
-                        for source in sources
-                    ],
-                    "evidence_map": [
-                        {
-                            "source_id": str(row.get("source_id") or ""),
-                            "supported_claim": str(row.get("claim") or "")[:700],
-                            "applicable_scope": {
-                                key: row.get(key)
-                                for key in (
-                                    "region",
-                                    "education_level",
-                                    "institution_type",
-                                    "policy_authority",
-                                    "professional_field",
-                                    "business_scenario",
-                                    "time_scope",
-                                    "sample_scope",
-                                    "returned_dimensions",
-                                )
-                                if row.get(key) not in (None, [], "")
-                            },
-                            "allowed_change": decision.rewrite_instruction,
-                        }
-                        for row in admitted_claims
-                    ],
-                    "structured_evidence": list(
-                        decision.metadata.get("structured_evidence", [])
-                    ),
-                    "evidence_scope_contract": scope_contract,
-                    "structured_result_ids": list(decision.structured_result_ids),
-                    "session_context": session_context.model_dump(mode="json"),
-                    "query_time_range": query_time_range.model_dump(mode="json"),
-                },
-                ensure_ascii=False,
-            )
-        )
-        config: dict[str, Any] = {"run_name": self._run_name}
-        if self._callbacks:
-            config["callbacks"] = self._callbacks
-        if self._metadata:
-            config["metadata"] = self._metadata
+        config = self._invoke_config("plan")
         try:
-            result = self._chat.invoke(prompt, config=config)
+            result = self._get_plan_chain().invoke(prompt, config=config)
         except TypeError:
-            result = self._chat.invoke(prompt)
+            result = self._get_plan_chain().invoke(prompt)
+        if isinstance(result, RewriteMapEnvelope):
+            return result
+        try:
+            return _invoke_json_fallback(
+                self._chat, prompt, RewriteMapEnvelope, config=config
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+    def write_rewrite(
+        self,
+        *,
+        rewrite_map: RewriteMap,
+        paragraph: ParagraphRecord,
+        sources: list[Source],
+    ) -> ParagraphRewriteText:
+        """Write call: mechanically execute the approved map into prose."""
+
+        from agents.rewrite.write_prompt import build_write_prompt
+
+        prompt = build_write_prompt(
+            paragraph=paragraph,
+            approved_map=rewrite_map,
+            sources=sources,
+        )
+        config = self._invoke_config("write")
+        try:
+            result = self._get_write_chain().invoke(prompt, config=config)
+        except TypeError:
+            result = self._get_write_chain().invoke(prompt)
         raw = _message_text(result).strip()
         try:
             parsed = _json_object_from_text(raw)
@@ -3462,3 +3433,34 @@ class QwenParagraphRewriteLlmClient:
         # still return plain paragraph text. Result Projection observes this via
         # the generic revision-reason fallback counter.
         return ParagraphRewriteText(raw)
+
+    def rewrite_paragraph(
+        self,
+        *,
+        paragraph: ParagraphRecord,
+        decision: ParagraphJudgmentDecision,
+        sources: list[Source],
+        session_context: SessionContext,
+        query_time_range: TimeRange,
+    ) -> ParagraphRewriteText:
+        """Binary-compat single-pass wrapper: plan→write (no gate retries).
+
+        The production orchestrator calls ``plan_rewrite`` / ``write_rewrite``
+        directly so it owns the plan-gate / write-gate retry loop. This wrapper
+        keeps older call sites working.
+        """
+
+        envelope = self.plan_rewrite(
+            paragraph=paragraph,
+            decision=decision,
+            sources=sources,
+            session_context=session_context,
+        )
+        if envelope is None or envelope.map.honest_empty or not envelope.map.entries:
+            return ParagraphRewriteText("")
+        return self.write_rewrite(
+            rewrite_map=envelope.map,
+            paragraph=paragraph,
+            sources=sources,
+        )
+

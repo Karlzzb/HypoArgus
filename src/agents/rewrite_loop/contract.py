@@ -29,6 +29,8 @@ from domain import (
     ClaimDirection,
     ClaimType,
     EvidenceVerdict,
+    ParagraphJudgmentDecision,
+    ParagraphRecord,
     ParagraphRole,
     RewriteCertainty,
     RewriteExecutionKind,
@@ -50,6 +52,10 @@ __all__ = [
     "RewriteActionUnit",
     "JudgmentActionExecutionEnvelope",
     "EpistemicOperation",
+    "RewriteMapEvidenceKind",
+    "RewriteMapEntry",
+    "RewriteMap",
+    "RewriteMapEnvelope",
 ]
 
 
@@ -112,6 +118,67 @@ class JudgmentActionExecutionEnvelope(BaseModel):
     skip_reason: str = ""
     assertions_added: list[str] = Field(default_factory=list)
     used_citation_ids: list[str] = Field(default_factory=list)
+
+
+class RewriteMapEvidenceKind(StrEnum):
+    """How a single ``RewriteMapEntry`` derives its ``delta_fact``.
+
+    ``external_citation``: the new increment must be supported by a bound
+    evidence source's snippet (``delta_fact ⊆ snippet``); ``internal_arithmetic``:
+    the increment must equal the deterministic calculator's recomputed value
+    (the calculator branch is filled in by issue #17; issue #16 only stands the
+    field up and accepts it as a stub in the plan-gate).
+    """
+
+    EXTERNAL_CITATION = "external_citation"
+    INTERNAL_ARITHMETIC = "internal_arithmetic"
+
+
+class RewriteMapEntry(BaseModel):
+    """One declared rewrite of a single original span (issue #16 plan output).
+
+    The entry is the load-bearing contract for both the writer and the
+    validator: the writer substitutes ``original_span`` with ``new_phrasing``
+    verbatim; the validator checks the entry against the eligibility boundary
+    (``bound_evidence_id ∈ allowed_citation_ids``), the marker binding
+    (``[[bound_evidence_id]]`` in ``new_phrasing``), and the delta provenance
+    (``delta_fact ⊆ snippet`` for external citations).
+    """
+
+    original_span: str
+    defect: str
+    action: str
+    evidence_kind: RewriteMapEvidenceKind = RewriteMapEvidenceKind.EXTERNAL_CITATION
+    # ``None`` is legal only for ``internal_arithmetic`` (no external source).
+    bound_evidence_id: str | None = None
+    delta_fact: str = ""
+    new_phrasing: str = ""
+
+
+class RewriteMap(BaseModel):
+    """The structured rewrite plan for one paragraph (issue #16).
+
+    The writer emits prose by substituting each entry's ``original_span`` with
+    its ``new_phrasing`` and preserving every other original sentence verbatim
+    (invariant ①). An empty ``entries`` list or ``honest_empty=True`` is the
+    honest no-op escape valve: the orchestrator degrades the paragraph to KEEP
+    with no secret fallback.
+    """
+
+    paragraph_id: str
+    entries: list[RewriteMapEntry] = Field(default_factory=list)
+    honest_empty: bool = False
+
+
+class RewriteMapEnvelope(BaseModel):
+    """Structured-output envelope for the plan call (issue #16).
+
+    ``plan_reasoning`` is a soft diagnostic only; it is not load-bearing — the
+    ``map`` is the authoritative contract the writer and validator consume.
+    """
+
+    map: RewriteMap
+    plan_reasoning: str = ""
 
 
 class ParagraphRewritePlan(BaseModel):
@@ -423,7 +490,27 @@ class RewriteLlmClient(Protocol):
     铁律，PRD §7）；**不回灌** ``status`` / ``argument_weight`` / ``parent_id`` /
     ``children_ids`` / ``issue_tags`` / ``merge_decision``——这些不进 prompt。本 seam 不绑任何
     provider。T-04：``Argument`` 不存原文字段，段原文取自 ``ParagraphRecord.original_content``。
+
+    - :meth:`plan_rewrite`：Issue #16 plan-gate: 生成 ``RewriteMap``（结构化改写计划）。
+    - :meth:`write_rewrite`：Issue #16 write-gate: 吃 plan + 原文，产最终重写文本。
     """
+
+    def plan_rewrite(
+        self,
+        *,
+        paragraph: ParagraphRecord,
+        decision: ParagraphJudgmentDecision,
+        sources: list[Source],
+        session_context: SessionContext,
+    ) -> RewriteMapEnvelope | None: ...
+
+    def write_rewrite(
+        self,
+        *,
+        rewrite_map: RewriteMap,
+        paragraph: ParagraphRecord,
+        sources: list[Source],
+    ) -> str: ...
 
     def propose_rewrite(
         self,

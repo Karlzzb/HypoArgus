@@ -75,10 +75,12 @@ include-package-data = true
 py-modules = [
     "domain",
     "heading_normalize",
+    "id_validation",
     "image_details_strip",
     "image_text_strip",
     "original_paragraphs",
     "partition",
+    "planner_model",
     "status_machine",
     "tree_invariants",
 ]

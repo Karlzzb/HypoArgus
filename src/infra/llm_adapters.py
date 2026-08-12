@@ -53,6 +53,8 @@ from agents.rewrite_loop.loop import (
 from agents.rewrite_loop.quality import normalize_for_comparison
 from agents.rewrite_loop.style_linter import STYLE_GUIDE_PATH, Violation
 from domain import (
+    DOCUMENT_SUMMARY_LENGTH_MAX,
+    DOCUMENT_SUMMARY_LENGTH_MIN,
     AISearchEvidenceBundle,
     AISearchEvidenceType,
     AISearchSourceConfidence,
@@ -69,6 +71,7 @@ from domain import (
     TimeRange,
 )
 from infra.retrieval import Source
+from planner_model import EditPoint, EditPointJudgment, ParagraphCredibilityJudgment
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +121,9 @@ __all__ = [
     "QwenParagraphRewriteLlmClient",
     "QwenSearchRewriteJudgmentLlmClient",
     "QwenParagraphJudgmentLlmClient",
+    "QwenDocumentSummarizeLlmClient",
+    "QwenParagraphPlannerLlmClient",
+    "QwenCredibilityJudgeLlmClient",
 ]
 
 
@@ -3088,3 +3094,483 @@ class QwenParagraphRewriteLlmClient:
             sources=sources,
         )
 
+
+
+# --------------------------------------------------------------------------- #
+# planner 链路真实 adapter（document_summarize / paragraph_planner / credibility_judge）
+# --------------------------------------------------------------------------- #
+
+
+class _DocumentSummaryEnvelope(BaseModel):
+    """document_summarize 结构化输出信封（e2e fake 可经 schema 注册 canned 覆盖）。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    summary: str = ""
+
+
+class QwenDocumentSummarizeLlmClient:
+    """文档摘要 adapter：整篇文档纯文本 → 指定字数区间的中文摘要。
+
+    主路 ``with_structured_output``（与 parse / judgment / rewrite 各 seam 同形），
+    网关不支持 function_calling 时回退纯文本 invoke。
+    """
+
+    def __init__(
+        self,
+        chat_model: BaseChatModel,
+        *,
+        callbacks: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_name: str = "document_summarize",
+    ) -> None:
+        self._chat = chat_model
+        self._callbacks = list(callbacks) if callbacks else []
+        self._metadata = dict(metadata) if metadata else {}
+        self._run_name = run_name.strip() or "document_summarize"
+        self._chain: Any = None
+
+    def _get_chain(self) -> Any:
+        if self._chain is None:
+            try:
+                self._chain = self._chat.with_structured_output(
+                    _DocumentSummaryEnvelope,
+                    method="function_calling",
+                )
+            except Exception:
+                self._chain = None
+        return self._chain
+
+    def _config(self) -> dict[str, Any]:
+        config: dict[str, Any] = {"run_name": self._run_name}
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
+        if self._metadata:
+            config["metadata"] = self._metadata
+        return config
+
+    def __call__(
+        self,
+        document_text: str,
+        min_length: int = DOCUMENT_SUMMARY_LENGTH_MIN,
+        max_length: int = DOCUMENT_SUMMARY_LENGTH_MAX,
+    ) -> str:
+        prompt = (
+            "你是一名中文文档摘要撰写器。请通读下面的完整文档，输出一段"
+            f"{min_length} 到 {max_length} 字的简体中文摘要。\n"
+            "要求：概括文档的主题、核心论点与关键结论；只输出摘要正文，不要标题、"
+            "不要列表、不要解释、不要使用 Markdown；不得编造文档中不存在的事实。\n\n"
+            f"文档全文：\n{document_text}"
+        )
+        summary = ""
+        chain = self._get_chain()
+        if chain is not None:
+            try:
+                raw = chain.invoke(prompt, config=self._config())
+                if isinstance(raw, _DocumentSummaryEnvelope):
+                    summary = raw.summary.strip()
+                elif isinstance(raw, dict):
+                    summary = str(raw.get("summary") or "").strip()
+            except Exception as exc:
+                logger.warning(
+                    "document_summarize: 结构化输出失败，回退纯文本: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+        if not summary:
+            try:
+                raw = self._chat.invoke(prompt, config=self._config())  # type: ignore[arg-type]
+            except TypeError:
+                raw = self._chat.invoke(prompt)
+            summary = _message_text(raw).strip()
+        if not summary:
+            raise ValueError("文档摘要为空")
+        if not min_length <= len(summary) <= max_length:
+            logger.warning(
+                "document_summarize: 摘要长度 %d 字，超出 [%d, %d] 区间",
+                len(summary),
+                min_length,
+                max_length,
+            )
+        return summary
+
+
+class _PlannerEditPointRow(BaseModel):
+    """paragraph_planner 单个改写点的宽松 schema（adapter 内再逐条归一化）。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    edit_class: str = "KEEP"
+    original_anchor: str | None = None
+    scope_description: str = ""
+    rewrite_instruction: str | None = None
+    retrieval_query: str | None = None
+    advantages: str | None = None
+    disadvantages: str | None = None
+    rewrite_direction: str | None = None
+    retrieval_direction: str | None = None
+
+
+class _ParagraphPlanEnvelope(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    edit_points: list[_PlannerEditPointRow] = Field(default_factory=list)
+
+
+_PLANNER_EDIT_CLASSES = frozenset({"KEEP", "EDITORIAL", "RETRIEVAL_AUGMENTED"})
+
+
+class QwenParagraphPlannerLlmClient:
+    """段落改写规划 adapter：单段落 + 上下文 → 1-N 个 EditPoint。
+
+    主路 ``with_structured_output``（与 parse / judgment / rewrite 各 seam 同形），
+    网关不支持 function_calling 或返回无法归一的对象时回退 ``_invoke_json_fallback``。
+    """
+
+    def __init__(
+        self,
+        chat_model: BaseChatModel,
+        *,
+        callbacks: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_name: str = "paragraph_planner",
+    ) -> None:
+        self._chat = chat_model
+        self._callbacks = list(callbacks) if callbacks else []
+        self._metadata = dict(metadata) if metadata else {}
+        self._run_name = run_name.strip() or "paragraph_planner"
+        self._chain: Any = None
+
+    def _get_chain(self) -> Any:
+        if self._chain is None:
+            try:
+                self._chain = self._chat.with_structured_output(
+                    _ParagraphPlanEnvelope,
+                    method="function_calling",
+                )
+            except Exception:
+                self._chain = None
+        return self._chain
+
+    def _config(self) -> dict[str, Any]:
+        config: dict[str, Any] = {"run_name": self._run_name}
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
+        if self._metadata:
+            config["metadata"] = self._metadata
+        return config
+
+    def __call__(
+        self,
+        paragraph_id: str,
+        paragraph_text: str,
+        arguments_summary: str,
+        document_summary: str,
+        prefetch_data: str,
+        arithmetic_errors: str,
+        valid_prefetch_ids: frozenset[str],
+        max_edit_points: int = 5,
+    ) -> list[EditPoint]:
+        whitelist = "、".join(sorted(valid_prefetch_ids)) or "（无可用预取 ID）"
+        payload = {
+            "paragraph_id": paragraph_id,
+            "paragraph_text": paragraph_text,
+            "arguments_summary": arguments_summary,
+            "document_summary": document_summary,
+            "prefetch_data": prefetch_data,
+            "arithmetic_errors": arithmetic_errors,
+        }
+        prompt = (
+            "你是文档改写规划器。给定一个段落及其上下文，判断该段落需要哪些改写，"
+            f"输出 1 到 {max_edit_points} 个改写点。\n"
+            "每个改写点必须归类为三类之一：\n"
+            "- KEEP：段落质量良好，保持原文不变；\n"
+            "- EDITORIAL：纯文字编辑（语病、结构、表述），不依赖外部资料；\n"
+            "- RETRIEVAL_AUGMENTED：需要检索外部资料佐证或修正（事实过时、数据存疑、缺少证据）。\n"
+            "规则：\n"
+            f"1. 至少输出 1 个改写点，最多 {max_edit_points} 个；判 KEEP 时只输出 1 个。\n"
+            "2. original_anchor 必须逐字摘自段落原文（精确子串），标明本改写点作用的原文"
+            "片段；整段改写或 KEEP 时为 null。\n"
+            "3. scope_description 用简体中文简述改写范围。\n"
+            "4. EDITORIAL 必须给出 rewrite_instruction（具体、可执行的改写指令，简体中文）。\n"
+            "5. RETRIEVAL_AUGMENTED 必须给出 retrieval_query（明确的检索问题，简体中文）；"
+            "如需引用预取数据，只能从下列合法预取 ID 中选择，不得编造其他 ID："
+            f"{whitelist}\n"
+            "6. advantages / disadvantages / rewrite_direction / retrieval_direction 填写"
+            "你的推理过程（简体中文），供人工审阅；不适用时为 null。\n"
+            "7. 算术错误、预取数据、论证结构与文档摘要都是判断依据；段落与文档整体一致"
+            "且事实可靠时输出 KEEP。\n"
+            "只输出满足 schema 的 JSON，不要输出解释。\n\n"
+            + json.dumps(payload, ensure_ascii=False)
+        )
+        parsed: _ParagraphPlanEnvelope | None = None
+        chain = self._get_chain()
+        if chain is not None:
+            try:
+                raw = chain.invoke(prompt, config=self._config())
+                if isinstance(raw, _ParagraphPlanEnvelope):
+                    parsed = raw
+                elif isinstance(raw, dict):
+                    parsed = _ParagraphPlanEnvelope.model_validate(raw)
+            except Exception as exc:
+                logger.warning(
+                    "paragraph_planner/%s: 结构化输出失败，回退 JSON 文本: %s: %s",
+                    paragraph_id,
+                    type(exc).__name__,
+                    exc,
+                )
+        if parsed is None:
+            fallback = _invoke_json_fallback(
+                self._chat,
+                prompt,
+                _ParagraphPlanEnvelope,
+                config=self._config(),
+            )
+            assert isinstance(fallback, _ParagraphPlanEnvelope)
+            parsed = fallback
+        # 先过滤非法 edit_class 再截断：非法行不占用 max_edit_points 额度。
+        edit_points: list[EditPoint] = []
+        dropped = 0
+        for row in parsed.edit_points:
+            edit_class = row.edit_class.strip().upper()
+            if edit_class not in _PLANNER_EDIT_CLASSES:
+                logger.warning(
+                    "paragraph_planner/%s: 非法 edit_class %r，跳过该改写点",
+                    paragraph_id,
+                    row.edit_class,
+                )
+                continue
+            if len(edit_points) >= max_edit_points:
+                dropped += 1
+                continue
+            edit_points.append(
+                EditPoint(
+                    paragraph_id=paragraph_id,
+                    edit_class=edit_class,  # type: ignore[typeddict-item]
+                    original_anchor=row.original_anchor or None,
+                    scope_description=row.scope_description.strip(),
+                    rewrite_instruction=row.rewrite_instruction or None,
+                    retrieval_query=row.retrieval_query or None,
+                    advantages=row.advantages or None,
+                    disadvantages=row.disadvantages or None,
+                    rewrite_direction=row.rewrite_direction or None,
+                    retrieval_direction=row.retrieval_direction or None,
+                )
+            )
+        if dropped:
+            logger.warning(
+                "paragraph_planner/%s: 截断 %d 个超出 max_edit_points=%d 的改写点",
+                paragraph_id,
+                dropped,
+                max_edit_points,
+            )
+        return edit_points
+
+
+class _EditPointJudgmentRow(BaseModel):
+    """credibility_judge 单个改写点判断的宽松 schema。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    edit_point_index: int = 0
+    citation_quality: str | None = None
+    rewrite_signal: str = "KEEP"
+    rewrite_reason: str = ""
+    refined_rewrite_instruction: str | None = None
+
+
+class _CredibilityJudgmentEnvelope(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    paragraph_credibility: str = "doubtful"
+    edit_point_judgments: list[_EditPointJudgmentRow] = Field(default_factory=list)
+
+
+_CITATION_QUALITIES = frozenset({"sufficient", "insufficient", "irrelevant"})
+_PARAGRAPH_CREDIBILITIES = frozenset({"credible", "doubtful", "error"})
+
+
+class QwenCredibilityJudgeLlmClient:
+    """可信度判断 adapter：单段落 + 全部改写点 + 检索结果 → 段落级质量闸门判断。
+
+    主路 ``with_structured_output``（与 parse / judgment / rewrite 各 seam 同形），
+    网关不支持 function_calling 或返回无法归一的对象时回退 ``_invoke_json_fallback``。
+    """
+
+    def __init__(
+        self,
+        chat_model: BaseChatModel,
+        *,
+        callbacks: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_name: str = "credibility_judge",
+    ) -> None:
+        self._chat = chat_model
+        self._callbacks = list(callbacks) if callbacks else []
+        self._metadata = dict(metadata) if metadata else {}
+        self._run_name = run_name.strip() or "credibility_judge"
+        self._chain: Any = None
+
+    def _get_chain(self) -> Any:
+        if self._chain is None:
+            try:
+                self._chain = self._chat.with_structured_output(
+                    _CredibilityJudgmentEnvelope,
+                    method="function_calling",
+                )
+            except Exception:
+                self._chain = None
+        return self._chain
+
+    def _config(self) -> dict[str, Any]:
+        config: dict[str, Any] = {"run_name": self._run_name}
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
+        if self._metadata:
+            config["metadata"] = self._metadata
+        return config
+
+    def __call__(
+        self,
+        paragraph_id: str,
+        paragraph_text: str,
+        edit_points: list[dict[str, str | None]],
+        citations_text: str,
+        valid_citation_ids: frozenset[str],
+        document_summary: str,
+    ) -> ParagraphCredibilityJudgment:
+        whitelist = "、".join(sorted(valid_citation_ids)) or "（无可用 citation ID）"
+        payload = {
+            "paragraph_id": paragraph_id,
+            "paragraph_text": paragraph_text,
+            "edit_points": [
+                {"edit_point_index": index, **point}
+                for index, point in enumerate(edit_points)
+            ],
+            "citations_text": citations_text,
+            "document_summary": document_summary,
+        }
+        prompt = (
+            "你是改写质量闸门。给定一个段落、它的全部改写点（带下标）以及检索结果，"
+            "逐个改写点做质量判断。\n"
+            "判断规则：\n"
+            "1. 对 KEEP 改写点：确认段落确实无需改写；若发现遗漏的事实错误，可改判 "
+            "REWRITE 并说明理由。\n"
+            "2. 对 EDITORIAL 改写点：反思该编辑判断是否真的不需要外部资料——若其实需要"
+            "事实核查，改判 REWRITE 并说明；citation_quality 填 null。\n"
+            "3. 对 RETRIEVAL_AUGMENTED 改写点：评估检索结果质量 citation_quality"
+            "（sufficient 足以支撑 / insufficient 不足 / irrelevant 无关）；检索结果不足"
+            "或无关时 rewrite_signal 判 KEEP 并在 rewrite_reason 说明。\n"
+            "4. rewrite_signal 只有 KEEP / REWRITE 两种；判 REWRITE 时必须给出 "
+            "rewrite_reason（简体中文）。\n"
+            "5. refined_rewrite_instruction 仅对 RETRIEVAL_AUGMENTED + REWRITE 填写：基于"
+            "检索结果精炼后的改写指令（简体中文）；引用检索来源时只能使用下列合法 "
+            f"citation ID，不得编造：{whitelist}；其他情况为 null。\n"
+            "6. paragraph_credibility 综合评级：credible（整体可信）/ doubtful（存疑）/ "
+            "error（有明确错误）。\n"
+            f"7. edit_point_judgments 必须覆盖每个输入改写点的下标（0 到 {len(edit_points) - 1}），"
+            "每个恰好一条。\n"
+            "只输出满足 schema 的 JSON，不要输出解释。\n\n"
+            + json.dumps(payload, ensure_ascii=False)
+        )
+        parsed: _CredibilityJudgmentEnvelope | None = None
+        chain = self._get_chain()
+        if chain is not None:
+            try:
+                raw = chain.invoke(prompt, config=self._config())
+                if isinstance(raw, _CredibilityJudgmentEnvelope):
+                    parsed = raw
+                elif isinstance(raw, dict):
+                    parsed = _CredibilityJudgmentEnvelope.model_validate(raw)
+            except Exception as exc:
+                logger.warning(
+                    "credibility_judge/%s: 结构化输出失败，回退 JSON 文本: %s: %s",
+                    paragraph_id,
+                    type(exc).__name__,
+                    exc,
+                )
+        if parsed is None:
+            fallback = _invoke_json_fallback(
+                self._chat,
+                prompt,
+                _CredibilityJudgmentEnvelope,
+                config=self._config(),
+            )
+            assert isinstance(fallback, _CredibilityJudgmentEnvelope)
+            parsed = fallback
+
+        credibility = parsed.paragraph_credibility.strip().lower()
+        if credibility not in _PARAGRAPH_CREDIBILITIES:
+            logger.warning(
+                "credibility_judge/%s: 非法 paragraph_credibility %r，降级为 doubtful",
+                paragraph_id,
+                parsed.paragraph_credibility,
+            )
+            credibility = "doubtful"
+
+        rows_by_index: dict[int, _EditPointJudgmentRow] = {}
+        for row in parsed.edit_point_judgments:
+            if 0 <= row.edit_point_index < len(edit_points):
+                rows_by_index.setdefault(row.edit_point_index, row)
+            else:
+                logger.warning(
+                    "credibility_judge/%s: 越界 edit_point_index %d，忽略",
+                    paragraph_id,
+                    row.edit_point_index,
+                )
+
+        judgments: list[EditPointJudgment] = []
+        for index in range(len(edit_points)):
+            matched = rows_by_index.get(index)
+            if matched is None:
+                logger.warning(
+                    "credibility_judge/%s: edit_point[%d] 缺少判断，防御性 KEEP",
+                    paragraph_id,
+                    index,
+                )
+                judgments.append(
+                    EditPointJudgment(
+                        edit_point_index=index,
+                        citation_quality=None,
+                        rewrite_signal="KEEP",
+                        rewrite_reason="质量判断缺失，防御性保持原文",
+                        refined_rewrite_instruction=None,
+                    )
+                )
+                continue
+            signal = matched.rewrite_signal.strip().upper()
+            if signal not in {"KEEP", "REWRITE"}:
+                logger.warning(
+                    "credibility_judge/%s: edit_point[%d] 非法 rewrite_signal %r，降级 KEEP",
+                    paragraph_id,
+                    index,
+                    matched.rewrite_signal,
+                )
+                signal = "KEEP"
+            quality = (matched.citation_quality or "").strip().lower() or None
+            if quality is not None and quality not in _CITATION_QUALITIES:
+                logger.warning(
+                    "credibility_judge/%s: edit_point[%d] 非法 citation_quality %r，置 null",
+                    paragraph_id,
+                    index,
+                    matched.citation_quality,
+                )
+                quality = None
+            refined = matched.refined_rewrite_instruction or None
+            if signal == "KEEP":
+                refined = None
+            judgments.append(
+                EditPointJudgment(
+                    edit_point_index=index,
+                    citation_quality=quality,  # type: ignore[typeddict-item]
+                    rewrite_signal=signal,  # type: ignore[typeddict-item]
+                    rewrite_reason=matched.rewrite_reason.strip() or "（无理由）",
+                    refined_rewrite_instruction=refined,
+                )
+            )
+
+        return ParagraphCredibilityJudgment(
+            paragraph_id=paragraph_id,
+            paragraph_credibility=credibility,  # type: ignore[typeddict-item]
+            edit_point_judgments=judgments,
+        )

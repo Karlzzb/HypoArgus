@@ -625,3 +625,30 @@ def test_failure_returns_defensive_keep(caplog):
     assert result["p1"][0]["edit_class"] == "KEEP"
     assert "段落规划失败" in result["p1"][0]["scope_description"]
     assert "failed" in caplog.text
+
+
+def test_prefetch_data_rendered_from_channel_dicts():
+    """channel 中的快照是 dict（model_dump 序列化），渲染结果与模型输入一致。
+
+    锁定流水线真实形状：``structured_snapshots`` channel 类型为
+    ``list[dict[str, object]]``，planner 不得对其做属性访问。
+    """
+    snapshot = _make_structured_snapshot("scenario_4", "sr_001", "就业数据")
+    dict_snapshot = snapshot.model_dump(mode="json")
+
+    for snapshots in ([snapshot], [dict_snapshot]):
+        llm_client = StubParagraphPlannerLlmClient()
+        plan_paragraphs(
+            paragraph_records=[_make_paragraph_record("p1", "内容")],
+            argument_tree=[],
+            document_summary="文档摘要",
+            structured_snapshots=snapshots,
+            arithmetic_errors={},
+            valid_prefetch_ids=frozenset(),
+            llm_client=llm_client,
+            max_workers=1,
+        )
+        prefetch_data = llm_client.last_call_args["prefetch_data"]
+        assert "[scenario_4] 就业数据" in prefetch_data
+        assert "ID: sr_001" in prefetch_data
+        assert "测试数据" in prefetch_data

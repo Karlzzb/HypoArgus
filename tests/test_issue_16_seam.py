@@ -10,13 +10,10 @@ Verify the map-based rewrite contract is load-bearing:
 
 from __future__ import annotations
 
-import pytest
-
 from agents.rewrite_loop.contract import (
-    RewriteMapEntry,
     RewriteMap,
+    RewriteMapEntry,
     RewriteMapEvidenceKind,
-    RewriteActionUnit,
 )
 
 
@@ -79,8 +76,9 @@ def test_plan_and_write_prompt_builders_exist():
 
 def test_rewrite_paragraphs_uses_new_contract():
     """Verify rewrite_paragraphs signature uses the new map-based flow."""
-    from agents.rewrite.agent import rewrite_paragraphs
     import inspect
+
+    from agents.rewrite.agent import rewrite_paragraphs
 
     sig = inspect.signature(rewrite_paragraphs)
     # Should have decisions and ai_search_bundles parameters (sources come from bundles)

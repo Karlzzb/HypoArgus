@@ -39,7 +39,10 @@ from agents.retrieval import lazy_search_agent_runtime
 from agents.retrieval.structured_prefetch import build_real_structured_prefetch_client
 from domain import SessionContext
 from infra.llm_adapters import (
+    QwenCredibilityJudgeLlmClient,
+    QwenDocumentSummarizeLlmClient,
     QwenParagraphJudgmentLlmClient,
+    QwenParagraphPlannerLlmClient,
     QwenParagraphRewriteLlmClient,
     QwenParseLlmClient,
 )
@@ -104,6 +107,32 @@ def _build_node_chats(
     )
 
 
+def _build_planner_link_clients(
+    chat_model: BaseChatModel | None,
+) -> tuple[
+    QwenDocumentSummarizeLlmClient,
+    QwenParagraphPlannerLlmClient,
+    QwenCredibilityJudgeLlmClient,
+]:
+    """planner 链路三节点（document_summarize / paragraph_planner / credibility_judge）的真实 client。
+
+    注入 ``chat_model`` 则三者共用；否则按节点规则各建 ``<NODE>_LLM_*``
+    （未配置回退主智能体 DashScope）。
+    """
+
+    if chat_model is not None:
+        return (
+            QwenDocumentSummarizeLlmClient(chat_model),
+            QwenParagraphPlannerLlmClient(chat_model),
+            QwenCredibilityJudgeLlmClient(chat_model),
+        )
+    return (
+        QwenDocumentSummarizeLlmClient(build_node_chat_model("DOCUMENT_SUMMARIZE")),
+        QwenParagraphPlannerLlmClient(build_node_chat_model("PARAGRAPH_PLANNER")),
+        QwenCredibilityJudgeLlmClient(build_node_chat_model("CREDIBILITY_JUDGE")),
+    )
+
+
 def run_real_pipeline(
     original_doc: bytes,
     *,
@@ -130,6 +159,7 @@ def run_real_pipeline(
     """
 
     parse_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
+    summarize_client, planner_client, judge_client = _build_planner_link_clients(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=hitl1_gate or CliHitl1Gate(),  # type: ignore[arg-type]
@@ -138,6 +168,9 @@ def run_real_pipeline(
         hitl2_gate=hitl2_gate or CliHitl2Gate(),  # type: ignore[arg-type]
         retrieval_runtime=lazy_search_agent_runtime(),  # Structured Intent + Evidence Judge 均启用；进程级单例。
         structured_prefetch_client=build_real_structured_prefetch_client(),
+        document_summarize_llm=summarize_client,
+        paragraph_planner_llm=planner_client,
+        credibility_judge_llm=judge_client,
     )
     ctx = session_context or SessionContext(
         session_id=os.environ.get("HYPOARGUS_SESSION_ID", ""),
@@ -360,6 +393,7 @@ async def arun_real_pipeline(
     """
 
     parse_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
+    summarize_client, planner_client, judge_client = _build_planner_link_clients(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=InterruptHitl1Gate(),
@@ -368,6 +402,9 @@ async def arun_real_pipeline(
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=lazy_search_agent_runtime(),  # CLI 一次性路径同样可用真实检索（PRD story 14）。
         structured_prefetch_client=build_real_structured_prefetch_client(),
+        document_summarize_llm=summarize_client,
+        paragraph_planner_llm=planner_client,
+        credibility_judge_llm=judge_client,
     )
     ctx = session_context or SessionContext(
         session_id=os.environ.get("HYPOARGUS_SESSION_ID", ""),

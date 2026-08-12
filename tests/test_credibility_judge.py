@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 
 from agents.credibility_judge import judge_credibility
-from domain import AISearchEvidenceBundle, AISearchEvidenceType, AISearchSource, AISearchSourceConfidence, ParagraphRecord
+from domain import (
+    AISearchEvidenceBundle,
+    AISearchEvidenceType,
+    AISearchSource,
+    AISearchSourceConfidence,
+    ParagraphRecord,
+)
 from planner_model import EditPointJudgment, ParagraphCredibilityJudgment
 
 

@@ -7,15 +7,10 @@ from __future__ import annotations
 
 from datetime import date
 
-from search_agent.evidence_retrieval.structured.contracts import (
-    StructuredQueryResponse,
-)
-
 from agents.hypothesis.structured_prefetch import (
     build_prefetch_plans_with_llm,
 )
 from domain import ProgramContext, TimeRange
-
 
 # --------------------------------------------------------------------------- #
 # Fakes / fixtures

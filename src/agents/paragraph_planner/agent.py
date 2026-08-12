@@ -31,7 +31,7 @@ def plan_paragraphs(
     paragraph_records: list[ParagraphRecord],
     argument_tree: list[Argument],
     document_summary: str,
-    structured_snapshots: list[StructuredSnapshotResult],
+    structured_snapshots: list[StructuredSnapshotResult | dict[str, object]],
     arithmetic_errors: dict[str, ArithmeticError],
     valid_prefetch_ids: frozenset[str],
     llm_client: ParagraphPlannerLlmClient,
@@ -43,7 +43,7 @@ def plan_paragraphs(
         paragraph_records: 段落记录列表
         argument_tree: 论证树（扁平列表）
         document_summary: 文档摘要（150-250 字）
-        structured_snapshots: 预取数据快照列表
+        structured_snapshots: 预取数据快照列表（channel 内为 dict，单测可传模型）
         arithmetic_errors: 算术错误映射（paragraph_id -> error）
         valid_prefetch_ids: 合法预取结果 ID 白名单
         llm_client: LLM 客约
@@ -123,7 +123,17 @@ def _build_arguments_index(argument_tree: list[Argument]) -> dict[str, list[Argu
     return index
 
 
-def _render_prefetch_data(snapshots: list[StructuredSnapshotResult]) -> str:
+def _snapshot_field(snapshot: StructuredSnapshotResult | dict[str, object], name: str) -> str:
+    """取快照字段：channel 中是 dict（model_dump），单测 / 直连调用可能是模型。"""
+
+    if isinstance(snapshot, dict):
+        return str(snapshot.get(name) or "")
+    return str(getattr(snapshot, name, "") or "")
+
+
+def _render_prefetch_data(
+    snapshots: list[StructuredSnapshotResult | dict[str, object]],
+) -> str:
     """渲染预取数据为结构化字符串（供 LLM prompt 注入）。
 
     格式：
@@ -141,9 +151,13 @@ def _render_prefetch_data(snapshots: list[StructuredSnapshotResult]) -> str:
 
     lines: list[str] = ["预取数据锚点："]
     for snapshot in snapshots:
-        lines.append(f"- [{snapshot.scenario_key}] {snapshot.summary}")
-        lines.append(f"  ID: {snapshot.structured_result_id}")
-        lines.append(f"  数据：{snapshot.result_summary}")
+        scenario_key = _snapshot_field(snapshot, "scenario_key")
+        summary = _snapshot_field(snapshot, "summary")
+        result_id = _snapshot_field(snapshot, "structured_result_id")
+        result_summary = _snapshot_field(snapshot, "result_summary")
+        lines.append(f"- [{scenario_key}] {summary}")
+        lines.append(f"  ID: {result_id}")
+        lines.append(f"  数据：{result_summary}")
         lines.append("")
 
     return "\n".join(lines)

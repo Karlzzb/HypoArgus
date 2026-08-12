@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from domain import DOCUMENT_SUMMARY_LENGTH_MAX, DOCUMENT_SUMMARY_LENGTH_MIN
+
 if TYPE_CHECKING:
     from agents.document_summarize.contract import DocumentSummarizeLlmClient
     from domain import ParagraphRecord
@@ -17,8 +19,8 @@ __all__ = ["summarize_document"]
 def summarize_document(
     paragraph_records: list[ParagraphRecord],
     llm_client: DocumentSummarizeLlmClient,
-    min_length: int = 150,
-    max_length: int = 250,
+    min_length: int = DOCUMENT_SUMMARY_LENGTH_MIN,
+    max_length: int = DOCUMENT_SUMMARY_LENGTH_MAX,
 ) -> str:
     """生成文档摘要（issue #22）。
 

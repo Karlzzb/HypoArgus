@@ -13,7 +13,6 @@ from agents.hypothesis.scenario_selector import (
 )
 from domain import ProgramContext, TimeRange
 
-
 # --------------------------------------------------------------------------- #
 # Fakes / fixtures
 # --------------------------------------------------------------------------- #

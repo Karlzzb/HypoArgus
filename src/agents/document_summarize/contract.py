@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from domain import DOCUMENT_SUMMARY_LENGTH_MAX, DOCUMENT_SUMMARY_LENGTH_MIN
+
 
 class DocumentSummarizeLlmClient(Protocol):
     """文档摘要生成 LLM 客约。
@@ -23,6 +25,6 @@ class DocumentSummarizeLlmClient(Protocol):
     def __call__(
         self,
         document_text: str,
-        min_length: int = 150,
-        max_length: int = 250,
+        min_length: int = DOCUMENT_SUMMARY_LENGTH_MIN,
+        max_length: int = DOCUMENT_SUMMARY_LENGTH_MAX,
     ) -> str: ...

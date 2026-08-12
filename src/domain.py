@@ -809,10 +809,10 @@ PREFETCH_SCENARIO_COUNT_MIN: int = 3
 PREFETCH_SCENARIO_COUNT_MAX: int = 5
 """structured_prefetch LLM 选择的最多 scenario 数量（issue #23）。"""
 
-DOCUMENT_SUMMARY_LENGTH_MIN: int = 100
+DOCUMENT_SUMMARY_LENGTH_MIN: int = 150
 """paragraph_planner 要求的文档摘要最少字数（issue #28）。"""
 
-DOCUMENT_SUMMARY_LENGTH_MAX: int = 300
+DOCUMENT_SUMMARY_LENGTH_MAX: int = 250
 """paragraph_planner 要求的文档摘要最多字数（issue #28）。"""
 
 

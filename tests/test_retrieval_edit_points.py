@@ -16,21 +16,12 @@ from __future__ import annotations
 
 from datetime import datetime
 
-import pytest
-
+from agents.retrieval.agent import real_retrieval
 from agents.retrieval.contract import (
     FakeSearchAgentRuntime,
     build_search_agent_payload_from_edit_points,
 )
-from agents.retrieval.agent import real_retrieval
 from domain import ParagraphRecord, SessionContext, TimeRange
-from search_agent.evidence_retrieval.public_contracts import (
-    SearchAgentOutputState,
-    CitationRecord,
-    AgentRunStatus,
-    CitationJudgment,
-    CitationProvenance,
-)
 
 
 def test_build_payload_from_edit_points_filters_retrieval_augmented():

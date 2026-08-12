@@ -33,6 +33,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from langgraph.errors import GraphBubbleUp
 
+from agents.credibility_judge import judge_credibility
+from agents.document_summarize import summarize_document
 from agents.hitl1 import Hitl1Gate
 from agents.hitl1 import confirm_partition as hitl1_confirm_partition
 from agents.hitl1.contract import (
@@ -48,6 +50,7 @@ from agents.judgment import (
     apply_evidence_decisions,
     judge_paragraphs,
 )
+from agents.paragraph_planner import plan_paragraphs
 from agents.parser import ArgumentLocationError, LlmClient
 from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
@@ -109,6 +112,9 @@ if TYPE_CHECKING:
     # agents→runtime 依赖（依赖方向保持 runtime→agents），故用 TYPE_CHECKING 破环。
     # RetrievalRuntime 仅类型——真实检索后端注入 seam；避免桩路径 eager import
     # vendored search_agent 栈（``create_real_agents(retrieval_runtime=...)`` 时才 lazy import）。
+    from agents.credibility_judge.contract import CredibilityJudgeLlmClient
+    from agents.document_summarize.contract import DocumentSummarizeLlmClient
+    from agents.paragraph_planner.contract import ParagraphPlannerLlmClient
     from agents.retrieval import RetrievalOutcome, RetrievalRuntime
     from runtime.orchestrator import NodeFn, PipelineState
 
@@ -117,6 +123,8 @@ __all__ = [
     "Hitl1Fn",
     "StructuredPrefetchFn",
     "DocumentSummarizeFn",
+    "ParagraphPlannerFn",
+    "CredibilityJudgeFn",
     "RetrievalFn",
     "JudgmentFn",
     "RewriteLoopFn",
@@ -295,6 +303,7 @@ class ParagraphRewriteFn(Protocol):
     """The single prose-generating full-document stage."""
 
     def __call__(
+        self,
         *,
         decisions: dict[str, ParagraphJudgmentDecision],
         paragraph_list: list[ParagraphRecord],
@@ -302,6 +311,8 @@ class ParagraphRewriteFn(Protocol):
         ai_search_bundles: dict[str, AISearchEvidenceBundle],
         session_context: SessionContext,
         query_time_range: TimeRange,
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+        credibility_judgments: dict[str, dict[str, Any]] | None = None,
     ) -> Any: ...
 
 
@@ -330,6 +341,9 @@ class Hitl2Fn(Protocol):
         self,
         original_paragraphs: OriginalParagraphs,
         proposed_rewrites: dict[str, str],
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+        credibility_judgments: dict[str, dict[str, Any]] | None = None,
+        ai_search_bundles: dict[str, Any] | None = None,
     ) -> Hitl2Confirmation: ...
 
 
@@ -341,6 +355,41 @@ class DocumentSummarizeFn(Protocol):
     """
 
     def __call__(self, paragraph_list: list[ParagraphRecord]) -> str: ...
+
+
+class ParagraphPlannerFn(Protocol):
+    """段落改写规划（issue #24）。
+
+    对所有段落并发生成改写计划，每段输出 1-5 个 EditPoint（KEEP/EDITORIAL/RETRIEVAL_AUGMENTED）。
+    桩实现对每段返回单个 KEEP EditPoint；真实实现调用 LLM。
+    """
+
+    def __call__(
+        self,
+        paragraph_records: list[ParagraphRecord],
+        argument_tree: list[Any],
+        document_summary: str,
+        structured_snapshots: list[Any],
+        arithmetic_errors: dict[str, Any],
+        valid_prefetch_ids: frozenset[str],
+    ) -> dict[str, list[dict[str, Any]]]: ...
+
+
+class CredibilityJudgeFn(Protocol):
+    """可信度判断（issue #26）。
+
+    对所有段落并发做质量闸门判断，输出每段的 ParagraphCredibilityJudgment。
+    桩实现对所有 edit_point 返回 KEEP；真实实现调用 LLM。
+    """
+
+    def __call__(
+        self,
+        paragraph_records: list[ParagraphRecord],
+        paragraph_edit_points: dict[str, list[dict[str, Any]]],
+        ai_search_bundles: dict[str, Any],
+        valid_citation_ids: dict[str, frozenset[str]],
+        document_summary: str,
+    ) -> dict[str, Any]: ...
 
 
 @dataclass
@@ -366,6 +415,8 @@ class Agents:
     paragraph_judgment: ParagraphJudgmentFn | None = None
     rewrite: ParagraphRewriteFn | None = None
     structured_selection_persist: StructuredSelectionPersistFn | None = None
+    paragraph_planner: ParagraphPlannerFn | None = None
+    credibility_judge: CredibilityJudgeFn | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -466,6 +517,63 @@ def _stub_document_summarize(paragraph_list: list[ParagraphRecord]) -> str:
     return "[文档摘要占位]"
 
 
+def _stub_paragraph_planner(
+    paragraph_records: list[ParagraphRecord],
+    argument_tree: list[Any],
+    document_summary: str,
+    structured_snapshots: list[Any],
+    arithmetic_errors: dict[str, Any],
+    valid_prefetch_ids: frozenset[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """paragraph_planner 桩（issue #24）：每段返回单个 KEEP EditPoint。"""
+    return {
+        record.paragraph_id: [
+            {
+                "paragraph_id": record.paragraph_id,
+                "edit_class": "KEEP",
+                "original_anchor": None,
+                "scope_description": "桩实现，保持原文",
+                "rewrite_instruction": None,
+                "retrieval_query": None,
+                "advantages": None,
+                "disadvantages": None,
+                "rewrite_direction": None,
+                "retrieval_direction": None,
+            }
+        ]
+        for record in paragraph_records
+    }
+
+
+def _stub_credibility_judge(
+    paragraph_records: list[ParagraphRecord],
+    paragraph_edit_points: dict[str, list[dict[str, Any]]],
+    ai_search_bundles: dict[str, Any],
+    valid_citation_ids: dict[str, frozenset[str]],
+    document_summary: str,
+) -> dict[str, Any]:
+    """credibility_judge 桩（issue #26）：对所有 edit_point 返回防御性 KEEP。"""
+    from planner_model import ParagraphCredibilityJudgment
+
+    result: dict[str, Any] = {}
+    for paragraph_id, edit_points in paragraph_edit_points.items():
+        result[paragraph_id] = ParagraphCredibilityJudgment(
+            paragraph_id=paragraph_id,
+            paragraph_credibility="credible",
+            edit_point_judgments=[
+                {
+                    "edit_point_index": i,
+                    "citation_quality": None,
+                    "rewrite_signal": "KEEP",
+                    "rewrite_reason": "桩实现，保持原文",
+                    "refined_rewrite_instruction": None,
+                }
+                for i in range(len(edit_points))
+            ],
+        )
+    return result
+
+
 def _structured_prefetch_fn(
     program_context: ProgramContext | None,
     query_time_range: TimeRange | None,
@@ -533,16 +641,28 @@ def _stub_judgment(
 
 
 def _stub_hitl2(
-    original_paragraphs: OriginalParagraphs, proposed_rewrites: dict[str, str]
+    original_paragraphs: OriginalParagraphs,
+    proposed_rewrites: dict[str, str],
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    credibility_judgments: dict[str, dict[str, Any]] | None = None,
+    ai_search_bundles: dict[str, Any] | None = None,
 ) -> Hitl2Confirmation:
     """HITL-2 桩（委托保守默认闸门 :class:`ConservativeHitl2Gate`）。
 
     无提议重写时一键通过（PASS）；桩路径下 rewrite_loop 产空 ``proposed_rewrites``
     （无触达段）→ 一律 PASS、无人确认 → 终稿逐字节等于原文。真实人判为
     :class:`runtime.gates.InterruptHitl2Gate`（``interrupt`` + checkpointer，ADR-0022）。
+    edit_point 细粒度数据原样透传，保持与真实路径一致的呈现（issue #27）。
     """
 
-    return hitl2_confirm(original_paragraphs, proposed_rewrites, ConservativeHitl2Gate())
+    return hitl2_confirm(
+        original_paragraphs,
+        proposed_rewrites,
+        ConservativeHitl2Gate(),
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
+        ai_search_bundles=ai_search_bundles,
+    )
 
 
 def _stub_rewrite_loop(
@@ -609,6 +729,8 @@ def _stub_paragraph_rewrite(
     ai_search_bundles: dict[str, AISearchEvidenceBundle],
     session_context: SessionContext,
     query_time_range: TimeRange,
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    credibility_judgments: dict[str, dict[str, Any]] | None = None,
 ) -> Any:
     return rewrite_paragraphs(
         decisions=decisions,
@@ -617,7 +739,9 @@ def _stub_paragraph_rewrite(
         ai_search_bundles=ai_search_bundles,
         session_context=session_context,
         query_time_range=query_time_range,
-        llm=FakeRewriteLlmClient(),
+        llm=None,
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
     )
 
 
@@ -1184,6 +1308,11 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
             return {
                 "prefetch_diagnostics": outcome.diagnostics,
                 "valid_prefetch_ids": valid_prefetch_ids,
+                # 预取快照落 channel 供 paragraph_planner 消费（issue #24 输入：
+                # 预取数据）；retrieval 节点后续会以其运行期快照覆盖本 channel。
+                "structured_snapshots": [
+                    snapshot.model_dump(mode="json") for snapshot in outcome.snapshots
+                ],
             }
 
         patch = _guarded(
@@ -1195,6 +1324,7 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
                     "reason": "PREFETCH_STAGE_FAILED",
                 },
                 "valid_prefetch_ids": frozenset(),
+                "structured_snapshots": [],
             },
         )
         return {
@@ -1234,6 +1364,97 @@ def _document_summarize_node(agents: Agents) -> NodeFn:
         }
 
     return document_summarize_node
+
+
+def _paragraph_planner_node(agents: Agents) -> NodeFn:
+    def paragraph_planner_node(state: PipelineState) -> dict[str, object]:
+        """段落改写规划（issue #24）。
+
+        读 ``paragraph_list`` + ``argument_tree`` + ``document_summary`` +
+        ``structured_snapshots`` + ``valid_prefetch_ids``，调
+        ``agents.paragraph_planner``，写入 ``paragraph_edit_points``。
+        异常 → 降级空映射（不阻塞后续流程）。
+        """
+        paragraph_list = state.get("paragraph_list", [])
+        argument_tree = state.get("argument_tree", [])
+        document_summary = state.get("document_summary", "[摘要生成失败]")
+        structured_snapshots = state.get("structured_snapshots", [])
+        arithmetic_errors_raw = state.get("arithmetic_errors") or {}
+        arithmetic_errors: dict[str, Any] = (
+            dict(arithmetic_errors_raw) if isinstance(arithmetic_errors_raw, dict) else {}
+        )
+        valid_prefetch_ids = state.get("valid_prefetch_ids", frozenset())
+        started = perf_counter()
+
+        planner = agents.paragraph_planner or _stub_paragraph_planner
+
+        def body() -> dict[str, object]:
+            result = planner(
+                paragraph_records=paragraph_list,
+                argument_tree=argument_tree,
+                document_summary=document_summary,
+                structured_snapshots=structured_snapshots,
+                arithmetic_errors=arithmetic_errors,
+                valid_prefetch_ids=valid_prefetch_ids,
+            )
+            return {"paragraph_edit_points": result}
+
+        patch = _guarded(
+            "paragraph_planner",
+            body,
+            lambda: {"paragraph_edit_points": {}},
+        )
+        return {
+            **patch,
+            "timings_ms": {
+                "paragraph_planner_ms": int((perf_counter() - started) * 1000)
+            },
+        }
+
+    return paragraph_planner_node
+
+
+def _credibility_judge_node(agents: Agents) -> NodeFn:
+    def credibility_judge_node(state: PipelineState) -> dict[str, object]:
+        """可信度判断（issue #26）。
+
+        读 ``paragraph_list`` + ``paragraph_edit_points`` + ``ai_search_bundles`` +
+        ``valid_citation_ids`` + ``document_summary``，调
+        ``agents.credibility_judge``，写入 ``credibility_judgments``。
+        异常 → 降级空映射。
+        """
+        paragraph_list = state.get("paragraph_list", [])
+        paragraph_edit_points = state.get("paragraph_edit_points", {})
+        ai_search_bundles = state.get("ai_search_bundles", {})
+        valid_citation_ids = state.get("valid_citation_ids", {})
+        document_summary = state.get("document_summary", "[摘要生成失败]")
+        started = perf_counter()
+
+        judge = agents.credibility_judge or _stub_credibility_judge
+
+        def body() -> dict[str, object]:
+            result = judge(
+                paragraph_records=paragraph_list,
+                paragraph_edit_points=paragraph_edit_points,
+                ai_search_bundles=ai_search_bundles,
+                valid_citation_ids=valid_citation_ids,
+                document_summary=document_summary,
+            )
+            return {"credibility_judgments": result}
+
+        patch = _guarded(
+            "credibility_judge",
+            body,
+            lambda: {"credibility_judgments": {}},
+        )
+        return {
+            **patch,
+            "timings_ms": {
+                "credibility_judge_ms": int((perf_counter() - started) * 1000)
+            },
+        }
+
+    return credibility_judge_node
 
 
 def _retrieval_node(agents: Agents) -> NodeFn:
@@ -2237,6 +2458,9 @@ class RealDeps:
     hitl2_gate: Hitl2Gate | None = None
     retrieval_runtime: RetrievalRuntime | None = None
     structured_prefetch_client: StructuredPrefetchClient | None = None
+    document_summarize_llm: DocumentSummarizeLlmClient | None = None
+    paragraph_planner_llm: ParagraphPlannerLlmClient | None = None
+    credibility_judge_llm: CredibilityJudgeLlmClient | None = None
 
 
 def _real_retrieval_factory(deps: RealDeps) -> Any:
@@ -2267,6 +2491,24 @@ def _real_paragraph_rewrite_factory(deps: RealDeps) -> Any:
     if deps.rewrite_llm is None:
         return None
     return partial(rewrite_paragraphs, llm=deps.rewrite_llm)
+
+
+def _real_document_summarize_factory(deps: RealDeps) -> Any:
+    if deps.document_summarize_llm is None:
+        return None
+    return partial(summarize_document, llm_client=deps.document_summarize_llm)
+
+
+def _real_paragraph_planner_factory(deps: RealDeps) -> Any:
+    if deps.paragraph_planner_llm is None:
+        return None
+    return partial(plan_paragraphs, llm_client=deps.paragraph_planner_llm)
+
+
+def _real_credibility_judge_factory(deps: RealDeps) -> Any:
+    if deps.credibility_judge_llm is None:
+        return None
+    return partial(judge_credibility, llm_client=deps.credibility_judge_llm)
 
 
 @dataclass(frozen=True)
@@ -2381,7 +2623,7 @@ MANIFEST: tuple[AgentEntry, ...] = (
         name="document_summarize",
         field="document_summarize",
         stub=_stub_document_summarize,
-        real=None,  # 真实实现后续切片注入
+        real=_real_document_summarize_factory,
         deps=("structured_prefetch",),
         build=_document_summarize_node,
         label="文档摘要",
@@ -2390,11 +2632,23 @@ MANIFEST: tuple[AgentEntry, ...] = (
         desc="生成 150-250 字文档摘要，供 paragraph_planner 理解文档语境（issue #22）。",
     ),
     AgentEntry(
+        name="paragraph_planner",
+        field="paragraph_planner",
+        stub=_stub_paragraph_planner,
+        real=_real_paragraph_planner_factory,
+        deps=("document_summarize",),
+        build=_paragraph_planner_node,
+        label="段落改写规划",
+        node_type="paragraph_planner",
+        color="#8E44AD",
+        desc="对每段并发生成 1-5 个 EditPoint（KEEP/EDITORIAL/RETRIEVAL_AUGMENTED），含 ID 防幻觉（issue #24）。",
+    ),
+    AgentEntry(
         name="batch_prepare",
         field=None,
         stub=None,
         real=None,
-        deps=("document_summarize",),
+        deps=("paragraph_planner",),
         build=_batch_prepare_node,
         label="准备任务批次",
         node_type="task_batch_prepare",
@@ -2438,11 +2692,23 @@ MANIFEST: tuple[AgentEntry, ...] = (
         desc="对外部检索任务并行执行 WEB 与 Structured，并汇总真实证据。",
     ),
     AgentEntry(
+        name="credibility_judge",
+        field="credibility_judge",
+        stub=_stub_credibility_judge,
+        real=_real_credibility_judge_factory,
+        deps=("parallel_retrieval",),
+        build=_credibility_judge_node,
+        label="可信度判断",
+        node_type="credibility_judge",
+        color="#C0392B",
+        desc="质量闸门：对每个 edit_point 做可信度判断，含 citation ID 防幻觉（issue #26）。",
+    ),
+    AgentEntry(
         name="judgment",
         field="paragraph_judgment",
         stub=_stub_paragraph_judgment,
         real=_real_paragraph_judgment_factory,
-        deps=("parallel_retrieval",),
+        deps=("credibility_judge",),
         build=_paragraph_judgment_node,
         label="Judgment",
         node_type="paragraph_judgment",
@@ -2522,6 +2788,9 @@ def create_real_agents(
     hitl2_gate: Hitl2Gate | None = None,
     retrieval_runtime: RetrievalRuntime | None = None,
     structured_prefetch_client: StructuredPrefetchClient | None = None,
+    document_summarize_llm: DocumentSummarizeLlmClient | None = None,
+    paragraph_planner_llm: ParagraphPlannerLlmClient | None = None,
+    credibility_judge_llm: CredibilityJudgeLlmClient | None = None,
 ) -> Agents:
     """返回「真实解析 + 真实 HITL-1 + SearchAgent 裁决 +（可选）真实重写提议 +
     真实 HITL-2」的智能体组。
@@ -2561,6 +2830,9 @@ def create_real_agents(
         hitl2_gate=hitl2_gate,
         retrieval_runtime=retrieval_runtime,
         structured_prefetch_client=structured_prefetch_client,
+        document_summarize_llm=document_summarize_llm,
+        paragraph_planner_llm=paragraph_planner_llm,
+        credibility_judge_llm=credibility_judge_llm,
     )
     agents = create_stub_agents()
     patches: dict[str, Any] = {}

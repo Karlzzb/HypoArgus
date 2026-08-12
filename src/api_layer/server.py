@@ -51,7 +51,10 @@ from api_layer.ws import WSSenderService
 from infra.bocha_balance import BochaBalanceService
 from infra.doc_parse import parse_file_to_markdown
 from infra.llm_adapters import (
+    QwenCredibilityJudgeLlmClient,
+    QwenDocumentSummarizeLlmClient,
     QwenParagraphJudgmentLlmClient,
+    QwenParagraphPlannerLlmClient,
     QwenParagraphRewriteLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
@@ -119,6 +122,15 @@ def _real_agents(
         retrieval_runtime=(
             retrieval_runtime or lazy_search_agent_runtime()
         ),  # spine 进程级单例、daemon worker loop 承载、跨所有请求复用。
+        document_summarize_llm=QwenDocumentSummarizeLlmClient(
+            build_node_chat_model("DOCUMENT_SUMMARIZE")
+        ),
+        paragraph_planner_llm=QwenParagraphPlannerLlmClient(
+            build_node_chat_model("PARAGRAPH_PLANNER")
+        ),
+        credibility_judge_llm=QwenCredibilityJudgeLlmClient(
+            build_node_chat_model("CREDIBILITY_JUDGE")
+        ),
     )
 
 

@@ -16,18 +16,16 @@ Coverage:
 
 from __future__ import annotations
 
-import pytest
-
+from agents.rewrite.agent import _validate_rewrite_map
 from agents.rewrite_loop.contract import (
     RewriteMap,
     RewriteMapEntry,
-    RewriteMapEvidenceKind,
     RewriteMapEnvelope,
+    RewriteMapEvidenceKind,
 )
-from agents.rewrite.agent import _validate_rewrite_map
 from agents.verification.internal_calculator import (
-    InternalCalculationStatus,
     InternalCalculationResult,
+    InternalCalculationStatus,
     format_corrected_value,
 )
 from domain import (
@@ -37,7 +35,6 @@ from domain import (
     ParagraphJudgmentRewriteType,
     ParagraphRecord,
 )
-
 
 # --------------------------------------------------------------------------- #
 # Helpers

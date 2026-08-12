@@ -16,8 +16,6 @@ Coverage:
 
 from __future__ import annotations
 
-import pytest
-
 from agents.rewrite_loop.eligibility import (
     _apply_domain_filter,
     _is_conflicting_domain_source,
@@ -25,7 +23,6 @@ from agents.rewrite_loop.eligibility import (
 )
 from domain import ProgramContext
 from infra.retrieval import RetrievalKind, Source
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -258,9 +255,6 @@ def test_compute_rewrite_eligibilities_reports_domain_filtered_count():
         EvidenceJudgmentMode,
         EvidenceRole,
         EvidenceVerdict,
-        Hypothesis,
-        HypothesisRelation,
-        HypothesisStatus,
         MergeAction,
         MergeDecision,
         ParagraphRecord,
@@ -343,7 +337,6 @@ def test_compute_rewrite_eligibilities_no_filter_without_program_context():
         EvidenceJudgmentMode,
         EvidenceRole,
         EvidenceVerdict,
-        Hypothesis,
         MergeAction,
         MergeDecision,
         ParagraphRecord,

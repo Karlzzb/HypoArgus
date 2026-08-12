@@ -14,11 +14,9 @@ from planner_model import EditPoint
 
 if TYPE_CHECKING:
     from agents.paragraph_planner.contract import ParagraphPlannerLlmClient
+    from agents.verification import ArithmeticError
     from api_layer.talent_models import StructuredSnapshotResult
     from domain import Argument, ParagraphRecord
-
-    # 算术错误类型（来自 internal_arithmetic_check 节点）
-    ArithmeticError = dict[str, str]
 
 logger = logging.getLogger(__name__)
 
@@ -186,11 +184,25 @@ def _render_arguments_summary(arguments: list[Argument]) -> str:
 
 
 def _render_arithmetic_error(error: ArithmeticError | None) -> str:
-    """渲染算术错误为自然语言描述。"""
+    """渲染算术错误为自然语言描述（供 LLM prompt 注入）。
+
+    已知形状（internal_arithmetic_check 产出）渲染为可读详情：
+    ``算术错误：文内分项加总为12个，与列示合计19个不一致（算式 3 + 3 + 6 = 12个，文内写作 19个）``；
+    缺省 / 未知形状回退通用渲染。
+    """
     if not error:
         return "（无算术错误）"
 
-    # ArithmeticError 的具体结构待确认，这里先用通用渲染
+    reason = error.get("reason", "")
+    expression = error.get("expression", "")
+    expected = error.get("expected", "")
+    observed = error.get("observed", "")
+    unit = error.get("unit", "")
+    if reason and expression and expected and observed:
+        return (
+            f"算术错误：{reason}"
+            f"（算式 {expression} = {expected}{unit}，文内写作 {observed}{unit}）"
+        )
     return f"算术错误：{error}"
 
 

@@ -37,6 +37,7 @@ reducer 见 `runtime/orchestrator.py`（`merge_argument_tree` / `merge_paragraph
 | `valid_prefetch_ids` | `frozenset[str]`（预取快照 `structured_result_id` 白名单） | —（单写者，覆盖） | `【代码】` structured_prefetch（由 `PrefetchOutcome.snapshots` 派生，issue #23） | paragraph_planner（注入 prompt 白名单防幻觉 ID） | `agents/assembly.py` `_structured_prefetch_node` |
 | `structured_snapshots` | `list[dict[str, object]]`（`StructuredSnapshotResult` 序列化 dict） | —（覆盖，后写者赢） | `【代码】` structured_prefetch（预取快照，供 planner）；`【代码】` retrieval（运行期快照覆盖）；`【代码】` judgment（终选快照覆盖） | paragraph_planner（预取数据进 prompt）/ judgment（选 `structured_result_ids`） | `agents/assembly.py` `_structured_prefetch_node` / `_retrieval_node` / `_paragraph_judgment_node` |
 | `document_summary` | `str`（150-250 字中文摘要，`DOCUMENT_SUMMARY_LENGTH_MIN/MAX`） | —（单写者，覆盖） | `【LLM】` document_summarize（issue #22；异常降级占位文本） | paragraph_planner / credibility_judge（文档语境进 prompt） | `agents/assembly.py` `_document_summarize_node`；`domain.py` 常量 |
+| `arithmetic_errors` | `dict[str, dict[str, str]]`（`paragraph_id → 算术错误详情`，键集合 `status/expression/expected/observed/unit/reason`；仅含 INCONSISTENT 段，缺省为空即「未发现不一致」） | `_merge_dict` | `【代码】` internal_arithmetic_check（issue #29；确定性逐段核验、无 LLM，与 document_summarize 并发于 structured_prefetch 之后；异常降级空映射） | paragraph_planner（渲染真实错误详情进 prompt；缺失段渲染「无算术错误」） | `agents/assembly.py` `_internal_arithmetic_check_node`；`agents/verification/internal_arithmetic_check.py` |
 | `paragraph_edit_points` | `dict[str, list[dict[str, Any]]]`（`paragraph_id → EditPoint` 列表，形状见 `planner_model.EditPoint`） | `_merge_dict` | `【LLM】` paragraph_planner（每段 1-5 个 EditPoint，KEEP/EDITORIAL/RETRIEVAL_AUGMENTED，issue #24；异常降级空映射） | parallel_retrieval（RETRIEVAL_AUGMENTED 派生检索任务）/ credibility_judge / rewrite / hitl2 | `agents/assembly.py` `_paragraph_planner_node`；`planner_model.py` |
 | `valid_citation_ids` | `dict[str, frozenset[str]]`（`paragraph_id → citation ID 白名单`） | `_merge_dict` | `【代码】` retrieval（issue #25） | credibility_judge（注入 prompt 白名单防幻觉 ID） | `agents/assembly.py` `_retrieval_node` |
 | `credibility_judgments` | `dict[str, dict[str, Any]]`（`paragraph_id → ParagraphCredibilityJudgment`，形状见 `planner_model`） | `_merge_dict` | `【LLM】` credibility_judge（质量闸门，逐 EditPoint 判 KEEP/REWRITE，issue #26；异常降级空映射） | rewrite（驱动 edit_point 级改写）/ hitl2（细粒度展示） | `agents/assembly.py` `_credibility_judge_node`；`planner_model.py` |
@@ -45,7 +46,7 @@ reducer 见 `runtime/orchestrator.py`（`merge_argument_tree` / `merge_paragraph
 | `partition_retry_count` | `int` | —（单写者，覆盖） | `【代码】` hitl1 build 闭包（驳回重跑 +1；超限不 +1） | hitl1 自身（循环续传计数） | ADR-0017 |
 | `hitl1_route` | `str`（`"continue"` / `"replay"`） | —（单写者，覆盖） | `【代码】` hitl1 build 闭包（据 `confirm_partition` 产 `Hitl1Outcome.route`） | hitl1 条件边 `_hitl1_route`（ADR-0017 受控驳回重跑边） | ADR-0017 |
 | `final_document` | `bytes` | — | `【代码】` hitl2 拼装产出 | `run_with_report` 出口 | `agents/assembly.py` hitl2 闭包（降级处理时回退原文拼接）；`runtime/orchestrator.py` 出口 |
-| `errors` | `list[str]` | `_append_errors` | `【代码】` `_guarded` 降级处理写入（7 个 stage 任一异常）；`【代码】` hitl1 驳回重跑超限贴 `partition_retry_exhausted`（受控分支，`agents/assembly.py:537`）；`【代码】` rewrite_loop per-段 LLM 失败日志（`agents/assembly.py:740`） | `run_with_report` 出口 | `agents/assembly.py` `_log_error_patch` / `_hitl1_outcome_patch` / rewrite_loop 闭包；`runtime/orchestrator.py` 出口 |
+| `errors` | `list[str]` | `_append_errors` | `【代码】` `_guarded` 降级处理写入（任一被 guard 的 stage 异常）；`【代码】` hitl1 驳回重跑超限贴 `partition_retry_exhausted`（受控分支，`agents/assembly.py:537`）；`【代码】` rewrite_loop per-段 LLM 失败日志（`agents/assembly.py:740`） | `run_with_report` 出口 | `agents/assembly.py` `_log_error_patch` / `_hitl1_outcome_patch` / rewrite_loop 闭包；`runtime/orchestrator.py` 出口 |
 
 **channel 五类**（理解路由的关键）：
 
@@ -57,7 +58,7 @@ reducer 见 `runtime/orchestrator.py`（`merge_argument_tree` / `merge_paragraph
   hypothesis_propose 产候选假设列表（`list[Hypothesis]`、`status=pending`，读者=judgment）、retrieval 产 citations（`list[Source]`，读者=judgment + rewrite_loop）、rewrite_loop 产 `proposed_rewrites`（`paragraph_id → 提议重写文本`，仅被改写段，读者=hitl2）。
   judgment 读取前两者判终态后整树写回 `argument_tree`、hitl2 读 `proposed_rewrites` 拼装 `final_document`。
   **partial 不塞整节点**——名字即内容：`hypotheses` 的 value 就是假设列表本身、`citations` 的 value 就是 `Source` 列表本身、`proposed_rewrites` 的 value 就是提议文本本身。
-- **透传 channel**（`original_doc` / `original_paragraphs` / `session_context` / `query_time_range` / `final_document`）：单写者、无 reducer（`original_paragraphs` 多读者=parse / hitl2，仍无写冲突）；`errors` 单列——多写者（`_guarded` 7 stage 降级处理 + hitl1 超限受控分支 + rewrite_loop per-段失败）+ `_append_errors` 追加 reducer、读者=出口，属追加合并而非透传。
+- **透传 channel**（`original_doc` / `original_paragraphs` / `session_context` / `query_time_range` / `final_document`）：单写者、无 reducer（`original_paragraphs` 多读者=parse / hitl2，仍无写冲突）；`errors` 单列——多写者（`_guarded` 各 stage 降级处理 + hitl1 超限受控分支 + rewrite_loop per-段失败）+ `_append_errors` 追加 reducer、读者=出口，属追加合并而非透传。
 - **控制流 channel**（`partition_retry_count` / `hitl1_route`）：单写者=hitl1、覆盖式；前者循环续传计数、后者驱动条件边路由。**不进任何 LLM 输入**——为图层级驳回重跑控制态，非业务字段。
 
 > `session_context` 以单一嵌套对象流转，**不污染顶层 channel**（不拆 `session_id` / `user_id` / ... 为顶层字段，ADR-0017）。

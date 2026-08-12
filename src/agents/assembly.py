@@ -72,6 +72,7 @@ from agents.rewrite_loop import (
 from agents.rewrite_loop import (
     propose_rewrites as propose_rewrites_fn,
 )
+from agents.verification import check_internal_arithmetic
 from domain import (
     DEFAULT_QUERY_TIME_RANGE,
     AISearchEvidenceBundle,
@@ -1366,6 +1367,36 @@ def _document_summarize_node(agents: Agents) -> NodeFn:
     return document_summarize_node
 
 
+def _internal_arithmetic_check_node(_agents: Agents) -> NodeFn:
+    def internal_arithmetic_check_node(state: PipelineState) -> dict[str, object]:
+        """段落级内部算术核验（issue #29）。
+
+        读 ``paragraph_list`` 逐段调确定性计算器（无 LLM），收敛
+        ``INCONSISTENT`` 段落写入 ``arithmetic_errors`` channel，供
+        ``paragraph_planner`` 渲染真实算术错误详情。异常 → 降级空映射
+        （planner 渲染「无算术错误」，行为与上线前一致）。
+        """
+        paragraph_list = state.get("paragraph_list", [])
+        started = perf_counter()
+
+        def body() -> dict[str, object]:
+            return {"arithmetic_errors": check_internal_arithmetic(paragraph_list)}
+
+        patch = _guarded(
+            "internal_arithmetic_check",
+            body,
+            lambda: {"arithmetic_errors": {}},
+        )
+        return {
+            **patch,
+            "timings_ms": {
+                "internal_arithmetic_check_ms": int((perf_counter() - started) * 1000)
+            },
+        }
+
+    return internal_arithmetic_check_node
+
+
 def _paragraph_planner_node(agents: Agents) -> NodeFn:
     def paragraph_planner_node(state: PipelineState) -> dict[str, object]:
         """段落改写规划（issue #24）。
@@ -2632,11 +2663,26 @@ MANIFEST: tuple[AgentEntry, ...] = (
         desc="生成 150-250 字文档摘要，供 paragraph_planner 理解文档语境（issue #22）。",
     ),
     AgentEntry(
+        name="internal_arithmetic_check",
+        field=None,
+        stub=None,
+        real=None,
+        deps=("structured_prefetch",),
+        build=_internal_arithmetic_check_node,
+        label="内部算术核验",
+        node_type="internal_arithmetic_check",
+        color="#3498DB",
+        desc=(
+            "确定性逐段文内算术核验（无 LLM）：收敛 INCONSISTENT 段落为 "
+            "arithmetic_errors，供 paragraph_planner 渲染真实错误详情（issue #29）。"
+        ),
+    ),
+    AgentEntry(
         name="paragraph_planner",
         field="paragraph_planner",
         stub=_stub_paragraph_planner,
         real=_real_paragraph_planner_factory,
-        deps=("document_summarize",),
+        deps=("document_summarize", "internal_arithmetic_check"),
         build=_paragraph_planner_node,
         label="段落改写规划",
         node_type="paragraph_planner",

@@ -196,6 +196,8 @@ class PipelineState(TypedDict, total=False):
     errors: Annotated[list[str], _append_errors]
     # Issue #22: 新架构基础设施字段
     document_summary: str
+    # Issue #29: internal_arithmetic_check 产 paragraph_id → 算术错误详情（仅 INCONSISTENT 段）
+    arithmetic_errors: Annotated[dict[str, dict[str, str]], _merge_dict]
     paragraph_edit_points: Annotated[dict[str, list[dict[str, Any]]], _merge_dict]
     credibility_judgments: Annotated[dict[str, dict[str, Any]], _merge_dict]
     valid_prefetch_ids: frozenset[str]
@@ -254,13 +256,15 @@ class StageSpec:
 
 
 def default_pipeline() -> tuple[StageSpec, ...]:
-    """默认流水线拓扑：遍历 :data:`agents.assembly.MANIFEST` 复刻 PRD §13 固定顺序的
-    7 个 stage。
+    """默认流水线拓扑：遍历 :data:`agents.assembly.MANIFEST` 摊出全部 stage。
 
-    parse+partition → hitl1 → hypothesis_propose → retrieval → decision_apply → rewrite_loop
-    → hitl2 → END（重构后，writeback 裁撤、终稿改由 rewrite_loop 提议 + hitl2 确认拼接
-    落地）。manifest 是 agent 身份（stub/real）与 stage 拓扑（deps/build）的单一数据源
+    manifest 是 agent 身份（stub/real）与 stage 拓扑（deps/build）的单一数据源
     （ADR-0014）——加 Agent 只需新增子包 + ``Agents`` 字段 + manifest 条目（触点 3）。
+    当前主干：parse+partition → parse_tree → repair_anchors → hitl1 →
+    structured_prefetch →（document_summarize ∥ internal_arithmetic_check）→
+    paragraph_planner → batch_prepare → batch_validate → repair_task_anchors →
+    parallel_retrieval → credibility_judge → judgment → rewrite → hitl2 →
+    post_process → END。
     """
 
     return tuple(StageSpec(e.name, e.build, e.deps, e.route, e.max_replays) for e in MANIFEST)

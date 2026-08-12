@@ -1,13 +1,13 @@
 """真实装配入口：把真实 LLM adapter + 交互式 CLI 闸门装进 Orchestrator 跑通。
 
-把 :func:`agents.assembly.create_real_agents` 的真实解析、假设生成、检索与重写 seam
+把 :func:`agents.assembly.create_real_agents` 的真实解析、检索与重写 seam
 接入 provider（DashScope 等 OpenAI-compatible），HITL-1 / HITL-2 使用交互式 CLI 闸门。
 SearchAgent 在一次报告级 Batch 中真实执行 Web、KB、Structured 与 Evidence Judge，输出
 ``citations + EvidenceDecision``；HypoArgus ``decision_apply`` 只做确定性状态映射以及
 Merge / Impact / Consistency，不再调用第二个事实 Judgment LLM。Rewrite 仅处理通过证据裁决、
 业务整合和 Citation 准入三重门控的修改动作。
 
-用法：
+用法:
 
 .. code-block:: bash
 
@@ -39,7 +39,6 @@ from agents.retrieval import lazy_search_agent_runtime
 from agents.retrieval.structured_prefetch import build_real_structured_prefetch_client
 from domain import SessionContext
 from infra.llm_adapters import (
-    QwenHypothesisLlmClient,
     QwenParagraphJudgmentLlmClient,
     QwenParagraphRewriteLlmClient,
     QwenParseLlmClient,
@@ -88,19 +87,18 @@ def _build_session_config(session_id: str) -> dict[str, object]:
 
 def _build_node_chats(
     chat_model: BaseChatModel | None,
-) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel, BaseChatModel]:
-    """四个 HypoArgus LLM 子智能体各自的 chat；事实 Judge 在 SearchAgent 内。
+) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel]:
+    """三个 HypoArgus LLM 子智能体各自的 chat；事实 Judge 在 SearchAgent 内。
 
     注入 ``chat_model`` 则三者共用(override 整条链路,
     测试 / CLI ``--model`` 用);否则按节点规则各建 ``build_node_chat_model(<NODE>)``——
-    ``PARSE``/``HYPOTHESIS``/``JUDGMENT``/``REWRITE`` 命名空间未配置则回退主智能体。
+    ``PARSE``/``JUDGMENT``/``REWRITE`` 命名空间未配置则回退主智能体。
     """
 
     if chat_model is not None:
-        return chat_model, chat_model, chat_model, chat_model
+        return chat_model, chat_model, chat_model
     return (
         build_node_chat_model("PARSE"),
-        build_node_chat_model("HYPOTHESIS"),
         build_node_chat_model("JUDGMENT"),
         build_node_chat_model("REWRITE"),
     )
@@ -117,7 +115,7 @@ def run_real_pipeline(
 ) -> RunResult:
     """驱动「真实 LLM + 交互闸门」整条流水线。
 
-    默认：``chat_model`` 为 None 时三个 HypoArgus LLM 子智能体（parse/hypothesis/rewrite）各按节点规则
+    默认：``chat_model`` 为 None 时三个 HypoArgus LLM 子智能体（parse/judgment/rewrite）各按节点规则
     经 :func:`infra.llm_provider.build_node_chat_model` 解析 ``<NODE>_LLM_*``（未配置则回退
     ``DASHSCOPE_*``）；注入 ``chat_model`` 则三者共用之（测试 / CLI ``--model`` override）。
     两闸门用 CLI 交互式。
@@ -131,11 +129,10 @@ def run_real_pipeline(
     经 ``RunnableConfig.callbacks`` 线程贯穿整条 Agent 链路（ADR-0017）。
     """
 
-    parse_chat, hypo_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
+    parse_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=hitl1_gate or CliHitl1Gate(),  # type: ignore[arg-type]
-        hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
         rewrite_llm=QwenParagraphRewriteLlmClient(rewrite_chat),
         paragraph_judgment_llm=QwenParagraphJudgmentLlmClient(judgment_chat),
         hitl2_gate=hitl2_gate or CliHitl2Gate(),  # type: ignore[arg-type]
@@ -362,11 +359,10 @@ async def arun_real_pipeline(
     resume）。``input_fn`` / ``out_fn`` 可注入供单测脚本化驱动。
     """
 
-    parse_chat, hypo_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
+    parse_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=InterruptHitl1Gate(),
-        hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
         rewrite_llm=QwenParagraphRewriteLlmClient(rewrite_chat),
         paragraph_judgment_llm=QwenParagraphJudgmentLlmClient(judgment_chat),
         hitl2_gate=InterruptHitl2Gate(),

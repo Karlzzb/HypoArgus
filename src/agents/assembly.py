@@ -28,7 +28,6 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
-from inspect import Parameter, signature
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -42,15 +41,6 @@ from agents.hitl1.contract import (
 )
 from agents.hitl2 import ConservativeHitl2Gate, Hitl2Confirmation, Hitl2Gate, Hitl2GateError
 from agents.hitl2 import confirm as hitl2_confirm
-from agents.hypothesis import (
-    HypothesisCoverageError,
-    HypothesisGenerationOutcome,
-    HypothesisLlmClient,
-    PrefetchOutcome,
-    StructuredPrefetchClient,
-)
-from agents.hypothesis import propose_hypotheses as propose_hypotheses_fn
-from agents.hypothesis.structured_prefetch import StructuredPrefetchSelector
 from agents.judgment import (
     FakeParagraphJudgmentLlmClient,
     JudgmentOutcome,
@@ -61,6 +51,11 @@ from agents.judgment import (
 from agents.parser import ArgumentLocationError, LlmClient
 from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
+from agents.prefetch import (
+    PrefetchOutcome,
+    StructuredPrefetchClient,
+    StructuredPrefetchSelector,
+)
 from agents.rewrite import rewrite_paragraphs
 from agents.rewrite.agent import (
     ParagraphRewriteOutcome,
@@ -115,7 +110,6 @@ if TYPE_CHECKING:
     # RetrievalRuntime 仅类型——真实检索后端注入 seam；避免桩路径 eager import
     # vendored search_agent 栈（``create_real_agents(retrieval_runtime=...)`` 时才 lazy import）。
     from agents.retrieval import RetrievalOutcome, RetrievalRuntime
-    from api_layer.talent_models import StructuredSnapshotResult
     from runtime.orchestrator import NodeFn, PipelineState
 
 __all__ = [
@@ -123,7 +117,6 @@ __all__ = [
     "Hitl1Fn",
     "StructuredPrefetchFn",
     "DocumentSummarizeFn",
-    "HypothesisProposeFn",
     "RetrievalFn",
     "JudgmentFn",
     "RewriteLoopFn",
@@ -191,24 +184,6 @@ class JudgmentFn(Protocol):
     ) -> JudgmentOutcome: ...
 
 
-class HypothesisProposeFn(Protocol):
-    """线路 2 · 开药（#5 · 重定义为仅 propose）。
-
-    逐 argument 经 ``paragraph_id`` 从 ``paragraph_list`` 反查该段 ``original_content`` +
-    ``summary`` 调 ``propose``（不读 ``Argument`` 原文字段；原文 / 摘要取自 ``paragraph_list``），
-    产 pending 假设 partial（by ``argument_id``）。取证落终态属 judgment 节点。
-    """
-
-    def __call__(
-        self,
-        argument_tree: list[Argument],
-        paragraph_list: list[ParagraphRecord],
-        *,
-        session_context: SessionContext | None = None,
-        grounding_snapshots: list[StructuredSnapshotResult] | None = None,
-    ) -> HypothesisGenerationOutcome: ...
-
-
 class StructuredPrefetchFn(Protocol):
     """结构化预取（issue #15 · D2）：假说生成之前的确定性 program_context 预取。
 
@@ -230,15 +205,14 @@ class StructuredPrefetchFn(Protocol):
 class RetrievalFn(Protocol):
     """批量检索（PRD §8 / ADR-0017 / ADR-0026）。
 
-    紧随 hypothesis_propose：批量接收 ``argument_tree`` + ``hypotheses``（含假说文本，作
-    查询输入）+ ``query_time_range`` + ``session_context`` + ``paragraph_list``，统一返回 citations
-    （key 为 ``argument_id``——真实解析路径沿用 agentkit ``node_001`` 式 id、占位实现
-    路径为 ``n-{paragraph_id}``——或 ``hypothesis_id`` 如 ``h-...``，两套 id 不冲突）。
-    真实后端由 SearchAgent V12 适配器提供（``agents.retrieval``，见 ADR-0026）；
-    占位实现（stub）不联网、产空 citations。
+    批量接收 ``argument_tree`` + ``hypotheses``（含假说文本，作查询输入）+ ``query_time_range``
+    + ``session_context`` + ``paragraph_list``，统一返回 citations（key 为 ``argument_id``——
+    真实解析路径沿用 agentkit ``node_001`` 式 id、占位实现路径为 ``n-{paragraph_id}``——或
+    ``hypothesis_id`` 如 ``h-...``，两套 id 不冲突）。真实后端由 SearchAgent V12 适配器提供
+    （``agents.retrieval``，见 ADR-0026）；占位实现（stub）不联网、产空 citations。
     ``paragraph_list`` 是 PRD §Q2 最小放宽：补回段原文通道（``Argument`` 无文本字段，
     ADR-0025 代价），forward ``target_text`` 取段 ``original_content`` 属适配器侧构造，
-    本 Protocol 只透传；与 judgment / hypothesis_propose / rewrite_loop 同 family。
+    本 Protocol 只透传；与 judgment / rewrite 同 family。
 
     Issue #25: 支持 ``paragraph_edit_points`` 作为可选输入，用于新架构（paragraph planner）。
     优先使用 paragraph_edit_points，如果为空则回退到 hypotheses（向后兼容）。
@@ -381,7 +355,6 @@ class Agents:
     hitl1: Hitl1Fn
     structured_prefetch: StructuredPrefetchFn
     document_summarize: DocumentSummarizeFn
-    hypothesis_propose: HypothesisProposeFn
     retrieval: RetrievalFn
     judgment: JudgmentFn
     rewrite_loop: RewriteLoopFn
@@ -466,17 +439,6 @@ def _stub_hitl1(
         retry_count=retry_count,
         exhausted=False,
     )
-
-
-def _stub_hypothesis_propose(
-    argument_tree: list[Argument],
-    paragraph_list: list[ParagraphRecord],
-    *,
-    session_context: SessionContext | None = None,
-) -> HypothesisGenerationOutcome:
-    """开药桩：不生成假设。"""
-
-    return HypothesisGenerationOutcome(hypotheses={}, diagnostics={"stub": True})
 
 
 def _stub_structured_prefetch(
@@ -751,7 +713,6 @@ def _guarded(
     except (
         ArgumentLocationError,
         TreeInvariantError,
-        HypothesisCoverageError,
         RewriteAcceptanceError,
         RetrievalFlowError,
         Hitl2GateError,
@@ -1200,9 +1161,8 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
         """结构化预取（issue #15 · D2）：假说生成之前的确定性 program_context 预取。
 
         读 ``session_context.program_context`` + ``query_time_range``，调
-        ``agents.structured_prefetch`` 产 ``PrefetchOutcome``；``snapshots`` 序列化为
-        ``grounding_snapshots`` state channel（供 hypothesis 节点注入六角度 prompt），
-        ``diagnostics`` 落 ``prefetch_diagnostics``。异常 / 降级 → 空 grounding（不阻塞假说）。
+        ``agents.structured_prefetch`` 产 ``PrefetchOutcome``；``diagnostics`` 落
+        ``prefetch_diagnostics``。异常 / 降级 → 空列表（不阻塞后续流程）。
         """
 
         session_context = state.get("session_context")
@@ -1222,9 +1182,6 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
                 if snapshot.structured_result_id
             )
             return {
-                "grounding_snapshots": [
-                    snapshot.model_dump(mode="json") for snapshot in outcome.snapshots
-                ],
                 "prefetch_diagnostics": outcome.diagnostics,
                 "valid_prefetch_ids": valid_prefetch_ids,
             }
@@ -1233,7 +1190,6 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
             "structured_prefetch",
             body,
             lambda: {
-                "grounding_snapshots": [],
                 "prefetch_diagnostics": {
                     "degraded": True,
                     "reason": "PREFETCH_STAGE_FAILED",
@@ -1278,116 +1234,6 @@ def _document_summarize_node(agents: Agents) -> NodeFn:
         }
 
     return document_summarize_node
-
-
-def _hypothesis_propose_node(agents: Agents) -> NodeFn:
-    def hypothesis_propose_node(state: PipelineState) -> dict[str, object]:
-        """线路 2 · 开药（#5 · 重定义为仅 propose）。异常 → 记日志 + 无假设向前。
-
-        T-02：逐 argument 经 ``paragraph_id`` 从 ``paragraph_list`` 反查该段 ``original_content``
-        + ``summary`` 调 ``propose``（原文 / 摘要取自 ``paragraph_list``，不读 ``Argument`` 原文字段），
-        产 pending 假设 partial。开药不持有节点 ``status``（只产 ``candidate_hypotheses``），整体
-        异常即「本轮无假设」——不置节点 ``error``（避免覆盖体检判决），记日志、空 partial 向前。
-
-        issue #15：读前置 ``grounding_snapshots``（预取锚点），按 seam 签名注入 ``propose_hypotheses``
-        作 ``grounding_snapshots``（无锚点 / 降级时为 ``None``，prompt 走"留空数组"分支、web_query 驱动检索）。
-        """
-
-        argument_tree = state["argument_tree"]
-        paragraph_list = state.get("paragraph_list", [])
-        started = perf_counter()
-
-        def body() -> dict[str, object]:
-            propose = agents.hypothesis_propose
-            grounding_rows = list(state.get("grounding_snapshots") or [])
-            grounding_snapshots = None
-            if grounding_rows:
-                # Local import: StructuredSnapshotResult lives in the API
-                # layer, which imports this module; a module-level import would
-                # cycle. By node-call time every module is initialized.
-                from api_layer.talent_models import StructuredSnapshotResult
-
-                grounding_snapshots = [
-                    StructuredSnapshotResult.model_validate(row)
-                    for row in grounding_rows
-                ]
-            try:
-                parameters = signature(propose).parameters.values()
-                param_names = {parameter.name for parameter in parameters}
-                accepts_var_kw = any(
-                    parameter.kind is Parameter.VAR_KEYWORD
-                    for parameter in parameters
-                )
-            except (TypeError, ValueError):
-                # Built-in/third-party callables rarely expose a signature;
-                # treat them as current-contract implementations.
-                param_names = {"session_context", "grounding_snapshots"}
-                accepts_var_kw = True
-            accepts_session = accepts_var_kw or "session_context" in param_names
-            accepts_grounding = accepts_var_kw or "grounding_snapshots" in param_names
-            # Conditional calls (not a **kwargs splat) keep mypy type-safe
-            # against the HypothesisProposeFn Protocol while still skipping
-            # ``session_context`` / ``grounding_snapshots`` for legacy adapters
-            # that predate those seams (runtime-introspected above).
-            if accepts_grounding and grounding_snapshots and accepts_session:
-                outcome = propose(
-                    argument_tree,
-                    paragraph_list,
-                    session_context=state.get("session_context"),
-                    grounding_snapshots=grounding_snapshots,
-                )
-            elif accepts_grounding and grounding_snapshots:
-                outcome = propose(
-                    argument_tree,
-                    paragraph_list,
-                    grounding_snapshots=grounding_snapshots,
-                )
-            elif accepts_session:
-                outcome = propose(
-                    argument_tree,
-                    paragraph_list,
-                    session_context=state.get("session_context"),
-                )
-            else:
-                outcome = propose(argument_tree, paragraph_list)
-            if isinstance(outcome, dict):
-                # Keep legacy test/integration adapters usable while the
-                # built-in adapter exposes the richer outcome contract.
-                return {
-                    "hypotheses": outcome,
-                    "hypothesis_generation_diagnostics": {
-                        "generated_external_hypothesis_count": sum(
-                            len(rows) for rows in outcome.values()
-                        ),
-                        "user_prompt_present": bool(
-                            getattr(
-                                state.get("session_context"), "user_prompt", ""
-                            )
-                        ),
-                    },
-                }
-            return {
-                "hypotheses": outcome.hypotheses,
-                "hypothesis_generation_diagnostics": outcome.diagnostics,
-            }
-
-        patch = _guarded(
-            "hypothesis_propose",
-            body,
-            lambda: {
-                "hypotheses": {},
-                "hypothesis_generation_diagnostics": {
-                    "generated_external_hypothesis_count": 0,
-                    "errors": ["HYPOTHESIS_STAGE_FAILED"],
-                },
-            },
-        )
-        return {
-            **patch,
-            "timings_ms": {"hypothesis_generation_ms": int((perf_counter() - started) * 1000)},
-        }
-
-    return hypothesis_propose_node
 
 
 def _retrieval_node(agents: Agents) -> NodeFn:
@@ -2385,7 +2231,6 @@ class RealDeps:
 
     llm: LlmClient
     hitl1_gate: Hitl1Gate
-    hypothesis_llm: HypothesisLlmClient | None = None
     rewrite_llm: RewriteLlmClient | None = None
     paragraph_judgment_llm: ParagraphJudgmentLlmClient | None = None
     search_rewrite_llm: Any | None = None
@@ -2545,27 +2390,11 @@ MANIFEST: tuple[AgentEntry, ...] = (
         desc="生成 150-250 字文档摘要，供 paragraph_planner 理解文档语境（issue #22）。",
     ),
     AgentEntry(
-        name="hypothesis_propose",
-        field="hypothesis_propose",
-        stub=_stub_hypothesis_propose,
-        real=lambda d: (
-            partial(propose_hypotheses_fn, llm=d.hypothesis_llm)
-            if d.hypothesis_llm is not None
-            else None
-        ),
-        deps=("structured_prefetch",),
-        build=_hypothesis_propose_node,
-        label="假设生成",
-        node_type="hypothesis",
-        color="#9B59B6",
-        desc="逐节点在原文边界内仅 propose pending 候选修订假说（取证与事实裁决交给 SearchAgent）",
-    ),
-    AgentEntry(
         name="batch_prepare",
         field=None,
         stub=None,
         real=None,
-        deps=("hypothesis_propose",),
+        deps=("document_summarize",),
         build=_batch_prepare_node,
         label="准备任务批次",
         node_type="task_batch_prepare",
@@ -2687,7 +2516,6 @@ def create_real_agents(
     *,
     llm: LlmClient,
     hitl1_gate: Hitl1Gate,
-    hypothesis_llm: HypothesisLlmClient | None = None,
     rewrite_llm: RewriteLlmClient | None = None,
     paragraph_judgment_llm: ParagraphJudgmentLlmClient | None = None,
     search_rewrite_llm: Any | None = None,
@@ -2695,15 +2523,12 @@ def create_real_agents(
     retrieval_runtime: RetrievalRuntime | None = None,
     structured_prefetch_client: StructuredPrefetchClient | None = None,
 ) -> Agents:
-    """返回「真实解析 + 真实 HITL-1 +（可选）真实开药 + SearchAgent 裁决 +（可选）真实重写提议 +
+    """返回「真实解析 + 真实 HITL-1 + SearchAgent 裁决 +（可选）真实重写提议 +
     真实 HITL-2」的智能体组。
 
     在 :func:`create_stub_agents` 基础上替换桩为真实实现。``llm`` 为解析 seam（具体 provider
     适配器属生产装配）；``hitl1_gate`` 为 HITL-1 注入闸门（真实 interrupt+checkpointer
-    属后续切片）。``hypothesis_llm`` 给出时开药桩（#5 · 重定义为仅 propose）替换为真实
-    「投机生成」实现——逐 argument 经 ``paragraph_list`` 反查段原文 / 摘要调 ``propose``、产 pending
-    假说、只写回 ``candidate_hypotheses``、不改 ``status``，字节级承诺依然
-    成立。``retrieval_runtime`` 给出时 SearchAgent 完成三路检索、候选治理和 Evidence Judge，
+    属后续切片）。``retrieval_runtime`` 给出时 SearchAgent 完成三路检索、候选治理和 Evidence Judge，
     产 ``citations + EvidenceDecision``；固定的 ``decision_apply`` 再按序调用
     merge/impact/consistency 纯函数、整树写回
     ``argument_tree``（单写者，裁撤 ``argument_credibility`` partial channel）；merge/impact/
@@ -2730,7 +2555,6 @@ def create_real_agents(
     deps = RealDeps(
         llm=llm,
         hitl1_gate=hitl1_gate,
-        hypothesis_llm=hypothesis_llm,
         rewrite_llm=rewrite_llm,
         paragraph_judgment_llm=paragraph_judgment_llm,
         search_rewrite_llm=search_rewrite_llm,

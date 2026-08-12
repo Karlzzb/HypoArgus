@@ -11,8 +11,9 @@ judgment 裁决。不进 argument_tree、不影响 impact/consistency 的层级�
 """
 from __future__ import annotations
 
-from domain import ArgumentStatus
 from pydantic import BaseModel, Field
+
+from domain import ArgumentStatus
 
 __all__ = ["EvidenceItem", "EvidenceExtraction", "ParagraphEvidenceResult"]
 

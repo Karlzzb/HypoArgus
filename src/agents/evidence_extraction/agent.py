@@ -10,9 +10,8 @@
 ``source_anchor`` 经 anchor_repair（LCS + 信号）修成段原文逐字切片，复用
 :mod:`agents.parser.deconstruct.anchor_repair` 的原语，不改其代码。
 
-本节点与 argument_tree 并存（独立论据池），供 retrieval 检索 / judgment 裁决；
-hypothesis_propose 不消费它。节点本身的图装配 / state channel 由后续接入，本模块
-只提供 callable。
+本节点与 argument_tree 并存（独立论据池），供 retrieval 检索 / judgment 裁决。
+节点本身的图装配 / state channel 由后续接入，本模块只提供 callable。
 """
 from __future__ import annotations
 
@@ -29,7 +28,7 @@ from agents.parser.deconstruct.anchor_repair import (
     _signal_window,
 )
 
-from .contract import EvidenceExtraction, EvidenceItem, ParagraphEvidenceResult
+from .contract import EvidenceItem, ParagraphEvidenceResult
 
 __all__ = ["extract_paragraph_evidence", "extract_evidence_batch", "dedup_evidence"]
 

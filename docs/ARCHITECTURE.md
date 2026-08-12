@@ -28,21 +28,21 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
 └─────────────────────────────────────────────────────────────┘
     ↓
 ┌─────────────────────────────────────────────────────────────┐
-│ ④ 假说生成 (hypothesis_propose)                              │
-│    输入：论证树 + 段落摘要 + 结构化锚点                        │
-│    输出：每个论据节点的候选修订假说（六角度可证伪假说）        │
+│ ④ 段落规划 (paragraph_planner)                               │
+│    输入：论证树 + 段落列表 + 结构化锚点                        │
+│    输出：每段的编辑点列表（edit_points）+ 有效预取锚点        │
 └─────────────────────────────────────────────────────────────┘
     ↓
 ┌─────────────────────────────────────────────────────────────┐
 │ ⑤ 检索验证 (retrieval)                                       │
-│    输入：论证树 + 假说 + 查询时间范围 + 会话上下文            │
+│    输入：编辑点 + 查询时间范围 + 会话上下文                   │
 │    输出：引用来源列表（citations）                             │
 └─────────────────────────────────────────────────────────────┘
     ↓
 ┌─────────────────────────────────────────────────────────────┐
 │ ⑥ 裁决判定 (judgment)                                        │
-│    输入：论证树 + 假说 + 引用来源 + 段落列表                  │
-│    输出：原文可信度判定 + 假说终态 + 合并决策 + 影响传导      │
+│    输入：论证树 + 编辑点 + 引用来源 + 段落列表                │
+│    输出：原文可信度判定 + 编辑点终态 + 合并决策               │
 └─────────────────────────────────────────────────────────────┘
     ↓
 ┌─────────────────────────────────────────────────────────────┐
@@ -141,54 +141,52 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
 **失败降级**：
 - 返回空快照列表，不阻塞后续流程
 
-### 2.4 假说生成 (hypothesis_propose)
+### 2.4 段落规划 (paragraph_planner)
 
 **职责**：
-- 为每个论据节点生成可证伪的修订假说
-- 采用六角度生成法：假设/失效模式/边界条件/竞争解释/预言/反事实
-- 每个假说带有证伪条件和具体检索查询
-- 注入预取的结构化锚点，提高假说质量
+- 为每个段落生成编辑点（edit_points）
+- 每个编辑点描述一处可能的修订方向和检索查询
+- 筛选有效的预取锚点 ID（valid_prefetch_ids）
 
 **输入**：
 - `argument_tree`: 论证树
-- `paragraph_list`: 段落列表（取段落摘要，不读全文）
-- `grounding_snapshots`: 结构化锚点
+- `paragraph_list`: 段落列表
+- `structured_snapshots`: 结构化快照（从 prefetch 阶段获得）
 
 **输出**：
-- `hypotheses`: 字典 `{argument_id: [Hypothesis, ...]}`（每个假说状态为 pending）
+- `edit_points`: 字典 `{paragraph_id: [EditPoint, ...]}`
+- `valid_prefetch_ids`: 有效预取锚点的 ID 集合
 
 **Prompt 位置**：
-- 主生成逻辑：`src/agents/hypothesis/agent.py` `propose_hypotheses`
-- 六角度常量：`src/agents/hypothesis/external.py:142` `HYPOTHESIS_ANGLES`
-- LLM adapter：`src/infra/llm_adapters.py` `QwenHypothesisLlmClient`
-- Hypothesis 契约：`src/agents/hypothesis/contract.py`（定义 `text`/`refute_condition`/`web_query`/`angle`/`grounding_result_ids` 字段）
+- 主规划逻辑：`src/agents/paragraph_planner/agent.py`
+- LLM adapter：`src/infra/llm_adapters.py` `QwenParagraphPlannerLlmClient`
+- EditPoint 契约：`src/agents/paragraph_planner/contract.py`
 
 **关键字段**：
-- `text`: 假说陈述
-- `refute_condition`: 什么情况下假说被证伪
-- `web_query`: 具体检索查询（实体+数值+年份，≤120字）
-- `angle`: 六角度之一
-- `grounding_result_ids`: 绑定的结构化锚点 ID
+- `edit_type`: 编辑类型（factual_update / clarity_improvement / completeness_check）
+- `target_span`: 原文中被关注的文本片段
+- `revision_direction`: 修订方向描述
+- `search_query`: 具体检索查询
 
 **失败降级**：
-- 该节点返回空假说列表，不阻塞其他节点
+- 该段落返回空编辑点列表，不阻塞其他段落
 
 ### 2.5 检索验证 (retrieval)
 
 **职责**：
-- 批量检索原文论据和假说的支撑证据
+- 批量检索原文论据和编辑点的支撑证据
 - 整合全网检索、知识库检索、结构化查询三路结果
 - 返回统一的引用来源列表
 
 **输入**：
 - `argument_tree`: 论证树
-- `hypotheses`: 假说字典
+- `edit_points`: 编辑点字典
 - `query_time_range`: 查询时间范围
 - `session_context`: 会话上下文
 - `paragraph_list`: 段落列表
 
 **输出**：
-- `citations`: 引用来源字典 `{argument_id/hypothesis_id: [Source, ...]}`
+- `citations`: 引用来源字典 `{argument_id/edit_point_id: [Source, ...]}`
 - `evidence_decisions`: 证据裁决（SearchAgent V12 的内部判定）
 
 **Prompt 位置**：
@@ -209,14 +207,14 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
 
 **职责**：
 - 根据检索到的引用来源，判定原文可信度（credible / doubtful / error）
-- 判定每个假说的终态（supported / doubtful / refuted）
-- 执行合并算子：12 格矩阵裁决原文×假说的处理策略
+- 判定每个编辑点的终态（supported / doubtful / refuted）
+- 执行合并算子：裁决原文×编辑点的处理策略
 - 影响传导：上层论点是否因论据失效而失去支撑
 - 一致性检查：跨段语义是否矛盾
 
 **输入**：
 - `argument_tree`: 论证树
-- `hypotheses`: 假说字典
+- `edit_points`: 编辑点字典
 - `citations`: 引用来源
 - `paragraph_list`: 段落列表
 - `session_context`: 会话上下文
@@ -224,22 +222,22 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
 
 **输出**：
 - `argument_tree`: 更新后的论证树（每个节点带可信度状态）
-- `hypotheses`: 终态化的假说（pending → 终态）
+- `edit_points`: 终态化的编辑点（pending → 终态）
 
 **Prompt 位置**：
 - 主判定逻辑：`src/agents/judgment/agent.py` `judge_and_adjudicate`
 - LLM adapter：`src/infra/llm_adapters.py` `QwenJudgmentLlmClient`
-- 合并算子：`src/agents/merge.py` `merge_with_partials`（12 格矩阵，纯函数）
+- 合并算子：`src/agents/merge.py` `merge_with_partials`（纯函数）
 - 影响传导：`src/agents/impact.py` `impact`（纯函数）
 - 一致性检查：`src/agents/consistency.py` `consistency`（纯函数）
 
 **决策类型（MergeAction）**：
 - `keep`: 保留原文
-- `replace`: 替换为假说（原文错误且有对立假说成立）
-- `rewrite`: 改写原文（原文可改进且有递进假说成立）
-- `supplement`: 补充原文（原文正确且有扩展假说成立）
-- `conflict`: 冲突（原文可信且对立假说也成立，交人工判）
-- `freeze`: 冻结（原文可信且递进/扩展假说成立，严格保留原文）
+- `replace`: 替换为编辑点建议（原文错误且有对立编辑点成立）
+- `rewrite`: 改写原文（原文可改进且有递进编辑点成立）
+- `supplement`: 补充原文（原文正确且有扩展编辑点成立）
+- `conflict`: 冲突（原文可信且对立编辑点也成立，交人工判）
+- `freeze`: 冻结（原文可信且递进/扩展编辑点成立，严格保留原文）
 
 **失败降级**：
 - 未判决节点置 error 状态，记录 `orchestrator_error:judgment`
@@ -316,9 +314,9 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
 
 一个段落会被提议修改，当且仅当满足以下任一条件：
 
-**条件 1：有成立的假说**
-- judgment 判定该段至少有一个假说状态为 `supported`
-- 该假说绑定了有效的引用来源（`bound_evidence_id` 在 `allowed_citation_ids` 内）
+**条件 1：有成立的编辑点**
+- judgment 判定该段至少有一个编辑点状态为 `supported`
+- 该编辑点绑定了有效的引用来源（`bound_evidence_id` 在 `allowed_citation_ids` 内）
 - MergeAction 为 `replace` / `rewrite` / `supplement` 之一
 
 **条件 2：有命中的引用来源**
@@ -335,7 +333,7 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
 
 **外部引用型修改（external_citation）**
 - 来源：全网检索、知识库、结构化数据库
-- 触发：假说生成 → 检索验证 → judgment 判定成立
+- 触发：段落规划 → 检索验证 → judgment 判定成立
 - 示例：补充权威数据、更新过时信息、纠正事实错误
 - RewriteMap 特征：`evidence_kind=external_citation`，`bound_evidence_id` 指向 citations
 
@@ -349,19 +347,19 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
 
 **对立型修改（oppose → replace）**
 - 原文陈述与事实相反
-- 判定：原文 error/doubtful + 对立假说 supported
+- 判定：原文 error/doubtful + 对立编辑点 supported
 - 动作：直接替换错误句
 - 示例："2020 年"改为"2023 年"
 
 **递进型修改（advance → rewrite）**
 - 原文基本正确但表述可改进
-- 判定：原文 credible + 递进假说 supported
+- 判定：原文 credible + 递进编辑点 supported
 - 动作：改写句子，提升准确性/完整性
 - 示例："部分专业"改为"机械工程、电子信息等 5 个专业"
 
 **扩展型修改（expand → supplement）**
 - 原文正确但信息不足
-- 判定：原文 credible + 扩展假说 supported
+- 判定：原文 credible + 扩展编辑点 supported
 - 动作：在原句后补充新信息
 - 示例：原句"实行学分制"后补充"每学分对应 16 学时理论教学或 32 学时实践教学"
 
@@ -369,17 +367,17 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
 
 以下情况段落保持原文不变：
 
-**情况 1：无假说生成**
-- 该段落的论据节点未生成任何假说
-- 或生成的假说未通过结构卫生检查（缺字段、非法 angle）
+**情况 1：无编辑点生成**
+- 该段落未生成任何编辑点
+- 或生成的编辑点未通过结构卫生检查（缺字段、非法 edit_type）
 
 **情况 2：检索无结果**
 - retrieval 未找到相关引用来源
 - 或找到的来源被 eligibility 层过滤掉（冲突型错域、非权威来源）
 
 **情况 3：judgment 判定不成立**
-- 原文判定为 credible，且无成立的修订假说
-- 或假说判定为 doubtful/refuted（证据不足/被证伪）
+- 原文判定为 credible，且无成立的修订编辑点
+- 或编辑点判定为 doubtful/refuted（证据不足/被证伪）
 - MergeAction 为 `keep`
 
 **情况 4：rewrite_loop 产出空**
@@ -400,9 +398,9 @@ HypoArgus 将文档修订拆解为清晰的流水线，每个环节各司其职�
     │         │
     │        NO
     ↓
-假说生成
+段落规划
     │
-    ├─→ 无假说生成？ ──YES──→ 保留原文
+    ├─→ 无编辑点生成？ ──YES──→ 保留原文
     │         │
     │        NO
     ↓
@@ -451,7 +449,7 @@ hitl2 人工确认
 
 ### 4.3 质量约束
 
-- **可证伪性**：每个假说必须带 `refute_condition`（证伪条件）
+- **可操作性**：每个编辑点必须带具体的 `search_query` 和 `revision_direction`
 - **证据绑定**：每条 rewrite_map 的 `delta_fact` 必须来自 `bound_evidence_id` 的 snippet
 - **引用一致**：新措辞中的 `[[source_id]]` 必须等于该条的 `bound_evidence_id`
 

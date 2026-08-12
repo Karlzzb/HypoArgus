@@ -38,8 +38,8 @@
 
 - **全局调度 Agent**：中枢编排、状态管理、HITL 调度、单向流控制。
 - **论证结构解析 Agent**：唯一语义解析入口，产出论证树 + `paragraph_list` + `query_time_range`（真实 LLM 从文档内容识别时间范围，失败回落 `DEFAULT_QUERY_TIME_RANGE`）。
-- **假设生成 Agent**：在原文边界内为节点**仅 propose** 产 pending 候选修订假说（依据引用判定终态移至 judgment）。
-- **裁决 Agent (judgment)**：检索之后的单一判断节点，五合一——读取 `citations` 判 per-argument / per-hypothesis 终态、再按序串联 merge / impact / consistency 纯函数（ADR-0017）。
+- **段落规划 Agent (paragraph_planner)**：为每个段落生成编辑点（edit_points），每个编辑点描述一处可能的修订方向和检索查询；筛选有效的预取锚点 ID（valid_prefetch_ids）。
+- **裁决 Agent (judgment)**：检索之后的单一判断节点，五合一——读取 `citations` 判 per-argument / per-edit-point 终态、再按序串联 merge / impact / consistency 纯函数（ADR-0017）。
 - **重写循环 Agent (rewrite_loop)**：judgment 之后逐段提议重写文本；对被改写段产 `proposed_rewrites`、未改写段省略（ADR-0017）。
 - **终稿确认 Agent (hitl2)**：逐段确认 / 编辑 / 驳回 `proposed_rewrites` 后拼装终稿；终稿在 hitl2 生成，无独立「修订回写 Agent」（历史见 ADR-0017）。
 - **检索子智能体 (SearchAgent)**：真实检索后端，vendored SearchAgent V12（`src/infra/search_agent_vendor/`），挂 retrieval 节点的 `real` 工厂（与 judgment 同形管理、`RealDeps.retrieval_runtime` 注入）。
@@ -50,11 +50,11 @@
 ## 关键算子 / 机制
 
 - **原文侧终态（judgment 依据引用判定）**：对 claim & evidence 据 `citations` 判终态，产出原文状态 `credible / doubtful / error`（历史上属独立 verification 节点，见 ADR-0017）。
-- **线路 2 / 生成候选假说**：对节点**仅 propose** 产 pending 假说（「无假说」= 空数组）；依据引用判定（读取 citations 判终态 `supported / doubtful / refuted`）由 judgment 节点完成。与原文 `credible/doubtful/error` 对称。见 ADR-0008 / ADR-0017。
-- **双轨合并算子 (Merge Operator)**：按 12 格矩阵裁决 `原文.status × 假说.status`（judgment 内串联调用，非独立 stage）。见 ADR-0006。
-- **裁决动作 (MergeAction)**：合并算子对单节点的六种裁决：`keep`（保留原文）、`replace` / `rewrite` / `supplement`（成立假说按语义关系分流，见回写三操作）、`conflict`（原文 credible 且对立假说成立，打标交人判）、`freeze`（原文 credible 且递进/扩展假说成立，严格冻结原文不动）。见 ADR-0006。
-- **回写三操作**：`替换 (replace)` / `改写 (rewrite)` / `补充 (supplement)`。由**假说与原文的语义关系**（`relation: oppose/advance/expand`）决定：**对立→替换、递进→改写、扩展→补充**。关系由假设生成 Agent 标注，一假说一关系。见 ADR-0006、ADR-0007。
-- **conflict**：原文 `credible` 且对立假说亦成立时打的标签，交 HITL-2 人判，系统不自动裁决。
+- **编辑点生成**：对段落生成编辑点（edit_points），每个编辑点描述一处可能的修订方向和检索查询；依据引用判定（读取 citations 判终态 `supported / doubtful / refuted`）由 judgment 节点完成。与原文 `credible/doubtful/error` 对称。见 ADR-0017。
+- **双轨合并算子 (Merge Operator)**：按矩阵裁决 `原文.status × 编辑点.status`（judgment 内串联调用，非独立 stage）。见 ADR-0006。
+- **裁决动作 (MergeAction)**：合并算子对单节点的六种裁决：`keep`（保留原文）、`replace` / `rewrite` / `supplement`（成立编辑点按语义关系分流，见回写三操作）、`conflict`（原文 credible 且对立编辑点成立，打标交人判）、`freeze`（原文 credible 且递进/扩展编辑点成立，严格冻结原文不动）。见 ADR-0006。
+- **回写三操作**：`替换 (replace)` / `改写 (rewrite)` / `补充 (supplement)`。由**编辑点与原文的语义关系**（`edit_type: factual_update/clarity_improvement/completeness_check`）决定。见 ADR-0006、ADR-0007。
+- **conflict**：原文 `credible` 且对立编辑点亦成立时打的标签，交 HITL-2 人判，系统不自动裁决。
 - **HITL**：节点 1、节点 2。现行语义见下「流水线术语」：hitl1=partition 确认人工确认关卡（有限次驳回重跑）、hitl2=终稿文本确认人工确认关卡。
 
 ## 流水线术语（见 ADR-0017）
@@ -70,12 +70,12 @@
   供下游检索限定在正确时间窗、供 LLM 决策有时间上下文。见 ADR-0017。
 - **段落摘要 (paragraph_summary)**：每段的摘要文本，由 `parse+partition` 两阶段顺产（树调用产 proposals + 摘要分块调用产 `list[ParagraphSummary]`）。
   归属段落聚合根 `ParagraphRecord.summary`（摘要单一定义点；无独立 `paragraph_summaries` state channel，见 ADR-0025）。
-  供 hypothesis_propose / rewrite_loop 读取（judgment 取段 `original_content`、不读摘要），避免一次性 / 逐点喂入时上下文爆炸；**不并入 `OriginalParagraphs`**（保其字节级无损只读表身份）。见 ADR-0017 / ADR-0025 / STATE.md §1。
-- **judgment 节点**：检索之后的单一判断节点，五合一（verification 依据引用判定 + hypothesis 依据引用判定 + merge 裁决 + impact 传导 + consistency 批注）。
+  供 paragraph_planner / rewrite_loop 读取（judgment 取段 `original_content`、不读摘要），避免一次性 / 逐点喂入时上下文爆炸；**不并入 `OriginalParagraphs`**（保其字节级无损只读表身份）。见 ADR-0017 / ADR-0025 / STATE.md §1。
+- **judgment 节点**：检索之后的单一判断节点，五合一（verification 依据引用判定 + edit_point 依据引用判定 + merge 裁决 + impact 传导 + consistency 批注）。
   控制流合并为 1，但 merge / impact / consistency 的**纯函数逻辑保留、不交 LLM 裁决**；依据引用判定由 LLM 可替换注入点（seam）读取 `citations` 判终态，不做 ReAct 逐段逐点检索。
   历史设计（ADR-0002 乐观并行 / ADR-0006 12 格矩阵独立合并 stage）见 ADR-0017。
 - **重写循环 (rewrite_loop)**：逐段提议重写文本的节点。
-  对**被改写段**（有 supported 假说 / 相关 citations）由 LLM 提议重写；**未改写段逐字节复制**。
+  对**被改写段**（有 supported 编辑点 / 相关 citations）由 LLM 提议重写；**未改写段逐字节复制**。
   产出 `proposed_rewrites: dict[paragraph_id, str]`（仅被改写段），供 HITL-2 确认。
   重写阶段不承诺「终稿逐字节一致 / content 不被 LLM 改写 / 幂等纯函数回写」（仅被改写段；未改写段仍逐字节忠实；HITL-2 仍为唯一决策人工确认关卡）。见 ADR-0017。
 - **resolved_rewrites**：HITL-2 决策应用后的段文本表（`paragraph_id → 终稿文本`，仅含被确认 / 编辑段；驳回 / 未改写段省略）。

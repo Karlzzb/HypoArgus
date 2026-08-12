@@ -1286,7 +1286,7 @@ class TalentProgramJobService:
                     else None
                 ),
             )
-        elif node_name == "hypothesis_propose":
+        elif node_name == "paragraph_planner":
             await self._transition(record, BusinessStageCode.CLAIM_EXTRACTION)
             await self._progress(
                 record,

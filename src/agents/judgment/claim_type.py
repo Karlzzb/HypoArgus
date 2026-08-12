@@ -236,7 +236,7 @@ def classify_claim_type(
 
     claim = (source_claim or "").strip()
     local_context = _local_context(claim, paragraph_text)
-    context = "\n".join(
+    "\n".join(
         value
         for value in (heading_path, local_context, claim, hypothesis_text)
         if value

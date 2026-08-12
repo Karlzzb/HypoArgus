@@ -12,10 +12,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from agents.rewrite_loop.contract import RewriteMap, RewriteMapEntry
 from domain import ParagraphRecord
 from infra.retrieval import Source
-
-from agents.rewrite_loop.contract import RewriteMap, RewriteMapEntry
 
 
 def _entry_view(entry: RewriteMapEntry) -> dict[str, Any]:

@@ -51,7 +51,6 @@ from api_layer.ws import WSSenderService
 from infra.bocha_balance import BochaBalanceService
 from infra.doc_parse import parse_file_to_markdown
 from infra.llm_adapters import (
-    QwenHypothesisLlmClient,
     QwenParagraphJudgmentLlmClient,
     QwenParagraphRewriteLlmClient,
     QwenParseLlmClient,
@@ -113,7 +112,6 @@ def _real_agents(
     return create_real_agents(
         llm=QwenParseLlmClient(build_node_chat_model("PARSE")),
         hitl1_gate=InterruptHitl1Gate(),
-        hypothesis_llm=QwenHypothesisLlmClient(build_node_chat_model("HYPOTHESIS")),
         rewrite_llm=resolved_rewrite_llm,
         paragraph_judgment_llm=resolved_paragraph_judgment_llm,
         search_rewrite_llm=resolved_search_rewrite_llm,

@@ -20,14 +20,13 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from agents.rewrite_loop.contract import RewriteMapEntry, RewriteMapEvidenceKind
 from domain import (
     ParagraphJudgmentDecision,
     ParagraphRecord,
     SessionContext,
 )
 from infra.retrieval import Source
-
-from agents.rewrite_loop.contract import RewriteMapEntry, RewriteMapEvidenceKind
 
 
 def _allowed_citation_payload(

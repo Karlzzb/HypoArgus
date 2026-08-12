@@ -41,6 +41,7 @@ from domain import (
     MergeAction,
     ParagraphRecord,
     ParagraphRole,
+    ProgramContext,
     RewriteBlockReason,
     RewriteCertainty,
     RewriteEligibility,
@@ -49,7 +50,6 @@ from domain import (
     RewriteMode,
     RewritePolicy,
     VerificationRoute,
-    ProgramContext,
 )
 from infra.retrieval import Source
 

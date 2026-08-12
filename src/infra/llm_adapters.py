@@ -1,6 +1,6 @@
-"""真实 LLM adapter：四个 LLM seam 的第二 adapter（DashScope / qwen-max 等 OpenAI-compatible）。
+"""真实 LLM adapter：三个 LLM seam 的第二 adapter（DashScope / qwen-max 等 OpenAI-compatible）。
 
-contract 层（``LlmClient`` / ``HypothesisLlmClient`` / ``JudgmentLlmClient`` / ``RewriteLlmClient`` Protocol）
+contract 层（``LlmClient`` / ``JudgmentLlmClient`` / ``RewriteLlmClient`` Protocol）
 provider-free；本模块把注入的 :class:`langchain_core.language_models.BaseChatModel` 经
 ``with_structured_output`` 绑到各 seam 的结构化输出契约（DEVELOPMENT.md §11）。
 
@@ -9,9 +9,8 @@ provider-free；本模块把注入的 :class:`langchain_core.language_models.Bas
 - **provider 无关**：构造器收任意 ``BaseChatModel``（DashScope / OpenAI / 自建网关 / 测试 fake）。
 - **懒构建**：结构化链在首次 invoke 时才绑定，不在构造期触碰 provider 特性——故测试用 fake
   不会在构造期炸；真实 provider 在首次调用时绑定。
-- 四个 seam 的 contract schema 均为扁平 BaseModel（``ParseResult`` / ``_ProposalsEnvelope``
-  / ``JudgmentResult`` / ``RewriteDraftEnvelope``、无判别联合 ``oneOf``）。hypothesis / judgment /
-  rewrite 三 seam 直接用 contract schema 经 ``with_structured_output`` 绑定；**parse 拆两阶段**
+- 三个 seam 的 contract schema 均为扁平 BaseModel（``ParseResult`` / ``JudgmentResult`` / ``RewriteDraftEnvelope``、无判别联合 ``oneOf``）。
+  judgment / rewrite 两 seam 直接用 contract schema 经 ``with_structured_output`` 绑定；**parse 拆两阶段**
   ——绑内部信封 ``_ParseTreeEnvelope``（proposals-only）+ ``_SummariesEnvelope``（按 8 段分块的
   ``ParagraphSummary``），再折成 ``ParseResult``（P-01：单绑定下大论文摘要被系统性少填）。
 - 任何结构化失败（LLM 抛、schema 非法、provider 不支持 method）由各 stage 的 ``_guarded``
@@ -31,7 +30,6 @@ from typing import Any
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, ConfigDict, Field
 
-from agents.hypothesis import HypothesisProposal
 from agents.judgment import JudgmentResult
 from agents.parser import (
     WEIGHT_RUBRIC,
@@ -115,7 +113,6 @@ def _wait_for_rewrite_rate_limit_window() -> None:
 
 __all__ = [
     "QwenParseLlmClient",
-    "QwenHypothesisLlmClient",
     "QwenJudgmentLlmClient",
     "QwenRewriteLlmClient",
     "QwenParagraphRewriteLlmClient",
@@ -248,253 +245,9 @@ def _build_summaries_prompt(batch: list[ParagraphView]) -> str:
     )
 
 
-# Six-angle generator instruction (issue #14): appended to hypothesis propose
-# prompts so the structured output carries refute_condition / angle / web_query /
-# grounding_result_ids — the six-angle fields the retrieval three-way split and
-# downstream KEEP-downgrade depend on. Replaces the echo-factory framing.
-_SIX_ANGLE_INSTRUCTION = (
-    "\n六角度假说：必须从假设/失效模式/边界条件/竞争解释/预言/反事实中选一个角度，"
-    "填入 angle；每条假说必须可证伪并声明具体 refute_condition——"
-    "没有失效条件的命题是观点而非假说，必须锐化或舍弃。"
-    "再给出 web_query：一条可直接上网检索的具体事实查询串，落点为具体实体+口径/数值/年份"
-    "（如「武汉市 2024 年新能源汽车产量」），不超过 120 字，不是假说表述本身；"
-    "假说为抽象/条件/反事实命题（网上无直接事实可检索）时给空串。"
-)
-
-
-def _grounding_clause(anchor_segment: str) -> str:
-    """Grounding instruction that adapts to prefetched anchors (issue #15).
-
-    With prefetched anchors the model may cite listed ``structured_result_id``
-    values; ids outside the prefetch are dropped by the structural-hygiene
-    parser regardless. Without anchors (no DB / prefetch degraded) the model
-    leaves ``grounding_result_ids`` empty and ``web_query`` alone drives
-    retrieval — the graceful-degradation form wired with #14.
-    """
-
-    if not anchor_segment:
-        return "grounding_result_ids 留空数组（前置数据预取未注入或降级留空）。\n"
-    return (
-        anchor_segment
-        + "从上方列出的 structured_result_id 中选取与该假说直接相关的填入 "
-        "grounding_result_ids；无相关者留空数组，不得编造未列出的 id。\n"
-    )
-
-
-def _build_propose_prompt(
-    argument: Argument,
-    paragraph_summary: str,
-    original_content: str,
-    user_prompt: str = "",
-    *,
-    anchor_segment: str = "",
-) -> str:
-    """Build one executable, externally verifiable revision hypothesis."""
-
-    summary_block = (
-        f"段落摘要：\n{paragraph_summary}" if paragraph_summary else "段落摘要：（无）"
-    )
-    original_block = (
-        f"节点所在段原文：\n{original_content}" if original_content else "节点所在段原文：（无）"
-    )
-    anchor = argument.source_anchor or argument.source_text or "（无）"
-    return (
-        "你是修订假说生成器。针对当前已定位原文节点，最多生成1条可检索、可裁决、可执行的修订假说；"
-        "没有明确问题时返回空列表。假说必须描述原文存在的一个可验证问题，而不是直接罗列想新增的技术或课程。"
-        "必须填写：text、relation、confidence、source_claim、verification_query、evidence_requirement、supported_action、refuted_action、"
-        "conflict_action、inconclusive_action。verification_query必须是可直接送入检索的原子主张或核验问题，不要包含“请搜索/请核验”等指令；evidence_requirement要明确什么类型的权威材料才能支持动作；"
-        "source_claim必须逐字摘录节点所在段原文中的一个完整可定位主张，禁止改写或概括；"
-        "四种动作必须分别说明证据支持、反驳、冲突和证据不足时如何处理正文。"
-        "supported_action必须是可直接执行的正文动作；refuted_action必须明确不采用/保持原文；"
-        "conflict_action必须写成条件化、分口径或并列处理；inconclusive_action必须只对原文已有主张"
-        "执行降低确定性、限定口径、删除无证据强归因或标注待核验，禁止新增课程、技术、数据或事实。"
-        "任何一个动作字段无法安全填写时返回空列表。INCONCLUSIVE不得把假说内容写入正文；"
-        "REFUTED不得采用假说。"
-        "禁止在原文未出现时自行命名政策、标准、指导意见、机构文件，禁止新增精确学分、学时、比例、"
-        "年份、人数和机构名称，禁止使用‘最新标准明确要求’‘官方推荐’等无来源归因。"
-        "relation仅一种：oppose=原文可能需纠正，advance=在原意上深化，expand=补充经证据证明的缺失维度。\n"
-        + _SIX_ANGLE_INSTRUCTION
-        + _grounding_clause(anchor_segment)
-        + "\n用户修订指令只能用于确定核验重点，不能作为事实证据，不能授权修改受保护数值、"
-        "规范强度或新增课程内容。\n"
-        f"用户修订指令：{user_prompt or '（无）'}\n\n"
-        f"节点类型：{argument.argument_type.value}\n"
-        f"原文定位片段：{anchor}\n"
-        f"{original_block}\n\n{summary_block}"
-    )
-
-
-def _build_paragraph_propose_prompt(
-    paragraph_id: str,
-    paragraph_summary: str,
-    original_content: str,
-    user_prompt: str = "",
-    *,
-    anchor_segment: str = "",
-) -> str:
-    """Build one paragraph-owned candidate that still requires external search."""
-
-    return (
-        "你是全文修订的Primary Revision Hypothesis（主修订假说）生成器。"
-        "对给定正文段落最多生成1条可定位、可裁决、可执行的候选假说；"
-        "事实、政策、数值、机构和时效信息可走外部检索，规范强度、配置值、元数据、"
-        "文内计算与纯表达问题可由后续路由判为文档内部核验。"
-        "这不是直接改写：不得只提出排版、分段、标点或列表化建议。优先核验段落中的数值、比例、"
-        "政策口径、资格证书、机构合作、行业岗位、课程能力匹配、培养效果、资源条件或绝对化表述。"
-        "必须先在原文中选择一个真正存在核验风险的主张：数值/比例口径、时效性信息、"
-        "既成成效、绝对化表述、强因果、外部归因或适用范围；不得凭空提出原文没有的课程、"
-        "技术或政策建议。必须填写text、relation、confidence、source_claim、verification_query、evidence_requirement、supported_action、"
-        "refuted_action、conflict_action、inconclusive_action。source_claim必须逐字摘录段落原文中的一个完整、"
-        "且在本段只出现一次的可定位主张；verification_query必须与source_claim核验同一主体、对象和关系，"
-        "不得询问段内另一句话或新建议；可以围绕source_claim改写为原子核验问题，"
-        "便于SearchAgent直接查询。SUPPORTED动作只能采用证据直接支持的内容；REFUTED动作必须纠正或删除；"
-        "CONFLICT动作必须分口径或加条件；INCONCLUSIVE动作只能降低原文确定性、限定口径或标记待核验，"
-        "不得把未证实的新事实写入正文。relation只允许oppose、advance、expand："
-        "仅在原文存在明确事实冲突、过时、强因果、绝对化或无口径结论时使用oppose；"
-        "原意基本成立、主要需要收紧范围、澄清逻辑或改善结构时优先使用advance；"
-        "仅当外部证据可证明原文缺失的重要背景或适用边界时使用expand。不要默认oppose。"
-        "普通正文也必须从时效、范围、口径或确定性中选择真实风险；只有标题、目录、纯编号、"
-        "表头、图片标记或纯元数据才返回空列表。\n"
-        + _SIX_ANGLE_INSTRUCTION
-        + _grounding_clause(anchor_segment)
-        + "\n用户修订指令只影响问题相关性和核验重点，不是证据，也不得覆盖事实、保护值、"
-        "规范强度和来源适用性约束。\n"
-        f"用户修订指令：{user_prompt or '（无）'}\n"
-        f"paragraph_id={paragraph_id}\n"
-        f"段落摘要：{paragraph_summary or '（无）'}\n"
-        f"段落原文：\n{original_content}"
-    )
-
-
-def _build_batch_propose_prompt(
-    items: list[dict[str, str]],
-    *,
-    anchor_segment: str = "",
-) -> str:
-    """Build a compact multi-owner hypothesis request.
-
-    The previous production path repeated the complete system contract once
-    for every paragraph.  A document with 70+ content paragraphs therefore
-    spent several minutes before Search even started.  This prompt keeps the
-    same output contract while amortising the instructions across a small
-    batch.  Each owner is still independently validated by the domain layer.
-    """
-
-    return (
-        "你是全文修订的可核验假说生成器。请对下面每个 owner 独立处理，"
-        "每个 owner 最多生成 1 条假说；标题、目录、纯编号或没有真实改进价值时返回空 proposals。"
-        "假说必须针对输入原文中真实存在且可定位的主张，不得凭空新增课程、技术、政策、数字或机构。"
-        "source_claim 必须逐字摘录原文中的完整主张；verification_query 只用于检索，"
-        "应核验与 source_claim 相同的主体、对象和关系。"
-        "必须填写 text、relation、confidence、source_claim、verification_query、"
-        "evidence_requirement、supported_action、refuted_action、conflict_action、"
-        "inconclusive_action。relation 仅允许 oppose、advance、expand：只有明确纠错、过时、"
-        "强因果、绝对化或无口径风险才用 oppose；原意成立但需澄清、限定或重组时优先 advance；"
-        "有证据可补充缺失维度时使用 expand，不要机械地全部输出 oppose。"
-        "四种 action 必须分别说明支持、反驳、冲突、证据不足时如何修改正文；"
-        "INCONCLUSIVE 只能收紧原文口径或删除无证据强归因，不得采用未证实新事实。"
-        + _SIX_ANGLE_INSTRUCTION
-        + _grounding_clause(anchor_segment)
-        + "每项 user_prompt 只用于确定该 owner 的核验重点，不是证据，不能授权修改保护值、"
-        "规范强度或新增无依据课程内容。"
-        "输出 items，且每项 owner_id 必须与输入完全一致，不得合并或遗漏 owner。\n\n"
-        "输入：\n"
-        + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
-    )
-
-
-def _format_hypotheses(hypotheses: dict[str, list[Hypothesis]]) -> str:
-    if not hypotheses:
-        return "（暂无假设）"
-    lines = []
-    for arg_id, hyps in hypotheses.items():
-        for h in hyps:
-            lines.append(
-                f"- [假设 {h.hypothesis_id}] 归属节点 {arg_id} | "
-                f"关系 {h.relation.value}\n  {h.text}"
-            )
-    return "\n".join(lines)
-
-
-def _format_citations(citations: dict[str, list[Source]]) -> str:
-    if not citations:
-        return "（暂无检索素材）"
-    lines = []
-    for key, sources in citations.items():
-        for o in sources:
-            locator = f" | locator={o.locator}" if o.locator else ""
-            lines.append(
-                f"- [素材 key={key} | citation_id={o.source_id} | "
-                f"{o.kind.value} | {o.origin}{locator}] "
-                f"{o.title or ''}\n  {o.snippet}"
-            )
-    return "\n".join(lines)
-
-
-def _build_judgment_prompt(
-    argument_tree: list[Argument],
-    hypotheses: dict[str, list[Hypothesis]],
-    citations: dict[str, list[Source]],
-    paragraph_list: list[ParagraphRecord],
-    session_context: SessionContext,
-    query_time_range: TimeRange,
-) -> str:
-    """构造裁决 prompt（PRD §7 输入压缩铁律）。
-
-    T-02：按段聚合节点——遍历 ``paragraph_list``，每段 ``original_content`` 出现一次、
-    段内节点只列 ``argument_id`` / ``argument_type``（不再逐节点 ``Argument.content``）。
-    只喂段原文 + 假说 ``text`` + citation 片段 + 运行背景（session_context /
-    query_time_range）；**不回灌** status/argument_weight/parent_id/children_ids/issue_tags/
-    merge_decision——这些由 :func:`agents.judgment.judge_and_adjudicate` 在调用前后管理。
-    """
-
-    by_id = {a.argument_id: a for a in argument_tree}
-    para_lines: list[str] = []
-    for record in paragraph_list:
-        node_line = ", ".join(
-            f"[节点 {aid} | type={by_id[aid].argument_type.value}]"
-            for aid in record.argument_tree_ids
-            if aid in by_id
-        ) or "（无）"
-        original_block = record.original_content or "（无）"
-        para_lines.append(
-            f"- [段落 {record.paragraph_id}]\n  原文：{original_block}\n  节点：{node_line}"
-        )
-    args_block = "\n".join(para_lines) or "（无）"
-    return (
-        "你是论证裁决器。据检索素材对覆盖范围内（main_claim / sub_claim / evidence）的节点"
-        "判 per-argument 终态（credible / doubtful / error），并对各假设判终态"
-        "（supported / doubtful / refuted）。未覆盖节点（qualification / 影子）不判。"
-        "无据可判者可省略（不列入 verdicts 即视为未裁决）。\n\n"
-        "约束优先级：事实与数据硬约束 > 证据及保护约束 > 已核验裁决 > user_prompt > "
-        "默认编辑偏好。user_prompt 只影响相关性，不构成证据。\n\n"
-        f"段落：\n{args_block}\n\n"
-        f"假设：\n{_format_hypotheses(hypotheses)}\n\n"
-        f"检索素材：\n{_format_citations(citations)}\n\n"
-        f"运行背景：current_time={session_context.current_time.isoformat()}"
-        f"、user_prompt={session_context.user_prompt or '（无）'}"
-        f"、时间窗={query_time_range.start}~{query_time_range.end}"
-    )
-
-
 # --------------------------------------------------------------------------- #
 # 信封 schema（扁平单 schema，provider 兼容）
 # --------------------------------------------------------------------------- #
-
-
-class _ProposalsEnvelope(BaseModel):
-    """假设提案信封：包裹 list 以适配 function-calling 的对象 schema。"""
-
-    proposals: list[HypothesisProposal] = []
-
-
-class _OwnedProposalsEnvelope(BaseModel):
-    owner_id: str
-    proposals: list[HypothesisProposal] = Field(default_factory=list)
-
-
-class _BatchProposalsEnvelope(BaseModel):
-    items: list[_OwnedProposalsEnvelope] = Field(default_factory=list)
 
 
 class _ParseTreeEnvelope(BaseModel):
@@ -761,200 +514,78 @@ class QwenParseLlmClient:
         return ParseResult(proposals=proposals, paragraph_summaries=summaries)
 
 
-class QwenHypothesisLlmClient:
-    """开药 LLM seam 的真实 adapter（``HypothesisLlmClient`` Protocol 的第二 adapter）。
+def _format_hypotheses(hypotheses: dict[str, list[Hypothesis]]) -> str:
+    if not hypotheses:
+        return "（暂无假设）"
+    lines = []
+    for arg_id, hyps in hypotheses.items():
+        for h in hyps:
+            lines.append(
+                f"- [假设 {h.hypothesis_id}] 归属节点 {arg_id} | "
+                f"关系 {h.relation.value}\n  {h.text}"
+            )
+    return "\n".join(lines)
 
-    重构后仅 ``propose``（不取证）；取证（吃 citations 判终态）属
-    judgment adapter，不在此处。
+
+def _format_citations(citations: dict[str, list[Source]]) -> str:
+    if not citations:
+        return "（暂无检索素材）"
+    lines = []
+    for key, sources in citations.items():
+        for o in sources:
+            locator = f" | locator={o.locator}" if o.locator else ""
+            lines.append(
+                f"- [素材 key={key} | citation_id={o.source_id} | "
+                f"{o.kind.value} | {o.origin}{locator}] "
+                f"{o.title or ''}\n  {o.snippet}"
+            )
+    return "\n".join(lines)
+
+
+def _build_judgment_prompt(
+    argument_tree: list[Argument],
+    hypotheses: dict[str, list[Hypothesis]],
+    citations: dict[str, list[Source]],
+    paragraph_list: list[ParagraphRecord],
+    session_context: SessionContext,
+    query_time_range: TimeRange,
+) -> str:
+    """构造裁决 prompt（PRD §7 输入压缩铁律）。
+
+    T-02：按段聚合节点——遍历 ``paragraph_list``，每段 ``original_content`` 出现一次、
+    段内节点只列 ``argument_id`` / ``argument_type``（不再逐节点 ``Argument.content``）。
+    只喂段原文 + 假说 ``text`` + citation 片段 + 运行背景（session_context /
+    query_time_range）；**不回灌** status/argument_weight/parent_id/children_ids/issue_tags/
+    merge_decision——这些由 :func:`agents.judgment.judge_and_adjudicate` 在调用前后管理。
     """
 
-    def __init__(
-        self,
-        chat_model: BaseChatModel,
-        *,
-        method: str = "function_calling",
-        max_attempts: int = 2,
-    ) -> None:
-        self._chat = chat_model
-        self._method = method
-        self._max_attempts = max(1, int(max_attempts))
-        self._propose_chain: Any = None
-        self._batch_propose_chain: Any = None
-
-    def _get_propose_chain(self) -> Any:
-        if self._propose_chain is None:
-            self._propose_chain = self._chat.with_structured_output(
-                _ProposalsEnvelope, method=self._method
-            )
-        return self._propose_chain
-
-    def _get_batch_propose_chain(self) -> Any:
-        if self._batch_propose_chain is None:
-            self._batch_propose_chain = self._chat.with_structured_output(
-                _BatchProposalsEnvelope, method=self._method
-            )
-        return self._batch_propose_chain
-
-    def propose_batch(
-        self,
-        items: list[dict[str, str]],
-        *,
-        anchor_segment: str = "",
-    ) -> dict[str, list[HypothesisProposal]]:
-        """Generate one bounded batch and repair only omitted owners.
-
-        Structured output occasionally returns only the first few owners.  The
-        old caller treated every omitted owner as a rule fallback, which caused
-        most hypotheses to become mechanical ``oppose`` candidates.  Use one
-        strict-JSON repair for a failed batch and at most one smaller repair for
-        omitted owners; explicit empty ``proposals`` remains a valid answer.
-        """
-
-        if not items:
-            return {}
-        prompt = _build_batch_propose_prompt(items, anchor_segment=anchor_segment)
-        value: Any = None
-        structured_error: Exception | None = None
-        try:
-            value = self._get_batch_propose_chain().invoke(prompt)
-            if isinstance(value, dict):
-                value = _BatchProposalsEnvelope.model_validate(value)
-            if not isinstance(value, _BatchProposalsEnvelope):
-                raise TypeError(
-                    f"unexpected hypothesis batch output: {type(value).__name__}"
-                )
-        except Exception as exc:  # noqa: BLE001
-            structured_error = exc
-            logger.warning(
-                "hypothesis batch structured output failed; trying bounded JSON repair: %s",
-                type(exc).__name__,
-            )
-            repaired = _invoke_json_fallback(
-                self._chat,
-                prompt,
-                _BatchProposalsEnvelope,
-            )
-            if not isinstance(repaired, _BatchProposalsEnvelope):
-                raise structured_error from None
-            value = repaired
-
-        expected_items = {
-            str(item.get("owner_id") or ""): item
-            for item in items
-            if str(item.get("owner_id") or "")
-        }
-        rows: dict[str, list[HypothesisProposal]] = {
-            row.owner_id: list(row.proposals)
-            for row in value.items
-            if row.owner_id in expected_items
-        }
-        missing_ids = [owner_id for owner_id in expected_items if owner_id not in rows]
-        if missing_ids:
-            missing_items = [expected_items[owner_id] for owner_id in missing_ids]
-            try:
-                repaired_missing = _invoke_json_fallback(
-                    self._chat,
-                    _build_batch_propose_prompt(missing_items, anchor_segment=anchor_segment),
-                    _BatchProposalsEnvelope,
-                )
-                if isinstance(repaired_missing, _BatchProposalsEnvelope):
-                    for row in repaired_missing.items:
-                        if row.owner_id in expected_items:
-                            rows[row.owner_id] = list(row.proposals)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "hypothesis omitted-owner repair failed for %d owners: %s",
-                    len(missing_ids),
-                    type(exc).__name__,
-                )
-        return rows
-
-    @staticmethod
-    def _coerce_envelope(value: Any) -> _ProposalsEnvelope:
-        if isinstance(value, _ProposalsEnvelope):
-            return value
-        if isinstance(value, dict):
-            return _ProposalsEnvelope.model_validate(value)
-        raise TypeError(
-            f"unexpected hypothesis structured output: {type(value).__name__}"
+    by_id = {a.argument_id: a for a in argument_tree}
+    para_lines: list[str] = []
+    for record in paragraph_list:
+        node_line = ", ".join(
+            f"[节点 {aid} | type={by_id[aid].argument_type.value}]"
+            for aid in record.argument_tree_ids
+            if aid in by_id
+        ) or "（无）"
+        original_block = record.original_content or "（无）"
+        para_lines.append(
+            f"- [段落 {record.paragraph_id}]\n  原文：{original_block}\n  节点：{node_line}"
         )
-
-    def _invoke_proposals(self, prompt: str) -> list[HypothesisProposal]:
-        last_error: Exception | None = None
-        for attempt in range(1, self._max_attempts + 1):
-            try:
-                value = self._get_propose_chain().invoke(prompt)
-                return self._coerce_envelope(value).proposals
-            except Exception as structured_exc:  # noqa: BLE001
-                last_error = structured_exc
-                logger.warning(
-                    "hypothesis propose structured attempt %d/%d failed: %s",
-                    attempt,
-                    self._max_attempts,
-                    structured_exc,
-                )
-                # DashScope/OpenAI-compatible gateways occasionally return None
-                # instead of a tool call. Retry the same schema through strict
-                # JSON text before giving up or falling back to rule candidates.
-                try:
-                    envelope = _invoke_json_fallback(
-                        self._chat, prompt, _ProposalsEnvelope
-                    )
-                    assert isinstance(envelope, _ProposalsEnvelope)
-                    logger.info(
-                        "hypothesis propose JSON fallback succeeded on attempt %d/%d",
-                        attempt,
-                        self._max_attempts,
-                    )
-                    return envelope.proposals
-                except Exception as fallback_exc:  # noqa: BLE001
-                    last_error = fallback_exc
-                    logger.warning(
-                        "hypothesis propose JSON fallback %d/%d failed: %s",
-                        attempt,
-                        self._max_attempts,
-                        fallback_exc,
-                    )
-        assert last_error is not None
-        raise last_error
-
-    def propose(
-        self,
-        argument: Argument,
-        paragraph_summary: str,
-        original_content: str,
-        *,
-        user_prompt: str = "",
-        anchor_segment: str = "",
-    ) -> list[HypothesisProposal]:
-        return self._invoke_proposals(
-            _build_propose_prompt(
-                argument,
-                paragraph_summary,
-                original_content,
-                user_prompt,
-                anchor_segment=anchor_segment,
-            )
-        )
-
-    def propose_paragraph(
-        self,
-        paragraph_id: str,
-        paragraph_summary: str,
-        original_content: str,
-        *,
-        user_prompt: str = "",
-        anchor_segment: str = "",
-    ) -> list[HypothesisProposal]:
-        return self._invoke_proposals(
-            _build_paragraph_propose_prompt(
-                paragraph_id,
-                paragraph_summary,
-                original_content,
-                user_prompt,
-                anchor_segment=anchor_segment,
-            )
-        )
+    args_block = "\n".join(para_lines) or "（无）"
+    return (
+        "你是论证裁决器。据检索素材对覆盖范围内（main_claim / sub_claim / evidence）的节点"
+        "判 per-argument 终态（credible / doubtful / error），并对各假设判终态"
+        "（supported / doubtful / refuted）。未覆盖节点（qualification / 影子）不判。"
+        "无据可判者可省略（不列入 verdicts 即视为未裁决）。\n\n"
+        "约束优先级：事实与数据硬约束 > 证据及保护约束 > 已核验裁决 > user_prompt > "
+        "默认编辑偏好。user_prompt 只影响相关性，不构成证据。\n\n"
+        f"段落：\n{args_block}\n\n"
+        f"假设：\n{_format_hypotheses(hypotheses)}\n\n"
+        f"检索素材：\n{_format_citations(citations)}\n\n"
+        f"运行背景：current_time={session_context.current_time.isoformat()}"
+        f"、user_prompt={session_context.user_prompt or '（无）'}"
+        f"、时间窗={query_time_range.start}~{query_time_range.end}"
+    )
 
 
 class QwenJudgmentLlmClient:

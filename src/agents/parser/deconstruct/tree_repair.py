@@ -156,7 +156,7 @@ def canonicalize_argument_tree(tree: ArgumentationTree) -> TreeIdRepairReport:
             indices_by_old_id[old_id].append(index)
 
     new_ids = [_canonical_id(index) for index in range(len(nodes))]
-    renamed_count = sum(old_id != new_id for old_id, new_id in zip(old_ids, new_ids))
+    renamed_count = sum(old_id != new_id for old_id, new_id in zip(old_ids, new_ids, strict=False))
 
     # Type-specific depth is part of the canonical tree contract and gives the
     # parent resolver a reliable hierarchy signal.
@@ -233,7 +233,7 @@ def canonicalize_argument_tree(tree: ArgumentationTree) -> TreeIdRepairReport:
         old_ids != [node.node_id for node in nodes]
         or old_parent_ids != [node.parent_id for node in nodes]
         or old_children_ids != [tuple(node.children_ids) for node in nodes]
-        or any(old != int(node.depth) for old, node in zip(old_depths, nodes))
+        or any(old != int(node.depth) for old, node in zip(old_depths, nodes, strict=False))
     )
     return TreeIdRepairReport(
         changed=changed,

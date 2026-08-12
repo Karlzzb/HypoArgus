@@ -1,26 +1,18 @@
-"""线路 2 · 开药 Agent：仅投机生成（PRD §5、issue #5、重构）。
+"""Hypothesis 域模型 re-export（旧 hypothesis_propose 节点已删除）。
 
-ADR-0014 子包拆分：``contract.py`` 放 Protocol + Fake 桩 + proposal 模型，
-``agent.py`` 放 propose 纯函数。本 ``__init__`` re-export 两者的公开符号，保持
-``from agents.hypothesis import propose_hypotheses, HypothesisLlmClient, Hypothesis, ...``
-的外部 import 路径不变（拆分硬约束）。
-
-重构：hypothesis 节点重定义为 hypothesis_propose——仅 propose、不取证、产 pending
-假说。原 ``hypothesize``（propose + verify）改名为 ``propose_hypotheses``；取证步模型
-（verdict / search / conclude / verify-step）移除（推迟到 judgment seam）。
+``hypothesis_propose`` 节点及其 LLM seam 已随架构重构删除。
+本包仅保留仍被 merge / impact / judgment / rewrite_loop 依赖的域类型，
+以及结构化预取符号（从 agents.prefetch 重新导出，保持向后兼容路径）。
 """
 
-from agents.hypothesis.agent import HypothesisCoverageError, propose_hypotheses
 from agents.hypothesis.contract import (
-    FakeHypothesisLlmClient,
     Hypothesis,
     HypothesisGenerationOutcome,
-    HypothesisLlmClient,
     HypothesisProposal,
     HypothesisRelation,
     HypothesisStatus,
 )
-from agents.hypothesis.structured_prefetch import (
+from agents.prefetch import (
     FakeStructuredPrefetchClient,
     PrefetchOutcome,
     PrefetchPlan,
@@ -38,10 +30,6 @@ __all__ = [
     "Hypothesis",
     "HypothesisProposal",
     "HypothesisGenerationOutcome",
-    "HypothesisCoverageError",
-    "HypothesisLlmClient",
-    "FakeHypothesisLlmClient",
-    "propose_hypotheses",
     "StructuredPrefetchClient",
     "StructuredPrefetchSelector",
     "FakeStructuredPrefetchClient",

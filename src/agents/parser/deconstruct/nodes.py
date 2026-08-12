@@ -18,7 +18,6 @@ from .. import config
 from .planner import INITIAL_PARAMS, is_good_enough, next_params, param_key
 from .postprocess import postprocess
 from .scoring import cross_parent_violations
-from .tree_repair import canonicalize_argument_tree
 from .state import (
     AlignmentResult,
     ArgumentationTree,
@@ -28,6 +27,7 @@ from .state import (
     ParagraphSummaries,
     QueryTimeRange,
 )
+from .tree_repair import canonicalize_argument_tree
 
 # 初始参数来自 planner.INITIAL_PARAMS；后续轮次由 evaluate→next_params 自适应规划。
 
@@ -123,7 +123,7 @@ def _json_payload_from_response(response) -> object:
                 return json.loads(candidate)
             except json.JSONDecodeError:
                 continue
-        raise ValueError("parse_tree LLM 未返回可解析的 JSON")
+        raise ValueError("parse_tree LLM 未返回可解析的 JSON") from None
 
 
 def _normalize_argument_tree_payload(payload: object) -> dict:
@@ -136,14 +136,12 @@ def _normalize_argument_tree_payload(payload: object) -> dict:
     - ``[{...}]``。
     同时归一化少量稳定别名，如 ``type -> node_type``。
     """
-    keyed_nodes: dict[str, object] | None = None
     if isinstance(payload, list):
         nodes_raw: object = payload
     elif isinstance(payload, dict):
         if "nodes" in payload:
             nodes_raw = payload["nodes"]
         elif payload and all(re.fullmatch(r"node_\d+", str(key)) for key in payload):
-            keyed_nodes = payload
             nodes_raw = payload
         else:
             raise ValueError("parse_tree JSON 顶层缺少 nodes，且不是 node_id 映射")
@@ -152,7 +150,6 @@ def _normalize_argument_tree_payload(payload: object) -> dict:
 
     normalized: list[dict] = []
     if isinstance(nodes_raw, dict):
-        keyed_nodes = nodes_raw
         iterable = list(nodes_raw.items())
     elif isinstance(nodes_raw, list):
         iterable = [(None, item) for item in nodes_raw]

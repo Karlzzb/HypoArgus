@@ -183,7 +183,7 @@ def _extract_citations_for_edit_point(
 
     # 简化实现：提取该段落的所有 citations
     # TODO: 根据 edit_point 的 retrieval_query 过滤相关 citations
-    for bundle_id, bundle in ai_search_bundles.items():
+    for _bundle_id, bundle in ai_search_bundles.items():
         if not isinstance(bundle, dict):
             continue
         if bundle.get("paragraph_id") != paragraph_id:

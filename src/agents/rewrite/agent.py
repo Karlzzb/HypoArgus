@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
 
+from agents.rewrite.edit_point_prompt import build_edit_point_plan_prompt
 from agents.rewrite_loop.contract import (
     ParagraphRewritePlan,
     RewriteActionUnit,
@@ -17,11 +18,10 @@ from agents.rewrite_loop.contract import (
     RewriteMapEvidenceKind,
     RewriteMetadata,
 )
-from agents.rewrite.edit_point_prompt import build_edit_point_plan_prompt
 from agents.verification.internal_calculator import (
+    InternalCalculationResult,
     InternalCalculationStatus,
     calculate_internal_claim,
-    format_corrected_value,
 )
 from domain import (
     AISearchEvidenceBundle,
@@ -320,7 +320,7 @@ def _rewrite_one_from_edit_points(
         envelope = None
         try:
             # Build Chinese prompt from edit_points
-            prompt = build_edit_point_plan_prompt(
+            build_edit_point_plan_prompt(
                 paragraph=paragraph,
                 edit_points=approved_edit_points,
                 sources=sources,
@@ -654,7 +654,7 @@ def _markers(text: str) -> set[str]:
 
 def _arithmetic_delta_matches(
     delta_fact: str,
-    calc_result: "InternalCalculationResult",
+    calc_result: InternalCalculationResult,
 ) -> bool:
     """Return True when ``delta_fact`` encodes the same numeric value as the
     calculator's ``expected_value``.

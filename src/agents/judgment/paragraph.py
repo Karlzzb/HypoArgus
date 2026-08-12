@@ -30,7 +30,6 @@ from domain import (
     TimeRange,
 )
 
-
 _logger = logging.getLogger(__name__)
 
 
@@ -1773,7 +1772,6 @@ def judge_paragraphs(
             session_context=session_context,
         )
         rewrite_type = decision.rewrite_type
-        rewrite_required = rewrite_type is not None
         decision_reason = decision.reason
         decision_basis = decision.basis
         has_selected_external_evidence = bool(

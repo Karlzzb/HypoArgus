@@ -261,7 +261,7 @@ def default_pipeline() -> tuple[StageSpec, ...]:
     manifest 是 agent 身份（stub/real）与 stage 拓扑（deps/build）的单一数据源
     （ADR-0014）——加 Agent 只需新增子包 + ``Agents`` 字段 + manifest 条目（触点 3）。
     当前主干：parse+partition → parse_tree → repair_anchors → hitl1 →
-    structured_prefetch →（document_summarize ∥ internal_arithmetic_check）→
+    （document_summarize ∥ internal_arithmetic_check）→ structured_prefetch →
     paragraph_planner → batch_prepare → batch_validate → repair_task_anchors →
     parallel_retrieval → credibility_judge → judgment → rewrite → hitl2 →
     post_process → END。

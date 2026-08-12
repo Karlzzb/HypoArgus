@@ -18,6 +18,12 @@ Design notes (PRD #12 §D2):
 - **Graceful degradation.** No DB / unconfigured client / query failure → empty
   grounding. Hypothesis generation proceeds driven by ``web_query`` alone. The
   selector never raises.
+- **Optional LLM scenario selection.** When a scenario-selector LLM client and a
+  non-empty ``document_summary`` are provided, plans come from
+  :func:`build_prefetch_plans_with_llm` (LLM picks 3-5 of the 18 scenarios);
+  any LLM failure or empty result falls back to the deterministic rule-based
+  :func:`build_prefetch_plans`. Without the LLM client the selector behaves
+  exactly as the original deterministic design.
 - **Job-scoped, in-memory.** Prefetch snapshots carry ``paragraph_id=""`` and
   ``redis_key=""`` so the final result projector (which requires both non-empty)
   keeps them out of the public per-paragraph snapshot DTO. They live only as
@@ -29,6 +35,7 @@ so the selector and its helpers are unit-testable with a fake client.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
@@ -45,7 +52,14 @@ from search_agent.evidence_retrieval.structured.scenario_loader import (
     load_scenario_templates,
 )
 
-from domain import ProgramContext, TimeRange
+from domain import (
+    PREFETCH_SCENARIO_COUNT_MAX,
+    PREFETCH_SCENARIO_COUNT_MIN,
+    ProgramContext,
+    TimeRange,
+)
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from agents.prefetch.scenario_selector_contract import ScenarioSelectorLlmClient
@@ -223,8 +237,8 @@ def build_prefetch_plans_with_llm(
     program_context: ProgramContext | None,
     query_time_range: TimeRange | None,
     llm_client: ScenarioSelectorLlmClient,
-    min_count: int = 3,
-    max_count: int = 5,
+    min_count: int = PREFETCH_SCENARIO_COUNT_MIN,
+    max_count: int = PREFETCH_SCENARIO_COUNT_MAX,
 ) -> list[PrefetchPlan]:
     """使用 LLM 从 18 个 scenario 中智能选择最相关的，并构建 prefetch plans（issue #23）。
 
@@ -567,18 +581,59 @@ class StructuredPrefetchClient(Protocol):
 
 
 class StructuredPrefetchSelector:
-    """Run deterministic prefetch plans against a client seam; never raises.
+    """Run prefetch plans against a client seam; never raises.
 
     Constructed with a :class:`StructuredPrefetchClient` (or ``None`` for the
-    stub path). :meth:`select` builds plans from ``ProgramContext`` + time range,
-    executes each via the client, and collects :class:`StructuredSnapshotResult`
-    anchors. Any failure (unconfigured client, query error, template gone) skips
-    that plan; the overall outcome is empty grounding on full degradation — never
-    an exception, never blocking hypothesis generation.
+    stub path) and optionally a scenario-selector LLM client. :meth:`select`
+    builds plans — LLM-driven via :func:`build_prefetch_plans_with_llm` when a
+    selector LLM and a non-empty ``document_summary`` are available, otherwise
+    deterministic via :func:`build_prefetch_plans` — executes each via the
+    client, and collects :class:`StructuredSnapshotResult` anchors. Any failure
+    (unconfigured client, LLM selection error, query error, template gone)
+    degrades to the rule-based path or skips that plan; the overall outcome is
+    empty grounding on full degradation — never an exception, never blocking
+    hypothesis generation.
     """
 
-    def __init__(self, client: StructuredPrefetchClient | None) -> None:
+    def __init__(
+        self,
+        client: StructuredPrefetchClient | None,
+        scenario_selector_llm: ScenarioSelectorLlmClient | None = None,
+    ) -> None:
         self._client = client
+        self._scenario_selector_llm = scenario_selector_llm
+
+    def _build_plans(
+        self,
+        document_summary: str,
+        program_context: ProgramContext | None,
+        query_time_range: TimeRange | None,
+        diagnostics: dict[str, Any],
+    ) -> list[PrefetchPlan]:
+        """Pick LLM-driven plans when possible; fall back to rule-based plans."""
+        if self._scenario_selector_llm is not None and document_summary.strip():
+            try:
+                plans = build_prefetch_plans_with_llm(
+                    document_summary,
+                    program_context,
+                    query_time_range,
+                    self._scenario_selector_llm,
+                )
+            except Exception as exc:  # noqa: BLE001 — degrade, never abort
+                logger.warning(
+                    "LLM scenario 选择失败，降级为规则式计划: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                diagnostics["llm_selection_error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                if plans:
+                    diagnostics["plan_source"] = "llm"
+                    return plans
+                logger.warning("LLM scenario 选择返回空计划，降级为规则式计划")
+                diagnostics["llm_selection_empty"] = True
+        diagnostics["plan_source"] = "rule"
+        return build_prefetch_plans(program_context, query_time_range)
 
     def select(
         self,
@@ -586,6 +641,7 @@ class StructuredPrefetchSelector:
         query_time_range: TimeRange | None,
         *,
         job_id: str,
+        document_summary: str = "",
     ) -> PrefetchOutcome:
         diagnostics: dict[str, Any] = {
             "plan_count": 0,
@@ -599,7 +655,9 @@ class StructuredPrefetchSelector:
             diagnostics["reason"] = "CLIENT_UNCONFIGURED"
             return PrefetchOutcome(snapshots=[], diagnostics=diagnostics)
 
-        plans = build_prefetch_plans(program_context, query_time_range)
+        plans = self._build_plans(
+            document_summary, program_context, query_time_range, diagnostics
+        )
         diagnostics["plan_count"] = len(plans)
         if not plans:
             # Nothing to ground on (empty ProgramContext / missing time range).

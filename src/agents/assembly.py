@@ -56,6 +56,7 @@ from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
 from agents.prefetch import (
     PrefetchOutcome,
+    ScenarioSelectorLlmClient,
     StructuredPrefetchClient,
     StructuredPrefetchSelector,
 )
@@ -196,11 +197,12 @@ class JudgmentFn(Protocol):
 class StructuredPrefetchFn(Protocol):
     """结构化预取（issue #15 · D2）：假说生成之前的确定性 program_context 预取。
 
-    接 ``program_context``（major/region/year）+ ``query_time_range``，跑一轮确定性场景
-    选择器，产 :class:`PrefetchOutcome`（``snapshots`` 注入六角度 prompt 作锚点段、
-    ``diagnostics`` 供观测）。无 DB / 失败 → 空锚点（grounding 留空、web_query 仍驱动检索），
-    不抛错、不阻塞假说生成。真实实现经 :class:`DorisStructuredPrefetchClient` 桥接
-    worker loop；桩返回空 outcome。
+    接 ``program_context``（major/region/year）+ ``query_time_range`` + ``document_summary``
+    （文档摘要，供 LLM scenario 选择），跑一轮场景选择器（注入 selector LLM 时走
+    LLM 选择，否则规则式降级），产 :class:`PrefetchOutcome`（``snapshots`` 注入六角度
+    prompt 作锚点段、``diagnostics`` 供观测）。无 DB / 失败 → 空锚点（grounding 留空、
+    web_query 仍驱动检索），不抛错、不阻塞假说生成。真实实现经
+    :class:`DorisStructuredPrefetchClient` 桥接 worker loop；桩返回空 outcome。
     """
 
     def __call__(
@@ -208,6 +210,7 @@ class StructuredPrefetchFn(Protocol):
         program_context: ProgramContext | None,
         query_time_range: TimeRange | None,
         job_id: str,
+        document_summary: str,
     ) -> PrefetchOutcome: ...
 
 
@@ -497,6 +500,7 @@ def _stub_structured_prefetch(
     program_context: ProgramContext | None,
     query_time_range: TimeRange | None,
     job_id: str,
+    document_summary: str,
 ) -> PrefetchOutcome:
     """预取桩（issue #15）：不联网、产空锚点。
 
@@ -579,19 +583,26 @@ def _structured_prefetch_fn(
     program_context: ProgramContext | None,
     query_time_range: TimeRange | None,
     job_id: str,
+    document_summary: str,
     *,
     client: StructuredPrefetchClient,
+    scenario_selector_llm: ScenarioSelectorLlmClient | None = None,
 ) -> PrefetchOutcome:
     """Manifest ``real`` body for the structured-prefetch stage (issue #15).
 
     Wraps a :class:`StructuredPrefetchClient` in a :class:`StructuredPrefetchSelector`
     so plan building + graceful degradation live in the provider-free selector
-    and this thin closure only binds the injected client. The selector never
-    raises; an unconfigured/failed client degrades to empty grounding.
+    and this thin closure only binds the injected clients. When
+    ``scenario_selector_llm`` is injected the selector picks 3-5 of the 18
+    scenarios via the LLM from ``document_summary`` (issue #32); any LLM
+    failure falls back to the rule-based plans. The selector never raises; an
+    unconfigured/failed client degrades to empty grounding.
     """
 
-    return StructuredPrefetchSelector(client).select(
-        program_context, query_time_range, job_id=job_id
+    return StructuredPrefetchSelector(
+        client, scenario_selector_llm=scenario_selector_llm
+    ).select(
+        program_context, query_time_range, job_id=job_id, document_summary=document_summary
     )
 
 
@@ -1283,9 +1294,10 @@ def _decision_apply_node(agents: Agents) -> NodeFn:
 
 def _structured_prefetch_node(agents: Agents) -> NodeFn:
     def structured_prefetch_node(state: PipelineState) -> dict[str, object]:
-        """结构化预取（issue #15 · D2）：假说生成之前的确定性 program_context 预取。
+        """结构化预取（issue #15 · D2）：假说生成之前的 program_context 预取。
 
-        读 ``session_context.program_context`` + ``query_time_range``，调
+        读 ``session_context.program_context`` + ``query_time_range`` + ``document_summary``
+        （文档摘要，供 LLM scenario 选择；缺省空串走规则式降级），调
         ``agents.structured_prefetch`` 产 ``PrefetchOutcome``；``diagnostics`` 落
         ``prefetch_diagnostics``。异常 / 降级 → 空列表（不阻塞后续流程）。
         """
@@ -1296,10 +1308,13 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
         )
         query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
         job_id = session_context.session_id if session_context is not None else ""
+        document_summary = state.get("document_summary", "")
         started = perf_counter()
 
         def body() -> dict[str, object]:
-            outcome = agents.structured_prefetch(program_context, query_time_range, job_id)
+            outcome = agents.structured_prefetch(
+                program_context, query_time_range, job_id, document_summary
+            )
             # 生成 valid_prefetch_ids（issue #23）
             valid_prefetch_ids = frozenset(
                 snapshot.structured_result_id
@@ -2489,6 +2504,7 @@ class RealDeps:
     hitl2_gate: Hitl2Gate | None = None
     retrieval_runtime: RetrievalRuntime | None = None
     structured_prefetch_client: StructuredPrefetchClient | None = None
+    scenario_selector_llm: ScenarioSelectorLlmClient | None = None
     document_summarize_llm: DocumentSummarizeLlmClient | None = None
     paragraph_planner_llm: ParagraphPlannerLlmClient | None = None
     credibility_judge_llm: CredibilityJudgeLlmClient | None = None
@@ -2636,18 +2652,22 @@ MANIFEST: tuple[AgentEntry, ...] = (
         field="structured_prefetch",
         stub=_stub_structured_prefetch,
         real=lambda d: (
-            partial(_structured_prefetch_fn, client=d.structured_prefetch_client)
+            partial(
+                _structured_prefetch_fn,
+                client=d.structured_prefetch_client,
+                scenario_selector_llm=d.scenario_selector_llm,
+            )
             if d.structured_prefetch_client is not None
             else None
         ),
-        deps=("hitl1",),
+        deps=("document_summarize", "internal_arithmetic_check"),
         build=_structured_prefetch_node,
         label="结构化预取",
         node_type="structured_prefetch",
         color="#5B8C5A",
         desc=(
-            "假说前确定性 program_context 预取：复用 18 场景 Doris substrate 产锚点段"
-            "注入六角度 prompt；无 DB 优雅降级（grounding 留空）。"
+            "假说前 program_context 预取：LLM 依 document_summary 从 18 场景选 3-5 个"
+            "（未注入 selector LLM 时降级规则式）；无 DB 优雅降级（grounding 留空）。"
         ),
     ),
     AgentEntry(
@@ -2655,19 +2675,19 @@ MANIFEST: tuple[AgentEntry, ...] = (
         field="document_summarize",
         stub=_stub_document_summarize,
         real=_real_document_summarize_factory,
-        deps=("structured_prefetch",),
+        deps=("hitl1",),
         build=_document_summarize_node,
         label="文档摘要",
         node_type="document_summarize",
         color="#3498DB",
-        desc="生成 150-250 字文档摘要，供 paragraph_planner 理解文档语境（issue #22）。",
+        desc="生成 150-250 字文档摘要，供 structured_prefetch 与 paragraph_planner 理解文档语境（issue #22）。",
     ),
     AgentEntry(
         name="internal_arithmetic_check",
         field=None,
         stub=None,
         real=None,
-        deps=("structured_prefetch",),
+        deps=("hitl1",),
         build=_internal_arithmetic_check_node,
         label="内部算术核验",
         node_type="internal_arithmetic_check",
@@ -2682,7 +2702,11 @@ MANIFEST: tuple[AgentEntry, ...] = (
         field="paragraph_planner",
         stub=_stub_paragraph_planner,
         real=_real_paragraph_planner_factory,
-        deps=("document_summarize", "internal_arithmetic_check"),
+        # 单父依赖是有意设计：langgraph 对同 superstep 的多父触发合并为单次执行，
+        # 但不同深度的多父会让节点执行多次（本流水线 LastValue channel 会并发写冲突）。
+        # structured_prefetch 已依赖 document_summarize + internal_arithmetic_check，
+        # 三者输出经此单链传递覆盖，planner 恰好在 prefetch 之后执行一次。
+        deps=("structured_prefetch",),
         build=_paragraph_planner_node,
         label="段落改写规划",
         node_type="paragraph_planner",
@@ -2834,6 +2858,7 @@ def create_real_agents(
     hitl2_gate: Hitl2Gate | None = None,
     retrieval_runtime: RetrievalRuntime | None = None,
     structured_prefetch_client: StructuredPrefetchClient | None = None,
+    scenario_selector_llm: ScenarioSelectorLlmClient | None = None,
     document_summarize_llm: DocumentSummarizeLlmClient | None = None,
     paragraph_planner_llm: ParagraphPlannerLlmClient | None = None,
     credibility_judge_llm: CredibilityJudgeLlmClient | None = None,
@@ -2876,6 +2901,7 @@ def create_real_agents(
         hitl2_gate=hitl2_gate,
         retrieval_runtime=retrieval_runtime,
         structured_prefetch_client=structured_prefetch_client,
+        scenario_selector_llm=scenario_selector_llm,
         document_summarize_llm=document_summarize_llm,
         paragraph_planner_llm=paragraph_planner_llm,
         credibility_judge_llm=credibility_judge_llm,

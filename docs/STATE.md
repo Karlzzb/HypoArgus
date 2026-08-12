@@ -27,8 +27,9 @@ reducer 见 `runtime/orchestrator.py`（`merge_argument_tree` / `merge_paragraph
 当前拓扑（`agents/assembly.py` `MANIFEST`，17 stage 纯 DAG、无条件边）：
 
 ```
-parse+partition → parse_tree → repair_anchors → hitl1 → structured_prefetch
-→（document_summarize ∥ internal_arithmetic_check）→ paragraph_planner
+parse+partition → parse_tree → repair_anchors → hitl1
+→（document_summarize ∥ internal_arithmetic_check）→ structured_prefetch
+→ paragraph_planner
 → batch_prepare → batch_validate → repair_task_anchors → parallel_retrieval
 → credibility_judge → judgment → rewrite → hitl2 → post_process → END
 ```
@@ -44,7 +45,7 @@ parse+partition → parse_tree → repair_anchors → hitl1 → structured_prefe
 | `structured_snapshots` | `list[dict[str, object]]`（`StructuredSnapshotResult` 序列化 dict） | —（覆盖，后写者赢） | `【代码】` structured_prefetch（预取快照，供 planner）；`【代码】` parallel_retrieval（运行期快照覆盖）；`【代码】` judgment（终选快照覆盖） | paragraph_planner（预取数据进 prompt）/ judgment（选 `structured_result_ids`） | `agents/assembly.py` `_structured_prefetch_node` / `_parallel_retrieval_node` / `_paragraph_judgment_node` |
 | `prefetch_diagnostics` | `dict[str, Any]`（`plan_count` / `executed_count` / `succeeded_count` / `degraded` / `reason` / `errors`） | `_merge_dict` | `【代码】` structured_prefetch | 出口观测 | 同上 |
 | `valid_prefetch_ids` | `frozenset[str]`（预取快照 `structured_result_id` 白名单） | —（单写者，覆盖） | `【代码】` structured_prefetch（由 `PrefetchOutcome.snapshots` 派生，issue #23） | paragraph_planner（注入 prompt 白名单防幻觉 ID） | `agents/assembly.py` `_structured_prefetch_node` |
-| `document_summary` | `str`（150-250 字中文摘要，`DOCUMENT_SUMMARY_LENGTH_MIN/MAX`） | —（单写者，覆盖） | `【LLM】` document_summarize（issue #22；异常降级占位文本） | paragraph_planner / credibility_judge（文档语境进 prompt） | `agents/assembly.py` `_document_summarize_node`；`domain.py` 常量 |
+| `document_summary` | `str`（150-250 字中文摘要，`DOCUMENT_SUMMARY_LENGTH_MIN/MAX`） | —（单写者，覆盖） | `【LLM】` document_summarize（issue #22；异常降级占位文本） | structured_prefetch（LLM scenario 选择输入）/ paragraph_planner / credibility_judge（文档语境进 prompt） | `agents/assembly.py` `_document_summarize_node`；`domain.py` 常量 |
 | `arithmetic_errors` | `dict[str, dict[str, str]]`（`paragraph_id → 算术错误详情`，键集合 `status/expression/expected/observed/unit/reason`；仅含 INCONSISTENT 段，缺省为空即「未发现不一致」） | `_merge_dict` | `【代码】` internal_arithmetic_check（issue #29；确定性逐段核验、无 LLM，与 document_summarize 并发于 structured_prefetch 之后；异常降级空映射） | paragraph_planner（渲染真实错误详情进 prompt；缺失段渲染「无算术错误」） | `agents/assembly.py` `_internal_arithmetic_check_node`；`agents/verification/internal_arithmetic_check.py` |
 | `paragraph_edit_points` | `dict[str, list[dict[str, Any]]]`（`paragraph_id → EditPoint` 列表，形状见 `planner_model.EditPoint`） | `_merge_dict` | `【LLM】` paragraph_planner（每段 1-5 个 EditPoint，KEEP/EDITORIAL/RETRIEVAL_AUGMENTED，issue #24；异常降级空映射） | parallel_retrieval（RETRIEVAL_AUGMENTED 派生检索任务）/ credibility_judge / rewrite / hitl2 | `agents/assembly.py` `_paragraph_planner_node`；`src/planner_model.py` |
 | `internal_claims` | `dict[str, list[Hypothesis]]`（内部断言任务表） | `_merge_dict` | `【代码】` batch_prepare 自 `hypotheses` 分流（**注意**：`hypotheses` 图内无写者、恒 `{}`，故当前拓扑内本表恒空；检索任务实际由 `paragraph_edit_points` 驱动）；`【代码】` parallel_retrieval 透传回写 | parallel_retrieval / judgment / rewrite（诊断） | `agents/assembly.py` `_batch_prepare_node` `_split_full_document_tasks` |
@@ -173,7 +174,7 @@ hitl2 的 `Hitl2GateError` 同样原样上抛不兜底。
 | parse_tree | `original_paragraphs` | `argument_tree` / `query_time_range` / `paragraph_list` / `timings_ms` | **是**（agentkit 子图自建 LLM：建树 / 摘要 / 时间识别） | `parse(original_paragraphs, llm) -> ParseOutput` `agents/parser/agent.py`；落图 `_parse_tree_node` |
 | repair_anchors | `paragraph_list` / `argument_tree` | `argument_tree`[, `errors`] | 否（唯一匹配修复 + 锚点核验贴标） | `agents/assembly.py` `_repair_anchors_node` |
 | hitl1 | `argument_tree` / `paragraph_list` / `partition_retry_count` | `argument_tree` / `paragraph_list` / `hitl1_route` / `partition_retry_count`[, `errors`] | 否（人工确认关卡：同步占位实现 / `interrupt` 双路径） | `confirm_partition(argument_tree, paragraph_list, retry_count, gate) -> Hitl1Outcome` `agents/hitl1/agent.py` |
-| structured_prefetch | `session_context`（含 `program_context`）/ `query_time_range` | `structured_snapshots` / `prefetch_diagnostics` / `valid_prefetch_ids` / `timings_ms` | 否（确定性 Doris substrate；无 client / 失败降级 `[]`） | `StructuredPrefetchSelector(client).select()` `agents/prefetch/structured_prefetch.py`；落图 `_structured_prefetch_node` |
+| structured_prefetch | `session_context`（含 `program_context`）/ `query_time_range` / `document_summary` | `structured_snapshots` / `prefetch_diagnostics` / `valid_prefetch_ids` / `timings_ms` | **是**（注入 selector LLM 时按 `document_summary` 从 18 场景选 3-5 个；未注入/失败降级规则式 3 场景，无 client / 失败降级 `[]`） | `StructuredPrefetchSelector(client, scenario_selector_llm).select()` `agents/prefetch/structured_prefetch.py`；落图 `_structured_prefetch_node` |
 | document_summarize | `paragraph_list` | `document_summary` / `timings_ms` | **是** | `summarize_document(..., llm_client)` `agents/document_summarize/agent.py`；落图 `_document_summarize_node` |
 | internal_arithmetic_check | `paragraph_list` | `arithmetic_errors` / `timings_ms` | 否（确定性逐段算术核验） | `check_internal_arithmetic(...)` `agents/verification/internal_arithmetic_check.py`；落图 `_internal_arithmetic_check_node` |
 | paragraph_planner | `paragraph_list` / `argument_tree` / `document_summary` / `structured_snapshots` / `arithmetic_errors` / `valid_prefetch_ids` | `paragraph_edit_points` / `timings_ms` | **是** | `plan_paragraphs(..., llm_client)` `agents/paragraph_planner/agent.py`；落图 `_paragraph_planner_node` |

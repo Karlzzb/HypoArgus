@@ -34,6 +34,7 @@ import uvicorn
 
 from agents.assembly import MANIFEST, create_real_agents
 from agents.retrieval import lazy_search_agent_runtime
+from agents.retrieval.structured_prefetch import build_real_structured_prefetch_client
 from api_layer.app import create_app, default_visibility_path
 from api_layer.business_events import BusinessWSSenderService
 from api_layer.errors import ApiError
@@ -58,6 +59,7 @@ from infra.llm_adapters import (
     QwenParagraphRewriteLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
+    QwenScenarioSelectorLlmClient,
     QwenSearchRewriteJudgmentLlmClient,
 )
 from infra.llm_provider import build_node_chat_model
@@ -119,6 +121,14 @@ def _real_agents(
         paragraph_judgment_llm=resolved_paragraph_judgment_llm,
         search_rewrite_llm=resolved_search_rewrite_llm,
         hitl2_gate=InterruptHitl2Gate(),
+        # 与 runtime.run_real 同源：真实 Doris 预取 client；缺此注入则回退桩
+        # （prefetch_diagnostics reason=STUB），planner 拿不到任何预取锚点。
+        structured_prefetch_client=build_real_structured_prefetch_client(),
+        # LLM scenario 选择（issue #32）：注入后 structured_prefetch 依 document_summary
+        # 从 18 场景选 3-5 个；缺此注入则节点内降级规则式计划，不阻塞流水线。
+        scenario_selector_llm=QwenScenarioSelectorLlmClient(
+            build_node_chat_model("STRUCTURED_PREFETCH")
+        ),
         retrieval_runtime=(
             retrieval_runtime or lazy_search_agent_runtime()
         ),  # spine 进程级单例、daemon worker loop 承载、跨所有请求复用。

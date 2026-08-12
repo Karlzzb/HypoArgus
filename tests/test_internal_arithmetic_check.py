@@ -1,9 +1,10 @@
 """测试 internal_arithmetic_check 节点（issue #29）。
 
 单测锁定纯函数 :func:`check_internal_arithmetic` 的收敛语义与 planner 渲染；
-集成测试锁定 ``structured_prefetch → internal_arithmetic_check → paragraph_planner``
-链路的 channel wiring：含算术不一致的文档跑完整流水线后，
-``state["arithmetic_errors"]`` 携带该段错误详情，且注入的 planner 真实收到。
+集成测试锁定 ``hitl1 →（document_summarize ∥ internal_arithmetic_check）→
+structured_prefetch → paragraph_planner`` 链路的 channel wiring：含算术不一致的
+文档跑完整流水线后，``state["arithmetic_errors"]`` 携带该段错误详情，且注入的
+planner 真实收到。
 """
 
 from __future__ import annotations

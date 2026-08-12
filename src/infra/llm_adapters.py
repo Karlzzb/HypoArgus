@@ -29,6 +29,7 @@ from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, ConfigDict, Field
+from search_agent.evidence_retrieval.structured.scenario_registry import SCENARIO_REGISTRY
 
 from agents.judgment import JudgmentResult
 from agents.parser import (
@@ -55,6 +56,8 @@ from agents.rewrite_loop.style_linter import STYLE_GUIDE_PATH, Violation
 from domain import (
     DOCUMENT_SUMMARY_LENGTH_MAX,
     DOCUMENT_SUMMARY_LENGTH_MIN,
+    PREFETCH_SCENARIO_COUNT_MAX,
+    PREFETCH_SCENARIO_COUNT_MIN,
     AISearchEvidenceBundle,
     AISearchEvidenceType,
     AISearchSourceConfidence,
@@ -124,6 +127,7 @@ __all__ = [
     "QwenDocumentSummarizeLlmClient",
     "QwenParagraphPlannerLlmClient",
     "QwenCredibilityJudgeLlmClient",
+    "QwenScenarioSelectorLlmClient",
 ]
 
 
@@ -3574,3 +3578,151 @@ class QwenCredibilityJudgeLlmClient:
             paragraph_credibility=credibility,  # type: ignore[typeddict-item]
             edit_point_judgments=judgments,
         )
+
+
+# --------------------------------------------------------------------------- #
+# prefetch 链路真实 adapter（scenario_selector）
+# --------------------------------------------------------------------------- #
+
+
+_SCENARIO_KEY_PATTERN = re.compile(r"scenario_\d+")
+
+
+class _ScenarioSelectionEnvelope(BaseModel):
+    """scenario 智能选择结构化输出信封（宽松 schema，adapter 内再做白名单校验）。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    selected_keys: list[str] = Field(default_factory=list)
+
+
+class QwenScenarioSelectorLlmClient:
+    """scenario 智能选择 adapter：文档摘要 + 上下文摘要 + scenario 目录 → 若干 scenario_key。
+
+    主路 ``with_structured_output``（与 document_summarize 等 seam 同形），
+    网关不支持 function_calling 或结构化链路抛错时回退纯文本 invoke，再用正则
+    从文本中提取 ``scenario_\\d+`` token；两条路共用同一套校验（去重保序、
+    幻觉 key 白名单过滤、max_count 截断）。
+
+    fail-soft：LLM 侧任何异常均不向上抛——记 warning 后返回空列表（上游有降级）；
+    不足 min_count 时不臆造 key 补齐，过滤后为空亦原样返回空列表。
+    """
+
+    def __init__(
+        self,
+        chat_model: BaseChatModel,
+        *,
+        callbacks: list[Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        run_name: str = "scenario_selector",
+    ) -> None:
+        self._chat = chat_model
+        self._callbacks = list(callbacks) if callbacks else []
+        self._metadata = dict(metadata) if metadata else {}
+        self._run_name = run_name.strip() or "scenario_selector"
+        self._chain: Any = None
+
+    def _get_chain(self) -> Any:
+        if self._chain is None:
+            try:
+                self._chain = self._chat.with_structured_output(
+                    _ScenarioSelectionEnvelope,
+                    method="function_calling",
+                )
+            except Exception:
+                self._chain = None
+        return self._chain
+
+    def _config(self) -> dict[str, Any]:
+        config: dict[str, Any] = {"run_name": self._run_name}
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
+        if self._metadata:
+            config["metadata"] = self._metadata
+        return config
+
+    def __call__(
+        self,
+        document_summary: str,
+        program_context_summary: str,
+        query_time_range_summary: str,
+        scenario_catalog: str,
+        min_count: int = PREFETCH_SCENARIO_COUNT_MIN,
+        max_count: int = PREFETCH_SCENARIO_COUNT_MAX,
+    ) -> list[str]:
+        prompt = (
+            "你是一名检索场景选择器。给定一篇文档的摘要、用户的项目背景与查询时间范围，"
+            "以及一份候选检索场景目录，请从目录中选出 "
+            f"{min_count} 到 {max_count} 个与文档内容最相关的检索场景。\n"
+            "要求：只允许返回目录中出现过的 scenario_key，不得编造目录之外的 key；"
+            "优先选择与文档核心论点、关键数据需求直接相关的场景；"
+            "只输出选中的 scenario_key 列表，不要解释。\n\n"
+            f"文档摘要：\n{document_summary}\n\n"
+            f"项目背景：\n{program_context_summary}\n\n"
+            f"查询时间范围：\n{query_time_range_summary}\n\n"
+            f"候选检索场景目录：\n{scenario_catalog}"
+        )
+        raw_keys: list[str] = []
+        structured_done = False
+        chain = self._get_chain()
+        if chain is not None:
+            try:
+                raw = chain.invoke(prompt, config=self._config())
+                if isinstance(raw, _ScenarioSelectionEnvelope):
+                    raw_keys = list(raw.selected_keys)
+                elif isinstance(raw, dict):
+                    value = raw.get("selected_keys")
+                    if isinstance(value, list):
+                        raw_keys = [str(key) for key in value]
+                structured_done = True
+            except Exception as exc:
+                logger.warning(
+                    "scenario_selector: 结构化输出失败，回退纯文本: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+        if not structured_done:
+            try:
+                try:
+                    raw = self._chat.invoke(prompt, config=self._config())  # type: ignore[arg-type]
+                except TypeError:
+                    raw = self._chat.invoke(prompt)
+            except Exception as exc:
+                logger.warning(
+                    "scenario_selector: 纯文本回退调用失败: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                return []
+            raw_keys = _SCENARIO_KEY_PATTERN.findall(_message_text(raw))
+        return self._validate(raw_keys, min_count=min_count, max_count=max_count)
+
+    @staticmethod
+    def _validate(
+        raw_keys: list[str],
+        *,
+        min_count: int,
+        max_count: int,
+    ) -> list[str]:
+        """去重保序 → 幻觉 key 白名单过滤 → max_count 截断（不足 min_count 不补齐）。"""
+
+        del min_count  # 下限仅约束 prompt；不足时不臆造 key 补齐
+        seen: set[str] = set()
+        keys: list[str] = []
+        for raw_key in raw_keys:
+            key = raw_key.strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            if key not in SCENARIO_REGISTRY:
+                logger.warning("scenario_selector: 过滤目录外 scenario_key: %s", key)
+                continue
+            keys.append(key)
+        if len(keys) > max_count:
+            logger.warning(
+                "scenario_selector: 选中 %d 个 scenario 超出 max_count=%d，截断",
+                len(keys),
+                max_count,
+            )
+            keys = keys[:max_count]
+        return keys

@@ -723,6 +723,7 @@ def real_retrieval(
     paragraph_list: list[ParagraphRecord],
     *,
     runtime: RetrievalRuntime,
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
 ) -> RetrievalOutcome:
     """真实检索 ``RetrievalFn``（5 输入、实现 :class:`agents.assembly.RetrievalFn`）。
 
@@ -733,28 +734,41 @@ def real_retrieval(
 
     异常由 :func:`agents.assembly._guarded` 兜底为空 citations + 日志向前（retrieval 节点 build
     闭包）；真实后端未配置 / 未触达任何段时无 citations → tracer-bullet 字节级承诺继续成立。
+
+    Issue #25: 支持从 paragraph_edit_points 构造检索请求，只对 RETRIEVAL_AUGMENTED
+    类型的 edit_point 进行检索。优先使用 paragraph_edit_points，如果为空则回退到 hypotheses。
     """
 
-    # This adapter is the retrieval boundary for the full-document route.
-    # Filter again here even when the caller already partitioned the state: a
-    # document-internal claim must be structurally unable to reach WEB or
-    # Structured, not merely skipped by a planner prompt.
-    external_tasks = {
-        owner_id: [
-            row
-            for row in rows
-            if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
-        ]
-        for owner_id, rows in hypotheses.items()
-    }
-    external_tasks = {owner_id: rows for owner_id, rows in external_tasks.items() if rows}
-    payloads = build_search_agent_payload(
-        argument_tree,
-        external_tasks,
-        session_context,
-        paragraph_list,
-        query_time_range,
-    )
+    # Issue #25: 优先使用 paragraph_edit_points（新架构），否则回退到 hypotheses（旧架构）
+    if paragraph_edit_points:
+        from agents.retrieval.contract import build_search_agent_payload_from_edit_points
+        payloads = build_search_agent_payload_from_edit_points(
+            paragraph_edit_points,
+            session_context,
+            paragraph_list,
+            query_time_range,
+        )
+    else:
+        # This adapter is the retrieval boundary for the full-document route.
+        # Filter again here even when the caller already partitioned the state: a
+        # document-internal claim must be structurally unable to reach WEB or
+        # Structured, not merely skipped by a planner prompt.
+        external_tasks = {
+            owner_id: [
+                row
+                for row in rows
+                if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
+            ]
+            for owner_id, rows in hypotheses.items()
+        }
+        external_tasks = {owner_id: rows for owner_id, rows in external_tasks.items() if rows}
+        payloads = build_search_agent_payload(
+            argument_tree,
+            external_tasks,
+            session_context,
+            paragraph_list,
+            query_time_range,
+        )
     if not payloads:
         return RetrievalOutcome()
     batch_output = _invoke_batch_sync(runtime, payloads)
@@ -846,11 +860,21 @@ def real_retrieval(
     diagnostics.source_applicability_rejection_by_reason = (
         source_filter_metrics.source_applicability_rejection_by_reason
     )
+
+    # Issue #25: 生成 valid_citation_ids（按段落分组的 citation ID 白名单）
+    valid_citation_ids: dict[str, frozenset[str]] = {}
+    for output in outputs:
+        paragraph_id = output.paragraph_id
+        citation_ids = {citation.citation_id for citation in output.citations}
+        if citation_ids:
+            valid_citation_ids[paragraph_id] = frozenset(citation_ids)
+
     return RetrievalOutcome(
         citations=citations,
         decisions=decisions,
         ai_search_bundles=ai_search_bundles,
         diagnostics=diagnostics,
+        valid_citation_ids=valid_citation_ids,
     )
 
 

@@ -70,6 +70,7 @@ __all__ = [
     "map_retrieval_diagnostics",
     "build_search_agent_payload",
     "build_single_search_agent_payload",
+    "build_search_agent_payload_from_edit_points",
     "SOURCE_TYPE_TO_KIND",
     "SearchRewriteJudgmentLlmClient",
     "FakeSearchRewriteJudgmentLlmClient",
@@ -191,6 +192,8 @@ class RetrievalOutcome(BaseModel):
     ai_search_bundles: dict[str, AISearchEvidenceBundle] = Field(default_factory=dict)
     search_rewrite_decisions: dict[str, SearchRewriteDecision] = Field(default_factory=dict)
     diagnostics: RetrievalDiagnostics = Field(default_factory=RetrievalDiagnostics)
+    # Issue #25: citation ID 白名单（按段落分组）
+    valid_citation_ids: dict[str, frozenset[str]] = Field(default_factory=dict)
 
 
 class SearchRewriteJudgmentLlmClient(Protocol):
@@ -1074,6 +1077,144 @@ def build_single_search_agent_payload(
             "original_items": items,
         },
     )
+
+
+def build_search_agent_payload_from_edit_points(
+    paragraph_edit_points: dict[str, list[dict[str, Any]]],
+    session_context: SessionContext,
+    paragraph_list: list[ParagraphRecord],
+    query_time_range: TimeRange | None = None,
+) -> list[SearchAgentInputState]:
+    """从 paragraph_edit_points 构造 SearchAgent payload（issue #25）。
+
+    只处理 edit_class=RETRIEVAL_AUGMENTED 的 edit_point，将其 retrieval_query
+    转换为 ReverseItem 进行检索。
+
+    Args:
+        paragraph_edit_points: 按段落 ID 分组的 EditPoint 列表
+        session_context: 会话上下文
+        paragraph_list: 段落列表
+        query_time_range: 查询时间范围
+
+    Returns:
+        SearchAgentInputState 列表，每个段落一条（如果有需要检索的 edit_point）
+    """
+    from planner_model import EditPoint
+
+    document_id = _document_fingerprint(paragraph_list)
+    request_id = session_context.session_id or str(uuid.uuid4())
+    user_id = session_context.user_id or None
+    paragraph_by_id = {p.paragraph_id: p for p in paragraph_list}
+    organization_name = _organization_name(paragraph_list)
+    program_context = session_context.program_context
+    boundary = _time_boundary(query_time_range)
+
+    payloads: list[SearchAgentInputState] = []
+
+    for paragraph_id, edit_points_raw in paragraph_edit_points.items():
+        paragraph = paragraph_by_id.get(paragraph_id)
+        if paragraph is None:
+            continue
+
+        # 只处理 RETRIEVAL_AUGMENTED 类型的 edit_point
+        retrieval_edit_points = [
+            EditPoint(**ep) if isinstance(ep, dict) else ep
+            for ep in edit_points_raw
+            if (ep.get("edit_class") if isinstance(ep, dict) else ep.get("edit_class")) == "RETRIEVAL_AUGMENTED"
+        ]
+
+        if not retrieval_edit_points:
+            continue
+
+        redacted_para = redact_query(paragraph.original_content)
+        reverse_items: list[ReverseItem] = []
+
+        # 为每个 RETRIEVAL_AUGMENTED edit_point 创建一个 ReverseItem
+        for idx, edit_point in enumerate(retrieval_edit_points):
+            retrieval_query = edit_point.get("retrieval_query") if isinstance(edit_point, dict) else edit_point.get("retrieval_query")
+            if not retrieval_query:
+                continue
+
+            # 使用 paragraph_id + index 作为唯一 item_id
+            item_id = f"{paragraph_id}-ep{idx}"
+            reverse_items.append(
+                ReverseItem(
+                    item_id=item_id,
+                    target_text=redact_query(retrieval_query),
+                    retrieval_query=redact_query(retrieval_query),
+                    relation_to_original="expand",  # edit_point 默认使用 expand 关系
+                    required_slots=_required_slots(retrieval_query),
+                )
+            )
+
+        if not reverse_items:
+            continue
+
+        # 构造 argument_context（简化版本，只包含段落摘要）
+        context_path = [
+            {
+                "level": 1,
+                "node_id": paragraph_id,
+                "text": paragraph.summary or redacted_para[:180],
+            }
+        ]
+
+        payloads.append(
+            SearchAgentInputState(
+                request_id=request_id,
+                document_id=document_id,
+                user_id=user_id,
+                paragraph={
+                    "paragraph_id": paragraph_id,
+                    "paragraph_text": redacted_para,
+                    "forward_items": [],  # edit_point 模式不使用 forward_items
+                    "reverse_items": reverse_items,
+                    "argument_context": ArgumentContext(
+                        argument_path=context_path,
+                        boundary=boundary,
+                    ),
+                },
+                organization_context=(
+                    {
+                        **(
+                            {"organization_name": organization_name}
+                            if organization_name
+                            else {}
+                        ),
+                        **(
+                            {"region": program_context.employment_region}
+                            if program_context is not None
+                            and program_context.employment_region
+                            else {}
+                        ),
+                    }
+                    if organization_name
+                    or (
+                        program_context is not None
+                        and program_context.employment_region
+                    )
+                    else None
+                ),
+                retrieval_policy={
+                    "query_time_range": (
+                        query_time_range.model_dump(mode="json")
+                        if query_time_range is not None
+                        else None
+                    ),
+                    "document_metadata": {
+                        "paragraph_count": len(paragraph_list),
+                        "document_fingerprint": document_id,
+                    },
+                    "program_context": (
+                        program_context.model_dump(mode="json", exclude_none=True)
+                        if program_context is not None
+                        else None
+                    ),
+                },
+            )
+        )
+
+    return payloads
 
 
 # --------------------------------------------------------------------------- #

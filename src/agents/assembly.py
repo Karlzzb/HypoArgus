@@ -239,6 +239,9 @@ class RetrievalFn(Protocol):
     ``paragraph_list`` 是 PRD §Q2 最小放宽：补回段原文通道（``Argument`` 无文本字段，
     ADR-0025 代价），forward ``target_text`` 取段 ``original_content`` 属适配器侧构造，
     本 Protocol 只透传；与 judgment / hypothesis_propose / rewrite_loop 同 family。
+
+    Issue #25: 支持 ``paragraph_edit_points`` 作为可选输入，用于新架构（paragraph planner）。
+    优先使用 paragraph_edit_points，如果为空则回退到 hypotheses（向后兼容）。
     """
 
     def __call__(
@@ -248,6 +251,7 @@ class RetrievalFn(Protocol):
         query_time_range: TimeRange,
         session_context: SessionContext,
         paragraph_list: list[ParagraphRecord],
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
     ) -> RetrievalOutcome: ...
 
 
@@ -526,6 +530,7 @@ def _stub_retrieval(
     query_time_range: TimeRange,
     session_context: SessionContext,
     paragraph_list: list[ParagraphRecord],
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
 ) -> RetrievalOutcome:
     """检索桩（PRD §8 / ）：不真实检索、只穿 state、产空 citations。
 
@@ -534,6 +539,8 @@ def _stub_retrieval(
     → 下游 judgment / rewrite_loop 见无素材、不触达任何段，「无触达段终稿逐字节等于原文」
     承诺继续成立。真实后端（批量循环 ``RetrievalLayer.retrieve``）后续切片接入，
     ``infra.retrieval`` 接口层不变。
+
+    Issue #25: 支持 paragraph_edit_points 参数（向后兼容）。
     """
 
     from agents.retrieval import RetrievalOutcome
@@ -1607,6 +1614,7 @@ def _parallel_retrieval_outcome_patch(
         "citations": outcome.citations,
         "evidence_decisions": outcome.decisions,
         "structured_snapshots": list(outcome.diagnostics.structured_snapshots),
+        "valid_citation_ids": outcome.valid_citation_ids,  # Issue #25
         "retrieval_diagnostics": diagnostics,
     }
 
@@ -1629,7 +1637,9 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
         query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
         session_context = state["session_context"]
         paragraph_list = state.get("paragraph_list", [])
-        if not external_tasks:
+        # Issue #25: 读取 paragraph_edit_points（新架构）
+        paragraph_edit_points = state.get("paragraph_edit_points", None)
+        if not external_tasks and not paragraph_edit_points:
             return {
                 "internal_claims": internal_claims,
                 "external_search_tasks": {},
@@ -1637,6 +1647,7 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
                 "citations": {},
                 "evidence_decisions": {},
                 "structured_snapshots": [],
+                "valid_citation_ids": {},
                 "retrieval_diagnostics": {
                     "external_search_task_count": 0,
                     "web_search_call_count": 0,
@@ -1657,6 +1668,7 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
                     query_time_range,
                     session_context,
                     paragraph_list,
+                    paragraph_edit_points,
                 )
             except Exception as exc:  # noqa: BLE001
                 raise RetrievalFlowError(

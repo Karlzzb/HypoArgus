@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -62,16 +63,14 @@ class StructuredIntentAgent:
         if missing == 0 or not task_ids:
             return []
         haystack = " ".join(
-            [paragraph_text]
-            + [
-                " ".join(
-                    [
-                        str(getattr(task, "target_text", "")),
-                        *[str(value) for value in getattr(task, "required_slots", [])],
-                    ]
-                )
-                for task in tasks
-            ]
+            " ".join(
+                [
+                    str(getattr(task, "target_text", "")),
+                    str(getattr(task, "retrieval_query", "") or ""),
+                    *[str(value) for value in getattr(task, "required_slots", [])],
+                ]
+            )
+            for task in tasks
         )
         existing = existing_tool_names or set()
         excluded = excluded_tool_names or set()
@@ -129,6 +128,7 @@ class StructuredIntentAgent:
             "task_id": task.task_id,
             "line_type": task.line_type.value,
             "target_text": task.target_text,
+            "retrieval_query": task.retrieval_query,
             "required_slots": task.required_slots,
             "atomic_claims": [claim.model_dump(mode="json") for claim in task.atomic_claims],
             "source_refs": task.source_refs,
@@ -146,8 +146,12 @@ class StructuredIntentAgent:
             "仅当段落明确属于某个已注册业务场景时调用对应查询工具；公开市场、白皮书、"
             "通用 Web 事实必须调用 no_structured_query。可一次并行调用多个场景工具。"
             "每个真实查询工具都必须提供 target_task_ids，且只能来自输入 task_id。"
-            "不得生成 SQL、表名、API 地址或额外参数。\n"
-            f"段落：{paragraph_text}\n"
+            "当任务包含明确企业名称时，必须把该企业名称传入支持 enterprise_name 的工具；"
+            "不得只按‘产教融合型企业’等宽泛标签查询无关企业列表。若没有支持企业名称的实质相关场景，"
+            "调用 no_structured_query。"
+            "企业名称只能从对应 task 的 target_text 或 retrieval_query 提取；paragraph 仅用于理解栏目，"
+            "不得从同段其他表格行提取工具参数。不得生成 SQL、表名、API 地址或额外参数。\n"
+            f"paragraph_context：{paragraph_text}\n"
             f"任务：{json.dumps(task_payload, ensure_ascii=False, separators=(',', ':'))}"
         )
 
@@ -171,16 +175,14 @@ class StructuredIntentAgent:
         if not available_registry:
             return [], ["STRUCTURED_NO_UNTRIED_TOOL"]
         haystack = " ".join(
-            [paragraph_text]
-            + [
-                " ".join(
-                    [
-                        str(getattr(task, "target_text", "")),
-                        *[str(value) for value in getattr(task, "required_slots", [])],
-                    ]
-                )
-                for task in tasks
-            ]
+            " ".join(
+                [
+                    str(getattr(task, "target_text", "")),
+                    str(getattr(task, "retrieval_query", "") or ""),
+                    *[str(value) for value in getattr(task, "required_slots", [])],
+                ]
+            )
+            for task in tasks
         )
         deterministic_scores = [
             (
@@ -240,7 +242,17 @@ class StructuredIntentAgent:
             parallel_tool_calls=True,
             tool_choice="required",
         )
-        prompt = self.build_prompt(paragraph_text, tasks, organization_context, self.min_tool_calls, self.max_tool_calls)
+        effective_max_tool_calls = min(
+            self.max_tool_calls,
+            max(1, len(tasks) * 2),
+        )
+        prompt = self.build_prompt(
+            paragraph_text,
+            tasks,
+            organization_context,
+            self.min_tool_calls,
+            effective_max_tool_calls,
+        )
         prompt += (
             "\nIf no registered scene materially supports the verification objective, "
             "call no_structured_query with a reason and all evaluated task IDs. "
@@ -341,10 +353,38 @@ class StructuredIntentAgent:
                         str(validated.get("reason") or "no_materially_relevant_registered_scene")
                     )
                     continue
+                if "enterprise_name" in definition.args_schema.model_fields:
+                    owned_text = " ".join(
+                        " ".join(
+                            (
+                                str(getattr(task, "target_text", "")),
+                                str(getattr(task, "retrieval_query", "") or ""),
+                            )
+                        )
+                        for task in tasks
+                        if task.task_id in targets
+                    )
+                    owned_enterprises = list(
+                        dict.fromkeys(
+                            value.strip()
+                            for value in re.findall(
+                                r"[\u4e00-\u9fffA-Za-z0-9·（）()_-]{2,60}?"
+                                r"(?:股份有限公司|有限责任公司|有限公司|集团公司)",
+                                owned_text,
+                            )
+                        )
+                    )
+                    if len(owned_enterprises) == 1:
+                        validated["enterprise_name"] = owned_enterprises[0]
+                    elif validated.get("enterprise_name") not in owned_enterprises:
+                        invalid.append(
+                            f"{name}: enterprise_name not owned by target tasks"
+                        )
+                        continue
                 calls.append(RequestedToolCall(call_id, name, validated))
-            if len(calls) > self.max_tool_calls:
+            if len(calls) > effective_max_tool_calls:
                 invalid.append(
-                    f"tool call count {len(calls)} exceeds maximum {self.max_tool_calls}"
+                    f"tool call count {len(calls)} exceeds maximum {effective_max_tool_calls}"
                 )
             real_calls = [call for call in calls if call.tool_name != "no_structured_query"]
             if no_match_reasons and not real_calls and not invalid:

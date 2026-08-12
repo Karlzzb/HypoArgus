@@ -612,6 +612,7 @@ class RewriteActionContract(BaseModel):
     must_preserve: list[str] = Field(default_factory=list)
     forbidden_changes: list[str] = Field(default_factory=list)
     selected_claim_ids: list[str] = Field(default_factory=list)
+    selected_structured_result_ids: list[str] = Field(default_factory=list)
     selected_source_ids: list[str] = Field(default_factory=list)
     selected_source_urls: list[str] = Field(default_factory=list)
     required_atoms: list[str] = Field(default_factory=list)
@@ -622,10 +623,13 @@ class RewriteActionContract(BaseModel):
         if (
             self.action_type
             in {RewriteActionType.FACT_CORRECTION, RewriteActionType.INSERT_EVIDENCE}
-            and not self.selected_claim_ids
+            and not (
+                self.selected_claim_ids or self.selected_structured_result_ids
+            )
         ):
             raise ValueError(
-                f"{self.action_type.value} requires at least one writable claim id"
+                f"{self.action_type.value} requires at least one writable claim "
+                "or structured result id"
             )
         if self.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH:
             if not self.origin_task_id:

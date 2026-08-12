@@ -79,7 +79,7 @@ _RELATION_RE = re.compile(
     r"(?:不低于|不少于|不得低于|至少|必须|应当|应|须|要求|规定|适用于|"
     r"属于|面向|服务于|对接|对应|从事|承担|具有|具备|包含|包括|"
     r"合作|共建|联合|参与|支持|依托|用于|选用|优先|获得|获批|认证|"
-    r"认定|达到|保持|建立|掌握|熟悉|了解|能够|占(?:比|比例)?|"
+    r"认定|达到|保持|建立|建设|打造|称为|完成|解决|实现|提供|掌握|熟悉|了解|能够|占(?:比|比例)?|"
     r"cooperat(?:e|es|ed|ion)|require(?:s|d)?|appl(?:y|ies)|has|is|are)",
     re.I,
 )
@@ -136,6 +136,22 @@ def _unique(values: list[str]) -> list[str]:
             seen.add(key)
             result.append(cleaned)
     return result
+
+
+def _alignment_score(left: str, right: str) -> float:
+    """Return bounded character-bigram overlap for compact query fields."""
+
+    def grams(value: str) -> set[str]:
+        normalized = _norm(value)
+        return {
+            normalized[index : index + 2]
+            for index in range(max(0, len(normalized) - 1))
+        }
+
+    left_grams, right_grams = grams(left), grams(right)
+    if not left_grams or not right_grams:
+        return 0.0
+    return len(left_grams & right_grams) / min(len(left_grams), len(right_grams))
 
 
 def _meaningful_external_fact(value: str, *, source_claim: str) -> bool:
@@ -254,6 +270,43 @@ def _detected_problem_atoms(
     return list(dict.fromkeys(atoms))
 
 
+def _self_evident_internal_atoms(
+    atoms: set[HypothesisProblemAtom],
+    source_claim: str,
+) -> set[HypothesisProblemAtom]:
+    """Return internal defects that the source text itself conclusively proves.
+
+    A model may attach speculative external atoms to a paragraph that already
+    contains an exact duplicate or a closed arithmetic conflict.  Those defects
+    neither need Search nor become more reliable after Search.  This check is
+    intentionally structural and document-agnostic; it does not infer facts or
+    add a document-specific vocabulary.
+    """
+
+    proven: set[HypothesisProblemAtom] = set()
+    if HypothesisProblemAtom.EXACT_DUPLICATION in atoms:
+        units = [
+            unit.strip(" \t\r\n。；;，,、")
+            for unit in re.split(r"[\n；;，,、]", source_claim or "")
+            if len(unit.strip(" \t\r\n。；;，,、")) >= 2
+        ]
+        if any(units.count(unit) > 1 for unit in units):
+            proven.add(HypothesisProblemAtom.EXACT_DUPLICATION)
+
+    if HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT in atoms:
+        credit_matches = list(
+            re.finditer(r"共\s*(\d+(?:\.\d+)?)\s*学分", source_claim or "")
+        )
+        if len(credit_matches) >= 3:
+            component_total = sum(
+                float(match.group(1)) for match in credit_matches[:-1]
+            )
+            stated_total = float(credit_matches[-1].group(1))
+            if abs(component_total - stated_total) > 1e-9:
+                proven.add(HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT)
+    return proven
+
+
 def _route(
     proposal: HypothesisProposal,
     *,
@@ -288,6 +341,11 @@ def _route(
         ]
     internal_atoms = atom_set & _INTERNAL_ATOMS
     external_atoms = atom_set & _EXTERNAL_ATOMS
+    self_evident_internal = _self_evident_internal_atoms(atom_set, source_claim)
+    if self_evident_internal:
+        if proposal.verification_route is HypothesisVerificationRoute.EXTERNAL_VERIFICATION:
+            reasons.append("SELF_EVIDENT_INTERNAL_DEFECT_REROUTED")
+        return HypothesisVerificationRoute.DOCUMENT_INTERNAL, reasons
     if internal_atoms and not external_atoms:
         if proposal.verification_route is HypothesisVerificationRoute.EXTERNAL_VERIFICATION:
             reasons.append("INTERNAL_ISSUE_REROUTED")
@@ -748,7 +806,10 @@ def normalize_and_atomize_proposal(
                 "problem_atoms": (
                     [problem_atom]
                     if external
-                    else (atoms or [problem_atom])
+                    else (
+                        [atom for atom in atoms if atom in _INTERNAL_ATOMS]
+                        or [problem_atom]
+                    )
                 ),
                 "verification_question": (
                     "" if multi_intent else proposal.verification_question
@@ -907,26 +968,58 @@ def _neutral_question(
 ) -> tuple[str, list[str]]:
     supplied = (proposal.verification_question or "").strip()
     reasons: list[str] = []
-    if supplied and _QUESTION_RE.search(supplied) and not _PREDECIDED_RE.search(supplied):
+    source_atoms = {
+        value[index : index + 2]
+        for value in re.findall(r"[\u4e00-\u9fff]{2,}", _plain_text(source_claim))
+        for index in range(len(value) - 1)
+    }
+    supplied_atoms = {
+        value[index : index + 2]
+        for value in re.findall(r"[\u4e00-\u9fff]{2,}", supplied)
+        for index in range(len(value) - 1)
+    }
+    aligned = bool(source_atoms) and (
+        len(source_atoms & supplied_atoms) / max(1, min(len(source_atoms), 24))
+        >= 0.25
+    )
+    supplied_is_atomic = (
+        len(supplied) <= 180
+        and sum(supplied.count(mark) for mark in ("；", ";", "？", "?")) <= 2
+    )
+    if (
+        supplied
+        and aligned
+        and supplied_is_atomic
+        and _QUESTION_RE.search(supplied)
+        and not _PREDECIDED_RE.search(supplied)
+    ):
         return supplied.rstrip("。") + ("" if supplied.endswith(("?", "？")) else "？"), reasons
     if supplied:
-        reasons.append("VERIFICATION_QUESTION_REBUILT_AS_NEUTRAL")
-    if proposal.relation_preserved and proposal.semantic_relation:
-        subject = proposal.semantic_subject or target_fact_atoms[0]
-        object_value = proposal.semantic_object or "该目标对象或状态"
-        return (
-            f"当前适用证据如何界定{subject}与{object_value}之间的"
-            f"“{proposal.semantic_relation}”关系，原文表述是否一致？",
-            reasons,
+        reasons.append(
+            "VERIFICATION_QUESTION_REBUILT_FOR_TARGET_ALIGNMENT"
+            if not aligned
+            else "VERIFICATION_QUESTION_REBUILT_AS_NEUTRAL"
         )
-    subject = "、".join(target_fact_atoms[:2]).strip()
-    if not subject:
-        titles = _DOCUMENT_TITLE_RE.findall(source_claim)
-        subject = titles[0] if titles else "该原文事实或要求"
-    return (
-        f"当前直接适用于{subject}的权威要求或事实是什么，原文主张与其关系如何？",
-        reasons,
-    )
+    subject = _SPACE_RE.sub(" ", _plain_text(source_claim)).strip(" ，,；;。")
+    if len(subject) > 180:
+        clauses = [
+            value.strip()
+            for value in re.split(r"[。；;]", subject)
+            if value.strip()
+        ]
+        subject = min(clauses, key=lambda value: abs(len(value) - 100)) if clauses else subject[:180]
+    if re.search(r"\d|不少于|不低于|至少|每年|每\d+年", subject):
+        question = f"现行权威标准对“{subject[:130]}”规定的具体周期、数量或条件是什么？"
+    elif re.search(r"(?:图书|文献|教材).{0,20}(?:包括|配备|选用)", subject):
+        question = f"现行专业标准对“{subject[:130]}”要求配备或覆盖哪些具体类别与内容？"
+    elif re.search(r"(?:共建|合作|驻校|培训|实训)", subject):
+        question = f"权威公开资料能确认“{subject[:130]}”中的哪些具体合作事项已经实际开展？"
+    else:
+        question = (
+            f"现行权威资料可为“{subject[:130]}”提供哪些可直接写入正文的具体要求、"
+            "方法、条件或适用边界？"
+        )
+    return question, reasons
 
 
 def _query_plan(
@@ -949,15 +1042,19 @@ def _query_plan(
     if supplied_query and _WRITING_RE.search(supplied_query):
         reasons.append("WRITING_INSTRUCTION_REMOVED_FROM_QUERY")
 
+    raw_core = [
+        proposal.semantic_subject,
+        proposal.semantic_relation,
+        proposal.semantic_object,
+        *proposal.query_terms.core_terms,
+        *_DOCUMENT_TITLE_RE.findall(source_claim),
+    ]
     core = _unique(
-        [
-            proposal.semantic_subject,
-            proposal.semantic_relation,
-            proposal.semantic_object,
-            *proposal.query_terms.core_terms,
-            *proposal.target_fact_atoms,
-            *_DOCUMENT_TITLE_RE.findall(source_claim),
-        ]
+        value
+        for value in raw_core
+        if 2 <= len(_norm(value)) <= 48
+        and not _HTML_RE.search(value)
+        and _alignment_score(value, f"{source_claim} {question}") >= 0.05
     )
     if not core:
         # Extract a bounded subject, never the complete paragraph or table row.
@@ -996,11 +1093,11 @@ def _query_plan(
             ),
         ]
     )
-    relation_term = "适用要求 原文关系"
+    compact_question = _SPACE_RE.sub(" ", _plain_text(question)).strip()[:160]
     final = " ".join(
-        _unique([*core[:4], *scope_terms[:3], *authority_terms[:2], relation_term])
+        _unique([compact_question, *scope_terms[:2], *authority_terms[:1]])
     )
-    final = _SPACE_RE.sub(" ", final).strip()[:160]
+    final = _SPACE_RE.sub(" ", final).strip()[:220]
     return (
         HypothesisQueryPlan(
             core_terms=core[:4],

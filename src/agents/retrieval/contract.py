@@ -458,13 +458,30 @@ def map_retrieval_diagnostics(
         for row in structured_rows
         if row.get("scenario_key") and row.get("scenario_key") != "no_structured_query"
     ]
-    structured_snapshots = [
-        dict(row)
-        for row in structured.get("provisional_results", [])
-        if isinstance(row, dict)
-        and row.get("status") == "SUCCESS"
-        and row.get("structured_result_id")
-    ]
+    item_id_by_execution_task = {
+        decision.task_id: decision.item_id
+        for output in outputs
+        for decision in output.results
+        if decision.task_id and decision.item_id
+    }
+    structured_snapshots: list[dict[str, Any]] = []
+    for raw_row in structured.get("provisional_results", []):
+        if (
+            not isinstance(raw_row, dict)
+            or raw_row.get("status") != "SUCCESS"
+            or not raw_row.get("structured_result_id")
+        ):
+            continue
+        row = dict(raw_row)
+        execution_task_ids = row.get("task_ids") or row.get("target_task_ids") or []
+        origin_item_ids = [
+            item_id_by_execution_task[str(task_id)]
+            for task_id in execution_task_ids
+            if str(task_id) in item_id_by_execution_task
+        ]
+        if origin_item_ids:
+            row["origin_task_ids"] = list(dict.fromkeys(origin_item_ids))
+        structured_snapshots.append(row)
     structured_no_data_count = sum(
         1
         for row in structured_rows
@@ -715,6 +732,10 @@ _REGION_RE = re.compile(r"[\u4e00-\u9fff]{2,12}(?:省|市|区|县|州|自治区)
 _ORGANIZATION_RE = re.compile(
     r"[\u4e00-\u9fffA-Za-z0-9·]{2,32}(?:大学|学院|学校|研究院|公司|集团|企业)"
 )
+_PROGRAM_REGION_CONTEXT_RE = re.compile(
+    r"(?:立足|服务于|面向|具有|适配)([\u4e00-\u9fff]{2,12}?)"
+    r"(?:产业|实际|特色|区域|地区|智能制造|工业机器视觉)"
+)
 _METRIC_WORDS = (
     "数量",
     "比例",
@@ -808,7 +829,10 @@ def _forward_target_text(argument: Argument, paragraph: ParagraphRecord) -> str:
         return anchor
     return ""
 
-def _external_verification_query(hypothesis: Hypothesis) -> str:
+def _external_verification_query(
+    hypothesis: Hypothesis,
+    session_context: SessionContext | None = None,
+) -> str:
     """Build the provider query from the External Hypothesis contract.
 
     ``source_claim`` remains the proposition Judgment must decide.  It must not
@@ -822,11 +846,8 @@ def _external_verification_query(hypothesis: Hypothesis) -> str:
         if contract is not None
         else ""
     )
-    seed = (
-        str(contract.search_query or "").strip()
-        if contract is not None and contract.search_query
-        else str(hypothesis.verification_query or "").strip()
-    )
+    seed = str(hypothesis.verification_query or "").strip()
+    target_region_query = False
     scope_values: list[str] = []
     if contract is not None:
         scope = contract.required_scope
@@ -838,8 +859,44 @@ def _external_verification_query(hypothesis: Hypothesis) -> str:
             "document_type",
         ):
             value = str(getattr(scope, field, "") or "").strip()
-            if value and value.casefold() != "any" and value not in scope_values:
+            if (
+                value
+                and value.casefold() != "any"
+                and not re.fullmatch(r"[A-Z][A-Z0-9_]+", value)
+                and value not in scope_values
+            ):
                 scope_values.append(value)
+    program = session_context.program_context if session_context is not None else None
+    if program is not None:
+        for value in (program.major_name, program.employment_region):
+            cleaned = str(value or "").strip()
+            if cleaned and cleaned not in scope_values:
+                scope_values.append(cleaned)
+    if program is not None and program.employment_region:
+        expected_region = str(program.employment_region).strip()
+        expected_stem = re.sub(r"(?:省|市|区|县)$", "", expected_region)
+        observed_regions = {
+            match.group(1).strip()
+            for match in _PROGRAM_REGION_CONTEXT_RE.finditer(
+                hypothesis.source_claim or hypothesis.text
+            )
+        }
+        if any(
+            re.sub(r"(?:省|市|区|县)$", "", value) != expected_stem
+            for value in observed_regions
+        ):
+            target_region_query = True
+            major = str(program.major_name or "当前专业").strip()
+            if not (
+                question
+                and expected_region in question
+                and major in question
+                and len(question) <= 210
+            ):
+                question = (
+                    f"{expected_region}人工智能产业的现行政策、规划或权威岗位资料明确支持"
+                    f"哪些应用领域、产业场景和技术能力，可用于修订{major}人才培养方案？"
+                )
     measures = list(
         dict.fromkeys(
             re.findall(
@@ -849,14 +906,80 @@ def _external_verification_query(hypothesis: Hypothesis) -> str:
             )
         )
     )
+    target_facts = (
+        list(contract.target_fact_atoms)
+        if contract is not None
+        else []
+    )
+    target = re.sub(
+        r"\s+",
+        " ",
+        re.sub(r"<[^>]+>", " ", target_facts[0] if target_facts else ""),
+    ).strip(" ，,；;。")
+    generic_question = bool(
+        re.match(r"^(?:现行)?权威资料对以下原文主张", question)
+        or "是否包括像" in question
+        or (len(question) > 150 and not target_region_query)
+    )
+    if (not question or generic_question) and target:
+        clauses = [
+            value.strip()
+            for value in re.split(r"[。；;]", target)
+            if value.strip()
+        ]
+        measured = [
+            value
+            for value in clauses
+            if re.search(r"\d|不少于|不低于|至少|以上|以下|应|须|不得", value)
+        ]
+        selected = list(dict.fromkeys([*clauses[:2], *measured]))[:4]
+        compact_target = "；".join(selected)[:220] or target[:220]
+        question = f"现行权威政策、标准或官方资料如何规定：{compact_target}？"
+    else:
+        compact_target = target[:220]
     if not question:
         question = seed or str(hypothesis.verification_query or hypothesis.text).strip()
-    details = " ".join([*scope_values, *measures, seed]).strip()
-    query = question.rstrip("。！？? ") + "？"
+    # The natural-language verification question is the provider contract.
+    # Do not append the old keyword-plan string: that reintroduced enum tokens
+    # and paragraph fragments after the handoff had been fixed.
+    details = " ".join([*scope_values, *measures]).strip()
+    topic_text = " ".join(
+        [hypothesis.source_claim, target, question]
+    )
+    if re.search(r"(?:教师|课程|教材|实训|人才培养|专业带头人|学分|学时)", topic_text):
+        role = next(
+            (
+                value
+                for value in (
+                    "兼职教师",
+                    "专任教师",
+                    "专业带头人",
+                    "教材选用",
+                    "校外实训基地",
+                )
+                if value in topic_text
+            ),
+            "",
+        )
+        if role and role not in question:
+            question = (
+                f"职业院校{role}的现行要求如何规定："
+                f"{compact_target or target[:180]}？"
+            )
+        provider_context = (
+            "检索范围优先为职业教育主管部门现行管理办法、专业教学标准或官方文件。"
+        )
+    elif re.search(r"(?:模型|服务器|数据集|OPC|工业数据|人工智能|算法)", topic_text, re.I):
+        provider_context = (
+            "检索范围优先为国家职业标准、行业标准或官方技术文档。"
+        )
+    else:
+        provider_context = "检索范围优先为主管部门或权威机构的现行公开资料。"
+    query = question.rstrip("。！？? ") + "？" + provider_context
     if details:
         query += f" 核验范围与检索线索：{details}。"
     query += " 请直接返回可核验事实和权威来源，不要反问。"
-    return re.sub(r"\s+", " ", query).strip()[:500]
+    return re.sub(r"\s+", " ", query).strip()[:420]
 
 
 def build_search_agent_payload(
@@ -871,9 +994,9 @@ def build_search_agent_payload(
     V12 ``ainvoke`` 单段输入（``paragraph: ParagraphInput``），故适配器按段展开为多条
     payload、逐段 ainvoke、汇总 citations。每段 payload：
 
-    - ``forward_items``：该段 ``argument_tree_ids`` 对应的 ``Argument`` 节点，每节点一条
-      :class:`ForwardItem`。``target_text`` 只取解析器已证明位于 canonical 原文中的
-      ``content`` 或 ``source_anchor``；LLM 合成概括和未映射节点不会进入检索。
+    - ``forward_items``：仅兼容没有 External Hypothesis 的显式正向检索调用。全文修订
+      已有 External Hypothesis 时只发送 reverse item，避免段落原文/课程清单再次生成一条
+      低质量 Query 并稀释真正的 verification query。
     - ``reverse_items``：该段节点的 ``hypotheses``，每条假说一个 :class:`ReverseItem`。
       ``target_text`` 始终承载待裁决的 ``hypothesis.text``；``retrieval_query`` 仅承载
       检索用 ``verification_query``。Evidence Judge 不得裁决检索问题本身。
@@ -917,11 +1040,12 @@ def build_search_agent_payload(
         forward_items: list[ForwardItem] = []
         reverse_items: list[ReverseItem] = []
         for argument_id in record.argument_tree_ids:
-            # Full-document retrieval passes only external hypotheses.  In
-            # that mode an argument may become a forward item only when an
-            # external task explicitly references it.  This makes internal
-            # claims structurally unable to enter WEB/Structured.
-            if has_external_hypotheses and argument_id not in external_argument_ids:
+            # Full-document revision searches the generated External
+            # Hypothesis, not the source paragraph a second time.  Keeping a
+            # forward item here produced duplicate calls whose query was often
+            # a course/table dump and could override the useful verification
+            # question.  Forward items remain for the legacy no-hypothesis API.
+            if has_external_hypotheses:
                 continue
             argument = argument_ids_by_para.get(argument_id)
             if argument is None:
@@ -963,7 +1087,10 @@ def build_search_agent_payload(
                         f"{record.paragraph_id!r}"
                     )
                 adjudication_claim = hypothesis.text
-                retrieval_query = _external_verification_query(hypothesis)
+                retrieval_query = _external_verification_query(
+                    hypothesis,
+                    session_context,
+                )
                 reverse_items.append(
                     ReverseItem(
                         item_id=hypothesis.hypothesis_id,
@@ -991,7 +1118,10 @@ def build_search_agent_payload(
                         f"argument_id={hypothesis.argument_id!r}"
                     )
             adjudication_claim = hypothesis.text
-            retrieval_query = _external_verification_query(hypothesis)
+            retrieval_query = _external_verification_query(
+                hypothesis,
+                session_context,
+            )
             reverse_items.append(
                 ReverseItem(
                     item_id=hypothesis.hypothesis_id,

@@ -61,6 +61,9 @@ __all__ = [
     "ValidationAffectedSpan",
     "ValidationRouterResult",
     "RewriteRepairRequest",
+    "RewritePlanEntry",
+    "RewritePlanEnvelope",
+    "RewriteWriteEnvelope",
 ]
 
 
@@ -203,6 +206,46 @@ class JudgmentActionExecutionEnvelope(BaseModel):
     skip_reason: str = ""
     assertions_added: list[str] = Field(default_factory=list)
     used_citation_ids: list[str] = Field(default_factory=list)
+
+
+class RewritePlanEntry(BaseModel):
+    """One substantive change planned before prose generation.
+
+    The plan describes meaning instead of prescribing an exact replacement
+    string.  The writer therefore remains free to produce fluent prose while
+    the Action and Evidence ownership stays auditable.
+    """
+
+    action_id: str
+    target_text: str = ""
+    defect: str
+    revision_goal: str
+    required_content: list[str] = Field(default_factory=list)
+    evidence_claim_ids: list[str] = Field(default_factory=list)
+    structured_result_ids: list[str] = Field(default_factory=list)
+    source_ids: list[str] = Field(default_factory=list)
+    preserve_points: list[str] = Field(default_factory=list)
+    full_paragraph_rewrite: bool = False
+
+
+class RewritePlanEnvelope(BaseModel):
+    """Structured output of the reasoning-heavy Rewrite planning call."""
+
+    paragraph_id: str
+    entries: list[RewritePlanEntry] = Field(default_factory=list)
+    plan_summary: str = ""
+    no_revision_reason: str = ""
+
+
+class RewriteWriteEnvelope(BaseModel):
+    """Complete paragraph emitted by the writing call plus its audit claims."""
+
+    proposed_text: str = ""
+    applied_action_ids: list[str] = Field(default_factory=list)
+    applied_claim_ids: list[str] = Field(default_factory=list)
+    applied_structured_result_ids: list[str] = Field(default_factory=list)
+    applied_source_ids: list[str] = Field(default_factory=list)
+    change_summary: str = ""
 
 
 class ParagraphRewritePlan(BaseModel):
@@ -537,6 +580,25 @@ class RewriteLlmClient(Protocol):
     ``children_ids`` / ``issue_tags`` / ``merge_decision``——这些不进 prompt。本 seam 不绑任何
     provider。T-04：``Argument`` 不存原文字段，段原文取自 ``ParagraphRecord.original_content``。
     """
+
+    def plan_rewrite(
+        self,
+        *,
+        paragraph: object,
+        decision: object,
+        sources: list[Source],
+        session_context: SessionContext,
+    ) -> RewritePlanEnvelope | None: ...
+
+    def write_rewrite(
+        self,
+        *,
+        paragraph: object,
+        decision: object,
+        rewrite_plan: RewritePlanEnvelope,
+        sources: list[Source],
+        session_context: SessionContext,
+    ) -> RewriteWriteEnvelope | None: ...
 
     def propose_rewrite(
         self,

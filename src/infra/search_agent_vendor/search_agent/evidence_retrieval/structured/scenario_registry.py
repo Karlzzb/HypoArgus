@@ -12,6 +12,8 @@ SCENARIO_REGISTRY: dict[str, dict[str, Any]] = {
         "description": "按标签类型筛选合作企业，输出企业名称、统一社会信用代码、登记状态、标签清单、成立年限及经营异常红牌标记",
         "keywords": ["企业资质", "合作企业", "资质背景", "背景审查", "社会信用代码", "红牌", "经营异常"],
         "params": {
+            "enterprise_name": {"type": "string", "required": False, "default": "", "wildcard": "like",
+                                "description": "指定企业名称，支持模糊匹配；留空表示不限企业"},
             "label_type": {"type": "string", "required": False, "default": "",
                            "description": "企业标签类型过滤，如'产教融合型企业'/'上市企业'/'高新技术企业'"}
         },

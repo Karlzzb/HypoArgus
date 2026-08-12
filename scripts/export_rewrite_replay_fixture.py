@@ -37,6 +37,8 @@ def export_fixture(trace_path: Path, output_path: Path) -> None:
         "query_time_range": state["query_time_range"],
         "paragraph_ids": paragraph_ids,
         "paragraphs": paragraphs,
+        "argument_tree": state.get("argument_tree", []),
+        "ai_search_bundles": state.get("ai_search_bundles", {}),
         "judgment_decisions": {
             paragraph_id: state["judgment_decisions"][paragraph_id]
             for paragraph_id in paragraph_ids

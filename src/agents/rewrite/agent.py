@@ -6378,6 +6378,25 @@ def rewrite_paragraphs(
 ) -> ParagraphRewriteOutcome:
     """Canonical Diagnosis→Claim→Action→Span Patch→Diff→Citation executor."""
 
+    pipeline = os.environ.get("HYPOARGUS_REWRITE_PIPELINE", "plan_write").strip().lower()
+    if (
+        pipeline != "semantic_patch"
+        and llm is not None
+        and hasattr(llm, "plan_rewrite")
+        and hasattr(llm, "write_rewrite")
+    ):
+        from agents.rewrite.plan_write_agent import rewrite_paragraphs_plan_write
+
+        return rewrite_paragraphs_plan_write(
+            decisions=decisions,
+            paragraph_list=paragraph_list,
+            argument_tree=argument_tree,
+            ai_search_bundles=ai_search_bundles,
+            session_context=session_context,
+            query_time_range=query_time_range,
+            llm=llm,
+        )
+
     repair_settings = settings or RewriteRepairSettings.from_env()
     work = [
         paragraph

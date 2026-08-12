@@ -38,6 +38,8 @@ __all__ = [
     "Hitl2Op",
     "Hitl2Decision",
     "ParagraphRewriteReview",
+    "EditPointReview",
+    "CitationReference",
     "Hitl2Review",
     "Hitl2Question",
     "Hitl2Reply",
@@ -123,17 +125,58 @@ class Hitl2Decision(BaseModel):
 # --------------------------------------------------------------------------- #
 
 
+class CitationReference(BaseModel):
+    """引用信息（用于 hitl2 展示）。"""
+
+    citation_id: str
+    source_title: str
+    snippet: str
+    url: str = ""
+
+
+class EditPointReview(BaseModel):
+    """单个 edit_point 的呈现视图（issue #27 细粒度展示）。"""
+
+    edit_point_index: int
+    edit_class: str  # "KEEP" | "EDITORIAL" | "RETRIEVAL_AUGMENTED"
+    original_anchor: str | None
+    scope_description: str
+    rewrite_instruction: str | None
+
+    # planner 推理过程
+    advantages: str | None = None
+    disadvantages: str | None = None
+    rewrite_direction: str | None = None
+    retrieval_direction: str | None = None
+
+    # credibility_judge 判断结果
+    citation_quality: str | None = None  # "sufficient" | "insufficient" | "irrelevant"
+    rewrite_signal: str  # "KEEP" | "REWRITE"
+    rewrite_reason: str
+    refined_rewrite_instruction: str | None = None
+
+    # 改写前后对比
+    before_text: str | None = None
+    after_text: str | None = None
+
+    # citations (RETRIEVAL_AUGMENTED 类型)
+    citations: list[CitationReference] = Field(default_factory=list)
+
+
 class ParagraphRewriteReview(BaseModel):
     """单段提议重写的呈现视图：段落原文 + 提议重写文本。
 
     ``original_text`` 按 ``paragraph_id`` 从只读原文表取该段原文（ADR-0005 HITL-2
     对比左栏的数据源），**不整篇加载原文**。``proposed_text`` 为 rewrite_loop 的
     LLM 提议文本。
+
+    Issue #27 扩展：``edit_points`` 字段支持 edit_point 级细粒度展示。
     """
 
     paragraph_id: str
     original_text: str
     proposed_text: str
+    edit_points: list[EditPointReview] = Field(default_factory=list)
 
 
 class Hitl2Review(BaseModel):

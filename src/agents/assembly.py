@@ -2016,6 +2016,8 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                 ai_search_bundles=state.get("ai_search_bundles", {}),
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+                paragraph_edit_points=state.get("paragraph_edit_points"),
+                credibility_judgments=state.get("credibility_judgments"),
             )
             # No ensure_zero_drop_rewrites call (issue #14): empty output → KEEP, not secret backfill.
             elapsed_ms = int((perf_counter() - started) * 1000)
@@ -2160,7 +2162,18 @@ def _hitl2_node(agents: Agents) -> NodeFn:
         proposed_rewrites = state.get("proposed_rewrites", {})
 
         def body() -> dict[str, object]:
-            confirmation = agents.hitl2(original_paragraphs, proposed_rewrites)
+            # Issue #27: 传入 edit_point 数据以支持细粒度展示
+            paragraph_edit_points = state.get("paragraph_edit_points")
+            credibility_judgments = state.get("credibility_judgments")
+            ai_search_bundles = state.get("ai_search_bundles")
+
+            confirmation = agents.hitl2(
+                original_paragraphs,
+                proposed_rewrites,
+                paragraph_edit_points=paragraph_edit_points,
+                credibility_judgments=credibility_judgments,
+                ai_search_bundles=ai_search_bundles,
+            )
             return {"final_document": confirmation.final_document}
 
         return _guarded(

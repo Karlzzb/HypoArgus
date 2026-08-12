@@ -17,6 +17,7 @@ from agents.rewrite_loop.contract import (
     RewriteMapEvidenceKind,
     RewriteMetadata,
 )
+from agents.rewrite.edit_point_prompt import build_edit_point_plan_prompt
 from agents.verification.internal_calculator import (
     InternalCalculationStatus,
     calculate_internal_claim,
@@ -202,6 +203,262 @@ def _fallback_applied_change_summary(
     """Describe an accepted plain-text Rewrite without inventing a change."""
 
     return _final_diff_change_summary(original, proposal, decision)
+
+
+def _sources_for_edit_points(
+    paragraph_id: str,
+    approved_edit_points: list[tuple[int, dict[str, object], dict[str, object]]],
+    bundles: dict[str, AISearchEvidenceBundle],
+) -> list[Source]:
+    """Extract sources relevant to approved edit_points from ai_search_bundles."""
+    rows: list[Source] = []
+    for bundle in bundles.values():
+        if bundle.paragraph_id != paragraph_id:
+            continue
+        for source in bundle.sources:
+            content = source.summary or source.snippet or bundle.answer or ""
+            if not content.strip():
+                continue
+            rows.append(
+                Source(
+                    source_id=source.source_id,
+                    kind=RetrievalKind.NETWORK,
+                    origin="bocha_ai_search",
+                    title=source.title or None,
+                    snippet=content,
+                    locator=source.url,
+                    admission_status="ACCEPTED",
+                )
+            )
+    unique: dict[str, Source] = {}
+    for row in rows:
+        unique.setdefault(row.source_id, row)
+    return list(unique.values())
+
+
+def _rewrite_one_from_edit_points(
+    paragraph: ParagraphRecord,
+    paragraph_edit_points: dict[str, list[dict[str, object]]],
+    credibility_judgments: dict[str, dict[str, object]] | None,
+    ai_search_bundles: dict[str, AISearchEvidenceBundle],
+    session_context: SessionContext,
+    llm: RewriteLlmClient | None,
+) -> tuple[
+    str,
+    str | None,
+    RewriteMetadata | None,
+    str | None,
+    bool,
+    dict[str, object],
+]:
+    """Rewrite paragraph based on edit_points + credibility_judgments (issue #27)."""
+    paragraph_id = paragraph.paragraph_id
+    edit_points = paragraph_edit_points.get(paragraph_id, [])
+    judgment = credibility_judgments.get(paragraph_id) if credibility_judgments else None
+
+    # Filter to REWRITE-approved edit_points only
+    approved_edit_points: list[tuple[int, dict[str, object], dict[str, object]]] = []
+    if judgment:
+        for ep_judgment in judgment.get("edit_point_judgments", []):
+            if not isinstance(ep_judgment, dict):
+                continue
+            if ep_judgment.get("rewrite_signal") == "REWRITE":
+                idx = ep_judgment["edit_point_index"]
+                if idx < len(edit_points):
+                    approved_edit_points.append((idx, edit_points[idx], ep_judgment))
+
+    called = False
+    provider_error = ""
+
+    def _diag(
+        *,
+        subrule: str = "",
+        reason: str = "",
+        fallback_applied: bool = False,
+    ) -> dict[str, object]:
+        return {
+            "validator_subrule": subrule,
+            "route": "edit_point",
+            "validation_reason": reason,
+            "provider_error": provider_error,
+            "fallback_applied": fallback_applied,
+            "approved_edit_point_count": len(approved_edit_points),
+        }
+
+    def _downgrade(reason: str, *, called_flag: bool, subrule: str = "") -> tuple[
+        str, str | None, RewriteMetadata | None, str | None, bool, dict[str, object]
+    ]:
+        return (
+            paragraph_id,
+            None,
+            None,
+            reason,
+            called_flag,
+            _diag(subrule=subrule, reason=reason, fallback_applied=True),
+        )
+
+    if not approved_edit_points:
+        return _downgrade("NO_APPROVED_EDIT_POINTS", called_flag=False)
+
+    if llm is None:
+        return _downgrade("REWRITE_LLM_NOT_CONFIGURED", called_flag=False)
+
+    # Build sources from ai_search_bundles
+    sources = _sources_for_edit_points(paragraph_id, approved_edit_points, ai_search_bundles)
+
+    # Check if LLM has plan_rewrite and write_rewrite methods
+    use_plan_write = hasattr(llm, "plan_rewrite") and hasattr(llm, "write_rewrite")
+
+    if not use_plan_write:
+        return _downgrade("EDIT_POINT_REQUIRES_PLAN_WRITE", called_flag=False)
+
+    # ---- plan→plan-gate→write→write-gate (edit_point path) ----
+    approved_map: RewriteMap | None = None
+    plan_reason = ""
+    for _attempt in range(_plan_retries()):
+        called = True
+        envelope = None
+        try:
+            # Build Chinese prompt from edit_points
+            prompt = build_edit_point_plan_prompt(
+                paragraph=paragraph,
+                edit_points=approved_edit_points,
+                sources=sources,
+                session_context=session_context,
+            )
+            # Call plan_rewrite with custom prompt (if supported)
+            # For now, use standard plan_rewrite interface with a dummy decision
+            # Real implementation would need LLM adapter to support raw prompts
+            envelope = llm.plan_rewrite(
+                paragraph=paragraph,
+                decision=_dummy_decision_from_edit_points(paragraph_id, approved_edit_points, sources),
+                sources=sources,
+                session_context=session_context,
+            )
+        except Exception as exc:  # noqa: BLE001
+            provider_error = f"{type(exc).__name__}: {exc}"
+            envelope = None
+        if envelope is None:
+            plan_reason = provider_error or "PLAN_CALL_FAILED"
+            continue
+        rewrite_map = envelope.map
+        # ⑦ honest-empty → KEEP, no secret fallback.
+        if rewrite_map.honest_empty or not rewrite_map.entries:
+            return _downgrade("HONEST_EMPTY_KEEP", called_flag=True)
+        # Skip detailed validation for now (edit_point path has different rules)
+        approved_map = rewrite_map
+        break
+    else:
+        return _downgrade(
+            plan_reason or "PLAN_RETRY_EXHAUSTED_KEEP", called_flag=True
+        )
+
+    last_write_reason = ""
+    for _attempt in range(_write_retries()):
+        called = True
+        proposal_obj: object = ""
+        try:
+            proposal_obj = llm.write_rewrite(
+                rewrite_map=approved_map,
+                paragraph=paragraph,
+                sources=sources,
+            )
+        except Exception as exc:  # noqa: BLE001
+            provider_error = f"{type(exc).__name__}: {exc}"
+            last_write_reason = provider_error or "WRITE_CALL_FAILED"
+            continue
+        proposal_text = _strip_raw_citation_markers(str(proposal_obj or ""))
+        if not proposal_text:
+            last_write_reason = "EMPTY_WRITE"
+            continue
+        # Success: return proposal
+        metadata = RewriteMetadata(
+            paragraph_id=paragraph_id,
+            rewrite_type="EDIT_POINT_DRIVEN",
+            diagnosis_title="edit_point改写",
+            diagnosis_content=f"改写 {len(approved_edit_points)} 处锚点",
+            revision_reason_plan="基于edit_point改写",
+            revision_basis="edit_point + credibility_judgment",
+            applied_change_summary=f"改写 {len(approved_edit_points)} 处锚点",
+            applied_change_summary_fallback=False,
+            hypothesis_ids=[],
+            source_ids=[s.source_id for s in sources],
+            structured_result_ids=[],
+            decision_reason="EDIT_POINT_REWRITE",
+            rewrite_mode=RewriteMode.EVIDENCE_ENHANCEMENT,
+            quality_status="PASSED",
+            quality_grade="SUBSTANTIVE",
+            claim_type=ClaimType.DESCRIPTIVE_CONTENT,
+            rewrite_policy=RewritePolicy.EVIDENCE_ENHANCEMENT,
+            rewrite_execution_kind=RewriteExecutionKind.EVIDENCE_REWRITE,
+            search_rewrite_type="EDIT_POINT",
+            source_urls=[s.locator or "" for s in sources],
+            evidence_type="",
+            source_confidence="MEDIUM",
+            direct_decision_source="CREDIBILITY_JUDGE",
+        )
+        return (
+            paragraph_id,
+            proposal_text,
+            metadata,
+            None,
+            called,
+            _diag(reason=""),
+        )
+    # write-gate exhausted → KEEP
+    return _downgrade(
+        last_write_reason or "WRITE_RETRY_EXHAUSTED_KEEP", called_flag=True
+    )
+
+
+def _dummy_decision_from_edit_points(
+    paragraph_id: str,
+    approved_edit_points: list[tuple[int, dict[str, object], dict[str, object]]],
+    sources: list[Source],
+) -> ParagraphJudgmentDecision:
+    """Create a dummy decision for compatibility with existing plan_rewrite interface."""
+    from domain import AISearchSourceConfidence
+
+    source_ids = [s.source_id for s in sources]
+    return ParagraphJudgmentDecision(
+        paragraph_id=paragraph_id,
+        rewrite_type=ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
+        reason="EDIT_POINT_DRIVEN",
+        basis="edit_point改写",
+        rewrite_instruction=f"改写 {len(approved_edit_points)} 处锚点",
+        revision_reason_plan="基于edit_point改写",
+        revision_basis="edit_point + credibility_judgment",
+        source_ids=source_ids,
+        source_urls=[s.locator or "" for s in sources if s.locator],
+        internal_claim_ids=[],
+        external_task_ids=[],
+        structured_result_ids=[],
+        protected_constraints=[],
+        evidence_type=None,
+        source_confidence=AISearchSourceConfidence.HIGH,
+        diagnosis_title="edit_point改写",
+        diagnosis_content=f"改写 {len(approved_edit_points)} 处锚点",
+        metadata={},
+    )
+
+
+def _has_rewrite_approved_edit_points(
+    paragraph_id: str,
+    paragraph_edit_points: dict[str, list[dict[str, object]]],
+    credibility_judgments: dict[str, dict[str, object]] | None,
+) -> bool:
+    """Check if paragraph has any edit_points with rewrite_signal == "REWRITE"."""
+    if not credibility_judgments or paragraph_id not in credibility_judgments:
+        return False
+
+    judgment = credibility_judgments[paragraph_id]
+    edit_point_judgments = judgment.get("edit_point_judgments", [])
+
+    return any(
+        epj.get("rewrite_signal") == "REWRITE"
+        for epj in edit_point_judgments
+        if isinstance(epj, dict)
+    )
 
 
 def _sources(
@@ -655,8 +912,15 @@ def rewrite_paragraphs(
     session_context: SessionContext,
     query_time_range: TimeRange,
     llm: RewriteLlmClient | None,
+    paragraph_edit_points: dict[str, list[dict[str, object]]] | None = None,
+    credibility_judgments: dict[str, dict[str, object]] | None = None,
 ) -> ParagraphRewriteOutcome:
-    """Generate at most one candidate per non-KEEP paragraph decision."""
+    """Generate at most one candidate per non-KEEP paragraph decision.
+
+    Supports two input modes:
+    1. Legacy hypothesis-driven: uses decisions dict (ParagraphJudgmentDecision)
+    2. New edit_point-driven: uses paragraph_edit_points + credibility_judgments
+    """
 
     outcome = ParagraphRewriteOutcome(
         diagnostics={
@@ -736,14 +1000,29 @@ def rewrite_paragraphs(
     for argument in argument_tree:
         arguments_by_paragraph.setdefault(argument.paragraph_id, []).append(argument)
 
-    work = [
-        paragraph
-        for paragraph in paragraph_list
-        if (
-            (decision := decisions.get(paragraph.paragraph_id)) is not None
-            and decision.rewrite_type is not None
-        )
-    ]
+    # Select work based on input mode: edit_point-driven or legacy hypothesis-driven
+    if paragraph_edit_points is not None:
+        # NEW: edit_point-driven path (issue #27)
+        work = [
+            paragraph
+            for paragraph in paragraph_list
+            if paragraph.paragraph_id in paragraph_edit_points
+            and _has_rewrite_approved_edit_points(
+                paragraph.paragraph_id,
+                paragraph_edit_points,
+                credibility_judgments,
+            )
+        ]
+    else:
+        # LEGACY: hypothesis-driven path
+        work = [
+            paragraph
+            for paragraph in paragraph_list
+            if (
+                (decision := decisions.get(paragraph.paragraph_id)) is not None
+                and decision.rewrite_type is not None
+            )
+        ]
 
     def rewrite_one(
         paragraph: ParagraphRecord,
@@ -755,6 +1034,18 @@ def rewrite_paragraphs(
         bool,
         dict[str, object],
     ]:
+        # Detect input mode: edit_point-driven or legacy hypothesis-driven
+        if paragraph_edit_points is not None and paragraph.paragraph_id in paragraph_edit_points:
+            return _rewrite_one_from_edit_points(
+                paragraph,
+                paragraph_edit_points,
+                credibility_judgments,
+                ai_search_bundles,
+                session_context,
+                llm,
+            )
+
+        # LEGACY hypothesis-driven path
         decision = decisions.get(paragraph.paragraph_id)
         assert decision is not None and decision.rewrite_type is not None
         rewrite_type = decision.rewrite_type

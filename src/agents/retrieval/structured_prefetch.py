@@ -24,7 +24,7 @@ from search_agent.evidence_retrieval.structured.contracts import (
     StructuredQueryResponse,
 )
 
-from agents.hypothesis.structured_prefetch import StructuredPrefetchClient
+from agents.prefetch.structured_prefetch import StructuredPrefetchClient
 from agents.retrieval.agent import get_worker_loop
 
 logger = logging.getLogger(__name__)

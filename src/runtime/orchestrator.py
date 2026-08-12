@@ -202,6 +202,12 @@ class PipelineState(TypedDict, total=False):
     hitl1_route: str
     final_document: bytes
     errors: Annotated[list[str], _append_errors]
+    # Issue #22: 新架构基础设施字段
+    document_summary: str
+    paragraph_edit_points: Annotated[dict[str, list[dict[str, Any]]], _merge_dict]
+    credibility_judgments: Annotated[dict[str, dict[str, Any]], _merge_dict]
+    valid_prefetch_ids: frozenset[str]
+    valid_citation_ids: Annotated[dict[str, frozenset[str]], _merge_dict]
 
 
 def _append_errors(left: list[str] | None, right: list[str] | None) -> list[str]:

@@ -122,6 +122,7 @@ __all__ = [
     "ParseFn",
     "Hitl1Fn",
     "StructuredPrefetchFn",
+    "DocumentSummarizeFn",
     "HypothesisProposeFn",
     "RetrievalFn",
     "JudgmentFn",
@@ -354,6 +355,16 @@ class Hitl2Fn(Protocol):
     ) -> Hitl2Confirmation: ...
 
 
+class DocumentSummarizeFn(Protocol):
+    """文档摘要生成（issue #22）。
+
+    读取 paragraph_list 生成 150-250 字的中文文档摘要，供 paragraph_planner 节点
+    理解文档整体语境。桩实现返回固定占位文本；真实实现调用 LLM。
+    """
+
+    def __call__(self, paragraph_list: list[ParagraphRecord]) -> str: ...
+
+
 @dataclass
 class Agents:
     """一组可注入的子智能体契约。
@@ -365,6 +376,7 @@ class Agents:
     parse: ParseFn
     hitl1: Hitl1Fn
     structured_prefetch: StructuredPrefetchFn
+    document_summarize: DocumentSummarizeFn
     hypothesis_propose: HypothesisProposeFn
     retrieval: RetrievalFn
     judgment: JudgmentFn
@@ -478,6 +490,14 @@ def _stub_structured_prefetch(
         snapshots=[],
         diagnostics={"stub": True, "degraded": True, "reason": "STUB"},
     )
+
+
+def _stub_document_summarize(paragraph_list: list[ParagraphRecord]) -> str:
+    """文档摘要桩（issue #22）：返回占位文本。
+
+    真实实现调用 LLM 生成 150-250 字摘要，供 paragraph_planner 理解文档语境。
+    """
+    return "[文档摘要占位]"
 
 
 def _structured_prefetch_fn(
@@ -1214,6 +1234,35 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
         }
 
     return structured_prefetch_node
+
+
+def _document_summarize_node(agents: Agents) -> NodeFn:
+    def document_summarize_node(state: PipelineState) -> dict[str, object]:
+        """文档摘要生成（issue #22）。
+
+        读 ``paragraph_list`` 调 ``agents.document_summarize`` 产文档摘要，
+        写入 ``document_summary`` state channel。异常 → 降级占位文本。
+        """
+        paragraph_list = state.get("paragraph_list", [])
+        started = perf_counter()
+
+        def body() -> dict[str, object]:
+            summary = agents.document_summarize(paragraph_list)
+            return {"document_summary": summary}
+
+        patch = _guarded(
+            "document_summarize",
+            body,
+            lambda: {"document_summary": "[摘要生成失败]"},
+        )
+        return {
+            **patch,
+            "timings_ms": {
+                "document_summarize_ms": int((perf_counter() - started) * 1000)
+            },
+        }
+
+    return document_summarize_node
 
 
 def _hypothesis_propose_node(agents: Agents) -> NodeFn:
@@ -2449,6 +2498,18 @@ MANIFEST: tuple[AgentEntry, ...] = (
             "假说前确定性 program_context 预取：复用 18 场景 Doris substrate 产锚点段"
             "注入六角度 prompt；无 DB 优雅降级（grounding 留空）。"
         ),
+    ),
+    AgentEntry(
+        name="document_summarize",
+        field="document_summarize",
+        stub=_stub_document_summarize,
+        real=None,  # 真实实现后续切片注入
+        deps=("structured_prefetch",),
+        build=_document_summarize_node,
+        label="文档摘要",
+        node_type="document_summarize",
+        color="#3498DB",
+        desc="生成 150-250 字文档摘要，供 paragraph_planner 理解文档语境（issue #22）。",
     ),
     AgentEntry(
         name="hypothesis_propose",

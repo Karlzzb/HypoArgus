@@ -1208,11 +1208,18 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
 
         def body() -> dict[str, object]:
             outcome = agents.structured_prefetch(program_context, query_time_range, job_id)
+            # 生成 valid_prefetch_ids（issue #23）
+            valid_prefetch_ids = frozenset(
+                snapshot.structured_result_id
+                for snapshot in outcome.snapshots
+                if snapshot.structured_result_id
+            )
             return {
                 "grounding_snapshots": [
                     snapshot.model_dump(mode="json") for snapshot in outcome.snapshots
                 ],
                 "prefetch_diagnostics": outcome.diagnostics,
+                "valid_prefetch_ids": valid_prefetch_ids,
             }
 
         patch = _guarded(
@@ -1224,6 +1231,7 @@ def _structured_prefetch_node(agents: Agents) -> NodeFn:
                     "degraded": True,
                     "reason": "PREFETCH_STAGE_FAILED",
                 },
+                "valid_prefetch_ids": frozenset(),
             },
         )
         return {

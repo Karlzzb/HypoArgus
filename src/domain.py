@@ -800,6 +800,21 @@ class SessionContext(BaseModel):
     program_context: ProgramContext | None = None
 
 
+# --------------------------------------------------------------------------- #
+# Prefetch scenario selection config (issue #23)
+# --------------------------------------------------------------------------- #
+
+PREFETCH_SCENARIO_COUNT_MIN: int = 3
+"""structured_prefetch LLM 选择的最少 scenario 数量（issue #23）。"""
+
+PREFETCH_SCENARIO_COUNT_MAX: int = 5
+"""structured_prefetch LLM 选择的最多 scenario 数量（issue #23）。"""
+
+
+# --------------------------------------------------------------------------- #
+# Default context values
+# --------------------------------------------------------------------------- #
+
 DEFAULT_QUERY_TIME_RANGE: TimeRange = TimeRange(
     start=date(2025, 1, 1),
     end=date(2026, 12, 31),

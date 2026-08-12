@@ -48,6 +48,7 @@ from search_agent.evidence_retrieval.structured.scenario_loader import (
 from domain import ProgramContext, TimeRange
 
 if TYPE_CHECKING:
+    from agents.hypothesis.scenario_selector_contract import ScenarioSelectorLlmClient
     # ``StructuredSnapshotResult`` is the canonical snapshot DTO. It lives in
     # the API layer, which (via graph_view → agents.assembly) imports
     # ``agents.hypothesis``; importing it at module load here would form a
@@ -63,6 +64,7 @@ __all__ = [
     "StructuredPrefetchSelector",
     "FakeStructuredPrefetchClient",
     "build_prefetch_plans",
+    "build_prefetch_plans_with_llm",
     "render_anchor_segment",
     "prefetch_grounding_ids",
     "build_prefetch_snapshot",
@@ -213,6 +215,202 @@ def build_prefetch_plans(
             plans.append(plan)
 
     return plans
+
+
+def build_prefetch_plans_with_llm(
+    document_summary: str,
+    program_context: ProgramContext | None,
+    query_time_range: TimeRange | None,
+    llm_client: ScenarioSelectorLlmClient,
+    min_count: int = 3,
+    max_count: int = 5,
+) -> list[PrefetchPlan]:
+    """使用 LLM 从 18 个 scenario 中智能选择最相关的，并构建 prefetch plans（issue #23）。
+
+    Args:
+        document_summary: 文档摘要（150-250 字）
+        program_context: 程序上下文（major_name / employment_region / enrollment_year）
+        query_time_range: 查询时间范围（start / end / rationale）
+        llm_client: LLM 客约
+        min_count: 最少选择数量（默认 3）
+        max_count: 最多选择数量（默认 5）
+
+    Returns:
+        PrefetchPlan 列表（3-5 个），每个 plan 包含 scenario_key 和参数绑定
+
+    Raises:
+        ValueError: document_summary 为空或 LLM 返回无效结果
+    """
+    # 导入 scenario_selector（避免循环导入，在函数内 lazy import）
+    from agents.hypothesis.scenario_selector import select_scenarios_with_llm
+
+    # 1. LLM 选择 scenario_key 列表
+    selected_keys = select_scenarios_with_llm(
+        document_summary=document_summary,
+        program_context=program_context,
+        query_time_range=query_time_range,
+        llm_client=llm_client,
+        min_count=min_count,
+        max_count=max_count,
+    )
+
+    # 2. 为每个 scenario_key 构建参数
+    templates = load_scenario_templates()
+    plans: list[PrefetchPlan] = []
+
+    major = (program_context.major_name or "").strip() or None if program_context else None
+    region = (program_context.employment_region or "").strip() or None if program_context else None
+    year = program_context.enrollment_year if program_context else None
+    start_date = _date_str(query_time_range.start) if query_time_range else None
+    end_date = _date_str(query_time_range.end) if query_time_range else None
+
+    # 3. 对每个选中的 scenario，尝试绑定参数（满足 required 约束）
+    for scenario_key in selected_keys:
+        params = _build_params_for_scenario(
+            scenario_key=scenario_key,
+            major=major,
+            region=region,
+            year=year,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        # _plan_if_satisfied 检查 required 参数是否都存在
+        plan = _plan_if_satisfied(templates, scenario_key, params)
+        if plan is not None:
+            plans.append(plan)
+
+    return plans
+
+
+def _build_params_for_scenario(
+    scenario_key: str,
+    major: str | None,
+    region: str | None,
+    year: int | None,
+    start_date: str | None,
+    end_date: str | None,
+) -> dict[str, Any]:
+    """根据 scenario_key 构建参数字典（issue #23）。
+
+    Args:
+        scenario_key: scenario 标识（如 "scenario_4"）
+        major: 专业名称
+        region: 就业地区
+        year: 入学年份
+        start_date: 查询起始日期（YYYY-MM-DD）
+        end_date: 查询结束日期（YYYY-MM-DD）
+
+    Returns:
+        参数字典（如 {"major_name": "计算机", "start_year": "2020级", "end_year": "2020级"}）
+    """
+    params: dict[str, Any] = {}
+
+    # scenario_4: 各专业毕业生实习薪资质量评估
+    if scenario_key == "scenario_4":
+        if major:
+            params["major_name"] = major
+        if year is not None:
+            params["start_year"] = _grade(year)
+            params["end_year"] = _grade(year)
+
+    # scenario_15: 专业对口岗位薪资排行榜
+    elif scenario_key == "scenario_15":
+        if major:
+            params["major_name"] = major
+        if start_date:
+            params["start_date"] = start_date
+        if end_date:
+            params["end_date"] = end_date
+
+    # scenario_5: 某专业对口岗位近N个月招聘趋势
+    elif scenario_key == "scenario_5":
+        if major:
+            params["major_name"] = major
+        if start_date:
+            params["start_date"] = start_date
+        if end_date:
+            params["end_date"] = end_date
+
+    # scenario_8: 区域产业人才需求热力图
+    elif scenario_key == "scenario_8":
+        if start_date:
+            params["start_date"] = start_date
+        if end_date:
+            params["end_date"] = end_date
+        if region:
+            params["province"] = region
+
+    # scenario_9: 区域行业薪资热力指数
+    elif scenario_key == "scenario_9":
+        if start_date:
+            params["start_date"] = start_date
+        if end_date:
+            params["end_date"] = end_date
+        if region:
+            params["province"] = region
+
+    # scenario_18: 区域岗位薪资排名
+    elif scenario_key == "scenario_18":
+        if start_date:
+            params["start_date"] = start_date
+        if end_date:
+            params["end_date"] = end_date
+
+    # scenario_10: 查询某专业学生实习岗位分布
+    elif scenario_key == "scenario_10":
+        if major:
+            params["major_name"] = major
+
+    # scenario_13: 企业实习合作规模分布
+    elif scenario_key == "scenario_13":
+        if major:
+            params["major_name"] = major
+
+    # scenario_17: 企业类型与实习生分布
+    elif scenario_key == "scenario_17":
+        if major:
+            params["major_name"] = major
+
+    # scenario_11: 按学年统计某专业下的学生人数
+    elif scenario_key == "scenario_11":
+        if major:
+            params["major_name"] = major
+        if year is not None:
+            # scenario_11 需要 start_year/end_year 为纯数字字符串（如 "2020"）
+            params["start_year"] = str(year)
+            params["end_year"] = str(year)
+
+    # scenario_16: 实习报告提交率分析
+    elif scenario_key == "scenario_16":
+        if major:
+            params["major_name"] = major
+        if year is not None:
+            params["start_year"] = _grade(year)
+            params["end_year"] = _grade(year)
+
+    # scenario_14: 行业月度岗位发布趋势
+    elif scenario_key == "scenario_14":
+        if start_date:
+            params["start_date"] = start_date
+        if end_date:
+            params["end_date"] = end_date
+
+    # scenario_1: 校企合作企业资质背景审查（无必需参数）
+    elif scenario_key == "scenario_1":
+        pass  # 无必需参数
+
+    # scenario_3: 高新技术企业与其他企业实习薪资差异分析（无必需参数）
+    elif scenario_key == "scenario_3":
+        pass  # 无必需参数
+
+    # scenario_12: 学生生源地与实习城市分布及就业基地指导（无必需参数）
+    elif scenario_key == "scenario_12":
+        pass  # 无必需参数
+
+    # scenario_2/6/7 需要 enterprise_name/school_id/position_name，ProgramContext 无法提供
+    # 这些 scenario 会在 _plan_if_satisfied 时因缺少 required 参数而被过滤
+
+    return params
 
 
 # --------------------------------------------------------------------------- #

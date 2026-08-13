@@ -26,7 +26,7 @@ from agents.hitl1 import (
     confirm_partition,
 )
 from agents.hitl1.contract import Hitl1Route
-from domain import Argument, ArgumentType, ParagraphRecord
+from domain import AlignmentStatus, Argument, ArgumentType, ClaimProvenance, ParagraphRecord
 from tree_invariants import TreeInvariantError, validate_paragraph_consistency
 
 
@@ -39,15 +39,18 @@ def _argument(
     argument_type: ArgumentType = ArgumentType.EVIDENCE,
     argument_weight: int = 50,
 ) -> Argument:
-    arg = Argument(
+    return Argument(
         argument_id=argument_id,
+        paragraph_id=paragraph_id,
+        source_anchor="dummy anchor text",
+        alignment_status=AlignmentStatus.EXACT_CONTENT,
+        claim_provenance=ClaimProvenance.VERBATIM,
+        alignment_confidence=1.0,
         argument_type=argument_type,
         parent_id=parent_id,
         children_ids=list(children_ids or []),
         argument_weight=argument_weight,
     )
-    object.__setattr__(arg, "_test_paragraph_id", paragraph_id)
-    return arg
 
 
 def _abc_tree() -> list[Argument]:
@@ -62,6 +65,10 @@ def _abc_tree() -> list[Argument]:
 
 def _gate(decision: Hitl1Decision) -> Hitl1Gate:
     return FakeHitl1Gate(decision)
+
+
+# Shared test data
+_TEST_ORIGINAL_CONTENT = "This is dummy anchor text for testing validation."
 
 
 # --------------------------------------------------------------------------- #
@@ -718,9 +725,13 @@ def _paragraph_list(argument_tree: list[Argument]) -> list[ParagraphRecord]:
 
     by_para: dict[str, list[str]] = {}
     for a in argument_tree:
-        by_para.setdefault(getattr(a, "_test_paragraph_id", "p0001"), []).append(a.argument_id)
+        by_para.setdefault(a.paragraph_id, []).append(a.argument_id)
     return [
-        ParagraphRecord(paragraph_id=pid, argument_tree_ids=ids)
+        ParagraphRecord(
+            paragraph_id=pid,
+            argument_tree_ids=ids,
+            original_content=_TEST_ORIGINAL_CONTENT,
+        )
         for pid, ids in by_para.items()
     ]
 

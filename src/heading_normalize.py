@@ -23,13 +23,18 @@ partition 的字节级无损不变式不构成破坏——不变式针对的是�
 入口 :func:`promote_chapter_headings` 为 ``str`` 进 ``str`` 出，挂在
 :func:`infra.doc_parse._post_to_parse` 提取 markdown 之后、返回之前——
 单一收口点覆盖全部 PDF→md 调用方（run_real / app 上传 / server file_parser）。
+
+:func:`is_toc_line`（目录点引导符行检测）与 :func:`is_navigation_line`（纯导航行
+检测）同时供 :func:`partition.partition_sections` 的段落结构性判定复用（issue #34：
+目录行/纯导航行不是事实载体，属结构性段落）——两类结构行判定在此单一定义，
+partition 不另造规则。
 """
 
 from __future__ import annotations
 
 import re
 
-__all__ = ["promote_chapter_headings"]
+__all__ = ["is_navigation_line", "is_toc_line", "promote_chapter_headings"]
 
 # 汉字数字（含「两」「零」「百」「千」以覆盖「二十」「一百」等组合）
 _CN_NUM = "一二三四五六七八九十百千零两"
@@ -43,17 +48,42 @@ _ARTICLE_RE = re.compile(rf"^第[{_CN_NUM}]+[章节部分篇]")
 # 目录点引导符：3+ 个 ASCII/中文点，或省略号（目录页「一、xxx .... 3」）
 _TOC_DOT_LEADER = re.compile(r"[.·•。]{3,}|…{1,}")
 
+# markdown 行内链接（[文本](目标)）：纯导航行的结构要素
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]*\)")
 
-def _is_toc_line(body: str) -> bool:
-    """是否目录项（含点引导符）——目录的章节号行不应当作正文标题提升。"""
+# 链接之外的导航行允许残留：空白与导航分隔符（不含任何实义字符）
+_NAV_SEPARATORS_RE = re.compile(r"^[\s|·•・→←\-–—/\\、，,]*$")
+
+
+def is_toc_line(body: str) -> bool:
+    """是否目录项（含点引导符）——目录的章节号行不应当作正文标题提升。
+
+    同时供 :func:`partition.partition_sections` 判定段落结构性（issue #34）：
+    目录行是纯文档结构特征，不是事实载体。
+    """
     return bool(_TOC_DOT_LEADER.search(body))
+
+
+def is_navigation_line(body: str) -> bool:
+    """是否纯导航行（issue #34）：整行仅由 markdown 链接与导航分隔符构成。
+
+    判定纯用文档结构信息（链接语法），不用字数阈值等启发式：
+    剥掉所有 ``[文本](目标)`` 链接片段后，剩余字符须全是空白/分隔符，
+    且行内至少存在一个链接。例如 ``[上一章](a.md) | [下一章](b.md)``、
+    ``- [返回目录](toc.md)``（``-`` 视作列表分隔符）命中；
+    链接前后带实义文字的行不命中。
+    """
+    if not _MD_LINK_RE.search(body):
+        return False
+    rest = _MD_LINK_RE.sub("", body)
+    return bool(_NAV_SEPARATORS_RE.fullmatch(rest))
 
 
 def _should_promote(body: str) -> bool:
     """该行（已 lstrip）是否需要补 ``## `` 前缀。"""
     if not body or body.startswith("#"):
         return False
-    if _is_toc_line(body):
+    if is_toc_line(body):
         return False
     return bool(_CHAPTER_RE.match(body) or _ARTICLE_RE.match(body))
 

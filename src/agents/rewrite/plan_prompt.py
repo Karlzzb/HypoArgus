@@ -1,44 +1,84 @@
-"""Compact prompt for the reasoning-heavy Rewrite planning call."""
+"""Prompt builders for the Rewrite plan→write split (issue #16).
+
+The rewrite stage is split into two LLM calls:
+
+* ``build_plan_prompt`` — the **plan** call. Carries the reasoning load and
+  emits a structured ``RewriteMap`` (one entry per changed original span).
+  thinking may be enabled on this call (ADR-0006 cost escape hatch).
+* ``build_write_prompt`` (in ``write_prompt.py``) — the **write** call.
+  Mechanically substitutes each approved map entry into the original paragraph
+  and preserves every other sentence verbatim. thinking is always off.
+
+The map is the load-bearing contract for both the writer and the validator.
+The judgment-side ``rewrite_instruction`` / ``revision_reason_plan`` /
+``revision_basis`` fields are fed to the plan call as advisory soft hints only;
+they no longer drive the rewrite (issue #16 demotes them).
+"""
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from typing import Any
 
-from domain import ParagraphJudgmentDecision, ParagraphRecord, SessionContext
+from agents.rewrite_loop.contract import RewriteMapEntry, RewriteMapEvidenceKind
+from domain import (
+    ParagraphJudgmentDecision,
+    ParagraphRecord,
+    SessionContext,
+)
 from infra.retrieval import Source
 
 
-@dataclass(frozen=True)
-class RewritePrompt:
-    system_prompt: str
-    user_prompt: str
+def _allowed_citation_payload(
+    decision: ParagraphJudgmentDecision,
+    sources: list[Source],
+) -> tuple[list[dict[str, Any]], list[str], list[str], bool]:
+    """Build the eligibility-boundary payload for the plan prompt.
 
+    Returns ``(evidence_sources, forbidden_transfers, allowed_claims, fact_closed)``
+    where ``evidence_sources`` is the list of admissible citations the plan may
+    bind (``bound_evidence_id`` must be one of their ``source_id``s) together
+    with each source's ``snippet`` (the provenance scope for ``delta_fact``).
+    """
 
-def _claim_payload(decision: ParagraphJudgmentDecision) -> list[dict[str, Any]]:
-    return [
+    contract = dict(decision.metadata.get("evidence_scope_contract") or {})
+    admitted_by_source: dict[str, list[str]] = {}
+    for row in contract.get("admitted_claims", []) or []:
+        if not isinstance(row, dict):
+            continue
+        if not row.get("claim") or not row.get("writable", True):
+            continue
+        source_id = str(row.get("source_id") or "")
+        if source_id:
+            admitted_by_source.setdefault(source_id, []).append(
+                str(row.get("claim") or "")
+            )
+    allowed_ids = set(decision.source_ids)
+    allowed_ids.update(admitted_by_source)
+    evidence_sources = [
         {
-            "claim_id": claim.claim_id,
-            "claim": claim.atomic_claim_text or claim.claim_text,
-            "subject": claim.subject,
-            "relation": claim.relation,
-            "object": claim.object,
-            "value": claim.value,
-            "unit": claim.unit,
-            "scope": claim.entity_scope,
-            "region": claim.region,
-            "time_scope": claim.time_scope,
-            "normative_strength": claim.normative_strength,
-            "source_id": claim.source_id,
-            "source_title": claim.source_title,
-            "source_url": claim.source_url,
-            "admission": claim.admission.value,
-            "admission_reasons": list(claim.admission_reasons),
-            "scope_mismatch_dimensions": list(claim.scope_mismatch_dimensions),
+            "source_id": source.source_id,
+            "title": source.title or "",
+            "snippet": source.snippet or "",
+            "admitted_claims": admitted_by_source.get(source.source_id, []),
+            "reference_only": not bool(admitted_by_source.get(source.source_id)),
+            "url": source.locator or "",
         }
-        for claim in decision.evidence_claims
+        for source in sources
+        if source.source_id in allowed_ids
     ]
+    forbidden_transfers = [
+        str(value)
+        for value in contract.get("forbidden_transfers", []) or []
+        if value
+    ]
+    allowed_claims = [
+        str(value)
+        for value in contract.get("allowed_evidence_claims", []) or []
+        if value
+    ]
+    fact_closed = bool(contract.get("fact_closed"))
+    return evidence_sources, forbidden_transfers, allowed_claims, fact_closed
 
 
 def build_plan_prompt(
@@ -47,83 +87,149 @@ def build_plan_prompt(
     decision: ParagraphJudgmentDecision,
     sources: list[Source],
     session_context: SessionContext,
-) -> RewritePrompt:
-    actions = [
-        {
-            "action_id": action.action_id,
-            "type": action.action_type.value,
-            "origin": action.origin_type.value,
-            "target_text": action.target_text,
-            "expected_change": action.expected_change,
-            "selected_claim_ids": action.selected_claim_ids,
-            "selected_structured_result_ids": action.selected_structured_result_ids,
-            "selected_source_ids": action.selected_source_ids,
-            "must_preserve": action.must_preserve,
-            "forbidden_changes": action.forbidden_changes,
-            "required_atoms": action.required_atoms,
-        }
-        for action in decision.actions
-        if action.document_patch_required
-    ]
-    payload = {
-        "paragraph": {
-            "paragraph_id": paragraph.paragraph_id,
-            "role": paragraph.role.value,
-            "content": paragraph.original_content,
-        },
-        "document_context": {
-            "user_instruction": session_context.user_prompt,
-            "current_date": session_context.current_time.date().isoformat(),
-            "program": (
-                session_context.program_context.model_dump(mode="json", exclude_none=True)
-                if session_context.program_context is not None
-                else {}
-            ),
-        },
-        "judgment": {
-            "rewrite_type": decision.rewrite_type.value if decision.rewrite_type else "",
-            "diagnosis": decision.diagnosis_content,
-            "reason": decision.revision_reason_plan,
-            "basis": decision.revision_basis,
-            "actions": actions,
-            "protected_constraints": decision.protected_constraints,
-        },
-        "evidence_claims": _claim_payload(decision),
-        "source_context": [
-            {
-                "source_id": source.source_id,
-                "title": source.title or "",
-                "content": (source.snippet or "")[:1800],
-                "url": source.locator or "",
-            }
-            for source in sources
-        ],
-        "structured_evidence": list(
-            decision.metadata.get("structured_evidence") or []
-        ),
-    }
-    system = """你是人才培养方案的 Rewrite Planner（重写规划器）。
+) -> str:
+    """Emit the plan-call prompt producing a strict ``RewriteMapEnvelope`` JSON.
 
-先理解整段原文、Judgment Action（裁决动作）和可用证据，再规划能够直接写入用户文档的实质性修改。你只负责规划，不输出最终段落。
+    The plan call reasons over the original paragraph plus the eligibility
+    boundary and emits one ``RewriteMapEntry`` per original span that ought to
+    change. It must not emit prose; the writer does that.
+    """
 
-规划原则：
-1. 每个可执行 Action 对应一个 entry；action_id 必须来自输入。target_text 应沿用原文中的定位文本；当局部替换会破坏连贯性时，可设 full_paragraph_rewrite=true，让写作阶段重写整段。
-2. defect 写清原文具体问题；revision_goal 写清修改后正文应达到的效果；required_content 只列必须进入正文的事实、计算结果、范围或专业表达，不写空泛连接词。
-3. Internal Action（内部动作）可直接依据原文完成，不要求 Evidence Claim（证据主张）。External Action（外部动作）必须把实际采用的 claim_id 或 structured_result_id 写入对应 entry；source_ids 留空，系统会从 claim_id 自动绑定真实来源。证据可用于补充相关专业内容，不要求与原文领域名称逐字相同，但不要把参考场景写成原对象已经具备的事实。
-4. 地区参数代表用户希望适配的目标地区。原文地区与目标地区不同且需要事实支撑时，应使用目标地区证据规划修订；不要机械替换地名。
-5. 不要规划只改标点、单个连接词、“具体而言”等口水话。不要把“请用户补充”“未找到证据”“资料尚不充分”“建议进一步调研/研究”等检索过程写进正文；这些内容只能留在 Diagnosis（诊断），绝不能成为 required_content（正文必写内容）。
-6. 保留原文中未被否定的主体、数值、课程名、规范强度和 Markdown 结构。若存在确定性重复、合计错误或内部冲突，应规划完整解决，而不是只动其中一个字符。
-7. 只有在现有 Action 确实无法形成任何有意义的正文变化时，才返回空 entries，并在 no_revision_reason 中说明原因；不要为了规避任务轻易返回空规划。
-8. 不要盲从 Judgment 的软性文字：若 Action 要求把“证据不足、没有检索到、实际可能不同”等后台说明写入正文，或所选 Claim 的主体、地区、教育层次与目标明显不相容，应返回空规划，不能制造低质量修订。
-9. 引用其他地区、学校或行业案例时，只能提炼对当前专业真正有用的可迁移做法，并明确“可参考、可结合”的边界；不得声称目标地区已出台相同政策，也不得把来源机构的既有成绩改写成当前专业的成绩。
-10. 只规划与 Action 直接相关的修改，不要顺带增加政策历史、宏观背景、宣传性评价或原文没有要求的结论。
-11. Claim 和 Judgment instruction 中的引用句只表达必须实现的语义，不是逐字复制模板。required_content 应使用符合当前段落语体的规范中文，主动修正来源摘要或 instruction 中的 OCR、残句及“建立有……”等病句；不得改变证据的主体、数值、范围和规范强度。
-12. 新增语义若与原文已有句子相邻或部分重合，应规划融合进最近原句，避免在段尾机械追加同义句。revision_goal 要说明融合位置与有效增量。
-13. 对 Internal Action（内部动作）先复核缺陷在原文中是否客观成立。REMOVE_DUPLICATION（删除重复）要求同一语义单元在同一结构位置确属冗余；相关但含义不同的术语、分属不同表格单元或承担不同逻辑作用的重复出现，不得当成重复删除。
-14. 规划 External Action（外部动作）时必须比较来源发布主体、教育层次、适用对象、地区、时间和规范强度。跨范围资料只有在确有可迁移方法且能自然写出边界时才能采用；不得把中职、本科或其他院校自身配置写成当前方案的既有要求。
-
-返回严格结构化结果。plan_summary 用简体中文概括整体修改策略，不要暴露内部字段名。"""
-    return RewritePrompt(
-        system_prompt=system,
-        user_prompt=json.dumps(payload, ensure_ascii=False, indent=2),
+    evidence_sources, forbidden_transfers, allowed_claims, fact_closed = (
+        _allowed_citation_payload(decision, sources)
     )
+    allowed_ids = sorted({row["source_id"] for row in evidence_sources})
+    # EditPoint-driven paragraphs (issue #27) carry their real anchor →
+    # instruction list on the decision (issue #21); surface it so the plan
+    # call plans against the actual approved edit_points.
+    edit_point_instructions = [
+        dict(row)
+        for row in dict(decision.metadata or {}).get("edit_point_instructions", [])
+        or []
+        if isinstance(row, dict)
+    ]
+    payload: dict[str, Any] = {
+        "paragraph_id": paragraph.paragraph_id,
+        "original_paragraph": paragraph.original_content,
+        "rewrite_type": decision.rewrite_type.value if decision.rewrite_type else "KEEP",
+        "eligibility_boundary": {
+            "allowed_citation_ids": allowed_ids,
+            "evidence_sources": evidence_sources,
+            "allowed_evidence_claims": allowed_claims,
+            "forbidden_transfers": forbidden_transfers,
+            "fact_closed": fact_closed,
+        },
+        "advisory_soft_hints": {
+            "note": (
+                "以下判断侧（judgment-side）提示仅为参考性上下文，不具备约束力。"
+                "你输出的 rewrite_map entries 才是权威契约（issue #16）。"
+            ),
+            "rewrite_instruction": decision.rewrite_instruction,
+            "revision_reason_plan": decision.revision_reason_plan,
+            "revision_basis": decision.revision_basis,
+        },
+        "protected_constraints": list(decision.protected_constraints),
+        "session_context": session_context.model_dump(mode="json"),
+    }
+    if edit_point_instructions:
+        payload["edit_point_instructions"] = edit_point_instructions
+    # 算术核验结果（issue #34，确定性裁决）：注入 payload，改写必须采用重算值。
+    arithmetic_errors = dict(decision.metadata or {}).get("arithmetic_errors")
+    if isinstance(arithmetic_errors, str) and arithmetic_errors.strip():
+        payload["arithmetic_errors"] = arithmetic_errors.strip()
+    # issue #35：指令随证据可用性构造。空 allowed set 时绝不产生"必须含
+    # [[id]]"类指令（否则 LLM 会编造 [[null]] 标记），只留 honest_empty 指引。
+    instructions = _plan_instructions(has_external_evidence=bool(allowed_ids))
+    return instructions + "\n\n" + json.dumps(payload, ensure_ascii=False)
+
+
+def _plan_instructions(*, has_external_evidence: bool) -> str:
+    """按证据可用性构造 PLAN 节点指令（issue #35）。
+
+    无可用外部证据时，指令中不出现任何"必须携带 [[id]] 标记"的要求——非法
+    状态（空 allowed set 下的 external_citation entry）在指令层即不可表示。
+    """
+
+    if has_external_evidence:
+        return _PLAN_INSTRUCTIONS_WITH_EVIDENCE
+    return _PLAN_INSTRUCTIONS_NO_EVIDENCE
+
+
+_PLAN_INSTRUCTIONS_WITH_EVIDENCE = """你是 Rewrite 的 PLAN（规划）节点。请为本段落产出结构化的 rewrite_map。不要输出正文散文；正文由 writer 节点生成。
+
+针对每一处需要改动的原文片段，输出一条 RewriteMapEntry。每条 entry 恰好包含以下字段：
+- original_span：你要改动的原文段落中的逐字子串。
+- defect：对该原文片段缺陷的陈述（不是问题修复的行动描述），例如 "未给出来源"、"把规范要求写成已达成"、"长句嵌套三层"。
+- action：你对该片段的改写意图。
+- evidence_kind："external_citation" 或 "internal_arithmetic"。
+- bound_evidence_id：来自 eligibility_boundary.allowed_citation_ids 的 source_id（external_citation 时）；internal_arithmetic 时为字面字符串 "none" 或 null。
+- delta_fact：相对原文片段的新增内容。external_citation 时必须是所绑定证据来源 snippet 的子串；internal_arithmetic 时必须等于确定性重算得到的值。
+- new_phrasing：该片段的替换文本。external_citation 时必须精确包含行内标记 [[bound_evidence_id]]；internal_arithmetic 不携带任何标记。
+
+硬性规则：
+1. 每条 external_citation entry 的 bound_evidence_id 必须在 eligibility_boundary.allowed_citation_ids 之内。绝不引用边界之外的来源。
+2. new_phrasing 中的 [[id]] 标记必须等于该 entry 的 bound_evidence_id（仅 external_citation）。
+3. delta_fact 必须能由所绑定来源的 snippet 支撑（external_citation）。
+4. 不变式 1：entries 只覆盖你改动的片段。其余每一句原文都由 writer 逐字保留；不要列出未改动的句子。
+5. forbidden_transfers 是硬约束：不得绑定会把其他主体的事实转移到本项目（programme）的证据。
+6. fact_closed=true 表示不允许任何外部新增内容；此时应输出 honest_empty，而不是编造。
+7. 如果不存在安全的、有证据支持的改动，输出空的 entries 列表并令 honest_empty=true（诚实的空操作逃生阀）。绝不编造，绝不做没有增量的同义替换。
+8. 若 payload 含 arithmetic_errors，那是程序确定性重算的结论：涉及该处数值时必须采用重算后的正确值，delta_fact 必须等于该正确值。
+
+返回一个严格的 JSON 对象：{"map": {"paragraph_id": "...", "entries": [...], "honest_empty": false}, "plan_reasoning": "..."}。不要使用 Markdown 代码块。"""
+
+
+_PLAN_INSTRUCTIONS_NO_EVIDENCE = """你是 Rewrite 的 PLAN（规划）节点。请为本段落产出结构化的 rewrite_map。不要输出正文散文；正文由 writer 节点生成。
+
+本段落没有任何可用的外部证据来源（eligibility_boundary.allowed_citation_ids 为空）。
+
+针对每一处需要改动的原文片段，输出一条 RewriteMapEntry。每条 entry 恰好包含以下字段：
+- original_span：你要改动的原文段落中的逐字子串。
+- defect：对该原文片段缺陷的陈述（不是问题修复的行动描述），例如 "未给出来源"、"把规范要求写成已达成"、"长句嵌套三层"。
+- action：你对该片段的改写意图。
+- evidence_kind：仅可为 "internal_arithmetic"。
+- bound_evidence_id：字面字符串 "none" 或 null。
+- delta_fact：相对原文片段的新增内容，必须等于确定性重算得到的值。
+- new_phrasing：该片段的替换文本，不携带任何 [[id]] 标记。
+
+硬性规则：
+1. 不得输出 external_citation 类型的 entry；没有可绑定的来源，任何 [[id]] 标记都是编造的。
+2. 不变式 1：entries 只覆盖你改动的片段。其余每一句原文都由 writer 逐字保留；不要列出未改动的句子。
+3. 如果不存在安全的改动，输出空的 entries 列表并令 honest_empty=true（诚实的空操作逃生阀）。绝不编造，绝不做没有增量的同义替换。
+4. 若 payload 含 arithmetic_errors，那是程序确定性重算的结论：涉及该处数值时必须采用重算后的正确值，delta_fact 必须等于该正确值。
+
+返回一个严格的 JSON 对象：{"map": {"paragraph_id": "...", "entries": [...], "honest_empty": false}, "plan_reasoning": "..."}。不要使用 Markdown 代码块。"""
+
+
+def entries_from_dicts(payload: list[dict[str, Any]]) -> list[RewriteMapEntry]:
+    """Coerce a raw list of entry dicts into typed ``RewriteMapEntry`` objects.
+
+    The plan-call envelope is validated by pydantic on the happy path; this
+    helper is the tolerance path for gate tests and JSON-fallback payloads that
+    hand ``dict`` literals.
+    """
+
+    rows: list[RewriteMapEntry] = []
+    for raw in payload or []:
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("evidence_kind") or "external_citation")
+        try:
+            evidence_kind = RewriteMapEvidenceKind(kind)
+        except ValueError:
+            evidence_kind = RewriteMapEvidenceKind.EXTERNAL_CITATION
+        bound = raw.get("bound_evidence_id")
+        if isinstance(bound, str) and bound.strip().lower() in {"none", "null", ""}:
+            bound = None
+        rows.append(
+            RewriteMapEntry(
+                original_span=str(raw.get("original_span") or ""),
+                defect=str(raw.get("defect") or ""),
+                action=str(raw.get("action") or ""),
+                evidence_kind=evidence_kind,
+                bound_evidence_id=bound if isinstance(bound, str) else None,
+                delta_fact=str(raw.get("delta_fact") or ""),
+                new_phrasing=str(raw.get("new_phrasing") or ""),
+            )
+        )
+    return rows

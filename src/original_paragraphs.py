@@ -25,13 +25,16 @@ class OriginalParagraphs:
     永不整篇进入任何 Agent 上下文。
     """
 
-    __slots__ = ("_entries", "_order")
+    __slots__ = ("_entries", "_order", "_structural")
 
     def __init__(self, paragraphs: list[Paragraph]) -> None:
-        # 冻结：顺序列表 + 不可变 id→bytes 映射。
+        # 冻结：顺序列表 + 不可变 id→bytes 映射 + 不可变 id→结构性标记映射。
         self._order: tuple[str, ...] = tuple(p.paragraph_id for p in paragraphs)
         self._entries: MappingProxyType[str, bytes] = MappingProxyType(
             {p.paragraph_id: p.content for p in paragraphs}
+        )
+        self._structural: MappingProxyType[str, bool] = MappingProxyType(
+            {p.paragraph_id: p.is_structural for p in paragraphs}
         )
 
     @classmethod
@@ -47,6 +50,8 @@ class OriginalParagraphs:
         与 :func:`from_text`（细字节级 ``p000X``、扁平）不同：节段粒度、id 自带层级
         （``"1"``=``## 一、``、``"1.1"``=``### （一）``…），供改写智能体按节段改写。
         仍字节级无损（节段拼接 == 原文）。切分逻辑见 :func:`partition.partition_sections`。
+        节段的 ``is_structural`` 结构性标记（issue #34）随 ``Paragraph`` 一并固化，
+        经 :meth:`is_structural` 只读暴露。
         """
 
         return cls(partition_sections(text))
@@ -57,6 +62,18 @@ class OriginalParagraphs:
     def get(self, paragraph_id: str) -> bytes:
         try:
             return self._entries[paragraph_id]
+        except KeyError:
+            raise KeyError(f"未知 paragraph_id: {paragraph_id}") from None
+
+    def is_structural(self, paragraph_id: str) -> bool:
+        """该段是否结构性段落（issue #34：标题/目录/空段，不是事实载体）。
+
+        标记由 :func:`partition.partition_sections` 在切分时产出；未知 id 抛
+        ``KeyError``，与 :meth:`get` 一致。
+        """
+
+        try:
+            return self._structural[paragraph_id]
         except KeyError:
             raise KeyError(f"未知 paragraph_id: {paragraph_id}") from None
 

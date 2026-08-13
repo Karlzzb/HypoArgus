@@ -28,12 +28,13 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
-from inspect import Parameter, signature
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from langgraph.errors import GraphBubbleUp
 
+from agents.credibility_judge import judge_credibility
+from agents.document_summarize import summarize_document
 from agents.hitl1 import Hitl1Gate
 from agents.hitl1 import confirm_partition as hitl1_confirm_partition
 from agents.hitl1.contract import (
@@ -42,12 +43,6 @@ from agents.hitl1.contract import (
 )
 from agents.hitl2 import ConservativeHitl2Gate, Hitl2Confirmation, Hitl2Gate, Hitl2GateError
 from agents.hitl2 import confirm as hitl2_confirm
-from agents.hypothesis import (
-    HypothesisCoverageError,
-    HypothesisGenerationOutcome,
-    HypothesisLlmClient,
-)
-from agents.hypothesis import propose_hypotheses as propose_hypotheses_fn
 from agents.judgment import (
     FakeParagraphJudgmentLlmClient,
     JudgmentOutcome,
@@ -55,17 +50,19 @@ from agents.judgment import (
     apply_evidence_decisions,
     judge_paragraphs,
 )
-from agents.parser import (
-    ArgumentLocationError,
-    LlmClient,
-    build_deterministic_paragraph_list,
-)
+from agents.paragraph_planner import plan_paragraphs
+from agents.parser import ArgumentLocationError, LlmClient
 from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
+from agents.prefetch import (
+    PrefetchOutcome,
+    ScenarioSelectorLlmClient,
+    StructuredPrefetchClient,
+    StructuredPrefetchSelector,
+)
 from agents.rewrite import rewrite_paragraphs
 from agents.rewrite.agent import (
     ParagraphRewriteOutcome,
-    ensure_zero_drop_rewrites,
 )
 from agents.rewrite_loop import (
     FakeRewriteLlmClient,
@@ -76,25 +73,21 @@ from agents.rewrite_loop import (
 from agents.rewrite_loop import (
     propose_rewrites as propose_rewrites_fn,
 )
+from agents.verification import check_internal_arithmetic
 from domain import (
     DEFAULT_QUERY_TIME_RANGE,
     AISearchEvidenceBundle,
     AlignmentStatus,
     Argument,
-    ArgumentStatus,
     ArgumentType,
     ClaimProvenance,
     EvidenceDecision,
-    EvidenceVerdict,
     Hypothesis,
-    HypothesisAdmissionStatus,
     HypothesisOrigin,
-    HypothesisVerificationRoute,
     ParagraphJudgmentDecision,
-    ParagraphJudgmentDecisionKind,
     ParagraphJudgmentRewriteType,
     ParagraphRecord,
-    RewriteActionOrigin,
+    ProgramContext,
     RewriteEligibility,
     SearchRewriteDecision,
     SessionContext,
@@ -103,8 +96,7 @@ from domain import (
 )
 from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
-from runtime.parse_cache import ParseCache
-from status_machine import mark_argument_error
+from planner_model import KeepPoint, ParagraphPlans
 from tree_invariants import TreeInvariantError
 
 _logger = logging.getLogger(__name__)
@@ -120,13 +112,19 @@ if TYPE_CHECKING:
     # agents→runtime 依赖（依赖方向保持 runtime→agents），故用 TYPE_CHECKING 破环。
     # RetrievalRuntime 仅类型——真实检索后端注入 seam；避免桩路径 eager import
     # vendored search_agent 栈（``create_real_agents(retrieval_runtime=...)`` 时才 lazy import）。
+    from agents.credibility_judge.contract import CredibilityJudgeLlmClient
+    from agents.document_summarize.contract import DocumentSummarizeLlmClient
+    from agents.paragraph_planner.contract import ParagraphPlannerLlmClient
     from agents.retrieval import RetrievalOutcome, RetrievalRuntime
     from runtime.orchestrator import NodeFn, PipelineState
 
 __all__ = [
     "ParseFn",
     "Hitl1Fn",
-    "HypothesisProposeFn",
+    "StructuredPrefetchFn",
+    "DocumentSummarizeFn",
+    "ParagraphPlannerFn",
+    "CredibilityJudgeFn",
     "RetrievalFn",
     "JudgmentFn",
     "RewriteLoopFn",
@@ -194,35 +192,40 @@ class JudgmentFn(Protocol):
     ) -> JudgmentOutcome: ...
 
 
-class HypothesisProposeFn(Protocol):
-    """线路 2 · 开药（#5 · 重定义为仅 propose）。
+class StructuredPrefetchFn(Protocol):
+    """结构化预取（issue #15 · D2）：假说生成之前的确定性 program_context 预取。
 
-    逐 argument 经 ``paragraph_id`` 从 ``paragraph_list`` 反查该段 ``original_content`` +
-    ``summary`` 调 ``propose``（不读 ``Argument`` 原文字段；原文 / 摘要取自 ``paragraph_list``），
-    产 pending 假设 partial（by ``argument_id``）。取证落终态属 judgment 节点。
+    接 ``program_context``（major/region/year）+ ``query_time_range`` + ``document_summary``
+    （文档摘要，供 LLM scenario 选择），跑一轮场景选择器（注入 selector LLM 时走
+    LLM 选择，否则规则式降级），产 :class:`PrefetchOutcome`（``snapshots`` 注入六角度
+    prompt 作锚点段、``diagnostics`` 供观测）。无 DB / 失败 → 空锚点（grounding 留空、
+    web_query 仍驱动检索），不抛错、不阻塞假说生成。真实实现经
+    :class:`DorisStructuredPrefetchClient` 桥接 worker loop；桩返回空 outcome。
     """
 
     def __call__(
         self,
-        argument_tree: list[Argument],
-        paragraph_list: list[ParagraphRecord],
-        *,
-        session_context: SessionContext | None = None,
-    ) -> HypothesisGenerationOutcome: ...
+        program_context: ProgramContext | None,
+        query_time_range: TimeRange | None,
+        job_id: str,
+        document_summary: str,
+    ) -> PrefetchOutcome: ...
 
 
 class RetrievalFn(Protocol):
     """批量检索（PRD §8 / ADR-0017 / ADR-0026）。
 
-    紧随 hypothesis_propose：批量接收 ``argument_tree`` + ``hypotheses``（含假说文本，作
-    查询输入）+ ``query_time_range`` + ``session_context`` + ``paragraph_list``，统一返回 citations
-    （key 为 ``argument_id``——真实解析路径沿用 agentkit ``node_001`` 式 id、占位实现
-    路径为 ``n-{paragraph_id}``——或 ``hypothesis_id`` 如 ``h-...``，两套 id 不冲突）。
-    真实后端由 SearchAgent V12 适配器提供（``agents.retrieval``，见 ADR-0026）；
-    占位实现（stub）不联网、产空 citations。
+    批量接收 ``argument_tree`` + ``hypotheses``（含假说文本，作查询输入）+ ``query_time_range``
+    + ``session_context`` + ``paragraph_list``，统一返回 citations（key 为 ``argument_id``——
+    真实解析路径沿用 agentkit ``node_001`` 式 id、占位实现路径为 ``n-{paragraph_id}``——或
+    ``hypothesis_id`` 如 ``h-...``，两套 id 不冲突）。真实后端由 SearchAgent V12 适配器提供
+    （``agents.retrieval``，见 ADR-0026）；占位实现（stub）不联网、产空 citations。
     ``paragraph_list`` 是 PRD §Q2 最小放宽：补回段原文通道（``Argument`` 无文本字段，
     ADR-0025 代价），forward ``target_text`` 取段 ``original_content`` 属适配器侧构造，
-    本 Protocol 只透传；与 judgment / hypothesis_propose / rewrite_loop 同 family。
+    本 Protocol 只透传；与 judgment / rewrite 同 family。
+
+    Issue #25: 支持 ``paragraph_edit_points`` 作为可选输入，用于新架构（paragraph planner）。
+    优先使用 paragraph_edit_points，如果为空则回退到 hypotheses（向后兼容）。
     """
 
     def __call__(
@@ -232,20 +235,7 @@ class RetrievalFn(Protocol):
         query_time_range: TimeRange,
         session_context: SessionContext,
         paragraph_list: list[ParagraphRecord],
-    ) -> RetrievalOutcome: ...
-
-
-class RewriteRecoveryFn(Protocol):
-    """One-shot targeted evidence retrieval for selected hypotheses only."""
-
-    def __call__(
-        self,
-        argument_tree: list[Argument],
-        hypotheses: dict[str, list[Hypothesis]],
-        query_time_range: TimeRange,
-        session_context: SessionContext,
-        paragraph_list: list[ParagraphRecord],
-        hypothesis_ids: list[str],
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
     ) -> RetrievalOutcome: ...
 
 
@@ -294,6 +284,8 @@ class ParagraphJudgmentFn(Protocol):
         structured_snapshots: list[dict[str, object]],
         session_context: SessionContext,
         query_time_range: TimeRange,
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+        credibility_judgments: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, ParagraphJudgmentDecision]: ...
 
 
@@ -301,6 +293,7 @@ class ParagraphRewriteFn(Protocol):
     """The single prose-generating full-document stage."""
 
     def __call__(
+        self,
         *,
         decisions: dict[str, ParagraphJudgmentDecision],
         paragraph_list: list[ParagraphRecord],
@@ -308,8 +301,9 @@ class ParagraphRewriteFn(Protocol):
         ai_search_bundles: dict[str, AISearchEvidenceBundle],
         session_context: SessionContext,
         query_time_range: TimeRange,
-        external_search_tasks: dict[str, list[Hypothesis]] | None = None,
-        evidence_repair: RewriteRecoveryFn | None = None,
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+        credibility_judgments: dict[str, dict[str, Any]] | None = None,
+        arithmetic_errors: dict[str, Any] | None = None,
     ) -> Any: ...
 
 
@@ -338,7 +332,59 @@ class Hitl2Fn(Protocol):
         self,
         original_paragraphs: OriginalParagraphs,
         proposed_rewrites: dict[str, str],
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+        credibility_judgments: dict[str, dict[str, Any]] | None = None,
+        ai_search_bundles: dict[str, Any] | None = None,
     ) -> Hitl2Confirmation: ...
+
+
+class DocumentSummarizeFn(Protocol):
+    """文档摘要生成（issue #22）。
+
+    读取 paragraph_list 生成 150-250 字的中文文档摘要，供 paragraph_planner 节点
+    理解文档整体语境。桩实现返回固定占位文本；真实实现调用 LLM。
+    """
+
+    def __call__(self, paragraph_list: list[ParagraphRecord]) -> str: ...
+
+
+class ParagraphPlannerFn(Protocol):
+    """段落改写规划（issue #24 / #34）。
+
+    对所有非结构性段落并发生成改写计划，每段输出 1-5 个 EditPoint
+    （判别联合：KEEP/EDITORIAL/RETRIEVAL_AUGMENTED）与零到多条疑似算术声明。
+    桩实现对每段返回单个 KEEP EditPoint；真实实现调用 LLM。
+    """
+
+    def __call__(
+        self,
+        paragraph_records: list[ParagraphRecord],
+        argument_tree: list[Any],
+        document_summary: str,
+        structured_snapshots: list[Any],
+        valid_prefetch_ids: frozenset[str],
+    ) -> ParagraphPlans: ...
+
+
+class CredibilityJudgeFn(Protocol):
+    """可信度判断（issue #26）。
+
+    对所有段落并发做质量闸门判断，输出每段的 ParagraphCredibilityJudgment。
+    桩实现对所有 edit_point 返回 KEEP；真实实现调用 LLM。
+
+    issue #35：citation id 单一命名空间 = bundle 内 ``AISearchSource.source_id``；
+    可引用白名单由 judge 从渲染的 bundle 集合就地推导（结构性恒等），不再经
+    独立的 ``valid_citation_ids`` 通道传入。
+    """
+
+    def __call__(
+        self,
+        paragraph_records: list[ParagraphRecord],
+        paragraph_edit_points: dict[str, list[dict[str, Any]]],
+        ai_search_bundles: dict[str, Any],
+        document_summary: str,
+        arithmetic_errors: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
 
 
 @dataclass
@@ -351,18 +397,20 @@ class Agents:
 
     parse: ParseFn
     hitl1: Hitl1Fn
-    hypothesis_propose: HypothesisProposeFn
+    structured_prefetch: StructuredPrefetchFn
+    document_summarize: DocumentSummarizeFn
     retrieval: RetrievalFn
     judgment: JudgmentFn
     rewrite_loop: RewriteLoopFn
     hitl2: Hitl2Fn
-    rewrite_recovery: RewriteRecoveryFn | None = None
     # These three seams are used only by the simplified full-document graph.
     # Legacy seams above remain injectable for the two non-document APIs.
     parallel_retrieval: RetrievalFn | None = None
     paragraph_judgment: ParagraphJudgmentFn | None = None
     rewrite: ParagraphRewriteFn | None = None
     structured_selection_persist: StructuredSelectionPersistFn | None = None
+    paragraph_planner: ParagraphPlannerFn | None = None
+    credibility_judge: CredibilityJudgeFn | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -407,6 +455,7 @@ def _stub_parse(original_paragraphs: OriginalParagraphs) -> ParseOutput:
             summary="",
             original_content=contents[pid],
             argument_tree_ids=[f"n-{pid}"],
+            is_structural=original_paragraphs.is_structural(pid),
         )
         for pid in pids
     ]
@@ -438,15 +487,113 @@ def _stub_hitl1(
     )
 
 
-def _stub_hypothesis_propose(
-    argument_tree: list[Argument],
-    paragraph_list: list[ParagraphRecord],
-    *,
-    session_context: SessionContext | None = None,
-) -> HypothesisGenerationOutcome:
-    """开药桩：不生成假设。"""
+def _stub_structured_prefetch(
+    program_context: ProgramContext | None,
+    query_time_range: TimeRange | None,
+    job_id: str,
+    document_summary: str,
+) -> PrefetchOutcome:
+    """预取桩（issue #15）：不联网、产空锚点。
 
-    return HypothesisGenerationOutcome(hypotheses={}, diagnostics={"stub": True})
+    假说生成仍由 ``web_query`` 驱动检索（grounding 留空）。真实实现经
+    :class:`DorisStructuredPrefetchClient` 在 ``create_real_agents`` 注入。
+    """
+
+    return PrefetchOutcome(
+        snapshots=[],
+        diagnostics={"stub": True, "degraded": True, "reason": "STUB"},
+    )
+
+
+def _stub_document_summarize(paragraph_list: list[ParagraphRecord]) -> str:
+    """文档摘要桩（issue #22）：返回占位文本。
+
+    真实实现调用 LLM 生成 150-250 字摘要，供 paragraph_planner 理解文档语境。
+    """
+    return "[文档摘要占位]"
+
+
+def _stub_paragraph_planner(
+    paragraph_records: list[ParagraphRecord],
+    argument_tree: list[Any],
+    document_summary: str,
+    structured_snapshots: list[Any],
+    valid_prefetch_ids: frozenset[str],
+) -> ParagraphPlans:
+    """paragraph_planner 桩（issue #24 / #34）：每段返回单个 KEEP EditPoint。
+
+    结构性段落（分段器结构判定，issue #34）不产改写点；桩不上报疑似算术声明。
+    """
+    return ParagraphPlans(
+        edit_points={
+            record.paragraph_id: [
+                KeepPoint(
+                    paragraph_id=record.paragraph_id,
+                    edit_class="KEEP",
+                    scope_description="桩实现，保持原文",
+                )
+            ]
+            for record in paragraph_records
+            if not record.is_structural
+        },
+        suspected_arithmetic_claims={},
+    )
+
+
+def _stub_credibility_judge(
+    paragraph_records: list[ParagraphRecord],
+    paragraph_edit_points: dict[str, list[dict[str, Any]]],
+    ai_search_bundles: dict[str, Any],
+    document_summary: str,
+    arithmetic_errors: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """credibility_judge 桩（issue #26）：对所有 edit_point 返回防御性 KEEP。"""
+    from planner_model import ParagraphCredibilityJudgment
+
+    result: dict[str, Any] = {}
+    for paragraph_id, edit_points in paragraph_edit_points.items():
+        result[paragraph_id] = ParagraphCredibilityJudgment(
+            paragraph_id=paragraph_id,
+            paragraph_credibility="credible",
+            edit_point_judgments=[
+                {
+                    "edit_point_index": i,
+                    "citation_quality": None,
+                    "rewrite_signal": "KEEP",
+                    "rewrite_reason": "桩实现，保持原文",
+                    "refined_rewrite_instruction": None,
+                }
+                for i in range(len(edit_points))
+            ],
+        )
+    return result
+
+
+def _structured_prefetch_fn(
+    program_context: ProgramContext | None,
+    query_time_range: TimeRange | None,
+    job_id: str,
+    document_summary: str,
+    *,
+    client: StructuredPrefetchClient,
+    scenario_selector_llm: ScenarioSelectorLlmClient | None = None,
+) -> PrefetchOutcome:
+    """Manifest ``real`` body for the structured-prefetch stage (issue #15).
+
+    Wraps a :class:`StructuredPrefetchClient` in a :class:`StructuredPrefetchSelector`
+    so plan building + graceful degradation live in the provider-free selector
+    and this thin closure only binds the injected clients. When
+    ``scenario_selector_llm`` is injected the selector picks 3-5 of the 18
+    scenarios via the LLM from ``document_summary`` (issue #32); any LLM
+    failure falls back to the rule-based plans. The selector never raises; an
+    unconfigured/failed client degrades to empty grounding.
+    """
+
+    return StructuredPrefetchSelector(
+        client, scenario_selector_llm=scenario_selector_llm
+    ).select(
+        program_context, query_time_range, job_id=job_id, document_summary=document_summary
+    )
 
 
 def _stub_retrieval(
@@ -455,6 +602,7 @@ def _stub_retrieval(
     query_time_range: TimeRange,
     session_context: SessionContext,
     paragraph_list: list[ParagraphRecord],
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
 ) -> RetrievalOutcome:
     """检索桩（PRD §8 / ）：不真实检索、只穿 state、产空 citations。
 
@@ -463,6 +611,8 @@ def _stub_retrieval(
     → 下游 judgment / rewrite_loop 见无素材、不触达任何段，「无触达段终稿逐字节等于原文」
     承诺继续成立。真实后端（批量循环 ``RetrievalLayer.retrieve``）后续切片接入，
     ``infra.retrieval`` 接口层不变。
+
+    Issue #25: 支持 paragraph_edit_points 参数（向后兼容）。
     """
 
     from agents.retrieval import RetrievalOutcome
@@ -493,16 +643,28 @@ def _stub_judgment(
 
 
 def _stub_hitl2(
-    original_paragraphs: OriginalParagraphs, proposed_rewrites: dict[str, str]
+    original_paragraphs: OriginalParagraphs,
+    proposed_rewrites: dict[str, str],
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    credibility_judgments: dict[str, dict[str, Any]] | None = None,
+    ai_search_bundles: dict[str, Any] | None = None,
 ) -> Hitl2Confirmation:
     """HITL-2 桩（委托保守默认闸门 :class:`ConservativeHitl2Gate`）。
 
     无提议重写时一键通过（PASS）；桩路径下 rewrite_loop 产空 ``proposed_rewrites``
     （无触达段）→ 一律 PASS、无人确认 → 终稿逐字节等于原文。真实人判为
     :class:`runtime.gates.InterruptHitl2Gate`（``interrupt`` + checkpointer，ADR-0022）。
+    edit_point 细粒度数据原样透传，保持与真实路径一致的呈现（issue #27）。
     """
 
-    return hitl2_confirm(original_paragraphs, proposed_rewrites, ConservativeHitl2Gate())
+    return hitl2_confirm(
+        original_paragraphs,
+        proposed_rewrites,
+        ConservativeHitl2Gate(),
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
+        ai_search_bundles=ai_search_bundles,
+    )
 
 
 def _stub_rewrite_loop(
@@ -548,6 +710,8 @@ def _stub_paragraph_judgment(
     structured_snapshots: list[dict[str, object]],
     session_context: SessionContext,
     query_time_range: TimeRange,
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    credibility_judgments: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, ParagraphJudgmentDecision]:
     return judge_paragraphs(
         paragraph_list=paragraph_list,
@@ -558,6 +722,8 @@ def _stub_paragraph_judgment(
         session_context=session_context,
         query_time_range=query_time_range,
         llm=FakeParagraphJudgmentLlmClient(),
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
     )
 
 
@@ -569,8 +735,9 @@ def _stub_paragraph_rewrite(
     ai_search_bundles: dict[str, AISearchEvidenceBundle],
     session_context: SessionContext,
     query_time_range: TimeRange,
-    external_search_tasks: dict[str, list[Hypothesis]] | None = None,
-    evidence_repair: RewriteRecoveryFn | None = None,
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    credibility_judgments: dict[str, dict[str, Any]] | None = None,
+    arithmetic_errors: dict[str, Any] | None = None,
 ) -> Any:
     return rewrite_paragraphs(
         decisions=decisions,
@@ -579,9 +746,10 @@ def _stub_paragraph_rewrite(
         ai_search_bundles=ai_search_bundles,
         session_context=session_context,
         query_time_range=query_time_range,
-        llm=FakeRewriteLlmClient(),
-        external_search_tasks=external_search_tasks,
-        evidence_repair=evidence_repair,
+        llm=None,
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
+        arithmetic_errors=arithmetic_errors,
     )
 
 
@@ -601,25 +769,6 @@ def _log_error_patch(stage: str, exc: BaseException) -> dict[str, list[str]]:
     return {"errors": [f"[{stage}] {type(exc).__name__}: {exc}"]}
 
 
-def _mark_verify_scope_error(argument_tree: list[Argument], reason: str) -> list[Argument]:
-    """体检整体异常时把覆盖范围内、仍处未判决态的节点就地置 error（PRD §13）。
-
-    ``claim`` / ``evidence`` 节点若仍 ``unverified`` / ``pending_verification``（体检本应
-    判决却整体失败），就地置 ``error`` + 贴 ``orchestrator_error`` 标签——既兑现「目标节点
-    置错误状态」，又使这些节点以 ``error``（待决）态流入 HITL-2 被驳回 → 原文逐字节还原。
-    已判决（``credible`` / ``doubtful`` / ``error``）或非覆盖节点不动。
-    """
-
-    out: list[Argument] = []
-    for argument in argument_tree:
-        if argument.argument_type in _VERIFY_SCOPE and argument.status in (
-            ArgumentStatus.UNVERIFIED,
-            ArgumentStatus.PENDING_VERIFICATION,
-        ):
-            out.append(mark_argument_error(argument, reason=reason))
-        else:
-            out.append(argument.model_copy())
-    return out
 
 
 def _is_fatal_provider_configuration_error(exc: Exception) -> bool:
@@ -677,7 +826,6 @@ def _guarded(
     except (
         ArgumentLocationError,
         TreeInvariantError,
-        HypothesisCoverageError,
         RewriteAcceptanceError,
         RetrievalFlowError,
         Hitl2GateError,
@@ -705,7 +853,7 @@ def _guarded(
 
 def _parse_partition_node(agents: Agents) -> NodeFn:
     def parse_partition_node(state: PipelineState) -> dict[str, object]:
-        """Create the immutable source table and deterministic layout skeleton."""
+        """Create and verify the immutable source-paragraph table only."""
 
         started = perf_counter()
         original_doc: bytes = state["original_doc"]
@@ -715,11 +863,9 @@ def _parse_partition_node(agents: Agents) -> NodeFn:
             original_paragraphs.get(pid) for pid in original_paragraphs.paragraph_ids()
         )
         assert rebuilt == original_doc, "分区不变式自检失败：拼接 ≠ 原始输入"
-        paragraph_list = build_deterministic_paragraph_list(original_paragraphs)
 
         return {
             "original_paragraphs": original_paragraphs,
-            "paragraph_list": paragraph_list,
             "timings_ms": {"partition_ms": int((perf_counter() - started) * 1000)},
         }
 
@@ -731,69 +877,14 @@ def _parse_tree_node(agents: Agents) -> NodeFn:
 
     def parse_tree_node(state: PipelineState) -> dict[str, object]:
         started = perf_counter()
-        original_doc = bytes(state.get("original_doc") or b"")
-        cache = ParseCache()
-        source_skeleton = [
-            record.model_copy(deep=True) for record in state.get("paragraph_list", [])
-        ]
-        if not source_skeleton:
-            source_skeleton = build_deterministic_paragraph_list(
-                state["original_paragraphs"]
-            )
-
-        def build() -> dict[str, object]:
-            if original_doc:
-                cached = cache.load_snapshot(original_doc, filename="pipeline.md")
-                if cached is not None:
-                    parsed = _merge_parse_output_with_source_skeleton(
-                        ParseOutput.model_validate(cached["parse_output"]),
-                        source_skeleton,
-                    )
-                    patch = _parse_output_patch(parsed)
-                    patch["parse_tree_cache_hit"] = True
-                    patch["parse_tree_cache_key"] = cache.snapshot_key(
-                        original_doc, filename="pipeline.md"
-                    )
-                    return patch
-            parsed = _merge_parse_output_with_source_skeleton(
-                agents.parse(state["original_paragraphs"]),
-                source_skeleton,
-            )
-            if original_doc:
-                cache.store_snapshot(
-                    original_doc,
-                    filename="pipeline.md",
-                    parse_output=parsed.model_dump(mode="json"),
-                )
-            patch = _parse_output_patch(parsed)
-            patch["parse_tree_cache_hit"] = False
-            if original_doc:
-                patch["parse_tree_cache_key"] = cache.snapshot_key(
-                    original_doc, filename="pipeline.md"
-                )
-            return patch
-
         patch = _guarded(
             "parse_tree",
-            build,
-            lambda: {
-                **_parse_output_patch(ParseOutput(paragraph_list=source_skeleton)),
-                "parse_tree_cache_hit": False,
-            },
+            lambda: _parse_output_patch(agents.parse(state["original_paragraphs"])),
+            lambda: _parse_output_patch(ParseOutput()),
         )
         timings = dict(state.get("timings_ms", {}))
         timings["parse_tree_ms"] = int((perf_counter() - started) * 1000)
-        cache_hit = bool(patch.pop("parse_tree_cache_hit", False))
-        cache_key = patch.pop("parse_tree_cache_key", None)
-        diagnostics = dict(state.get("parse_diagnostics", {}))
-        diagnostics.update(
-            {
-                "parse_tree_cache_hit": cache_hit,
-                "parse_tree_cache_key": cache_key,
-                "parse_tree_source": "cache" if cache_hit else "llm",
-            }
-        )
-        return {**patch, "parse_diagnostics": diagnostics, "timings_ms": timings}
+        return {**patch, "timings_ms": timings}
 
     return parse_tree_node
 
@@ -846,18 +937,11 @@ def _repair_anchors_node(_agents: Agents) -> NodeFn:
     return repair_anchors_node
 
 
-def _configured_concurrency(
-    environment_variable: str,
-    *,
-    default: int = 8,
-) -> int:
+def _configured_concurrency(environment_variable: str) -> int:
     try:
-        return max(
-            1,
-            min(32, int(os.getenv(environment_variable, str(default)))),
-        )
+        return max(1, min(32, int(os.getenv(environment_variable, "8"))))
     except ValueError:
-        return default
+        return 8
 
 
 def _parse_output_patch(out: ParseOutput) -> dict[str, object]:
@@ -868,40 +952,6 @@ def _parse_output_patch(out: ParseOutput) -> dict[str, object]:
         "query_time_range": out.query_time_range,
         "paragraph_list": out.paragraph_list,
     }
-
-
-def _merge_parse_output_with_source_skeleton(
-    out: ParseOutput,
-    source_skeleton: list[ParagraphRecord],
-) -> ParseOutput:
-    """Merge model-owned Parse fields into the deterministic source skeleton.
-
-    Parse may add only summaries and argument ownership.  Immutable text,
-    paragraph roles and recovered table grids are always retained from the
-    post-partition skeleton, including when a model or cached result omits a
-    paragraph.
-    """
-
-    parsed_by_id = {record.paragraph_id: record for record in out.paragraph_list}
-    paragraph_list: list[ParagraphRecord] = []
-    for source in source_skeleton:
-        parsed = parsed_by_id.get(source.paragraph_id)
-        paragraph_list.append(
-            source.model_copy(
-                deep=True,
-                update={
-                    "summary": parsed.summary if parsed is not None else "",
-                    "argument_tree_ids": (
-                        list(parsed.argument_tree_ids) if parsed is not None else []
-                    ),
-                },
-            )
-        )
-    return ParseOutput(
-        argument_tree=[argument.model_copy(deep=True) for argument in out.argument_tree],
-        query_time_range=out.query_time_range.model_copy(deep=True),
-        paragraph_list=paragraph_list,
-    )
 
 
 def _hitl1_outcome_patch(outcome: Hitl1Outcome) -> dict[str, object]:
@@ -947,403 +997,221 @@ def _hitl1_node(agents: Agents) -> NodeFn:
     return hitl1_node
 
 
-_RECOVERY_FACT_RE = re.compile(
-    r"(?:政策|标准|规范|法规|指南|教育部|人社部|国家|行业|官方|"
-    r"不低于|不少于|不得|必须|OWASP|ISO|GB/T)"
-)
-_RECOVERY_NUMERIC_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|％|学时|年|人|门|项|个|万元?|亿元?)")
-_RECOVERY_NORMATIVE_RE = re.compile(
-    r"(?:建议|可以适当|应当取消|应该取消|取消|移除|替换为|调整为|转为选修|"
-    r"以便|以增强|以提高|以减少)"
-)
+def _structured_prefetch_node(agents: Agents) -> NodeFn:
+    def structured_prefetch_node(state: PipelineState) -> dict[str, object]:
+        """结构化预取（issue #15 · D2）：假说生成之前的 program_context 预取。
 
-
-def _select_rewrite_recovery_hypotheses(
-    hypotheses: dict[str, list[Hypothesis]],
-    decisions: dict[str, EvidenceDecision],
-    *,
-    limit: int = 3,
-) -> list[str]:
-    """Pick a small deterministic set of still-inconclusive factual hypotheses."""
-
-    ranked: list[tuple[int, int, int, str]] = []
-    order = 0
-    for rows in hypotheses.values():
-        for hypothesis in rows:
-            if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH:
-                continue
-            decision = decisions.get(hypothesis.hypothesis_id)
-            # A missing decision is itself recoverable: the first retrieval may
-            # have returned no task result for one item (timeout/partial batch).
-            # Previously those hypotheses were skipped, so a report with no
-            # mapped reverse decisions could never enter the only recovery pass.
-            if (
-                decision is not None
-                and decision.effective_verdict is not EvidenceVerdict.INCONCLUSIVE
-            ):
-                order += 1
-                continue
-            text = hypothesis.text.strip()
-            score = 0
-            if _RECOVERY_FACT_RE.search(text):
-                score += 6
-            if _RECOVERY_NUMERIC_RE.search(text):
-                score += 2
-            if re.search(r"(?:19|20)\d{2}", text):
-                score += 2
-            if hypothesis.relation.value == "expand":
-                score += 1
-            elif hypothesis.relation.value == "oppose":
-                score -= 2
-            if _RECOVERY_NORMATIVE_RE.search(text):
-                score -= 4
-            if len(text) >= 16:
-                score += 1
-            # Prefer an inconclusive decision over a completely missing one when
-            # scores tie: it proves the item reached Evidence Judge.  Missing
-            # items remain eligible for recovery instead of becoming a dead end.
-            missing_penalty = 1 if decision is None else 0
-            ranked.append((-score, missing_penalty, order, hypothesis.hypothesis_id))
-            order += 1
-    ranked.sort()
-    return [hypothesis_id for _, _, _, hypothesis_id in ranked[: max(1, limit)]]
-
-
-def _merge_citation_maps(
-    left: dict[str, list[Source]], right: dict[str, list[Source]]
-) -> dict[str, list[Source]]:
-    merged = {item_id: list(rows) for item_id, rows in left.items()}
-    for item_id, rows in right.items():
-        existing = {source.source_id for source in merged.get(item_id, [])}
-        target = merged.setdefault(item_id, [])
-        for source in rows:
-            if source.source_id not in existing:
-                target.append(source)
-                existing.add(source.source_id)
-    return merged
-
-
-def _merge_retrieval_diagnostics(initial: dict[str, Any], recovery: Any) -> dict[str, Any]:
-    merged = dict(initial)
-    recovery_values = recovery.model_dump(mode="json")
-    count_fields = {
-        "active_paragraph_count",
-        "task_count",
-        "web_search_call_count",
-        "web_fetch_call_count",
-        "kb_call_count",
-        "structured_intent_call_count",
-        "structured_tool_call_count",
-        "judge_batch_count",
-        "gap_retrieval_count",
-        "web_candidate_count",
-        "kb_candidate_count",
-        "structured_candidate_count",
-        "candidate_count_before_dedup",
-        "candidate_count_after_dedup",
-        "candidate_count_before_judge",
-        "accepted_citation_count",
-        "citation_accepted_count",
-        "citation_degraded_count",
-        "citation_audit_count",
-        "retrieval_candidate_count",
-        "raw_citation_record_count",
-        "citation_with_task_ids_count",
-        "task_to_item_mapping_count",
-        "unmatched_citation_task_id_count",
-        "decision_supporting_citation_id_count",
-        "missing_supporting_source_id_count",
-        "mapped_source_count",
-        "admitted_citation_count",
-        "cache_hit_count",
-        "singleflight_hit_count",
-    }
-    for key, value in recovery_values.items():
-        if key in count_fields:
-            merged[key] = int(merged.get(key, 0)) + int(value or 0)
-        elif key in {
-            "warnings",
-            "errors",
-            "gap_retrieval_reasons",
-            "unmatched_citation_task_ids",
-            "missing_supporting_source_ids",
-        }:
-            merged[key] = list(dict.fromkeys([*(merged.get(key) or []), *(value or [])]))
-        elif isinstance(value, dict):
-            if key == "citation_rejection_reason_counts":
-                current = dict(merged.get(key) or {})
-                for reason, count in value.items():
-                    current[str(reason)] = int(current.get(str(reason), 0)) + int(count or 0)
-                merged[key] = current
-            else:
-                merged[key] = {**dict(merged.get(key) or {}), **value}
-        elif value not in (None, "", []):
-            merged[key] = value
-    return merged
-
-
-def _decision_apply_node(agents: Agents) -> NodeFn:
-    def decision_apply_node(state: PipelineState) -> dict[str, object]:
-        """裁决五合一节点（ADR-0017）。异常 → 覆盖范围内未判决节点置 error + 日志。
-
-        吃 ``citations`` 判 per-argument / per-hypothesis 终态、再按序调 merge/impact/
-        consistency 纯函数、整树写回 ``argument_tree``（单写者，故裁撤
-        ``argument_credibility`` partial channel）；终态化后的假说写回 ``hypotheses``
-        channel。整体异常时把 ``claim`` / ``evidence`` 范围内仍 ``unverified`` / ``pending``
-        的节点就地置 ``error``（PRD §13「目标节点置错误状态」），整树写入；``hypotheses``
-        保持 ``pending`` 不动（裁决失败不伪造终态）——下游 HITL-2 见 ``error`` 待决 → 原文
-        逐字节还原。
+        读 ``session_context.program_context`` + ``query_time_range`` + ``document_summary``
+        （文档摘要，供 LLM scenario 选择；缺省空串走规则式降级），调
+        ``agents.structured_prefetch`` 产 ``PrefetchOutcome``；``diagnostics`` 落
+        ``prefetch_diagnostics``。异常 / 降级 → 空列表（不阻塞后续流程）。
         """
 
-        argument_tree = state["argument_tree"]
-        hypotheses = state.get("hypotheses", {})
-        citations = state.get("citations", {})
-        decisions = state.get("evidence_decisions", {})
-        paragraph_list = state.get("paragraph_list", [])
-
-        def body() -> dict[str, object]:
-            outcome = agents.judgment(
-                argument_tree,
-                hypotheses,
-                citations,
-                decisions,
-                paragraph_list,
-            )
-            recovery_ids: list[str] = []
-            recovery_decision_count = 0
-            recovery_supported_count = 0
-            recovery_candidate_count = 0
-            recovery_raw_citation_record_count = 0
-            recovery_accepted_citation_count = 0
-            recovery_error: str | None = None
-            recovery_ms = 0
-            combined_citations = citations
-            combined_diagnostics = dict(state.get("retrieval_diagnostics") or {})
-            if (
-                agents.rewrite_recovery is not None
-                and not bool(state.get("rewrite_recovery_attempted", False))
-                and sum(len(rows) for rows in outcome.hypotheses.values()) > 0
-                and outcome.rewrite_eligibility_summary.eligible_paragraphs == 0
-            ):
-                recovery_ids = _select_rewrite_recovery_hypotheses(
-                    outcome.hypotheses,
-                    outcome.evidence_decisions,
-                )
-                if recovery_ids:
-                    recovery_started = perf_counter()
-                    try:
-                        recovery = agents.rewrite_recovery(
-                            argument_tree,
-                            outcome.hypotheses,
-                            state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
-                            state["session_context"],
-                            paragraph_list,
-                            recovery_ids,
-                        )
-                        combined_citations = _merge_citation_maps(citations, recovery.citations)
-                        combined_decisions = {
-                            **outcome.evidence_decisions,
-                            **recovery.decisions,
-                        }
-                        recovery_decision_count = len(recovery.decisions)
-                        recovery_candidate_count = recovery.diagnostics.retrieval_candidate_count
-                        recovery_raw_citation_record_count = (
-                            recovery.diagnostics.raw_citation_record_count
-                        )
-                        recovery_accepted_citation_count = (
-                            recovery.diagnostics.citation_accepted_count
-                        )
-                        outcome = agents.judgment(
-                            argument_tree,
-                            outcome.hypotheses,
-                            combined_citations,
-                            combined_decisions,
-                            paragraph_list,
-                        )
-                        recovery_supported_count = sum(
-                            decision.effective_verdict is EvidenceVerdict.SUPPORTED
-                            for item_id, decision in outcome.evidence_decisions.items()
-                            if item_id in set(recovery_ids)
-                        )
-                        combined_diagnostics = _merge_retrieval_diagnostics(
-                            combined_diagnostics,
-                            recovery.diagnostics,
-                        )
-                    except Exception as exc:  # noqa: BLE001 - one-shot recovery is fail-closed
-                        # Recovery is optional remediation, not permission to
-                        # discard the valid first-pass decision/apply result.
-                        # Keep the original INCONCLUSIVE outcome and make the
-                        # failed attempt explicit for API/WS/trace diagnostics.
-                        recovery_error = f"[rewrite_recovery] {type(exc).__name__}: {exc}"
-                        combined_diagnostics = dict(combined_diagnostics)
-                        combined_diagnostics["warnings"] = list(
-                            dict.fromkeys(
-                                [
-                                    *(combined_diagnostics.get("warnings") or []),
-                                    recovery_error,
-                                ]
-                            )
-                        )
-                    finally:
-                        recovery_ms = int((perf_counter() - recovery_started) * 1000)
-            patch: dict[str, object] = {
-                "argument_tree": outcome.argument_tree,
-                "hypotheses": outcome.hypotheses,
-                "citations": combined_citations,
-                "evidence_decisions": outcome.evidence_decisions,
-                "retrieval_diagnostics": combined_diagnostics,
-                "rewrite_eligibilities": outcome.rewrite_eligibilities,
-                "rewrite_eligibility_summary": outcome.rewrite_eligibility_summary,
-                "rewrite_recovery_attempted": bool(recovery_ids),
-                "rewrite_recovery_hypothesis_ids": recovery_ids,
-                "rewrite_recovery_decision_count": recovery_decision_count,
-                "rewrite_recovery_supported_count": recovery_supported_count,
-                "recovery_candidate_count": recovery_candidate_count,
-                "recovery_raw_citation_record_count": recovery_raw_citation_record_count,
-                "recovery_accepted_citation_count": recovery_accepted_citation_count,
-                "recovery_supported_decision_count": recovery_supported_count,
-                "timings_ms": {"recovery_ms": recovery_ms},
-            }
-            if recovery_error is not None:
-                patch["errors"] = [recovery_error]
-            return patch
-
-        return _guarded(
-            "decision_apply",
-            body,
-            lambda: {
-                "argument_tree": _mark_verify_scope_error(argument_tree, reason="decision_apply")
-            },
+        session_context = state.get("session_context")
+        program_context = (
+            session_context.program_context if session_context is not None else None
         )
-
-    return decision_apply_node
-
-
-def _hypothesis_propose_node(agents: Agents) -> NodeFn:
-    def hypothesis_propose_node(state: PipelineState) -> dict[str, object]:
-        """线路 2 · 开药（#5 · 重定义为仅 propose）。异常 → 记日志 + 无假设向前。
-
-        T-02：逐 argument 经 ``paragraph_id`` 从 ``paragraph_list`` 反查该段 ``original_content``
-        + ``summary`` 调 ``propose``（原文 / 摘要取自 ``paragraph_list``，不读 ``Argument`` 原文字段），
-        产 pending 假设 partial。开药不持有节点 ``status``（只产 ``candidate_hypotheses``），整体
-        异常即「本轮无假设」——不置节点 ``error``（避免覆盖体检判决），记日志、空 partial 向前。
-        """
-
-        argument_tree = state["argument_tree"]
-        paragraph_list = state.get("paragraph_list", [])
+        query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
+        job_id = session_context.session_id if session_context is not None else ""
+        document_summary = state.get("document_summary", "")
         started = perf_counter()
 
         def body() -> dict[str, object]:
-            propose = agents.hypothesis_propose
-            try:
-                parameters = signature(propose).parameters.values()
-                accepts_session_context = any(
-                    parameter.kind is Parameter.VAR_KEYWORD
-                    or parameter.name == "session_context"
-                    for parameter in parameters
-                )
-            except (TypeError, ValueError):
-                # Built-in/third-party callables rarely expose a signature;
-                # treat them as current-contract implementations.
-                accepts_session_context = True
-            kwargs = (
-                {"session_context": state.get("session_context")}
-                if accepts_session_context
-                else {}
+            outcome = agents.structured_prefetch(
+                program_context, query_time_range, job_id, document_summary
             )
-            outcome = propose(argument_tree, paragraph_list, **kwargs)
-            if isinstance(outcome, dict):
-                # Keep legacy test/integration adapters usable while the
-                # built-in adapter exposes the richer outcome contract.
-                return {
-                    "hypotheses": outcome,
-                    "hypothesis_generation_diagnostics": {
-                        "generated_external_hypothesis_count": sum(
-                            len(rows) for rows in outcome.values()
-                        ),
-                        "user_prompt_present": bool(
-                            getattr(
-                                state.get("session_context"), "user_prompt", ""
-                            )
-                        ),
-                    },
-                }
+            # 生成 valid_prefetch_ids（issue #23）
+            valid_prefetch_ids = frozenset(
+                snapshot.structured_result_id
+                for snapshot in outcome.snapshots
+                if snapshot.structured_result_id
+            )
             return {
-                "hypotheses": outcome.hypotheses,
-                "hypothesis_coverage_ledger": outcome.coverage_ledger,
-                "hypothesis_generation_diagnostics": outcome.diagnostics,
+                "prefetch_diagnostics": outcome.diagnostics,
+                "valid_prefetch_ids": valid_prefetch_ids,
+                # 预取快照落 channel 供 paragraph_planner 消费（issue #24 输入：
+                # 预取数据）；retrieval 节点后续会以其运行期快照覆盖本 channel。
+                "structured_snapshots": [
+                    snapshot.model_dump(mode="json") for snapshot in outcome.snapshots
+                ],
             }
 
         patch = _guarded(
-            "hypothesis_propose",
+            "structured_prefetch",
             body,
             lambda: {
-                "hypotheses": {},
-                "hypothesis_coverage_ledger": [],
-                "hypothesis_generation_diagnostics": {
-                    "generated_external_hypothesis_count": 0,
-                    "errors": ["HYPOTHESIS_STAGE_FAILED"],
+                "prefetch_diagnostics": {
+                    "degraded": True,
+                    "reason": "PREFETCH_STAGE_FAILED",
                 },
+                "valid_prefetch_ids": frozenset(),
+                "structured_snapshots": [],
             },
         )
         return {
             **patch,
-            "timings_ms": {"hypothesis_generation_ms": int((perf_counter() - started) * 1000)},
+            "timings_ms": {
+                "structured_prefetch_ms": int((perf_counter() - started) * 1000)
+            },
         }
 
-    return hypothesis_propose_node
+    return structured_prefetch_node
 
 
-def _retrieval_node(agents: Agents) -> NodeFn:
-    def retrieval_node(state: PipelineState) -> dict[str, object]:
-        """批量检索节点（PRD §8 / ADR-0017 / ADR-0026）。异常 → 降级空
-        citations + 日志、单向向前（PRD §13）。
+def _document_summarize_node(agents: Agents) -> NodeFn:
+    def document_summarize_node(state: PipelineState) -> dict[str, object]:
+        """文档摘要生成（issue #22）。
 
-        读 ``argument_tree`` + ``hypotheses`` + ``query_time_range`` + ``session_context`` +
-        ``paragraph_list``，调 ``agents.retrieval`` 批量检索、统一写回 ``citations`` channel
-        （单写者=retrieval、reducer=_merge_dict）。占位实现（``_stub_retrieval``）不联网、
-        返回空 citations；注入 ``retrieval_runtime`` 后为 vendored SearchAgent V12 真实后端
-        （``infra.retrieval`` 接口层不变）。检索 fn 异常即「本轮
-        无 citations」——不卡死，记日志、空 citations 向前，下游见无素材、不触达任何段，
-        终稿逐字节等于原文。
+        读 ``paragraph_list`` 调 ``agents.document_summarize`` 产文档摘要，
+        写入 ``document_summary`` state channel。异常 → 降级占位文本。
         """
-
-        argument_tree = state["argument_tree"]
-        hypotheses = state.get("hypotheses", {})
-        query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
-        session_context = state["session_context"]
         paragraph_list = state.get("paragraph_list", [])
-        return _guarded(
-            "retrieval",
-            lambda: _retrieval_outcome_patch(
-                agents.retrieval(
-                    argument_tree,
-                    hypotheses,
-                    query_time_range,
-                    session_context,
-                    paragraph_list,
-                )
-            ),
-            lambda: {
-                "citations": {},
-                "evidence_decisions": {},
-                "retrieval_diagnostics": {},
-            },
+        started = perf_counter()
+
+        def body() -> dict[str, object]:
+            summary = agents.document_summarize(paragraph_list)
+            return {"document_summary": summary}
+
+        patch = _guarded(
+            "document_summarize",
+            body,
+            lambda: {"document_summary": "[摘要生成失败]"},
         )
+        return {
+            **patch,
+            "timings_ms": {
+                "document_summarize_ms": int((perf_counter() - started) * 1000)
+            },
+        }
 
-    return retrieval_node
+    return document_summarize_node
 
 
-def _retrieval_outcome_patch(outcome: RetrievalOutcome) -> dict[str, object]:
-    """Split the report-level retrieval outcome into independent state channels."""
+def _internal_arithmetic_check_node(_agents: Agents) -> NodeFn:
+    def internal_arithmetic_check_node(state: PipelineState) -> dict[str, object]:
+        """段落级内部算术核验（issue #29 / #34）。
 
-    return {
-        "citations": outcome.citations,
-        "evidence_decisions": outcome.decisions,
-        "ai_search_bundles": outcome.ai_search_bundles,
-        "search_rewrite_decisions": outcome.search_rewrite_decisions,
-        "retrieval_diagnostics": outcome.diagnostics.model_dump(mode="json"),
-    }
+        在 paragraph_planner **之后**运行（issue #34 算术权责倒置）：裁决
+        planner 上报的疑似算术声明（``paragraph_arithmetic_claims`` channel，
+        确定性重算），关键词触发探测器保留为独立信号。``INCONSISTENT`` 段落
+        写入 ``arithmetic_errors`` channel，供 credibility_judge / rewrite
+        渲染真实错误详情。异常 → 降级空映射。
+        """
+        paragraph_list = state.get("paragraph_list", [])
+        suspected_claims = state.get("paragraph_arithmetic_claims", {})
+        started = perf_counter()
+
+        def body() -> dict[str, object]:
+            return {
+                "arithmetic_errors": check_internal_arithmetic(
+                    paragraph_list,
+                    suspected_claims=suspected_claims,
+                )
+            }
+
+        patch = _guarded(
+            "internal_arithmetic_check",
+            body,
+            lambda: {"arithmetic_errors": {}},
+        )
+        return {
+            **patch,
+            "timings_ms": {
+                "internal_arithmetic_check_ms": int((perf_counter() - started) * 1000)
+            },
+        }
+
+    return internal_arithmetic_check_node
+
+
+def _paragraph_planner_node(agents: Agents) -> NodeFn:
+    def paragraph_planner_node(state: PipelineState) -> dict[str, object]:
+        """段落改写规划（issue #24 / #34）。
+
+        读 ``paragraph_list`` + ``argument_tree`` + ``document_summary`` +
+        ``structured_snapshots`` + ``valid_prefetch_ids``，调
+        ``agents.paragraph_planner``，写入 ``paragraph_edit_points`` 与
+        ``paragraph_arithmetic_claims``（疑似算术声明，issue #34）。
+        异常 → 降级空映射（不阻塞后续流程）。
+        """
+        paragraph_list = state.get("paragraph_list", [])
+        argument_tree = state.get("argument_tree", [])
+        document_summary = state.get("document_summary", "[摘要生成失败]")
+        structured_snapshots = state.get("structured_snapshots", [])
+        valid_prefetch_ids = state.get("valid_prefetch_ids", frozenset())
+        started = perf_counter()
+
+        planner = agents.paragraph_planner or _stub_paragraph_planner
+
+        def body() -> dict[str, object]:
+            result = planner(
+                paragraph_records=paragraph_list,
+                argument_tree=argument_tree,
+                document_summary=document_summary,
+                structured_snapshots=structured_snapshots,
+                valid_prefetch_ids=valid_prefetch_ids,
+            )
+            return {
+                "paragraph_edit_points": result["edit_points"],
+                "paragraph_arithmetic_claims": result["suspected_arithmetic_claims"],
+            }
+
+        patch = _guarded(
+            "paragraph_planner",
+            body,
+            lambda: {"paragraph_edit_points": {}, "paragraph_arithmetic_claims": {}},
+        )
+        return {
+            **patch,
+            "timings_ms": {
+                "paragraph_planner_ms": int((perf_counter() - started) * 1000)
+            },
+        }
+
+    return paragraph_planner_node
+
+
+def _credibility_judge_node(agents: Agents) -> NodeFn:
+    def credibility_judge_node(state: PipelineState) -> dict[str, object]:
+        """可信度判断（issue #26）。
+
+        读 ``paragraph_list`` + ``paragraph_edit_points`` + ``ai_search_bundles`` +
+        ``document_summary``，调
+        ``agents.credibility_judge``，写入 ``credibility_judgments``。
+        异常 → 降级空映射。
+        """
+        paragraph_list = state.get("paragraph_list", [])
+        paragraph_edit_points = state.get("paragraph_edit_points", {})
+        ai_search_bundles = state.get("ai_search_bundles", {})
+        document_summary = state.get("document_summary", "[摘要生成失败]")
+        arithmetic_errors = state.get("arithmetic_errors", {})
+        started = perf_counter()
+
+        judge = agents.credibility_judge or _stub_credibility_judge
+
+        def body() -> dict[str, object]:
+            result = judge(
+                paragraph_records=paragraph_list,
+                paragraph_edit_points=paragraph_edit_points,
+                ai_search_bundles=ai_search_bundles,
+                document_summary=document_summary,
+                arithmetic_errors=arithmetic_errors,
+            )
+            return {"credibility_judgments": result}
+
+        patch = _guarded(
+            "credibility_judge",
+            body,
+            lambda: {"credibility_judgments": {}},
+        )
+        return {
+            **patch,
+            "timings_ms": {
+                "credibility_judge_ms": int((perf_counter() - started) * 1000)
+            },
+        }
+
+    return credibility_judge_node
 
 
 def _split_full_document_tasks(
@@ -1355,25 +1223,10 @@ def _split_full_document_tasks(
     external_tasks: dict[str, list[Hypothesis]] = {}
     for owner_id, rows in hypotheses.items():
         internal = [
-            row
-            for row in rows
-            if row.verification_route is not VerificationRoute.EXTERNAL_SEARCH
-            and row.contract is not None
-            and row.contract.admission_status
-            in {
-                HypothesisAdmissionStatus.ADMITTED,
-                HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
-            }
+            row for row in rows if row.verification_route is not VerificationRoute.EXTERNAL_SEARCH
         ]
         external = [
-            row
-            for row in rows
-            if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
-            and row.contract is not None
-            and row.contract.verification_route
-            is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
-            and row.contract.admission_status is HypothesisAdmissionStatus.ADMITTED
-            and not row.contract.conflicts
+            row for row in rows if row.verification_route is VerificationRoute.EXTERNAL_SEARCH
         ]
         if internal:
             internal_claims[owner_id] = internal
@@ -1518,18 +1371,16 @@ def _parallel_retrieval_outcome_patch(
 ) -> dict[str, object]:
     diagnostics = outcome.diagnostics.model_dump(mode="json")
     diagnostics["web_search_success_count"] = int(
-        diagnostics.get("web_search_success_count", 0)
+        diagnostics.get("web_search_success_count", diagnostics.get("ai_search_success_count", 0))
     )
-    diagnostics["web_search_call_count"] = int(
-        diagnostics.get("web_search_call_count", 0)
+    diagnostics["web_search_call_count"] = max(
+        int(diagnostics.get("web_search_call_count", 0)),
+        int(diagnostics["web_search_success_count"]),
     )
     return {
         "internal_claims": internal_claims,
         "external_search_tasks": external_search_tasks,
         "ai_search_bundles": outcome.ai_search_bundles,
-        # Retain legacy report channels only as raw retrieval compatibility
-        # data.  No retrieval-internal judgment output enters this graph.
-        "citations": outcome.citations,
         "evidence_decisions": outcome.decisions,
         "structured_snapshots": list(outcome.diagnostics.structured_snapshots),
         "retrieval_diagnostics": diagnostics,
@@ -1554,12 +1405,13 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
         query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
         session_context = state["session_context"]
         paragraph_list = state.get("paragraph_list", [])
-        if not external_tasks:
+        # Issue #25: 读取 paragraph_edit_points（新架构）
+        paragraph_edit_points = state.get("paragraph_edit_points", None)
+        if not external_tasks and not paragraph_edit_points:
             return {
                 "internal_claims": internal_claims,
                 "external_search_tasks": {},
                 "ai_search_bundles": {},
-                "citations": {},
                 "evidence_decisions": {},
                 "structured_snapshots": [],
                 "retrieval_diagnostics": {
@@ -1582,40 +1434,15 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
                     query_time_range,
                     session_context,
                     paragraph_list,
+                    paragraph_edit_points,
                 )
             except Exception as exc:  # noqa: BLE001
                 raise RetrievalFlowError(
                     f"parallel_retrieval failed: {type(exc).__name__}: {exc}"
                 ) from exc
-            retrieval_diagnostics = outcome.diagnostics.model_dump(mode="json")
-            expected_task_ids = {
-                task.hypothesis_id
-                for tasks in external_tasks.values()
-                for task in tasks
-            }
-            dispatch_task_ids = {
-                str(row.get("task_id") or row.get("item_id") or "")
-                for row in retrieval_diagnostics.get("query_handoff_ledger") or []
-                if isinstance(row, dict)
-            }
-            retrieval_outcome_task_ids = {
-                str(row.get("task_id") or row.get("item_id") or "")
-                for row in retrieval_diagnostics.get(
-                    "external_task_retrieval_outcomes"
-                )
-                or []
-                if isinstance(row, dict)
-            }
-            terminal_no_candidate_signal = bool(
-                expected_task_ids
-                and expected_task_ids.issubset(dispatch_task_ids)
-                and expected_task_ids.issubset(retrieval_outcome_task_ids)
-            )
             has_retrieval_signal = bool(
                 outcome.ai_search_bundles
-                or outcome.citations
                 or outcome.diagnostics.structured_snapshots
-                or terminal_no_candidate_signal
             )
             if external_tasks and not has_retrieval_signal:
                 raise RetrievalFlowError(
@@ -1628,7 +1455,7 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
                 external_search_tasks=external_tasks,
             )
             elapsed_ms = int((perf_counter() - started) * 1000)
-            diagnostics = dict(patch["retrieval_diagnostics"])
+            diagnostics = cast(dict[str, Any], patch["retrieval_diagnostics"])
             diagnostics["parallel_retrieval_ms"] = elapsed_ms
             patch["retrieval_diagnostics"] = diagnostics
             patch["timings_ms"] = {
@@ -1644,7 +1471,7 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
     return parallel_retrieval_node
 
 
-def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
+def _paragraph_judgment_node(agents: Agents) -> NodeFn:
     """Aggregate once per paragraph; this node never produces prose."""
 
     def paragraph_judgment_node(state: PipelineState) -> dict[str, object]:
@@ -1659,19 +1486,21 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
                 structured_snapshots=state.get("structured_snapshots", []),
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+                paragraph_edit_points=state.get("paragraph_edit_points"),
+                credibility_judgments=state.get("credibility_judgments"),
             )
             actionable_internal_item_ids = {
                 item_id
                 for decision in decisions.values()
-                if decision.rewrite_required
+                if decision.rewrite_type is not None
                 for item_id in decision.internal_claim_ids
             }
             actionable_external_item_ids = {
-                action.origin_task_id
+                item_id
                 for decision in decisions.values()
-                if decision.rewrite_required
-                for action in decision.actions
-                if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
+                if decision.rewrite_type is not None
+                and bool(decision.source_ids or decision.structured_result_ids)
+                for item_id in decision.external_task_ids
             }
             provisional_results = list(state.get("structured_snapshots", []))
             selected_result_ids = list(
@@ -1735,6 +1564,11 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
                 for paragraph in state.get("paragraph_list", [])
             }
             finalized_decisions: dict[str, ParagraphJudgmentDecision] = {}
+            # issue #21 拓扑下 credibility_judge 已带 citation 白名单完成质量
+            # 闸门，judgment 的裁决不再依赖 legacy 结构化结果持久化；只有
+            # legacy hypothesis 路径（credibility_judgments 缺失）才执行
+            # 「证据型裁决但证据未持久化 → 降级」守卫。
+            legacy_persistence_gate = not state.get("credibility_judgments")
             for paragraph_id, decision in decisions.items():
                 surviving_ids = [
                     result_id
@@ -1751,7 +1585,8 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
                     },
                 }
                 if (
-                    decision.rewrite_type
+                    legacy_persistence_gate
+                    and decision.rewrite_type
                     in {
                         ParagraphJudgmentRewriteType.FACT_CORRECTION,
                         ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
@@ -1827,13 +1662,13 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
             surviving_actionable_item_ids = {
                 item_id
                 for decision in decisions.values()
-                if decision.rewrite_required
+                if decision.rewrite_type is not None
                 for item_id in (
                     *decision.internal_claim_ids,
                     *(
-                        action.origin_task_id
-                        for action in decision.actions
-                        if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
+                        decision.external_task_ids
+                        if decision.source_ids or decision.structured_result_ids
+                        else []
                     ),
                 )
             }
@@ -1854,23 +1689,6 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
             actionable_item_ids = (
                 actionable_internal_item_ids | actionable_external_item_ids
             )
-            external_outcome_ids = {
-                task_id
-                for decision in decisions.values()
-                for task_id in decision.external_task_outcomes
-            }
-            external_action_ids = [
-                action.origin_task_id
-                for decision in decisions.values()
-                for action in decision.actions
-                if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
-            ]
-            expected_external_ids = {
-                task.hypothesis_id
-                for rows in state.get("external_search_tasks", {}).values()
-                for task in rows
-            }
-            external_planned_ids = set(external_action_ids)
             elapsed_ms = int((perf_counter() - started) * 1000)
             retrieval_diagnostics = dict(state.get("retrieval_diagnostics", {}))
             structured_warnings = list(persistence.get("warnings") or [])
@@ -1886,10 +1704,10 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
                     "judgment_decision_count": len(decisions),
                     "judgment_call_count": len(decisions),
                     "judgment_keep_count": sum(
-                        not decision.rewrite_required for decision in decisions.values()
+                        decision.rewrite_type is None for decision in decisions.values()
                     ),
                     "judgment_rewrite_count": sum(
-                        decision.rewrite_required for decision in decisions.values()
+                        decision.rewrite_type is not None for decision in decisions.values()
                     ),
                     "actionable_internal_item_count": len(
                         actionable_internal_item_ids
@@ -1897,19 +1715,8 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
                     "actionable_external_item_count": len(
                         actionable_external_item_ids
                     ),
-                    "external_task_outcome_count": len(external_outcome_ids),
-                    "external_task_action_count": len(external_action_ids),
-                    "external_task_applied_or_planned_count": len(
-                        external_planned_ids
-                    ),
-                    "external_task_drop_count": len(
-                        expected_external_ids - external_planned_ids
-                    ),
-                    "external_task_dropped_ids": sorted(
-                        expected_external_ids - external_planned_ids
-                    ),
                     "actionable_item_to_rewrite_paragraph_count": sum(
-                        decision.rewrite_required
+                        (decision.rewrite_type is not None)
                         and bool(
                             set(decision.internal_claim_ids)
                             | set(decision.external_task_ids)
@@ -1923,36 +1730,6 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
                         "HYPOARGUS_JUDGMENT_CONCURRENCY"
                     ),
                     "judgment_ms": elapsed_ms,
-                    **{
-                        field: sum(
-                            int(decision.metadata.get(field, 0) or 0)
-                            for decision in decisions.values()
-                        )
-                        for field in (
-                            "query_restatement_used_as_evidence_count",
-                            "scope_mismatch_used_as_writable_count",
-                            "scope_mismatch_citation_obligation_count",
-                            "ungrounded_external_claim_used_count",
-                            "judgment_problem_pass_conflict_count",
-                            "evidence_action_conflict_count",
-                            "external_factual_action_missing_url_count",
-                            "external_factual_action_count",
-                        )
-                    },
-                    "grounded_external_task_count": len(
-                        {
-                            task_id
-                            for decision in decisions.values()
-                            for task_id in decision.metadata.get(
-                                "grounded_external_task_ids", []
-                            )
-                        }
-                    ),
-                    "citation_obligation_count": sum(
-                        len(decision.semantic_contract.plan.citation_obligations)
-                        for decision in decisions.values()
-                        if decision.semantic_contract is not None
-                    ),
                     "structured_judgment_selected_count": int(
                         persistence.get("selected_count", len(selected_result_ids))
                     ),
@@ -1995,241 +1772,6 @@ def _legacy_paragraph_judgment_node_non_authoritative(agents: Agents) -> NodeFn:
     return paragraph_judgment_node
 
 
-def _paragraph_judgment_node(agents: Agents) -> NodeFn:
-    """Invoke paragraph-wide LLM Judgment and project only deterministic metadata."""
-
-    def paragraph_judgment_node(state: PipelineState) -> dict[str, object]:
-        if agents.paragraph_judgment is None:
-            raise RuntimeError("production paragraph Judgment capability is required")
-        started = perf_counter()
-        decisions = agents.paragraph_judgment(
-            paragraph_list=state.get("paragraph_list", []),
-            internal_claims=state.get("internal_claims", {}),
-            external_search_tasks=state.get("external_search_tasks", {}),
-            ai_search_bundles=state.get("ai_search_bundles", {}),
-            structured_snapshots=state.get("structured_snapshots", []),
-            session_context=state["session_context"],
-            query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
-        )
-
-        selected_result_ids = list(
-            dict.fromkeys(
-                result_id
-                for decision in decisions.values()
-                for result_id in decision.structured_result_ids
-            )
-        )
-        persistence: dict[str, Any] = {
-            "selected_count": len(selected_result_ids),
-            "attempt_count": 0,
-            "success_count": 0,
-            "failure_count": 0,
-            "final_snapshots": [],
-            "warnings": [],
-        }
-        if selected_result_ids:
-            if agents.structured_selection_persist is None:
-                persistence.update(
-                    {
-                        "attempt_count": len(selected_result_ids),
-                        "failure_count": len(selected_result_ids),
-                        "warnings": [
-                            f"STRUCTURED_REDIS_NOT_CONFIGURED:{result_id}"
-                            for result_id in selected_result_ids
-                        ],
-                    }
-                )
-            else:
-                try:
-                    persistence = agents.structured_selection_persist(
-                        job_id=str(state["session_context"].session_id),
-                        provisional_results=list(state.get("structured_snapshots", [])),
-                        selected_result_ids=selected_result_ids,
-                    )
-                except Exception as exc:  # persistence is not semantic Judgment
-                    persistence.update(
-                        {
-                            "attempt_count": len(selected_result_ids),
-                            "failure_count": len(selected_result_ids),
-                            "warnings": [
-                                f"STRUCTURED_REDIS_WRITE_FAILED:{result_id}:{type(exc).__name__}"
-                                for result_id in selected_result_ids
-                            ],
-                        }
-                    )
-
-        expected_internal_ids = {
-            item.hypothesis_id
-            for rows in state.get("internal_claims", {}).values()
-            for item in rows
-        }
-        expected_external_ids = {
-            item.hypothesis_id
-            for rows in state.get("external_search_tasks", {}).values()
-            for item in rows
-        }
-        non_executable_internal_ids = {
-            str(item_id)
-            for decision in decisions.values()
-            for item_id in (
-                decision.metadata.get("non_executable_internal_claim_ids") or []
-            )
-            if item_id
-        }
-        actionable_internal_ids = (
-            expected_internal_ids - non_executable_internal_ids
-        )
-        represented_item_ids = {
-            str(item_id)
-            for decision in decisions.values()
-            for item_id in dict(decision.metadata.get("item_ref_map") or {}).values()
-        }
-        external_outcome_ids = {
-            task_id
-            for decision in decisions.values()
-            for task_id in decision.external_task_outcomes
-        }
-        external_action_ids = [
-            action.origin_task_id
-            for decision in decisions.values()
-            for action in decision.actions
-            if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
-        ]
-        final_snapshots = list(persistence.get("final_snapshots") or [])
-        elapsed_ms = int((perf_counter() - started) * 1000)
-        retrieval_diagnostics = dict(state.get("retrieval_diagnostics", {}))
-        structured_warnings = list(persistence.get("warnings") or [])
-        rejected_judgments = {
-            paragraph_id: {
-                "code": str(
-                    decision.metadata.get("judgment_contract_error_code") or ""
-                ),
-                "detail": str(
-                    decision.metadata.get("judgment_contract_error_detail") or ""
-                ),
-                "llm_reported_decision": str(
-                    decision.metadata.get("llm_reported_decision") or ""
-                ),
-            }
-            for paragraph_id, decision in decisions.items()
-            if decision.metadata.get("judgment_contract_rejected")
-        }
-        retrieval_diagnostics.update(
-            {
-                "internal_claim_count": len(expected_internal_ids),
-                "external_search_task_count": len(expected_external_ids),
-                "judgment_decision_count": len(decisions),
-                "judgment_call_count": len(decisions),
-                "judgment_keep_count": sum(
-                    decision.decision is ParagraphJudgmentDecisionKind.KEEP
-                    and not decision.metadata.get("judgment_contract_rejected")
-                    for decision in decisions.values()
-                ),
-                "judgment_rewrite_count": sum(
-                    decision.rewrite_required for decision in decisions.values()
-                ),
-                "judgment_contract_rejected_count": len(rejected_judgments),
-                "judgment_contract_rejected_paragraph_ids": list(
-                    rejected_judgments
-                ),
-                "judgment_contract_rejections": rejected_judgments,
-                "actionable_internal_item_count": len(actionable_internal_ids),
-                "non_executable_internal_diagnostic_count": len(
-                    non_executable_internal_ids
-                ),
-                "actionable_external_item_count": len(expected_external_ids),
-                "external_task_outcome_count": len(external_outcome_ids),
-                "external_task_action_count": len(external_action_ids),
-                "evidence_bundle_count": len(
-                    state.get("ai_search_bundles", {})
-                ),
-                "evidence_bundle_source_count": sum(
-                    len(bundle.sources)
-                    for bundle in state.get("ai_search_bundles", {}).values()
-                ),
-                "evidence_bundle_unique_url_count": len(
-                    {
-                        str(source.url or "").strip()
-                        for bundle in state.get("ai_search_bundles", {}).values()
-                        for source in bundle.sources
-                        if str(source.url or "").strip()
-                    }
-                ),
-                "verified_claim_count_visible_to_judgment": sum(
-                    len(bundle.verified_packet.claims)
-                    for bundle in state.get("ai_search_bundles", {}).values()
-                    if bundle.verified_packet is not None
-                ),
-                "hypothesis_coverage_ledger": [
-                    row.model_dump(mode="json")
-                    if hasattr(row, "model_dump")
-                    else dict(row)
-                    for row in state.get("hypothesis_coverage_ledger", [])
-                ],
-                # A task-level LLM item decision, not a Python-forced Action,
-                # is the new no-drop unit.
-                "external_task_applied_or_planned_count": len(external_outcome_ids),
-                "external_task_drop_count": len(
-                    expected_external_ids - external_outcome_ids
-                ),
-                "external_task_dropped_ids": sorted(
-                    expected_external_ids - external_outcome_ids
-                ),
-                "actionable_item_to_rewrite_paragraph_count": sum(
-                    decision.rewrite_required
-                    and bool(decision.internal_claim_ids or decision.external_task_ids)
-                    for decision in decisions.values()
-                ),
-                "judgment_actionable_item_drop_count": len(
-                    (actionable_internal_ids | expected_external_ids)
-                    - represented_item_ids
-                ),
-                "judgment_max_concurrency": _configured_concurrency(
-                    "HYPOARGUS_JUDGMENT_CONCURRENCY"
-                ),
-                "judgment_ms": elapsed_ms,
-                "citation_obligation_count": sum(
-                    len(decision.semantic_contract.plan.citation_obligations)
-                    for decision in decisions.values()
-                    if decision.semantic_contract is not None
-                ),
-                "structured_judgment_selected_count": int(
-                    persistence.get("selected_count", len(selected_result_ids))
-                ),
-                "structured_redis_write_attempt_count": int(
-                    persistence.get("attempt_count", 0)
-                ),
-                "structured_redis_write_success_count": int(
-                    persistence.get("success_count", 0)
-                ),
-                "structured_redis_write_failure_count": int(
-                    persistence.get("failure_count", 0)
-                ),
-                "structured_final_snapshot_count": len(final_snapshots),
-                "structured_snapshot_count": len(final_snapshots),
-                "structured_snapshots": final_snapshots,
-                "warnings": list(
-                    dict.fromkeys(
-                        [
-                            *list(retrieval_diagnostics.get("warnings") or []),
-                            *structured_warnings,
-                        ]
-                    )
-                ),
-            }
-        )
-        timings = dict(state.get("timings_ms", {}))
-        timings["judgment_ms"] = elapsed_ms
-        return {
-            "judgment_decisions": decisions,
-            "structured_snapshots": final_snapshots,
-            "retrieval_diagnostics": retrieval_diagnostics,
-            "timings_ms": timings,
-        }
-
-    return paragraph_judgment_node
-
-
 def _rewrite_node(agents: Agents) -> NodeFn:
     """The only full-document prose generation node (one call per paragraph)."""
 
@@ -2240,90 +1782,21 @@ def _rewrite_node(agents: Agents) -> NodeFn:
             started = perf_counter()
             decisions = state.get("judgment_decisions", {})
             paragraph_list = state.get("paragraph_list", [])
-            rewrite_kwargs: dict[str, Any] = dict(
+            outcome = rewrite(
                 decisions=decisions,
                 paragraph_list=paragraph_list,
                 argument_tree=state.get("argument_tree", []),
                 ai_search_bundles=state.get("ai_search_bundles", {}),
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+                paragraph_edit_points=state.get("paragraph_edit_points"),
+                credibility_judgments=state.get("credibility_judgments"),
+                arithmetic_errors=state.get("arithmetic_errors"),
             )
-            parameters = signature(rewrite).parameters.values()
-            accepts_extra = any(
-                parameter.kind is Parameter.VAR_KEYWORD for parameter in parameters
-            )
-            parameter_names = {parameter.name for parameter in parameters}
-            if accepts_extra or "external_search_tasks" in parameter_names:
-                rewrite_kwargs["external_search_tasks"] = state.get(
-                    "external_search_tasks", {}
-                )
-            if accepts_extra or "evidence_repair" in parameter_names:
-                rewrite_kwargs["evidence_repair"] = agents.rewrite_recovery
-            outcome = rewrite(**rewrite_kwargs)
-            outcome = ensure_zero_drop_rewrites(
-                outcome,
-                decisions=decisions,
-                paragraph_list=paragraph_list,
-            )
+            # No ensure_zero_drop_rewrites call (issue #14): empty output → KEEP, not secret backfill.
             elapsed_ms = int((perf_counter() - started) * 1000)
             diagnostics = dict(state.get("retrieval_diagnostics", {}))
             diagnostics.update(outcome.diagnostics)
-            hypothesis_rows = [
-                hypothesis
-                for rows in state.get("hypotheses", {}).values()
-                for hypothesis in rows
-            ]
-            paragraph_count = len(paragraph_list)
-            hypothesis_paragraph_ids = {
-                str(hypothesis.paragraph_id)
-                for hypothesis in hypothesis_rows
-                if getattr(hypothesis, "paragraph_id", None)
-            }
-            external_hypotheses = [
-                hypothesis
-                for hypothesis in hypothesis_rows
-                if hypothesis.verification_route is VerificationRoute.EXTERNAL_SEARCH
-            ]
-            internal_hypotheses = [
-                hypothesis
-                for hypothesis in hypothesis_rows
-                if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH
-            ]
-            # Project the real upstream counts into the public diagnostics
-            # channel.  RewriteLoop historically overwrote these fields with
-            # zero defaults, which made a healthy Hypothesis→Search handoff
-            # appear empty in API metrics and audit reports.
-            diagnostics.update(
-                {
-                    "generated_hypothesis_count": len(hypothesis_rows),
-                    "generated_external_hypothesis_count": len(external_hypotheses),
-                    "generated_internal_hypothesis_count": len(internal_hypotheses),
-                    "generated_hypothesis_paragraph_count": len(hypothesis_paragraph_ids),
-                    "hypothesis_paragraph_coverage": (
-                        len(hypothesis_paragraph_ids) / paragraph_count
-                        if paragraph_count
-                        else 0.0
-                    ),
-                    "searched_hypothesis_count": sum(
-                        len(rows)
-                        for rows in state.get("external_search_tasks", {}).values()
-                    ),
-                    "internally_verified_hypothesis_count": sum(
-                        len(rows) for rows in state.get("internal_claims", {}).values()
-                    ),
-                    "judged_hypothesis_count": len(
-                        {
-                            task_id
-                            for decision in decisions.values()
-                            for task_id in decision.external_task_outcomes
-                        }
-                    ),
-                    "external_task_planned_count": sum(
-                        len(rows)
-                        for rows in state.get("external_search_tasks", {}).values()
-                    ),
-                }
-            )
             diagnostics.update(
                 {
                     "user_prompt_present": bool(
@@ -2337,15 +1810,15 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                     ),
                     "judgment_decision_count": len(decisions),
                     "rewrite_required_paragraph_count": sum(
-                        int(value.rewrite_required) for value in decisions.values()
+                        int(value.rewrite_type is not None) for value in decisions.values()
                     ),
                     "external_evidence_rewrite_count": sum(
-                        value.rewrite_required
+                        (value.rewrite_type is not None)
                         and bool(value.source_ids or value.structured_result_ids)
                         for value in decisions.values()
                     ),
                     "internal_claim_rewrite_count": sum(
-                        value.rewrite_required
+                        (value.rewrite_type is not None)
                         and bool(value.internal_claim_ids)
                         and not bool(value.source_ids or value.structured_result_ids)
                         for value in decisions.values()
@@ -2356,13 +1829,9 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                     "internal_claim_count": sum(
                         len(rows) for rows in state.get("internal_claims", {}).values()
                     ),
-                    "repair_call_count": int(
-                        outcome.diagnostics.get("rewrite_repair_call_count", 0)
-                    ),
+                    "repair_call_count": 0,
                     "legacy_draft_call_count": 0,
-                    "action_executor_call_count": int(
-                        outcome.diagnostics.get("action_executor_call_count", 0)
-                    ),
+                    "action_executor_call_count": 0,
                     "safe_editorial_call_count": 0,
                     "unified_first_apply_count": 0,
                     "rewrite_ms": elapsed_ms,
@@ -2376,55 +1845,33 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                     key: value.model_dump(mode="json")
                     for key, value in outcome.rewrite_metadata.items()
                 },
-                "semantic_revision_contracts": {
-                    key: value.semantic_contract.model_dump(mode="json")
-                    for key, value in outcome.rewrite_metadata.items()
-                    if value.semantic_contract is not None
-                },
-                "rewrite_route": dict(outcome.rewrite_route),
-                "validation_route": dict(outcome.validation_route),
-                "repair_reason_codes": dict(outcome.repair_reason_codes),
-                "repair_action_ids": dict(outcome.repair_action_ids),
-                "repair_origin_task_ids": dict(outcome.repair_origin_task_ids),
-                "rewrite_repair_attempt_count": outcome.rewrite_repair_attempt_count,
-                "evidence_repair_attempt_count": outcome.evidence_repair_attempt_count,
                 "rewrite_diagnostics": diagnostics,
                 "timings_ms": timings,
             }
             if outcome.errors:
                 patch["errors"] = list(outcome.errors)
-            if outcome.recovered_citations:
-                patch["citations"] = dict(outcome.recovered_citations)
             return patch
 
         def zero_drop_fallback() -> dict[str, object]:
-            decisions = state.get("judgment_decisions", {})
-            paragraph_list = state.get("paragraph_list", [])
-            outcome = ensure_zero_drop_rewrites(
-                ParagraphRewriteOutcome(
-                    diagnostics={
-                        "rewrite_llm_call_count": 0,
-                        "rewrite_call_count": 0,
-                        "rewrite_success_count": 0,
-                        "rewrite_validation_rejection_count": 0,
-                        "rewrite_result_drop_count": 0,
-                        "rewrite_fallback_count": 0,
-                        "rewrite_validator_warning_count": 0,
-                        "rewrite_candidate_corrected_count": 0,
-                        "rewrite_candidate_preserved_after_warning_count": 0,
-                        "rewrite_zero_drop_invariant_violation_count": 0,
-                    }
-                ),
-                decisions=decisions,
-                paragraph_list=paragraph_list,
+            # Empty outcome — no secret punctuation fallback (issue #14).
+            # Paragraphs without a proposal remain as KEEP (not in proposed_rewrites).
+            outcome = ParagraphRewriteOutcome(
+                diagnostics={
+                    "rewrite_llm_call_count": 0,
+                    "rewrite_call_count": 0,
+                    "rewrite_success_count": 0,
+                    "rewrite_validation_rejection_count": 0,
+                    "rewrite_result_drop_count": 0,
+                    "rewrite_fallback_count": 0,
+                    "rewrite_validator_warning_count": 0,
+                    "rewrite_candidate_corrected_count": 0,
+                    "rewrite_candidate_preserved_after_warning_count": 0,
+                    "rewrite_zero_drop_invariant_violation_count": 0,
+                }
             )
             diagnostics = {
                 **dict(state.get("retrieval_diagnostics", {})),
                 **outcome.diagnostics,
-            }
-            hard_routes = {
-                paragraph_id: "HARD_ERROR"
-                for paragraph_id in outcome.rewrite_metadata
             }
             return {
                 "proposed_rewrites": outcome.proposed_rewrites,
@@ -2432,20 +1879,6 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                     key: value.model_dump(mode="json")
                     for key, value in outcome.rewrite_metadata.items()
                 },
-                "rewrite_route": hard_routes,
-                "validation_route": hard_routes,
-                "repair_reason_codes": {
-                    paragraph_id: ["ASSEMBLY_MISSING_REWRITE_RESULT"]
-                    for paragraph_id in outcome.rewrite_metadata
-                },
-                "repair_action_ids": {},
-                "repair_origin_task_ids": {
-                    paragraph_id: list(decisions[paragraph_id].external_task_ids)
-                    for paragraph_id in outcome.rewrite_metadata
-                    if paragraph_id in decisions
-                },
-                "rewrite_repair_attempt_count": 0,
-                "evidence_repair_attempt_count": 0,
                 "rewrite_diagnostics": diagnostics,
             }
 
@@ -2503,7 +1936,18 @@ def _hitl2_node(agents: Agents) -> NodeFn:
         proposed_rewrites = state.get("proposed_rewrites", {})
 
         def body() -> dict[str, object]:
-            confirmation = agents.hitl2(original_paragraphs, proposed_rewrites)
+            # Issue #27: 传入 edit_point 数据以支持细粒度展示
+            paragraph_edit_points = state.get("paragraph_edit_points")
+            credibility_judgments = state.get("credibility_judgments")
+            ai_search_bundles = state.get("ai_search_bundles")
+
+            confirmation = agents.hitl2(
+                original_paragraphs,
+                proposed_rewrites,
+                paragraph_edit_points=paragraph_edit_points,
+                credibility_judgments=credibility_judgments,
+                ai_search_bundles=ai_search_bundles,
+            )
             return {"final_document": confirmation.final_document}
 
         return _guarded(
@@ -2518,228 +1962,6 @@ def _hitl2_node(agents: Agents) -> NodeFn:
         )
 
     return hitl2_node
-
-
-def _rewrite_loop_node(agents: Agents) -> NodeFn:
-    def rewrite_loop_node(state: PipelineState) -> dict[str, object]:
-        """逐段重写提议（#10·ADR-0017）。异常 → 降级空 proposed_rewrites + 日志、
-        单向向前（PRD §13）。
-
-        T-02：读 ``paragraph_list``（段落聚合根），逐段按 ``argument_tree_ids`` 正向解析节点、
-        取该段 ``original_content`` 调 ``agents.rewrite_loop``——不再反向 join
-        ``Argument.paragraph_id`` / 读 ``Argument.content``。读 ``argument_tree``（触达判定：
-        段内有 supported 假说 / 命中 citations）+ ``citations`` + ``paragraph_list`` + 贯穿背景
-        （``session_context`` / ``query_time_range``），写回 ``proposed_rewrites`` channel
-        （单写者=rewrite_loop、读者=hitl2、reducer=_merge_dict）。per-段 LLM 失败由
-        :func:`agents.rewrite_loop.propose_rewrites` 捕获、记入 ``outcome.errors``（该段省略、
-        回退原文）；整体异常 → ``_guarded`` 降级空 proposed_rewrites + 日志向前——
-        rewrite_loop **不碰 ``argument_tree``**（信号在 errors channel、不写树）。
-        """
-
-        argument_tree = state["argument_tree"]
-        citations = state.get("citations", {})
-        evidence_decisions = state.get("evidence_decisions", {})
-        ai_search_bundles = state.get("ai_search_bundles", {})
-        search_rewrite_decisions = state.get("search_rewrite_decisions", {})
-        rewrite_eligibilities = state.get("rewrite_eligibilities", [])
-        paragraph_list = state.get("paragraph_list", [])
-        session_context = state["session_context"]
-        query_time_range = state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE)
-
-        def body() -> dict[str, object]:
-            outcome = agents.rewrite_loop(
-                argument_tree,
-                citations,
-                evidence_decisions,
-                ai_search_bundles,
-                search_rewrite_decisions,
-                paragraph_list,
-                session_context,
-                query_time_range,
-                rewrite_eligibilities=rewrite_eligibilities,
-            )
-            diagnostics = outcome.model_dump(mode="json")
-            # Retrieval and rewrite diagnostics answer different questions.
-            # Carry the ID/citation funnel into the rewrite node output so a
-            # zero-rewrite run can be located without correlating two panels.
-            retrieval_diagnostics = dict(state.get("retrieval_diagnostics") or {})
-            hypothesis_generation_diagnostics = dict(
-                state.get("hypothesis_generation_diagnostics") or {}
-            )
-            diagnostics["hypothesis_generation_diagnostics"] = (
-                hypothesis_generation_diagnostics
-            )
-            for field in (
-                "retrieval_candidate_count",
-                "raw_citation_record_count",
-                "citation_with_task_ids_count",
-                "task_to_item_mapping_count",
-                "unmatched_citation_task_id_count",
-                "unmatched_citation_task_ids",
-                "decision_supporting_citation_id_count",
-                "missing_supporting_source_id_count",
-                "missing_supporting_source_ids",
-                "citation_accepted_count",
-                "citation_degraded_count",
-                "citation_rejection_reason_counts",
-                "citation_audit_count",
-                "accepted_citation_count",
-                "mapped_source_count",
-                "admitted_citation_count",
-            ):
-                diagnostics[field] = retrieval_diagnostics.get(
-                    field,
-                    []
-                    if field.endswith("_ids")
-                    else {}
-                    if field.endswith("_counts")
-                    else 0,
-                )
-            for field in (
-                "eligible_argument_count",
-                "argument_proposal_attempted_count",
-                "argument_proposal_raw_count",
-                "argument_proposal_accepted_count",
-                "argument_proposal_error_count",
-                "paragraph_proposal_attempted_count",
-                "paragraph_proposal_llm_accepted_count",
-                "paragraph_rule_fallback_count",
-                "paragraph_rule_primary_fallback_count",
-                "content_paragraph_count",
-                "total_paragraph_count",
-                "target_min_count",
-                "target_max_count",
-                "target_count",
-                "target_external_hypothesis_count",
-                "primary_hypothesis_count",
-                "primary_external_hypothesis_count",
-                "primary_eligible_paragraph_count",
-                "primary_covered_paragraph_count",
-                "primary_uncovered_paragraph_count",
-                "primary_uncovered_paragraph_ids",
-                "primary_uncovered_reasons",
-                "alternative_external_hypothesis_count",
-                "generated_external_hypothesis_count",
-                "generated_external_hypothesis_paragraph_count",
-                "generated_internal_hypothesis_count",
-                "generated_internal_hypothesis_paragraph_count",
-                "proposal_rejection_reason_counts",
-                "proposal_candidate_count",
-                "candidate_count",
-                "atomic_candidate_count",
-                "atomic_candidate_created_count",
-                "relation_preserved_candidate_count",
-                "relation_lost_candidate_count",
-                "keyword_only_candidate_count",
-                "internal_candidate_count",
-                "external_candidate_count",
-                "multi_intent_candidate_count",
-                "multi_intent_split_success_count",
-                "multi_intent_split_failure_count",
-                "internal_atomic_candidate_count",
-                "external_atomic_candidate_count",
-                "no_actionable_candidate_count",
-                "invalid_atomic_candidate_count",
-                "invalid_candidate_count",
-                "raw_query_rejection_count",
-                "html_query_rejection_count",
-                "writing_instruction_query_rejection_count",
-                "predecided_answer_rejection_count",
-                "hypothesis_candidate_count",
-                "internal_hypothesis_count",
-                "external_hypothesis_candidate_count",
-                "external_hypothesis_admitted_count",
-                "external_hypothesis_rejected_count",
-                "external_hypothesis_admission_rate",
-                "external_contract_count",
-                "external_hypotheses_per_eligible_paragraph",
-                "paragraph_external_coverage_rate",
-                "paragraph_with_internal_contract_count",
-                "paragraph_with_external_contract_count",
-                "paragraph_with_mixed_contract_count",
-                "paragraph_no_actionable_defect_count",
-                "paragraph_invalid_unrecoverable_count",
-                "paragraph_unclassified_count",
-                "paragraph_no_candidate_count",
-                "paragraph_no_actionable_count",
-                "paragraph_invalid_count",
-                "paragraph_resolution_reasons",
-                "hypothesis_external_recall_collapse_count",
-                "no_actionable_defect_count",
-                "invalid_hypothesis_count",
-                "hypothesis_rerouted_to_internal_count",
-                "query_raw_copy_rejection_count",
-                "query_html_rejection_count",
-                "query_writing_instruction_rejection_count",
-                "query_multi_intent_rejection_count",
-                "missing_verification_question_count",
-                "missing_scope_constraint_count",
-                "missing_outcome_action_count",
-                "hypothesis_contract_pass_count",
-            ):
-                if field in hypothesis_generation_diagnostics:
-                    diagnostics[field] = hypothesis_generation_diagnostics[field]
-            diagnostics["hypothesis_generation_errors"] = list(
-                hypothesis_generation_diagnostics.get("errors") or []
-            )
-
-            diagnostics.update(
-                {
-                    "rewrite_recovery_attempted": bool(
-                        state.get("rewrite_recovery_attempted", False)
-                    ),
-                    "rewrite_recovery_hypothesis_ids": list(
-                        state.get("rewrite_recovery_hypothesis_ids", [])
-                    ),
-                    "rewrite_recovery_decision_count": int(
-                        state.get("rewrite_recovery_decision_count", 0)
-                    ),
-                    "rewrite_recovery_supported_count": int(
-                        state.get("rewrite_recovery_supported_count", 0)
-                    ),
-                    "recovery_candidate_count": int(
-                        state.get("recovery_candidate_count", 0)
-                    ),
-                    "recovery_raw_citation_record_count": int(
-                        state.get("recovery_raw_citation_record_count", 0)
-                    ),
-                    "recovery_accepted_citation_count": int(
-                        state.get("recovery_accepted_citation_count", 0)
-                    ),
-                    "recovery_supported_decision_count": int(
-                        state.get("recovery_supported_decision_count", 0)
-                    ),
-                }
-            )
-            patch: dict[str, object] = {
-                "proposed_rewrites": outcome.proposed_rewrites,
-                "rewrite_metadata": {
-                    key: value.model_dump(mode="json")
-                    for key, value in outcome.rewrite_metadata.items()
-                },
-                "rewrite_diagnostics": diagnostics,
-                "timings_ms": {
-                    "evidence_backed_rewrite_ms": outcome.evidence_backed_rewrite_ms,
-                    "safe_editorial_rewrite_ms": outcome.safe_editorial_rewrite_ms,
-                },
-            }
-            if outcome.errors:
-                patch["errors"] = outcome.errors
-            return patch
-
-        return _guarded(
-            "rewrite_loop",
-            body,
-            lambda: {
-                "proposed_rewrites": {},
-                "rewrite_metadata": {},
-                "rewrite_diagnostics": RewriteLoopOutcome(
-                    errors=["[rewrite_loop] node failed before outcome"]
-                ).model_dump(mode="json"),
-            },
-        )
-
-    return rewrite_loop_node
 
 
 # --------------------------------------------------------------------------- #
@@ -2767,12 +1989,16 @@ class RealDeps:
 
     llm: LlmClient
     hitl1_gate: Hitl1Gate
-    hypothesis_llm: HypothesisLlmClient | None = None
     rewrite_llm: RewriteLlmClient | None = None
     paragraph_judgment_llm: ParagraphJudgmentLlmClient | None = None
     search_rewrite_llm: Any | None = None
     hitl2_gate: Hitl2Gate | None = None
     retrieval_runtime: RetrievalRuntime | None = None
+    structured_prefetch_client: StructuredPrefetchClient | None = None
+    scenario_selector_llm: ScenarioSelectorLlmClient | None = None
+    document_summarize_llm: DocumentSummarizeLlmClient | None = None
+    paragraph_planner_llm: ParagraphPlannerLlmClient | None = None
+    credibility_judge_llm: CredibilityJudgeLlmClient | None = None
 
 
 def _real_retrieval_factory(deps: RealDeps) -> Any:
@@ -2803,6 +2029,24 @@ def _real_paragraph_rewrite_factory(deps: RealDeps) -> Any:
     if deps.rewrite_llm is None:
         return None
     return partial(rewrite_paragraphs, llm=deps.rewrite_llm)
+
+
+def _real_document_summarize_factory(deps: RealDeps) -> Any:
+    if deps.document_summarize_llm is None:
+        return None
+    return partial(summarize_document, llm_client=deps.document_summarize_llm)
+
+
+def _real_paragraph_planner_factory(deps: RealDeps) -> Any:
+    if deps.paragraph_planner_llm is None:
+        return None
+    return partial(plan_paragraphs, llm_client=deps.paragraph_planner_llm)
+
+
+def _real_credibility_judge_factory(deps: RealDeps) -> Any:
+    if deps.credibility_judge_llm is None:
+        return None
+    return partial(judge_credibility, llm_client=deps.credibility_judge_llm)
 
 
 @dataclass(frozen=True)
@@ -2895,34 +2139,78 @@ MANIFEST: tuple[AgentEntry, ...] = (
         interrupt=True,
     ),
     AgentEntry(
-        name="hypothesis_propose",
-        field="hypothesis_propose",
-        stub=_stub_hypothesis_propose,
+        name="structured_prefetch",
+        field="structured_prefetch",
+        stub=_stub_structured_prefetch,
         real=lambda d: (
             partial(
-                propose_hypotheses_fn,
-                llm=d.hypothesis_llm,
-                max_concurrency=_configured_concurrency(
-                    "HYPOARGUS_HYPOTHESIS_CONCURRENCY",
-                    default=2,
-                ),
+                _structured_prefetch_fn,
+                client=d.structured_prefetch_client,
+                scenario_selector_llm=d.scenario_selector_llm,
             )
-            if d.hypothesis_llm is not None
+            if d.structured_prefetch_client is not None
             else None
         ),
+        deps=("document_summarize",),
+        build=_structured_prefetch_node,
+        label="结构化预取",
+        node_type="structured_prefetch",
+        color="#5B8C5A",
+        desc=(
+            "假说前 program_context 预取：LLM 依 document_summary 从 18 场景选 3-5 个"
+            "（未注入 selector LLM 时降级规则式）；无 DB 优雅降级（grounding 留空）。"
+        ),
+    ),
+    AgentEntry(
+        name="document_summarize",
+        field="document_summarize",
+        stub=_stub_document_summarize,
+        real=_real_document_summarize_factory,
         deps=("hitl1",),
-        build=_hypothesis_propose_node,
-        label="假设生成",
-        node_type="hypothesis",
-        color="#9B59B6",
-        desc="逐节点在原文边界内仅 propose pending 候选修订假说（取证与事实裁决交给 SearchAgent）",
+        build=_document_summarize_node,
+        label="文档摘要",
+        node_type="document_summarize",
+        color="#3498DB",
+        desc="生成 150-250 字文档摘要，供 structured_prefetch 与 paragraph_planner 理解文档语境（issue #22）。",
+    ),
+    AgentEntry(
+        name="internal_arithmetic_check",
+        field=None,
+        stub=None,
+        real=None,
+        deps=("paragraph_planner",),
+        build=_internal_arithmetic_check_node,
+        label="内部算术核验",
+        node_type="internal_arithmetic_check",
+        color="#3498DB",
+        desc=(
+            "确定性逐段文内算术核验（无 LLM）：裁决 planner 上报的疑似算术声明"
+            "（issue #34 算术权责倒置），关键词探测器为独立信号；收敛 "
+            "INCONSISTENT 段落为 arithmetic_errors，供 judge / rewrite 可见。"
+        ),
+    ),
+    AgentEntry(
+        name="paragraph_planner",
+        field="paragraph_planner",
+        stub=_stub_paragraph_planner,
+        real=_real_paragraph_planner_factory,
+        # 单父依赖是有意设计：langgraph 对同 superstep 的多父触发合并为单次执行，
+        # 但不同深度的多父会让节点执行多次（本流水线 LastValue channel 会并发写冲突）。
+        # structured_prefetch 已依赖 document_summarize，两者输出经此单链传递覆盖，
+        # planner 恰好在 prefetch 之后执行一次。
+        deps=("structured_prefetch",),
+        build=_paragraph_planner_node,
+        label="段落改写规划",
+        node_type="paragraph_planner",
+        color="#8E44AD",
+        desc="对每段并发生成 1-5 个 EditPoint（KEEP/EDITORIAL/RETRIEVAL_AUGMENTED），含 ID 防幻觉（issue #24）。",
     ),
     AgentEntry(
         name="batch_prepare",
         field=None,
         stub=None,
         real=None,
-        deps=("hypothesis_propose",),
+        deps=("internal_arithmetic_check",),
         build=_batch_prepare_node,
         label="准备任务批次",
         node_type="task_batch_prepare",
@@ -2966,11 +2254,23 @@ MANIFEST: tuple[AgentEntry, ...] = (
         desc="对外部检索任务并行执行 WEB 与 Structured，并汇总真实证据。",
     ),
     AgentEntry(
+        name="credibility_judge",
+        field="credibility_judge",
+        stub=_stub_credibility_judge,
+        real=_real_credibility_judge_factory,
+        deps=("parallel_retrieval",),
+        build=_credibility_judge_node,
+        label="可信度判断",
+        node_type="credibility_judge",
+        color="#C0392B",
+        desc="质量闸门：对每个 edit_point 做可信度判断，含 citation ID 防幻觉（issue #26）。",
+    ),
+    AgentEntry(
         name="judgment",
         field="paragraph_judgment",
         stub=_stub_paragraph_judgment,
         real=_real_paragraph_judgment_factory,
-        deps=("parallel_retrieval",),
+        deps=("credibility_judge",),
         build=_paragraph_judgment_node,
         label="Judgment",
         node_type="paragraph_judgment",
@@ -3044,22 +2344,23 @@ def create_real_agents(
     *,
     llm: LlmClient,
     hitl1_gate: Hitl1Gate,
-    hypothesis_llm: HypothesisLlmClient | None = None,
     rewrite_llm: RewriteLlmClient | None = None,
     paragraph_judgment_llm: ParagraphJudgmentLlmClient | None = None,
     search_rewrite_llm: Any | None = None,
     hitl2_gate: Hitl2Gate | None = None,
     retrieval_runtime: RetrievalRuntime | None = None,
+    structured_prefetch_client: StructuredPrefetchClient | None = None,
+    scenario_selector_llm: ScenarioSelectorLlmClient | None = None,
+    document_summarize_llm: DocumentSummarizeLlmClient | None = None,
+    paragraph_planner_llm: ParagraphPlannerLlmClient | None = None,
+    credibility_judge_llm: CredibilityJudgeLlmClient | None = None,
 ) -> Agents:
-    """返回「真实解析 + 真实 HITL-1 +（可选）真实开药 + SearchAgent 裁决 +（可选）真实重写提议 +
+    """返回「真实解析 + 真实 HITL-1 + SearchAgent 裁决 +（可选）真实重写提议 +
     真实 HITL-2」的智能体组。
 
     在 :func:`create_stub_agents` 基础上替换桩为真实实现。``llm`` 为解析 seam（具体 provider
     适配器属生产装配）；``hitl1_gate`` 为 HITL-1 注入闸门（真实 interrupt+checkpointer
-    属后续切片）。``hypothesis_llm`` 给出时开药桩（#5 · 重定义为仅 propose）替换为真实
-    「投机生成」实现——逐 argument 经 ``paragraph_list`` 反查段原文 / 摘要调 ``propose``、产 pending
-    假说、只写回 ``candidate_hypotheses``、不改 ``status``，字节级承诺依然
-    成立。``retrieval_runtime`` 给出时 SearchAgent 完成三路检索、候选治理和 Evidence Judge，
+    属后续切片）。``retrieval_runtime`` 给出时 SearchAgent 完成三路检索、候选治理和 Evidence Judge，
     产 ``citations + EvidenceDecision``；固定的 ``decision_apply`` 再按序调用
     merge/impact/consistency 纯函数、整树写回
     ``argument_tree``（单写者，裁撤 ``argument_credibility`` partial channel）；merge/impact/
@@ -3086,12 +2387,16 @@ def create_real_agents(
     deps = RealDeps(
         llm=llm,
         hitl1_gate=hitl1_gate,
-        hypothesis_llm=hypothesis_llm,
         rewrite_llm=rewrite_llm,
         paragraph_judgment_llm=paragraph_judgment_llm,
         search_rewrite_llm=search_rewrite_llm,
         hitl2_gate=hitl2_gate,
         retrieval_runtime=retrieval_runtime,
+        structured_prefetch_client=structured_prefetch_client,
+        scenario_selector_llm=scenario_selector_llm,
+        document_summarize_llm=document_summarize_llm,
+        paragraph_planner_llm=paragraph_planner_llm,
+        credibility_judge_llm=credibility_judge_llm,
     )
     agents = create_stub_agents()
     patches: dict[str, Any] = {}
@@ -3108,8 +2413,4 @@ def create_real_agents(
     )
     if structured_persist is not None:
         patches["structured_selection_persist"] = structured_persist
-    if retrieval_runtime is not None:
-        from agents.retrieval import build_real_rewrite_recovery
-
-        patches["rewrite_recovery"] = build_real_rewrite_recovery(retrieval_runtime)
     return replace(agents, **patches)

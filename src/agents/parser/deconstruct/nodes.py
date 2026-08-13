@@ -138,7 +138,7 @@ def _json_payload_from_response(response) -> object:
                 return json.loads(candidate)
             except json.JSONDecodeError:
                 continue
-        raise ValueError("parse_tree LLM 未返回可解析的 JSON")
+        raise ValueError("parse_tree LLM 未返回可解析的 JSON") from None
 
 
 def _normalize_argument_tree_payload(payload: object) -> dict:

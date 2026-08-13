@@ -1,6 +1,6 @@
 """E2E 确定性后端（T-07）——镜像 ``api_layer.server.serve()``，但：
 
-- 四条 LLM seam 换成 ``e2e/_fakes.py`` 的 :class:`StreamingFakeChat`（逐字符流式吐 schema
+- 五条 LLM seam 换成 ``e2e/_fakes.py`` 的 :class:`StreamingFakeChat`（逐字符流式吐 schema
   默认 JSON → ``astream_events`` 产 ``llm_thinking``，前端实时 CoT 数据源）；
 - side metadata（session_cache / trace_store）用 InMemory（E2E 单进程即可，断连重放由
   InMemory ``trace_events`` 承载）；
@@ -35,7 +35,6 @@ from api_layer.trace_store import InMemoryTraceEventStore
 from api_layer.ws import WSSenderService
 from domain import (
     Argument,
-    ArgumentStatus,
     EvidenceDecision,
     EvidenceVerdict,
     Hypothesis,
@@ -44,12 +43,17 @@ from domain import (
     TimeRange,
 )
 from infra.llm_adapters import (
-    QwenHypothesisLlmClient,
+    QwenCredibilityJudgeLlmClient,
+    QwenDocumentSummarizeLlmClient,
+    QwenParagraphPlannerLlmClient,
     QwenParseLlmClient,
     QwenRewriteLlmClient,
     # 私有信封（模块下划线）：E2E 夹具需按 schema 类型注册 canned 覆盖，故直接引用其类对象；
     # 信封形状变更会令本夹具静默失效，属可接受的 E2E 耦合。
     RewriteDraftEnvelope,
+    _CredibilityJudgmentEnvelope,
+    _DocumentSummaryEnvelope,
+    _ParagraphPlanEnvelope,
 )
 from infra.retrieval import RetrievalKind, Source
 from runtime.checkpoint import build_async_checkpointer
@@ -64,6 +68,28 @@ __all__ = ["serve", "main"]
 _REWRITE_CANNED_TEXT = (
     "（修订提议）本段已补充信源支撑并优化论证层次，使论点更稳健可信。"
 )
+# planner 链路 canned：令 document_summarize / paragraph_planner / credibility_judge
+# 三 seam 在 E2E 下产非空 payload（schema 默认实例为空摘要 / 空改写点，前端无展示物）。
+_SUMMARY_CANNED_TEXT = (
+    "本文档为培养方案修订稿，围绕培养目标与课程设置两条主线展开："
+    "培养目标强调理论基础与实践能力并重的复合型人才定位；"
+    "课程设置由通识课程、专业课程与实践环节三部分构成，"
+    "整体结构完整、论证链条清晰，可作为后续段落级改写的语境基准。"
+)
+_PLANNER_CANNED_EDIT_POINT = {
+    "edit_class": "KEEP",
+    "scope_description": "段落质量良好，保持原文",
+}
+_JUDGE_CANNED_JUDGMENT = {
+    "paragraph_credibility": "credible",
+    "edit_point_judgments": [
+        {
+            "edit_point_index": 0,
+            "rewrite_signal": "KEEP",
+            "rewrite_reason": "段落与检索证据一致，无需改写",
+        }
+    ],
+}
 # judgment：每 _DOUBTFUL_EVERY 条论点（偏移 _DOUBTFUL_OFFSET）判一条 doubtful，
 # 令 argument 子节点显紫色「待完善」（S5 延后到 S7 的视觉实证）。
 _DOUBTFUL_EVERY = 3
@@ -142,7 +168,7 @@ def _fake_retrieval(
 
 
 def _fake_agents() -> Any:
-    """四 LLM seam 全换 StreamingFakeChat + InterruptHitl*Gate（与生产同构）。
+    """五 LLM seam 全换 StreamingFakeChat + InterruptHitl*Gate（与生产同构）。
 
     S7：注入确定性夹具令思维导图派生非空子节点——
     - retrieval 换 ``_fake_retrieval``（每论点一条 citation）→ citation 子节点；
@@ -156,12 +182,26 @@ def _fake_agents() -> Any:
         RewriteDraftEnvelope,
         json.dumps({"rewritten_text": _REWRITE_CANNED_TEXT}, ensure_ascii=False),
     )
+    set_canned_override(
+        _DocumentSummaryEnvelope,
+        json.dumps({"summary": _SUMMARY_CANNED_TEXT}, ensure_ascii=False),
+    )
+    set_canned_override(
+        _ParagraphPlanEnvelope,
+        json.dumps({"edit_points": [_PLANNER_CANNED_EDIT_POINT]}, ensure_ascii=False),
+    )
+    set_canned_override(
+        _CredibilityJudgmentEnvelope,
+        json.dumps(_JUDGE_CANNED_JUDGMENT, ensure_ascii=False),
+    )
     agents = create_real_agents(
         llm=QwenParseLlmClient(fake),
         hitl1_gate=InterruptHitl1Gate(),
-        hypothesis_llm=QwenHypothesisLlmClient(fake),
         rewrite_llm=QwenRewriteLlmClient(fake),
         hitl2_gate=InterruptHitl2Gate(),
+        document_summarize_llm=QwenDocumentSummarizeLlmClient(fake),
+        paragraph_planner_llm=QwenParagraphPlannerLlmClient(fake),
+        credibility_judge_llm=QwenCredibilityJudgeLlmClient(fake),
     )
     return replace(agents, retrieval=_fake_retrieval)
 

@@ -1,8 +1,19 @@
 # HypoArgus
 
-论证驱动型文档修订多智能体系统。本文件只承载 Agent skills 配置；项目规范与术语见 `CONTEXT.md`，架构决策见 `docs/adr/`，状态树字段流向见 `docs/STATE.md`，模块边界与装配见 `docs/DEVELOPMENT.md`。
+论证驱动型文档修订多智能体系统。
 
-## Agent skills
+## 开发环境与工具链
+
+### Python 运行命令
+
+**强制使用 `uv run` 运行所有 Python 命令**，包括：
+
+- 测试：`uv run pytest tests/`
+- 类型检查：`uv run mypy src/`
+- Lint：`uv run ruff check src/`
+- 任何 Python 脚本：`uv run python script.py`
+
+**禁止直接使用 `python3.11` 或 `python`**。项目使用 `uv` 管理依赖和虚拟环境。
 
 ### Issue tracker
 

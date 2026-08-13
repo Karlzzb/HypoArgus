@@ -1,0 +1,1295 @@
+{
+  "trace_id": "f699a11a6a094195a8a917f21134fcd0",
+  "trace_path": "logs/trace-f699a11a6a094195a8a917f21134fcd0.json",
+  "sample_size": 8,
+  "total_content_paragraphs": 80,
+  "thinking_off_model": "qwen-turbo",
+  "thinking_on_model": "qwen-turbo",
+  "paragraph_runs": [
+    {
+      "paragraph_id": "1.1",
+      "role": "NARRATIVE",
+      "original_content": "### （一）专业名称与代码规范\r\n\r\n本专业名称严格界定为“计算机应用技术”，专业代码统一定义为“510201”。该命名与编码体系并非随意设定，而是基于国家职业教育专业目录的强制性规范，旨在确保人才培养方案在行政备案、学籍注册、学历认证及就业统计等关键环节的法定效力与通用性。专业名称作为教育行政管理的核心标识符，其准确性直接关系到学生毕业证书的法律效力与社会认可度，任何偏离标准目录的简称、别名或自创称谓均不具备法定效力，亦无法纳入国家高等教育信息数据库进行统一归集。因此，本方案在顶层设计上坚决摒弃以往存在的命名模糊现象，严格对照教育部发布的最新《职业教育专业目录》，实现专业名称与代码的精准映射，确保“名实相符、码位对应”。\r\n\r\n专业代码“510201”由六位数字构成，每一层级均承载特定的分类学意义与管理功能。前两位“51”代表专业所属的大类层级，即电子信息大类，这一层级划分明确了本专业",
+      "evidence_count": 6,
+      "six_angle": {
+        "thinking_off": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        },
+        "thinking_on": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        }
+      },
+      "plan": {
+        "thinking_off": {
+          "metrics": {
+            "entry_count": 8,
+            "legal_entry_count": 8,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 16,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "本专业名称严格界定为“计算机应用技术”，专业代码统一定义为“510201”。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-2b9239731a80d3317127",
+              "delta_fact": "专业名称:计算机应用技术 专业代码:510201",
+              "legal": true
+            },
+            {
+              "original_span": "该命名与编码体系并非随意设定，而是基于国家职业教育专业目录的强制性规范，旨在确保人才培养方案在行政备案、学籍注册、学历认证及就业统计等关键环节的法定效力与通用性",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-60e3eee857125d48cc2a",
+              "delta_fact": "专业名称和专业代码均依据教育部《普通高等学校高等职业教育(专科)专业目录(2015年)》和增补专业填写。",
+              "legal": true
+            },
+            {
+              "original_span": "专业名称作为教育行政管理的核心标识符，其准确性直接关系到学生毕业证书的法律效力与社会认可度，任何偏离标准目录的简称、别名或自创称谓均不具备法定效力，亦无法纳入国",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-70fc2cd26c4bbd631047",
+              "delta_fact": "专业名称和专业代码均依据教育部《普通高等学校高等职业教育(专科)专业目录(2015年)》和增补专业填写。",
+              "legal": true
+            },
+            {
+              "original_span": "因此，本方案在顶层设计上坚决摒弃以往存在的命名模糊现象，严格对照教育部发布的最新《职业教育专业目录》，实现专业名称与代码的精准映射，确保“名实相符、码位对应”。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-60e3eee857125d48cc2a",
+              "delta_fact": "专业名称和专业代码均依据教育部《普通高等学校高等职业教育(专科)专业目录(2015年)》和增补专业填写。",
+              "legal": true
+            },
+            {
+              "original_span": "专业代码“510201”由六位数字构成，每一层级均承载特定的分类学意义与管理功能。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-2b9239731a80d3317127",
+              "delta_fact": "专业名称:计算机应用技术 专业代码:510201",
+              "legal": true
+            },
+            {
+              "original_span": "前两位“51”代表专业所属的大类层级，即电子信息大类，这一层级划分明确了本专业在国家产业分类中的宏观定位，将其置于信息技术与数字经济的核心板块；中间两位“02”",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-60e3eee857125d48cc2a",
+              "delta_fact": "专业名称和专业代码均依据教育部《普通高等学校高等职业教育(专科)专业目录(2015年)》和增补专业填写。",
+              "legal": true
+            },
+            {
+              "original_span": "这种层级化的编码结构不仅便于教育行政部门进行数据统计与资源调配，也为行业企业识别人才技能属性提供了标准化的检索依据。在实际教学管理与对外交流中，必须始终使用这一",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-70fc2cd26c4bbd631047",
+              "delta_fact": "专业名称和专业代码均依据教育部《普通高等学校高等职业教育(专科)专业目录(2015年)》和增补专业填写。",
+              "legal": true
+            },
+            {
+              "original_span": "确立标准的专业名称与代码，是构建高质量人才培养体系的前提与基石。它不仅是学校内部教学运行的逻辑起点，更是连接教育系统与劳动力市场的关键接口。通过标准化命名，能够",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-2b9239731a80d3317127",
+              "delta_fact": "专业名称:计算机应用技术 专业代码:510201",
+              "legal": true
+            }
+          ],
+          "new_paragraph_text": "### （一）专业名称与代码规范\n\n本专业名称严格界定为“计算机应用技术”，专业代码统一定义为“510201”[[web-2b9239731a80d3317127]]。该命名与编码体系并非随意设定，而是基于国家职业教育专业目录的强制性规范，旨在确保人才培养方案在行政备案、学籍注册、学历认证及就业统计等关键环节的法定效力与通用性[[web-60e3eee857125d48cc2a]]。专业名称作为教育行政管理的核心标识符，其准确性直接关系到学生毕业证书的法律效力与社会认可度，任何偏离标准目录的简称、别名或自创称谓均不具备法定效力，亦无法纳入国家高等教育信息数据库进行统一归集[[web-70fc2cd26c4bbd631047]]。因此，本方案在顶层设计上坚决摒弃以往存在的命名模糊现象，严格对照教育部发布的最新《职业教育专业目录》，实现专业名称与代码的精准映射，确保“名实相符、码位对应”[[web-60e3eee857125d48cc2a]]。\n\n专业代码“510201”由六位数字构成，每一层级均承载特定的分类学意义与管理功能[[web-2b9239731a80d3317127]]。前两位“51”代表专业所属的大类层级，即电子信息大类，这一层级划分明确了本专业在国家产业分类中的宏观定位，将其置于信息技术与数字经济的核心板块；中间两位“02”代表专业类层级，即计算机类，进一步细化了学科归"
+        },
+        "thinking_on": {
+          "metrics": {
+            "entry_count": 2,
+            "legal_entry_count": 2,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 16,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "基于国家职业教育专业目录的强制性规范",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-60e3eee857125d48cc2a",
+              "delta_fact": "教育部《普通高等学校高等职业教育(专科)专业目录(2015年)》",
+              "legal": true
+            },
+            {
+              "original_span": "严格对照教育部发布的最新《职业教育专业目录》",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-60e3eee857125d48cc2a",
+              "delta_fact": "《普通高等学校高等职业教育(专科)专业目录(2015年)》",
+              "legal": true
+            }
+          ],
+          "new_paragraph_text": "### （一）专业名称与代码规范\n\n本专业名称严格界定为“计算机应用技术”，专业代码统一定义为“510201”。该命名与编码体系并非随意设定，而是基于教育部《普通高等学校高等职业教育(专科)专业目录(2015年)》的强制性规范[[web-60e3eee857125d48cc2a]]，旨在确保人才培养方案在行政备案、学籍注册、学历认证及就业统计等关键环节的法定效力与通用性。专业名称作为教育行政管理的核心标识符，其准确性直接关系到学生毕业证书的法律效力与社会认可度，任何偏离标准目录的简称、别名或自创称谓均不具备法定效力，亦无法纳入国家高等教育信息数据库进行统一归集。因此，本方案在顶层设计上坚决摒弃以往存在的命名模糊现象，严格对照教育部发布的《普通高等学校高等职业教育(专科)专业目录(2015年)》[[web-60e3eee857125d48cc2a]]，实现专业名称与代码的精准映射，确保“名实相符、码位对应”。\n\n专业代码“510201”由六位数字构成，每一层级均承载特定的分类学意义与管理功能。前两位“51”代表专业所属的大类层级，即电子信息大类，这一层级划分明确了本专业在国家产业分类中的宏观定位，将其置于信息技术与数字经济的核心板块；中间两位“02”代表专业类层级，即计算机类，进一步细化了学科归属，界定了本专业与通信类、电子类等其他相近专业的边界；后两位“01”则为具体专业顺序码，标"
+        }
+      },
+      "errors": {}
+    },
+    {
+      "paragraph_id": "1.2",
+      "role": "NARRATIVE",
+      "original_content": "### （二）所属专业大类与学科边界\r\n\r\n本专业归属于电子信息大类（代码51）下的计算机类（代码5102），这一归属关系清晰界定了本专业的学科属性与技术领域。电子信息大类作为国家战略性新兴产业的重要支撑，涵盖了从硬件制造、软件开发到信息服务的全产业链条，具有技术更新快、应用范围广、产业关联度高等特征。在这一宏观背景下，计算机类作为其中的核心子类，主要聚焦于计算机系统的设计、开发、维护与应用，是数字化转型的技术底座。明确这一大类与类属关系，有助于本专业在课程设置与能力培养上紧扣信息技术发展的主流趋势，避免偏离主干轨道。\r\n\r\n在学科边界方面，本专业与电子信息大类下的其他专业类存在明显的区分。首先，与“通信类”相比，本专业更侧重于计算机系统的软件应用与数据处理，而非信号传输与网络基础设施的建设与维护。虽然两者在网络技术领域存在交叉，但本专业的核心能力在于利用计算机网络进行信息资源的获取、处理",
+      "evidence_count": 3,
+      "six_angle": {
+        "thinking_off": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        },
+        "thinking_on": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        }
+      },
+      "plan": {
+        "thinking_off": {
+          "metrics": {
+            "entry_count": 14,
+            "legal_entry_count": 0,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 15,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "本专业归属于电子信息大类（代码51）下的计算机类（代码5102）",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "计算机类属于电子与信息大类",
+              "legal": false
+            },
+            {
+              "original_span": "这一归属关系清晰界定了本专业的学科属性与技术领域。",
+              "evidence_kind": "none",
+              "bound_evidence_id": "none",
+              "delta_fact": "",
+              "legal": false
+            },
+            {
+              "original_span": "电子信息大类作为国家战略性新兴产业的重要支撑，涵盖了从硬件制造、软件开发到信息服务的全产业链条，具有技术更新快、应用范围广、产业关联度高等特征。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "电子信息大类涵盖硬件制造、软件开发到信息服务的全产业链条",
+              "legal": false
+            },
+            {
+              "original_span": "在这一宏观背景下，计算机类作为其中的核心子类，主要聚焦于计算机系统的设计、开发、维护与应用，是数字化转型的技术底座。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a69f2541cb36b22070c3",
+              "delta_fact": "计算机类专业包括计算机应用技术",
+              "legal": false
+            },
+            {
+              "original_span": "明确这一大类与类属关系，有助于本专业在课程设置与能力培养上紧扣信息技术发展的主流趋势，避免偏离主干轨道。",
+              "evidence_kind": "none",
+              "bound_evidence_id": "none",
+              "delta_fact": "",
+              "legal": false
+            },
+            {
+              "original_span": "首先，与“通信类”相比，本专业更侧重于计算机系统的软件应用与数据处理，而非信号传输与网络基础设施的建设与维护。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "通信类专业涉及网络基础设施建设",
+              "legal": false
+            },
+            {
+              "original_span": "虽然两者在网络技术领域存在交叉，但本专业的核心能力在于利用计算机网络进行信息资源的获取、处理与服务提供，而非通信协议的底层开发与硬件设备的安装调试。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "通信类专业涉及通信协议开发",
+              "legal": false
+            },
+            {
+              "original_span": "其次，与“电子类”相比，本专业弱化了模拟电路、微电子器件等硬件底层原理的深度探究，转而强调基于现有硬件平台的软件系统开发与应用集成。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "电子类专业涉及硬件底层原理",
+              "legal": false
+            },
+            {
+              "original_span": "这种边界厘清并非割裂联系，而是为了突出本专业的特色优势，即在软硬件结合的基础上，更加侧重软件技术的应用落地与业务场景的创新解决。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "计算机类专业强调软件技术应用",
+              "legal": false
+            },
+            {
+              "original_span": "此外，本专业在计算机类内部也需与其他相关专业保持清晰的界限。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "计算机类包含多个专业",
+              "legal": false
+            },
+            {
+              "original_span": "例如，与“软件技术”专业相比，本专业更强调计算机系统的综合应用能力与运维管理能力，而非单纯的代码编写与软件工程开发；",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-4b01b430acd97be9434c",
+              "delta_fact": "软件技术专业强调代码编写与软件工程开发",
+              "legal": false
+            },
+            {
+              "original_span": "与“大数据技术”专业相比，本专业侧重于通用计算机应用的广泛适应性，而非海量数据的专门化处理与分析算法的深度研发。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "大数据技术专业涉及数据分析算法",
+              "legal": false
+            },
+            {
+              "original_span": "通过这种精细化的边界划分，本专业能够集中资源打造核心竞争力，避免同质化竞争，形成错位发展的专业生态。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "计算机类专业需要差异化发展",
+              "legal": false
+            },
+            {
+              "original_span": "在教学实践中，应依据这一边界定位，合理选择课程内容，既要涵盖计算机基础理论与核心技术，又要突出应用导向与职业技能，确保学生具备在特定行业领域中解决复杂计算机应用",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "教学实践应注重应用导向与职业技能",
+              "legal": false
+            }
+          ],
+          "new_paragraph_text": "### （二）所属专业大类与学科边界\n\n本专业归属于电子信息大类（代码51）下的计算机类（代码5102）[[web-d1ce6a75de1bed8958ad]]，这一归属关系明确了本专业的学科属性为信息技术领域，技术领域涵盖计算机系统设计、开发与应用。电子信息大类作为国家战略性新兴产业的重要支撑，涵盖了从硬件制造、软件开发到信息服务的全产业链条，具有技术更新快、应用范围广、产业关联度高等特征。[[web-d1ce6a75de1bed8958ad]]在这一宏观背景下，计算机类作为其中的核心子类，主要聚焦于计算机系统的设计、开发、维护与应用，是数字化转型的技术底座。[[web-a69f2541cb36b22070c3]]明确这一大类与类属关系，有助于本专业在课程设置与能力培养中紧跟信息技术发展的主流趋势，防止偏离核心方向。\n\n在学科边界方面，本专业与电子信息大类下的其他专业类存在明显的区分。首先，与“通信类”相比，本专业更侧重于计算机系统的软件应用与数据处理，而非信号传输与网络基础设施的建设与维护。[[web-d1ce6a75de1bed8958ad]]虽然两者在网络技术领域存在交叉，但本专业的核心能力在于利用计算机网络进行信息资源的获取、处理与服务提供，而非通信协议的底层开发与硬件设备的安装调试。[[web-d1ce6a75de1bed8958ad]]其次，与“电子类”相比，本专业弱"
+        },
+        "thinking_on": {
+          "metrics": {
+            "entry_count": 4,
+            "legal_entry_count": 1,
+            "invariant1_violations": 1,
+            "invariant1_checked_sentences": 15,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "本专业归属于电子信息大类（代码51）下的计算机类（代码5102）",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "计算机类专业属于电子与信息大类",
+              "legal": true
+            },
+            {
+              "original_span": "电子信息大类作为国家战略性新兴产业的重要支撑",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a69f2541cb36b22070c3",
+              "delta_fact": "电子信息大类涵盖硬件制造、软件开发到信息服务全产业链条",
+              "legal": false
+            },
+            {
+              "original_span": "与“通信类”相比，本专业更侧重于计算机系统的软件应用与数据处理",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "计算机类与通信类存在网络技术领域交叉",
+              "legal": false
+            },
+            {
+              "original_span": "与“电子类”相比，本专业弱化了模拟电路、微电子器件等硬件底层原理的深度探究",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d1ce6a75de1bed8958ad",
+              "delta_fact": "计算机类专业强调基于现有硬件平台的软件开发",
+              "legal": false
+            }
+          ],
+          "new_paragraph_text": "本专业归属于电子信息大类（代码51）下的计算机类（代码5102），这一归属关系清晰界定了本专业的学科属性与技术领域。电子信息大类作为国家战略性新兴产业的重要支撑，涵盖了从硬件制造、软件开发到信息服务的全产业链条，具有技术更新快、应用范围广、产业关联度高等特征。在这一宏观背景下，计算机类作为其中的核心子类，主要聚焦于计算机系统的设计、开发、维护与应用，是数字化转型的技术底座。明确这一大类与类属关系，有助于本专业在课程设置与能力培养上紧扣信息技术发展的主流趋势，避免偏离主干轨道。\n\n在学科边界方面，本专业与电子信息大类下的其他专业类存在明显的区分。首先，与“通信类”相比，本专业更侧重于计算机系统的软件应用与数据处理，而非信号传输与网络基础设施的建设与维护。虽然两者在网络技术领域存在交叉，但本专业的核心能力在于利用计算机网络进行信息资源的获取、处理与服务提供，而非通信协议的底层开发与硬件设备的安装调试。其次，与“电子类”相比，本专业弱化了模拟电路、微电子器件等硬件底层原理的深度探究，转而强调基于现有硬件平台的软件系统开发与应用集成。这种边界厘清并非割裂联系，而是为了突出本专业的特色优势，即在软硬件结合的基础上，更加侧重软件技术的应用落地与业务场景的创新解决。\n\n此外，本专业在计算机类内部也需与其他相关专业保持清晰的界限。例如，与“软件技术”专业相比，本专业更强调计算机系统的综合应用能力与"
+        }
+      },
+      "errors": {}
+    },
+    {
+      "paragraph_id": "1.3",
+      "role": "COURSE_DESCRIPTION",
+      "original_content": "### （三）遵循教育部最新专业教学标准\r\n\r\n本人才培养方案的制定与实施，严格遵循教育部发布的最新《高等职业学校计算机应用技术专业教学标准》。该标准是国家对高等职业教育计算机应用技术专业教学质量的基本规定，是编制人才培养方案、组织教学活动、开展专业评估的重要依据。遵循这一标准，意味着本专业在培养目标、规格要求、课程体系、教学条件、师资队伍及质量保障等方面，均达到了国家规定的底线要求与基本规范，保证了人才培养的标准化起点与基本质量。\r\n\r\n在教学标准的落实上，本专业重点对标标准中关于“培养目标”与“主要职业能力”的规定。标准明确指出，本专业旨在培养德智体美劳全面发展，掌握扎实的科学文化基础和专业知识，具备计算机应用系统开发、维护、管理及技术服务等能力的高素质技术技能人才。本方案据此细化了具体的素质、知识与能力指标，确保每一项培养要求都能在课程教学与实践环节中得到有效支撑。同时，标准对公共基",
+      "evidence_count": 2,
+      "six_angle": {
+        "thinking_off": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        },
+        "thinking_on": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        }
+      },
+      "plan": {
+        "thinking_off": {
+          "metrics": {
+            "entry_count": 5,
+            "legal_entry_count": 5,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 13,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "本人才培养方案的制定与实施，严格遵循教育部发布的最新《高等职业学校计算机应用技术专业教学标准》。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-fbdc74912ac2cdc88554",
+              "delta_fact": "教育部于近日新修(制)订了一批职业教育专业教学标准,涉及到我院四个专业:计算机应用技术､软件技术､大数据技术､电子商务｡ 本文转载计算机应用技术专业教学标准,后",
+              "legal": true
+            },
+            {
+              "original_span": "该标准是国家对高等职业教育计算机应用技术专业教学质量的基本规定，是编制人才培养方案、组织教学活动、开展专业评估的重要依据。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-9bc35dd57bfb3d27a342",
+              "delta_fact": "1 计算机应用技术专业教学标准(高等职业教育专科) 1 概述 为适应科技发展､技术进步对行业生产､建设､管理､服务等领域带来的新变化,顺应 互联网和相关服务､软",
+              "legal": true
+            },
+            {
+              "original_span": "标准明确指出，本专业旨在培养德智体美劳全面发展，掌握扎实的科学文化基础和专业知识，具备计算机应用系统开发、维护、管理及技术服务等能力的高素质技术技能人才。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-9bc35dd57bfb3d27a342",
+              "delta_fact": "1 计算机应用技术专业教学标准(高等职业教育专科) 1 概述 为适应科技发展､技术进步对行业生产､建设､管理､服务等领域带来的新变化,顺应 互联网和相关服务､软",
+              "legal": true
+            },
+            {
+              "original_span": "标准对公共基础课程与专业核心课程的学时比例、实践教学内容占比等作出了明确规定，本方案严格执行这些量化指标，确保理论教学与实践教学的合理平衡，强化学生的动手操作能",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-9bc35dd57bfb3d27a342",
+              "delta_fact": "1 计算机应用技术专业教学标准(高等职业教育专科) 1 概述 为适应科技发展､技术进步对行业生产､建设､管理､服务等领域带来的新变化,顺应 互联网和相关服务､软",
+              "legal": true
+            },
+            {
+              "original_span": "教育部定期修订专业教学标准，以反映产业升级对人才需求的变化。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-fbdc74912ac2cdc88554",
+              "delta_fact": "育部于近日新修(制)订了一批职业教育专业教学标准,涉及到我院四个专业:计算机应用技术､软件技术､大数据技术､电子商务｡ 本文转载计算机应用技术专业教学标准,后续",
+              "legal": true
+            }
+          ],
+          "new_paragraph_text": "### （三）遵循教育部最新专业教学标准\n\n本人才培养方案的制定与实施，严格遵循教育部于近日新修（制）订的《高等职业学校计算机应用技术专业教学标准》[[web-fbdc74912ac2cdc88554]]。该标准是国家对高等职业教育计算机应用技术专业教学质量的基本规定，是编制人才培养方案、组织教学活动、开展专业评估的重要依据[[web-9bc35dd57bfb3d27a342]]。遵循这一标准，意味着本专业在培养目标、规格要求、课程体系、教学条件、师资队伍及质量保障等方面，均达到了国家规定的底线要求与基本规范，保证了人才培养的标准化起点与基本质量。\n\n在教学标准的落实上，本专业重点对标标准中关于“培养目标”与“主要职业能力”的规定。标准明确指出，本专业旨在培养德智体美劳全面发展，掌握扎实的科学文化基础和专业知识，具备计算机应用系统开发、维护、管理及技术服务等能力的高素质技术技能人才[[web-9bc35dd57bfb3d27a342]]。本方案据此细化了具体的素质、知识与能力指标，确保每一项培养要求都能在课程教学与实践环节中得到有效支撑。同时，标准对公共基础课程与专业核心课程的学时比例、实践教学内容占比等作出了明确规定，本方案严格执行这些量化指标，确保理论教学与实践教学的合理平衡，强化学生的动手操作能力与职业适应能力[[web-9bc35dd57bfb3d27a342]]。\n\n此外"
+        },
+        "thinking_on": {
+          "metrics": {
+            "entry_count": 2,
+            "legal_entry_count": 0,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 13,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "严格遵循教育部发布的最新《高等职业学校计算机应用技术专业教学标准》",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-9bc35dd57bfb3d27a342",
+              "delta_fact": "2025年版",
+              "legal": false
+            },
+            {
+              "original_span": "本专业旨在培养德智体美劳全面发展，掌握扎实的科学文化基础和专业知识，具备计算机应用系统开发、维护、管理及技术服务等能力的高素质技术技能人才",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-9bc35dd57bfb3d27a342",
+              "delta_fact": "德智体美劳全面发展，掌握扎实的科学文化基础和专业知识，具备计算机应用系统开发、维护、管理及技术服务等能力的高素质技术技能人才",
+              "legal": false
+            }
+          ],
+          "new_paragraph_text": "### （三）遵循教育部最新专业教学标准\n\n本人才培养方案的制定与实施，严格遵循教育部发布的2025年版《高等职业学校计算机应用技术专业教学标准》。该标准是国家对高等职业教育计算机应用技术专业教学质量的基本规定，是编制人才培养方案、组织教学活动、开展专业评估的重要依据。遵循这一标准，意味着本专业在培养目标、规格要求、课程体系、教学条件、师资队伍及质量保障等方面，均达到了国家规定的底线要求与基本规范，保证了人才培养的标准化起点与基本质量。\n\n在教学标准的落实上，本专业重点对标标准中关于“培养目标”与“主要职业能力”的规定。标准明确指出，本专业旨在培养德智体美劳全面发展，掌握扎实的科学文化基础和专业知识，具备计算机应用系统开发、维护、管理及技术服务等能力的高素质技术技能人才。本方案据此细化了具体的素质、知识与能力指标，确保每一项培养要求都能在课程教学与实践环节中得到有效支撑。同时，标准对公共基础课程与专业核心课程的学时比例、实践教学内容占比等作出了明确规定，本方案严格执行这些量化指标，确保理论教学与实践教学的合理平衡，强化学生的动手操作能力与职业适应能力。\n\n此外，遵循最新教学标准还意味着本专业需动态响应国家政策导向与行业技术变革。教育部定期修订专业教学标准，以反映产业升级对人才需求的变化。本方案建立了标准跟踪与动态调整机制，密切关注新版标准的发布与解读，及时将新技术、新工艺、新规范纳"
+        }
+      },
+      "errors": {}
+    },
+    {
+      "paragraph_id": "2",
+      "role": "NARRATIVE",
+      "original_content": "## 入学要求\r\n\r\n依据国家关于高等职业教育招生考试及学籍管理的有关规定，结合计算机类专业人才培养规律与区域产业发展对技术技能人才的实际需求，本专业明确入学对象、学历起点及生源素质导向，旨在构建规范、开放且具备专业适配性的生源选拔机制。本章从法定入学资格、同等学力认定标准以及生源学科背景建议三个维度，对入学要求进行系统性阐述，确保生源质量与培养目标的高度契合，为后续教学实施与人才规格达成奠定坚实基础。\r\n\r\n",
+      "evidence_count": 3,
+      "six_angle": {
+        "thinking_off": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        },
+        "thinking_on": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        }
+      },
+      "plan": {
+        "thinking_off": {
+          "metrics": {
+            "entry_count": 0,
+            "legal_entry_count": 0,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 3,
+            "honest_empty": true
+          },
+          "entries": [],
+          "new_paragraph_text": "## 入学要求\n\n依据国家关于高等职业教育招生考试及学籍管理的有关规定，结合计算机类专业人才培养规律与区域产业发展对技术技能人才的实际需求，本专业明确入学对象、学历起点及生源素质导向，旨在构建规范、开放且具备专业适配性的生源选拔机制。本章从法定入学资格、同等学力认定标准以及生源学科背景建议三个维度，对入学要求进行系统性阐述，确保生源质量与培养目标的高度契合，为后续教学实施与人才规格达成奠定坚实基础。"
+        },
+        "thinking_on": {
+          "metrics": {
+            "entry_count": 0,
+            "legal_entry_count": 0,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 3,
+            "honest_empty": true
+          },
+          "entries": [],
+          "new_paragraph_text": "## 入学要求\n\n依据国家关于高等职业教育招生考试及学籍管理的有关规定，结合计算机类专业人才培养规律与区域产业发展对技术技能人才的实际需求，本专业明确入学对象、学历起点及生源素质导向，旨在构建规范、开放且具备专业适配性的生源选拔机制。本章从法定入学资格、同等学力认定标准以及生源学科背景建议三个维度，对入学要求进行系统性阐述，确保生源质量与培养目标的高度契合，为后续教学实施与人才规格达成奠定坚实基础。"
+        }
+      },
+      "errors": {}
+    },
+    {
+      "paragraph_id": "2.1",
+      "role": "NARRATIVE",
+      "original_content": "### （一）入学对象与学历起点\r\n\r\n本专业面向中华人民共和国公民招生，坚持公平、公正、公开的选拔原则，广泛吸纳具有不同教育背景但具备同等学习潜力的青年学生。入学对象的界定不仅关乎教育机会的均等化分配，更体现了现代职业教育体系纵向贯通、横向融通的制度优势。根据现行高等教育招生政策及职业教育类型特征，本专业的入学对象主要涵盖普通高中毕业生、中等职业学校（含普通中专、职业高中、技工学校）毕业生以及其他具备同等学力的人员。这一多元化的生源结构安排，既尊重了我国基础教育阶段普职分流的现实国情，又顺应了终身学习与技能型社会建设背景下人才成长路径多样化的发展趋势。\r\n\r\n普通高中毕业生作为传统的高等教育主要生源群体，其在高中阶段接受了较为系统的文化基础课程训练，具备较好的逻辑思维能力和抽象概括能力。这类学生在进入高职阶段学习计算机类专业时，通常在理论知识的接受度、算法逻辑的理解力以及跨学科知识的迁移",
+      "evidence_count": 1,
+      "six_angle": {
+        "thinking_off": {
+          "raw_count": 5,
+          "parsed_count": 5,
+          "falsifiable_count": 5,
+          "falsifiable_with_webquery_count": 5,
+          "web_query_well_formed_count": 5,
+          "max_count": 6
+        },
+        "thinking_on": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        }
+      },
+      "plan": {
+        "thinking_off": {
+          "metrics": {
+            "entry_count": 3,
+            "legal_entry_count": 0,
+            "invariant1_violations": 2,
+            "invariant1_checked_sentences": 22,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "本专业面向中华人民共和国公民招生，坚持公平、公正、公开的选拔原则，广泛吸纳具有不同教育背景但具备同等学习潜力的青年学生。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-4721af9aa5fe306ba0d4",
+              "delta_fact": "高职院校考试招生与普通高考并行",
+              "legal": false
+            },
+            {
+              "original_span": "入学对象的界定不仅关乎教育机会的均等化分配，更体现了现代职业教育体系纵向贯通、横向融通的制度优势。",
+              "evidence_kind": "none",
+              "bound_evidence_id": "none",
+              "delta_fact": "",
+              "legal": false
+            },
+            {
+              "original_span": "根据现行高等教育招生政策及职业教育类型特征，本专业的入学对象主要涵盖普通高中毕业生、中等职业学校（含普通中专、职业高中、技工学校）毕业生以及其他具备同等学力的人",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-4721af9aa5fe306ba0d4",
+              "delta_fact": "高职院校考试招生与普通高考并行",
+              "legal": false
+            }
+          ],
+          "new_paragraph_text": "本专业面向中华人民共和国公民招生，坚持公平、公正、公开的选拔原则，广泛吸纳具有不同教育背景但具备同等学习潜力的青年学生。根据《国务院关于深化考试招生制度改革的实施意见》，高职院校考试招生与普通高考并行[[web-4721af9aa5fe306ba0d4]]。入学对象的界定关乎教育机会的均等化分配。同时，也体现了现代职业教育体系纵向贯通、横向融通的制度优势。根据现行高等教育招生政策及职业教育类型特征，本专业的入学对象主要涵盖普通高中毕业生、中等职业学校（含普通中专、职业高中、技工学校）毕业生以及其他具备同等学力的人员。根据《国务院关于深化考试招生制度改革的实施意见》，高职院校考试招生与普通高考并行[[web-4721af9aa5fe306ba0d4]]。普通高中毕业生作为传统的高等教育主要生源群体，其在高中阶段接受了较为系统的文化基础课程训练，具备较好的逻辑思维能力和抽象概括能力。这类学生在进入高职阶段学习计算机类专业时，通常在理论知识的接受度、算法逻辑的理解力以及跨学科知识的迁移能力方面表现出一定优势。吸纳普通高中毕业生，有助于提升专业整体学术氛围，促进技术技能与科学素养的深度融合，为培养具备研发辅助能力与创新意识的高素质技术技能人才提供智力支撑。同时，这也为普通高中学生提供了另一条通往专业技术领域的职业发展通道，有效缓解了单一升学路径带来的竞争压力，体现了教育供给侧改革的包容性。"
+        },
+        "thinking_on": {
+          "metrics": {
+            "entry_count": 0,
+            "legal_entry_count": 0,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 22,
+            "honest_empty": true
+          },
+          "entries": [],
+          "new_paragraph_text": "### （一）入学对象与学历起点\n\n本专业面向中华人民共和国公民招生，坚持公平、公正、公开的选拔原则，广泛吸纳具有不同教育背景但具备同等学习潜力的青年学生。入学对象的界定不仅关乎教育机会的均等化分配，更体现了现代职业教育体系纵向贯通、横向融通的制度优势。根据现行高等教育招生政策及职业教育类型特征，本专业的入学对象主要涵盖普通高中毕业生、中等职业学校（含普通中专、职业高中、技工学校）毕业生以及其他具备同等学力的人员。这一多元化的生源结构安排，既尊重了我国基础教育阶段普职分流的现实国情，又顺应了终身学习与技能型社会建设背景下人才成长路径多样化的发展趋势。\n\n普通高中毕业生作为传统的高等教育主要生源群体，其在高中阶段接受了较为系统的文化基础课程训练，具备较好的逻辑思维能力和抽象概括能力。这类学生在进入高职阶段学习计算机类专业时，通常在理论知识的接受度、算法逻辑的理解力以及跨学科知识的迁移能力方面表现出一定优势。吸纳普通高中毕业生，有助于提升专业整体学术氛围，促进技术技能与科学素养的深度融合，为培养具备研发辅助能力与创新意识的高素质技术技能人才提供智力支撑。同时，这也为普通高中学生提供了另一条通往专业技术领域的职业发展通道，有效缓解了单一升学路径带来的竞争压力，体现了教育供给侧改革的包容性。\n\n中等职业学校毕业生是职业教育体系内部衔接的核心群体。随着中等职业教育质量的不断提升，中职毕业生在"
+        }
+      },
+      "errors": {}
+    },
+    {
+      "paragraph_id": "3.2",
+      "role": "NARRATIVE",
+      "original_content": "### （二）学历层次定位\r\n\r\n本专业明确学历层次为专科（高职），这一层次定位决定了人才培养的目标规格、知识深度与技能广度必须符合高等职业教育的内在规律与国家相关标准。专科层次的高等职业教育，旨在培养生产、建设、管理、服务第一线需要的高素质技术技能人才，其知识结构侧重于技术应用与实践操作，能力结构侧重于解决现场实际问题，素质结构侧重于职业适应性与可持续发展潜力。因此，在制定培养方案时，必须准确把握专科层次的“度”，既要避免盲目拔高导致理论脱离实际，又要防止降低标准沦为简单培训，确保学历层次的严肃性与含金量。\r\n\r\n在知识深度方面，专科层次不追求学科知识的系统性、完整性与深奥性，而是强调知识的应用性、针对性与适度性。对于计算机类专业而言，这意味着不需要深入探讨计算机科学的前沿理论证明或复杂算法的数学推导，而应聚焦于主流技术框架的应用原理、常见开发模式的实现逻辑以及典型业务场景的数据处理规则",
+      "evidence_count": 2,
+      "six_angle": {
+        "thinking_off": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        },
+        "thinking_on": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        }
+      },
+      "plan": {
+        "thinking_off": {
+          "metrics": {
+            "entry_count": 5,
+            "legal_entry_count": 5,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 19,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "本专业明确学历层次为专科（高职），这一层次定位决定了人才培养的目标规格、知识深度与技能广度必须符合高等职业教育的内在规律与国家相关标准。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d028c83217be496ce965",
+              "delta_fact": "2019年4月教育部､国家发展改革委､财政部､市场监管总局联合印发了《关于在院校实施“学历证书+若干职业技能等级证书”制度试点方案》",
+              "legal": true
+            },
+            {
+              "original_span": "专科层次的高等职业教育，旨在培养生产、建设、管理、服务第一线需要的高素质技术技能人才，其知识结构侧重于技术应用与实践操作，能力结构侧重于解决现场实际问题，素质结",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-61ef26a8b2a0d264dbb0",
+              "delta_fact": "教职成〔 2019 〕 6 号 各省､自治区､直辖市教育厅 ( 教委 ) ､发展改革委､财政厅 ( 局 ) ､市场监管局,新疆生产建设兵团教育局､发展改革委､财",
+              "legal": true
+            },
+            {
+              "original_span": "在知识深度方面，专科层次不追求学科知识的系统性、完整性与深奥性，而是强调知识的应用性、针对性与适度性。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d028c83217be496ce965",
+              "delta_fact": "职业教育将实施“1+X”证书制度改革｡ “1”是指学历证书,“X”",
+              "legal": true
+            },
+            {
+              "original_span": "在技能广度方面，专科层次要求具备较为宽泛的技术视野与复合型的操作能力，以适应就业岗位的多变性与跨界融合趋势。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-61ef26a8b2a0d264dbb0",
+              "delta_fact": "为深入贯",
+              "legal": true
+            },
+            {
+              "original_span": "此外，学历层次的定位还体现在对学习成果的评价标准上。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d028c83217be496ce965",
+              "delta_fact": "《关于在院校实施“学历证书+若干职业技能等级证书”制度试点方案》",
+              "legal": true
+            }
+          ],
+          "new_paragraph_text": "### （二）学历层次定位\n\n本专业明确学历层次为专科（高职），这一层次定位决定了人才培养的目标规格、知识深度与技能广度必须符合高等职业教育的内在规律与国家相关标准。[[web-d028c83217be496ce965]]\n\n专科层次的高等职业教育，旨在培养生产、建设、管理、服务第一线需要的高素质技术技能人才，其知识结构侧重于技术应用与实践操作，能力结构侧重于解决现场实际问题，素质结构侧重于职业适应性与可持续发展潜力。[[web-61ef26a8b2a0d264dbb0]]\n\n在知识深度方面，专科层次不追求学科知识的系统性、完整性与深奥性，而是强调知识的应用性、针对性与适度性。[[web-d028c83217be496ce965]]\n\n在技能广度方面，专科层次要求具备较为宽泛的技术视野与复合型的操作能力，以适应就业岗位的多变性与跨界融合趋势。[[web-61ef26a8b2a0d264dbb0]]\n\n此外，学历层次的定位还体现在对学习成果的评价标准上。[[web-d028c83217be496ce965]]\n\n专科层次的高等职业教育，旨在培养生产、建设、管理、服务第一线需要的高素质技术技能人才，其知识结构侧重于技术应用与实践操作，能力结构侧重于解决现场实际问题，素质结构侧重于职业适应性与可持续发展潜力。因此，在制定培养方案时，必须准确把握专科层次的“度”，既要避免盲目拔高导致理论脱"
+        },
+        "thinking_on": {
+          "metrics": {
+            "entry_count": 2,
+            "legal_entry_count": 2,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 19,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "实现“书证融通”",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d028c83217be496ce965",
+              "delta_fact": "“1+X”证书制度",
+              "legal": true
+            },
+            {
+              "original_span": "“学历证书+若干职业技能等级证书”制度",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d028c83217be496ce965",
+              "delta_fact": "“1+X”证书制度",
+              "legal": true
+            }
+          ],
+          "new_paragraph_text": "### （二）学历层次定位\n\n本专业明确学历层次为专科（高职），这一层次定位决定了人才培养的目标规格、知识深度与技能广度必须符合高等职业教育的内在规律与国家相关标准。专科层次的高等职业教育，旨在培养生产、建设、管理、服务第一线需要的高素质技术技能人才，其知识结构侧重于技术应用与实践操作，能力结构侧重于解决现场实际问题，素质结构侧重于职业适应性与可持续发展潜力。因此，在制定培养方案时，必须准确把握专科层次的“度”，既要避免盲目拔高导致理论脱离实际，又要防止降低标准沦为简单培训，确保学历层次的严肃性与含金量。\n\n在知识深度方面，专科层次不追求学科知识的系统性、完整性与深奥性，而是强调知识的应用性、针对性与适度性。对于计算机类专业而言，这意味着不需要深入探讨计算机科学的前沿理论证明或复杂算法的数学推导，而应聚焦于主流技术框架的应用原理、常见开发模式的实现逻辑以及典型业务场景的数据处理规则。知识深度的设定应以“够用、适用、实用”为原则，确保学生能够理解技术背后的基本逻辑，从而在面对新技术时具备迁移学习的基础，但不要求其在理论研究层面达到本科甚至研究生水平。例如，在数据库课程中，重点在于SQL语言的熟练运用、数据库设计的规范化方法以及性能优化的基本策略，而非数据库内核的代码实现或并发控制的复杂数学模型。这种知识深度的把握，有助于学生将有限的学习时间集中在最具职业价值的核心技能上，提高学习效率"
+        }
+      },
+      "errors": {}
+    },
+    {
+      "paragraph_id": "4",
+      "role": "NARRATIVE",
+      "original_content": "## 修业年限\r\n\r\n依据前章对计算机应用技术专业高职专科层次定位及生源入学要求的界定，本专业在确立技术技能型人才培养目标的基础上，进一步构建适应职业教育规律与学生个性化发展需求的学制管理体系。修业年限的设定不仅关乎教学计划的刚性执行，更涉及弹性学习制度的柔性支撑，旨在通过标准化的基本修业年限与多元化的弹性修业机制相结合，确保核心课程体系与实习环节的完整实施，同时为学生的创业实践、参军入伍或家庭特殊情况提供制度保障，最终依托学分制管理机制实现学业完成的规范化与灵活性的统一。\r\n\r\n",
+      "evidence_count": 1,
+      "six_angle": {
+        "thinking_off": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        },
+        "thinking_on": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        }
+      },
+      "plan": {
+        "thinking_off": {
+          "metrics": {
+            "entry_count": 1,
+            "legal_entry_count": 0,
+            "invariant1_violations": 1,
+            "invariant1_checked_sentences": 3,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "修业年限的设定不仅关乎教学计划的刚性执行，更涉及弹性学习制度的柔性支撑",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-d19914a59375fc97fab4",
+              "delta_fact": "清华大学将实行弹性修业年限",
+              "legal": false
+            }
+          ],
+          "new_paragraph_text": "依据前章对计算机应用技术专业高职专科层次定位及生源入学要求的界定，本专业在确立技术技能型人才培养目标的基础上，进一步构建适应职业教育规律与学生个性化发展需求的学制管理体系。修业年限的设定不仅关乎教学计划的刚性执行，更涉及弹性学习制度的柔性支撑[[web-d19914a59375fc97fab4]]，旨在通过标准化的基本修业年限与多元化的弹性修业机制相结合，确保核心课程体系与实习环节的完整实施，同时为学生的创业实践、参军入伍或家庭特殊情况提供制度保障，最终依托学分制管理机制实现学业完成的规范化与灵活性的统一。"
+        },
+        "thinking_on": {
+          "metrics": {
+            "entry_count": 0,
+            "legal_entry_count": 0,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 3,
+            "honest_empty": true
+          },
+          "entries": [],
+          "new_paragraph_text": "## 修业年限\n\n依据前章对计算机应用技术专业高职专科层次定位及生源入学要求的界定，本专业在确立技术技能型人才培养目标的基础上，进一步构建适应职业教育规律与学生个性化发展需求的学制管理体系。修业年限的设定不仅关乎教学计划的刚性执行，更涉及弹性学习制度的柔性支撑，旨在通过标准化的基本修业年限与多元化的弹性修业机制相结合，确保核心课程体系与实习环节的完整实施，同时为学生的创业实践、参军入伍或家庭特殊情况提供制度保障，最终依托学分制管理机制实现学业完成的规范化与灵活性的统一。"
+        }
+      },
+      "errors": {}
+    },
+    {
+      "paragraph_id": "4.2",
+      "role": "GRADUATION_REQUIREMENT",
+      "original_content": "### （二）弹性修业机制\r\n\r\n为体现以人为本的教育理念，适应社会多元化发展需求及学生个体差异，本专业在坚持三年基本修业年限的基础上，建立2至5年的弹性修业机制。该机制允许学生根据自身的创业实践、参军入伍、家庭变故、健康状况或个人学习进度等实际情况，申请延长或缩短在校学习时间，从而实现学习进程的个性化调整。弹性学制的实施并非对教学标准的降低，而是对学习路径的优化，旨在为不同背景和需求的学生提供更为包容和灵活的成长空间。\r\n\r\n针对有创业意向的学生，弹性学制提供了宝贵的时间窗口。在校期间，若学生拥有成熟的创业项目并入驻学校创业孵化基地，可申请休学创业或减少当期修读学分，将主要精力投入创业实践。学校保留其学籍，并承认其在创业过程中获得的实践经验与成果，可按规定转换为相应的实践课程学分。创业结束后，学生可复学继续完成剩余学业，或将创业经历作为毕业设计的重要依据。这种机制鼓励创新精神的培育，使教",
+      "evidence_count": 1,
+      "six_angle": {
+        "thinking_off": {
+          "raw_count": 6,
+          "parsed_count": 6,
+          "falsifiable_count": 6,
+          "falsifiable_with_webquery_count": 6,
+          "web_query_well_formed_count": 6,
+          "max_count": 6
+        },
+        "thinking_on": {
+          "raw_count": 4,
+          "parsed_count": 4,
+          "falsifiable_count": 4,
+          "falsifiable_with_webquery_count": 4,
+          "web_query_well_formed_count": 4,
+          "max_count": 6
+        }
+      },
+      "plan": {
+        "thinking_off": {
+          "metrics": {
+            "entry_count": 12,
+            "legal_entry_count": 11,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 24,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "为体现以人为本的教育理念，适应社会多元化发展需求及学生个体差异",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "该机制允许学生根据自身的创业实践、参军入伍、家庭变故、健康状况或个人学习进度等实际情况，申请延长或缩短在校学习时间，从而实现学习进程的个性化调整。",
+              "evidence_kind": "none",
+              "bound_evidence_id": "none",
+              "delta_fact": "无",
+              "legal": false
+            },
+            {
+              "original_span": "弹性学制的实施并非对教学标准的降低，而是对学习路径的优化，旨在为不同背景和需求的学生提供更为包容和灵活的成长空间。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "学校保留其学籍，并承认其在创业过程中获得的实践经验与成果，可按规定转换为相应的实践课程学分。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "这种机制鼓励创新精神的培育，使教育不再局限于课堂，而是延伸至社会经济活动的前沿，实现了教育与创业的良性互动。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "学生入伍期间保留学籍，退役后复学，其服役经历可视为社会实践环节的重要组成部分，并可申请免修军事理论、体育等相关课程。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "这不仅体现了国家对退役军人的优待政策，也彰显了职业教育的社会责任与人文关怀。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "此外，因家庭重大变故、身体健康原因或其他不可抗力因素导致无法按正常进度完成学业的学生，亦可申请弹性修业。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "这种人性化的管理方式，减轻了学生的心理负担与经济压力，保障了其受教育权的平等实现。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "同时，对于学习能力较强、希望提前毕业的学生，若在规定的最短年限内修满所有学分并符合毕业要求，也可申请提前毕业。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "这激发了学生的学习积极性，促进了优良学风的形成。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            },
+            {
+              "original_span": "通过弹性修业机制的建立，本专业致力于构建一个开放、包容、灵活的教育生态系统，让每一位学生都能找到适合自己的成长节奏。",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "百年大计,教育为本;教育大计,教师为本。为深入贯彻落实党的十九大精神,造就党和人民满意的高素质专业化创新型教师队伍,落实立德树人根本任务,培养德智体美全面发展的",
+              "legal": true
+            }
+          ],
+          "new_paragraph_text": "### （二）弹性修业机制\n\n为体现以人为本的教育理念，适应社会多元化发展需求及学生个体差异[[web-a8b5b6b8443b81ea59ad]]，本专业在坚持三年基本修业年限的基础上，建立2至5年的弹性修业机制。该机制允许学生根据自身的创业实践、参军入伍、家庭变故、健康状况或个人学习进度等实际情况，申请延长或缩短在校学习时间。通过这种方式，学生可以实现学习进程的个性化调整。\n\n弹性学制的实施并非对教学标准的降低，而是对学习路径的优化，旨在为不同背景和需求的学生提供更为包容和灵活的成长空间[[web-a8b5b6b8443b81ea59ad]]。\n\n针对有创业意向的学生，弹性学制提供了宝贵的时间窗口。在校期间，若学生拥有成熟的创业项目并入驻学校创业孵化基地，可申请休学创业或减少当期修读学分，将主要精力投入创业实践。学校保留其学籍，并承认其在创业过程中获得的实践经验与成果，可按规定转换为相应的实践课程学分[[web-a8b5b6b8443b81ea59ad]]。创业结束后，学生可复学继续完成剩余学业，或将创业经历作为毕业设计的重要依据。这种机制鼓励创新精神的培育，使教育不再局限于课堂，而是延伸至社会经济活动的前沿，实现了教育与创业的良性互动[[web-a8b5b6b8443b81ea59ad]]。\n\n对于响应国家号召参军入伍的学生，弹性学制提供了政策保障。学生入伍期间保留学籍，退役"
+        },
+        "thinking_on": {
+          "metrics": {
+            "entry_count": 1,
+            "legal_entry_count": 0,
+            "invariant1_violations": 0,
+            "invariant1_checked_sentences": 24,
+            "honest_empty": false
+          },
+          "entries": [
+            {
+              "original_span": "为体现以人为本的教育理念，适应社会多元化发展需求及学生个体差异",
+              "evidence_kind": "external_citation",
+              "bound_evidence_id": "web-a8b5b6b8443b81ea59ad",
+              "delta_fact": "教育为本；立德树人根本任务",
+              "legal": false
+            }
+          ],
+          "new_paragraph_text": "### （二）弹性修业机制\n\n为贯彻落实教育为本、立德树人根本任务（[[web-a8b5b6b8443b81ea59ad]]），适应社会多元化发展需求及学生个体差异，本专业在坚持三年基本修业年限的基础上，建立2至5年的弹性修业机制。该机制允许学生根据自身的创业实践、参军入伍、家庭变故、健康状况或个人学习进度等实际情况，申请延长或缩短在校学习时间，从而实现学习进程的个性化调整。弹性学制的实施并非对教学标准的降低，而是对学习路径的优化，旨在为不同背景和需求的学生提供更为包容和灵活的成长空间。\n\n针对有创业意向的学生，弹性学制提供了宝贵的时间窗口。在校期间，若学生拥有成熟的创业项目并入驻学校创业孵化基地，可申请休学创业或减少当期修读学分，将主要精力投入创业实践。学校保留其学籍，并承认其在创业过程中获得的实践经验与成果，可按规定转换为相应的实践课程学分。创业结束后，学生可复学继续完成剩余学业，或将创业经历作为毕业设计的重要依据。这种机制鼓励创新精神的培育，使教育不再局限于课堂，而是延伸至社会经济活动的前沿，实现了教育与创业的良性互动。\n\n对于响应国家号召参军入伍的学生，弹性学制提供了政策保障。学生入伍期间保留学籍，退役后复学，其服役经历可视为社会实践环节的重要组成部分，并可申请免修军事理论、体育等相关课程。考虑到退役士兵学生可能存在的知识断层或年龄差异，学校提供个性化的学业辅导与补课计划，"
+        }
+      },
+      "errors": {}
+    }
+  ],
+  "conflict_filter": {
+    "total_kept": 52,
+    "total_dropped": 10,
+    "drop_rate": 0.1613,
+    "by_paragraph": [
+      {
+        "paragraph_id": "1.1",
+        "total": 6,
+        "kept": 6,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "1.2",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "1.3",
+        "total": 2,
+        "kept": 2,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "2",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "2.1",
+        "total": 1,
+        "kept": 0,
+        "dropped": 1,
+        "drop_rate": 1.0
+      },
+      {
+        "paragraph_id": "3.2",
+        "total": 2,
+        "kept": 1,
+        "dropped": 1,
+        "drop_rate": 0.5
+      },
+      {
+        "paragraph_id": "4",
+        "total": 1,
+        "kept": 0,
+        "dropped": 1,
+        "drop_rate": 1.0
+      },
+      {
+        "paragraph_id": "4.2",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "5",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "7.3",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "8",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "8.3",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "9.1",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "9.1.2",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "9.4.1",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "10",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "10.2",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "10.3",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "10.4",
+        "total": 2,
+        "kept": 1,
+        "dropped": 1,
+        "drop_rate": 0.5
+      },
+      {
+        "paragraph_id": "11.1.1",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.1.3",
+        "total": 1,
+        "kept": 0,
+        "dropped": 1,
+        "drop_rate": 1.0
+      },
+      {
+        "paragraph_id": "11.2",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.3",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.3.1",
+        "total": 3,
+        "kept": 2,
+        "dropped": 1,
+        "drop_rate": 0.3333
+      },
+      {
+        "paragraph_id": "11.3.2",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.4",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.4.1",
+        "total": 1,
+        "kept": 1,
+        "dropped": 0,
+        "drop_rate": 0.0
+      },
+      {
+        "paragraph_id": "11.4.2",
+        "total": 3,
+        "kept": 3,
+        "dropped": 0,
+        "drop_rate": 0.0
+      }
+    ],
+    "dropped_samples_for_human_review": [
+      {
+        "paragraph_id": "1.2",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-4b01b430acd97be9434c",
+        "title": "软件技术-人工智能学院-广州松田职业学院",
+        "snippet": "【专业代码】 510203 【专业名称】 软件技术 【基本修业年限】 三年 【专业特色】 软件技术专业是广东省首批立项建设的高水平专业群中的核心专业之一。本专业培养思想政治坚定、德技并修,掌握扎实的科"
+      },
+      {
+        "paragraph_id": "2",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-df54689d1ec251d2b7db",
+        "title": "重庆市2023年高等职业教育分类考试招生工作实施办法_重庆市人民政府网",
+        "snippet": "为做好我市2023年高等职业教育分类考试招生(以下简称高职分类考试招生)工作,根据《教育部办公厅关于进一步完善高职院校分类考试工作的通知》《退役军人事务部等七部门关于全面做好退役士兵教育培训的指导意见"
+      },
+      {
+        "paragraph_id": "2.1",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-4721af9aa5fe306ba0d4",
+        "title": "关于2015年陕西省全面实施普通高等职业教育分类考试招生有关问题答记者问-陕西省教育考试院",
+        "snippet": "陕西省教育厅新闻发言人、副厅长蔡钊利答记者问(图/任小朋) 一、什么是分类考试招生(有哪几种形式)? 《国务院关于深化考试招生制度改革的实施意见》提出要加快推进高职院校分类考试,高职院校考试招生与"
+      },
+      {
+        "paragraph_id": "3.2",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-61ef26a8b2a0d264dbb0",
+        "title": "教育部等四部门印发《关于在院校实施“学历证书若干职业技能等级证书”制度试点方案》的通知-宁夏工商职业技术学院双高专题网站",
+        "snippet": "教职成〔 2019 〕 6 号 各省､自治区､直辖市教育厅 ( 教委 ) ､发展改革委､财政厅 ( 局 ) ､市场监管局,新疆生产建 设兵团教育局､发展改革委､财政局､市场监管局,有关单位: 为深入贯"
+      },
+      {
+        "paragraph_id": "4",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-d19914a59375fc97fab4",
+        "title": "【学府信息】清华大学:将实行弹性修业年限-西安电子科技大学新闻网",
+        "snippet": "高教视点 表格等宽内容时,请左右滑动 <> 【学府信息】清华大学:将实行弹性修业年限 来源:高教视点 点击: 525 2014年10月18日,《清华大学关于全面深化教育教学改革的若干意见》发布｡ 《意"
+      },
+      {
+        "paragraph_id": "9.1",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-b600151a7f2c7ece6ba2",
+        "title": "#微公告#教育部要求:职校双师型教师占... 来自山东发布 - 微博",
+        "snippet": "【教育部要求:职校“双师型”教师占比不低于50%】日前,教育部发布《关于进一步加强全国职业院校教师教学创新团队建设》的通知,要求各地职校要着力打造一批德技双馨､创新协作､结构合理的创新团队,加快职业教"
+      },
+      {
+        "paragraph_id": "10.2",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-a9b79fe814f0bf46a1ff",
+        "title": "1X书证融通等级对应---人才培养方案修订竞赛 - 学院新闻 - 车辆与交通学院 - 重庆机电职业技术大学",
+        "snippet": "1+X证书制度是《国家职业教育改革实施方案》贯彻全国教育大会精神,以提升职业教育质量为主线,提出了一系列针对性很强的改革举措之一;是将“学历证书”与“若干职业技能等级证书”有机衔接,按照高质量发展要求"
+      },
+      {
+        "paragraph_id": "10.4",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-9ea6de4e378f0a42f62c",
+        "title": "关于开展2023届毕业生培养质量评价的通知",
+        "snippet": "亲爱的 2023 届毕业生: 时光荏苒,岁月流金。亲爱的同学,此刻,你一定正在新的天地里搏击现实的严峻风涛,与你一样, 安徽三联学院 也正在启动新一轮改革,向着水平一流、特色鲜明的目标不断迈进。 我们"
+      },
+      {
+        "paragraph_id": "11.1.3",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-45756251e0902d403c30",
+        "title": "武汉大学课程建设的若干规定-武汉大学基础医学院",
+        "snippet": "课程是为实现学校专业培养目标而规定的教学科目及其目的､内容､范围和进程的总和,是全面提高人才培养质量的要素之一｡为加强课程建设工作,推进教学改革,完善课程体系,特制订本规定｡ 一､总体目标 根据学校有"
+      },
+      {
+        "paragraph_id": "11.3.1",
+        "reason": "地区冲突（程序=武汉市）",
+        "source_id": "web-aca6fda6e177ecafde25",
+        "title": "教育部办公厅关于做好职业教育“双师型”教师认定工作的通知 - 中华人民共和国教育部政府门户网站",
+        "snippet": "教育部办公厅发布《关于做好职业教育“双师型”教师认定工作的通知》。 教师厅〔2022〕2号 各省、自治区、直辖市教育厅(教委),新疆生产建设兵团教育局: 为贯彻党的二十大精神,落实新修订的《中华人民共"
+      }
+    ]
+  },
+  "arithmetic": {
+    "detected_count": 18,
+    "computable_count": 0,
+    "consistent_count": 0,
+    "inconsistent_count": 0,
+    "uncomputable_count": 18,
+    "map_entry_count": 0,
+    "map_entry_rate": 0.0,
+    "stability_pass": true,
+    "per_paragraph": [
+      {
+        "paragraph_id": "4.2",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "4.3",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "5.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "7",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "7.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "7.1.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "8.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "8.2",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "8.3",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "8.4",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.1.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.1.2",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.2.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "9.4.2",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "11.2.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "11.2.3",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      },
+      {
+        "paragraph_id": "11.3.1",
+        "verdict": "UNCOMPUTABLE",
+        "expression": "",
+        "expected_value": null,
+        "observed_value": null,
+        "unit": "",
+        "reason": "当前段落缺少可唯一确定的分项、合计或计算口径",
+        "produced_map_entry": false
+      }
+    ]
+  },
+  "notes": []
+}

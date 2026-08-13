@@ -38,23 +38,23 @@
 
 - **全局调度 Agent**：中枢编排、状态管理、HITL 调度、单向流控制。
 - **论证结构解析 Agent**：唯一语义解析入口，产出论证树 + `paragraph_list` + `query_time_range`（真实 LLM 从文档内容识别时间范围，失败回落 `DEFAULT_QUERY_TIME_RANGE`）。
-- **假设生成 Agent**：在原文边界内为节点**仅 propose** 产 pending 候选修订假说（依据引用判定终态移至 judgment）。
-- **裁决 Agent (judgment)**：检索之后的单一判断节点，五合一——读取 `citations` 判 per-argument / per-hypothesis 终态、再按序串联 merge / impact / consistency 纯函数（ADR-0017）。
+- **段落规划 Agent (paragraph_planner)**：为每个段落生成编辑点（edit_points），每个编辑点描述一处可能的修订方向和检索查询；筛选有效的预取锚点 ID（valid_prefetch_ids）。
+- **裁决 Agent (judgment)**：检索之后的单一判断节点，五合一——读取 `citations` 判 per-argument / per-edit-point 终态、再按序串联 merge / impact / consistency 纯函数（ADR-0017）。
 - **重写循环 Agent (rewrite_loop)**：judgment 之后逐段提议重写文本；对被改写段产 `proposed_rewrites`、未改写段省略（ADR-0017）。
 - **终稿确认 Agent (hitl2)**：逐段确认 / 编辑 / 驳回 `proposed_rewrites` 后拼装终稿；终稿在 hitl2 生成，无独立「修订回写 Agent」（历史见 ADR-0017）。
 - **检索子智能体 (SearchAgent)**：真实检索后端，vendored SearchAgent V12（`src/infra/search_agent_vendor/`），挂 retrieval 节点的 `real` 工厂（与 judgment 同形管理、`RealDeps.retrieval_runtime` 注入）。
-  HypoArgus 生产运行时配置 `structured_intent_llm_enabled=True, evidence_judge_llm_enabled=False, evidence_output_mode="candidate_passthrough"`（`src/agents/retrieval/agent.py:151-153`，见 ADR-0027 / ADR-0029）：SearchAgent 合并、去重、排序 Web/KB 候选后直接发布 citation，**不调用内部 Evidence Judge、不输出判定意见**；`TaskDecision.verdict` 被丢弃，judgment 节点读取 `state.citations` 后由 `QwenJudgmentLlmClient` 完成唯一事实裁决（ADR-0029）。
+  HypoArgus 生产运行时配置 `structured_intent_llm_enabled=True, evidence_judge_llm_enabled=False, evidence_output_mode="candidate_passthrough"`（`src/agents/retrieval/agent.py:151-153`，见 ADR-0027 / ADR-0029）：SearchAgent 合并、去重、排序 Web/KB 候选后直接发布 citation，**不调用内部 Evidence Judge、不输出判定意见**；`TaskDecision.verdict` 被丢弃，下游裁决节点从 `ai_search_bundles` 就地推导引用材料后完成唯一事实裁决（ADR-0029；`state.citations` channel 已随 issue #35 删除，见 ADR-0029 附记）。
   开放式全网事实验证（Volcano 全网检索 + Bisheng KB + 结构化），**domain whitelist 作废**（作为已记录的 PRD §6 偏差）；PII 脱敏（`redact_query`）+ 可溯源审计（`Source.origin`/`locator`）两道存活关注归属可替换注入点（seam）适配器（`src/agents/retrieval/`），结构化意图由 SearchAgent V12 提供（见 ADR-0027）、KB 靠 Bisheng 服务端鉴权。
   loop-affine httpx/LLM client 经适配器自持的 daemon worker event loop + 进程级单例 runtime + `run_coroutine_threadsafe` 桥接同步 `NodeFn`（零框架改动）。见 ADR-0026 / ADR-0027。
 
 ## 关键算子 / 机制
 
 - **原文侧终态（judgment 依据引用判定）**：对 claim & evidence 据 `citations` 判终态，产出原文状态 `credible / doubtful / error`（历史上属独立 verification 节点，见 ADR-0017）。
-- **线路 2 / 生成候选假说**：对节点**仅 propose** 产 pending 假说（「无假说」= 空数组）；依据引用判定（读取 citations 判终态 `supported / doubtful / refuted`）由 judgment 节点完成。与原文 `credible/doubtful/error` 对称。见 ADR-0008 / ADR-0017。
-- **双轨合并算子 (Merge Operator)**：按 12 格矩阵裁决 `原文.status × 假说.status`（judgment 内串联调用，非独立 stage）。见 ADR-0006。
-- **裁决动作 (MergeAction)**：合并算子对单节点的六种裁决：`keep`（保留原文）、`replace` / `rewrite` / `supplement`（成立假说按语义关系分流，见回写三操作）、`conflict`（原文 credible 且对立假说成立，打标交人判）、`freeze`（原文 credible 且递进/扩展假说成立，严格冻结原文不动）。见 ADR-0006。
-- **回写三操作**：`替换 (replace)` / `改写 (rewrite)` / `补充 (supplement)`。由**假说与原文的语义关系**（`relation: oppose/advance/expand`）决定：**对立→替换、递进→改写、扩展→补充**。关系由假设生成 Agent 标注，一假说一关系。见 ADR-0006、ADR-0007。
-- **conflict**：原文 `credible` 且对立假说亦成立时打的标签，交 HITL-2 人判，系统不自动裁决。
+- **编辑点生成**：对段落生成编辑点（edit_points），每个编辑点描述一处可能的修订方向和检索查询；依据引用判定（读取 citations 判终态 `supported / doubtful / refuted`）由 judgment 节点完成。与原文 `credible/doubtful/error` 对称。见 ADR-0017。
+- **双轨合并算子 (Merge Operator)**：按矩阵裁决 `原文.status × 编辑点.status`（judgment 内串联调用，非独立 stage）。见 ADR-0006。
+- **裁决动作 (MergeAction)**：合并算子对单节点的六种裁决：`keep`（保留原文）、`replace` / `rewrite` / `supplement`（成立编辑点按语义关系分流，见回写三操作）、`conflict`（原文 credible 且对立编辑点成立，打标交人判）、`freeze`（原文 credible 且递进/扩展编辑点成立，严格冻结原文不动）。见 ADR-0006。
+- **回写三操作**：`替换 (replace)` / `改写 (rewrite)` / `补充 (supplement)`。由**编辑点与原文的语义关系**（`edit_type: factual_update/clarity_improvement/completeness_check`）决定。见 ADR-0006、ADR-0007。
+- **conflict**：原文 `credible` 且对立编辑点亦成立时打的标签，交 HITL-2 人判，系统不自动裁决。
 - **HITL**：节点 1、节点 2。现行语义见下「流水线术语」：hitl1=partition 确认人工确认关卡（有限次驳回重跑）、hitl2=终稿文本确认人工确认关卡。
 
 ## 流水线术语（见 ADR-0017）
@@ -70,12 +70,12 @@
   供下游检索限定在正确时间窗、供 LLM 决策有时间上下文。见 ADR-0017。
 - **段落摘要 (paragraph_summary)**：每段的摘要文本，由 `parse+partition` 两阶段顺产（树调用产 proposals + 摘要分块调用产 `list[ParagraphSummary]`）。
   归属段落聚合根 `ParagraphRecord.summary`（摘要单一定义点；无独立 `paragraph_summaries` state channel，见 ADR-0025）。
-  供 hypothesis_propose / rewrite_loop 读取（judgment 取段 `original_content`、不读摘要），避免一次性 / 逐点喂入时上下文爆炸；**不并入 `OriginalParagraphs`**（保其字节级无损只读表身份）。见 ADR-0017 / ADR-0025 / STATE.md §1。
-- **judgment 节点**：检索之后的单一判断节点，五合一（verification 依据引用判定 + hypothesis 依据引用判定 + merge 裁决 + impact 传导 + consistency 批注）。
+  供 paragraph_planner / rewrite_loop 读取（judgment 取段 `original_content`、不读摘要），避免一次性 / 逐点喂入时上下文爆炸；**不并入 `OriginalParagraphs`**（保其字节级无损只读表身份）。见 ADR-0017 / ADR-0025 / STATE.md §1。
+- **judgment 节点**：检索之后的单一判断节点，五合一（verification 依据引用判定 + edit_point 依据引用判定 + merge 裁决 + impact 传导 + consistency 批注）。
   控制流合并为 1，但 merge / impact / consistency 的**纯函数逻辑保留、不交 LLM 裁决**；依据引用判定由 LLM 可替换注入点（seam）读取 `citations` 判终态，不做 ReAct 逐段逐点检索。
   历史设计（ADR-0002 乐观并行 / ADR-0006 12 格矩阵独立合并 stage）见 ADR-0017。
 - **重写循环 (rewrite_loop)**：逐段提议重写文本的节点。
-  对**被改写段**（有 supported 假说 / 相关 citations）由 LLM 提议重写；**未改写段逐字节复制**。
+  对**被改写段**（有 supported 编辑点 / 相关 citations）由 LLM 提议重写；**未改写段逐字节复制**。
   产出 `proposed_rewrites: dict[paragraph_id, str]`（仅被改写段），供 HITL-2 确认。
   重写阶段不承诺「终稿逐字节一致 / content 不被 LLM 改写 / 幂等纯函数回写」（仅被改写段；未改写段仍逐字节忠实；HITL-2 仍为唯一决策人工确认关卡）。见 ADR-0017。
 - **resolved_rewrites**：HITL-2 决策应用后的段文本表（`paragraph_id → 终稿文本`，仅含被确认 / 编辑段；驳回 / 未改写段省略）。
@@ -87,6 +87,12 @@
 - **hitl2**：**终稿文本确认人工确认关卡**：逐段确认 / 编辑 / 驳回 `proposed_rewrites`，拼成 `final_document`。
   被确认段用提议文本、被编辑段用编辑文本、被驳回段回退原文、未改写段逐字节原文。
   不可跳过、`Hitl2GateError` 原样抛出、绝不代替用户决定（ADR-0010）；无独立 `writeback` 节点，终稿在此生成。`adopted`/`corrected`/`adopted_hypothesis_id` 不被写（domain 字段保留不删）。见 ADR-0017。
+- **citation id（canonical）**：全链路唯一引用标识 = 检索证据包 `AISearchEvidenceBundle` 内 `AISearchSource.source_id`。
+  retrieval 经确定性安全黑名单过滤后直通发布（无 AI 打分 / 策展，issue #35；见 ADR-0029 附记），credibility_judge / judgment / rewrite / hitl2 展示引用同一 id 空间，无跨层翻译。
+- **judge 引用白名单**：credibility_judge 注入 prompt 的合法 citation id 集合。
+  由 agent 层 `_render_citations` 在渲染检索素材时从本地 bundle 就地推导，返回 `(text, frozenset[source_id])`，**渲染集 ≡ 白名单**（结构性恒等，消除跨通道同步）。
+- **`citations` / `valid_citation_ids` channel（已删除，issue #35）**：原为 parallel_retrieval 写的兼容报表 channel 与按段 citation id 白名单 channel。
+  删除后 citation 事实源 = 各下游从 `ai_search_bundles` 就地推导（如 result_projector 经 `_direct_ai_search_sources`）；judge 白名单来源见上条。
 
 ## 运行时身份（可视化服务·ADR-0022 / ADR-0023）
 

@@ -70,6 +70,7 @@ __all__ = [
     "map_retrieval_diagnostics",
     "build_search_agent_payload",
     "build_single_search_agent_payload",
+    "build_search_agent_payload_from_edit_points",
     "SOURCE_TYPE_TO_KIND",
     "SearchRewriteJudgmentLlmClient",
     "FakeSearchRewriteJudgmentLlmClient",
@@ -105,11 +106,6 @@ class RetrievalDiagnostics(BaseModel):
     active_paragraph_count: int = 0
     task_count: int = 0
     external_search_task_count: int = 0
-    external_search_dispatched_count: int = 0
-    external_task_retrieval_outcome_count: int = 0
-    query_handoff_ledger: list[dict[str, Any]] = Field(default_factory=list)
-    candidate_url_ledger: list[dict[str, Any]] = Field(default_factory=list)
-    external_task_retrieval_outcomes: list[dict[str, Any]] = Field(default_factory=list)
     web_search_call_count: int = 0
     ai_search_call_count: int = 0
     ai_search_success_count: int = 0
@@ -118,7 +114,6 @@ class RetrievalDiagnostics(BaseModel):
     ai_search_source_bundle_count: int = 0
     ai_search_fallback_web_count: int = 0
     ai_search_unbundled_success_count: int = 0
-    ai_search_native_include_task_count: int = 0
     ai_search_provider_errors: list[dict[str, Any]] = Field(default_factory=list)
     search_rewrite_bundle_count: int = 0
     retrieval_internal_judgment_call_count: int = 0
@@ -148,24 +143,6 @@ class RetrievalDiagnostics(BaseModel):
     web_source_blacklist_rejection_count: int = 0
     web_source_blacklist_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
     blacklisted_source_rejection_count: int = 0
-    source_applicability_rejection_count: int = 0
-    source_applicability_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
-    verified_evidence_packet_count: int = 0
-    verified_claim_count: int = 0
-    writable_claim_count: int = 0
-    support_only_claim_count: int = 0
-    reference_only_claim_count: int = 0
-    rejected_claim_count: int = 0
-    source_summary_claim_count: int = 0
-    answer_supported_claim_count: int = 0
-    query_restatement_rejected_count: int = 0
-    query_restatement_used_as_evidence_count: int = 0
-    scope_mismatch_used_as_writable_count: int = 0
-    scope_mismatch_citation_obligation_count: int = 0
-    ungrounded_external_claim_used_count: int = 0
-    judgment_problem_pass_conflict_count: int = 0
-    evidence_action_conflict_count: int = 0
-    external_factual_action_missing_url_count: int = 0
     judge_batch_count: int = 0
     legacy_judge_call_count: int = 0
     gap_retrieval_count: int = 0
@@ -206,9 +183,14 @@ class RetrievalDiagnostics(BaseModel):
 
 
 class RetrievalOutcome(BaseModel):
-    """Retrieval 写入主图的三条独立通道。"""
+    """Retrieval 写入主图的通道（issue #35：收敛为 bundle 单一事实源）。
 
-    citations: dict[str, list[Source]] = Field(default_factory=dict)
+    ``ai_search_bundles`` 是检索证据的唯一事实源——citation id 的单一命名空间
+    即 bundle 内 ``AISearchSource.source_id``，下游（judge / rewrite）一律从
+    bundle 推导可引用集合，不再有独立的 ``citations`` / ``valid_citation_ids``
+    通道（二者曾因双 id 命名空间失同步而成为幻觉温床，已删除）。
+    """
+
     decisions: dict[str, EvidenceDecision] = Field(default_factory=dict)
     ai_search_bundles: dict[str, AISearchEvidenceBundle] = Field(default_factory=dict)
     search_rewrite_decisions: dict[str, SearchRewriteDecision] = Field(default_factory=dict)
@@ -463,81 +445,13 @@ def map_retrieval_diagnostics(
         for row in structured_rows
         if row.get("scenario_key") and row.get("scenario_key") != "no_structured_query"
     ]
-    item_id_by_execution_task = {
-        decision.task_id: decision.item_id
-        for output in outputs
-        for decision in output.results
-        if decision.task_id and decision.item_id
-    }
-    structured_snapshots: list[dict[str, Any]] = []
-    provisional_rows = [
-        row
+    structured_snapshots = [
+        dict(row)
         for row in structured.get("provisional_results", [])
         if isinstance(row, dict)
+        and row.get("status") == "SUCCESS"
+        and row.get("structured_result_id")
     ]
-    # Some SearchAgent versions expose a successful materialized result on the
-    # tool-call audit row but omit the redundant ``provisional_results`` list.
-    # A Structured-only task must still reach Judgment even when Web/AI Search
-    # produced no citation bundle.  Reconstruct only the structural snapshot
-    # metadata already present on that SUCCESS row; never invent result data.
-    if not provisional_rows:
-        provisional_rows = [
-            {
-                "structured_result_id": row.get("structured_result_id"),
-                "paragraph_id": row.get("paragraph_id"),
-                "scenario_key": row.get("scenario_key"),
-                "data_type": (
-                    row.get("data_type") or row.get("structured_data_type")
-                ),
-                "row_count": int(row.get("row_count") or 0),
-                "column_count": int(
-                    row.get("column_count")
-                    or row.get("structured_column_count")
-                    or 0
-                ),
-                "page_size": int(
-                    row.get("page_size")
-                    or row.get("structured_page_size")
-                    or 100
-                ),
-                "page_count": int(
-                    row.get("page_count")
-                    or row.get("structured_page_count")
-                    or 0
-                ),
-                **(
-                    {"task_ids": list(row.get("task_ids") or [])}
-                    if row.get("task_ids")
-                    else {}
-                ),
-            }
-            for row in structured_rows
-            if str(row.get("status") or "").upper() == "SUCCESS"
-            and row.get("structured_result_id")
-        ]
-    seen_structured_result_ids: set[str] = set()
-    for raw_row in provisional_rows:
-        if (
-            not isinstance(raw_row, dict)
-            or not raw_row.get("structured_result_id")
-        ):
-            continue
-        if raw_row.get("status") not in (None, "SUCCESS"):
-            continue
-        row = dict(raw_row)
-        result_id = str(row.get("structured_result_id") or "")
-        if result_id in seen_structured_result_ids:
-            continue
-        seen_structured_result_ids.add(result_id)
-        execution_task_ids = row.get("task_ids") or row.get("target_task_ids") or []
-        origin_item_ids = [
-            item_id_by_execution_task[str(task_id)]
-            for task_id in execution_task_ids
-            if str(task_id) in item_id_by_execution_task
-        ]
-        if origin_item_ids:
-            row["origin_task_ids"] = list(dict.fromkeys(origin_item_ids))
-        structured_snapshots.append(row)
     structured_no_data_count = sum(
         1
         for row in structured_rows
@@ -670,11 +584,10 @@ def map_retrieval_diagnostics(
         search_rewrite_bundle_count=int(
             metrics.get("search_rewrite_bundle_count", 0)
         ),
-        # Public compatibility field: only a real conventional Web provider
-        # call may increment it. Bocha AI Search is never projected as Web.
         web_search_call_count=max(
             int(calls.get("web_search", 0)),
             int(metrics.get("web_search_call_count", 0)),
+            int(metrics.get("ai_search_success_count", 0)),
         ),
         web_fetch_call_count=int(calls.get("web_fetch", 0)),
         kb_call_count=int(calls.get("public_kb_retrieve", 0))
@@ -788,10 +701,6 @@ _REGION_RE = re.compile(r"[\u4e00-\u9fff]{2,12}(?:省|市|区|县|州|自治区)
 _ORGANIZATION_RE = re.compile(
     r"[\u4e00-\u9fffA-Za-z0-9·]{2,32}(?:大学|学院|学校|研究院|公司|集团|企业)"
 )
-_PROGRAM_REGION_CONTEXT_RE = re.compile(
-    r"(?:立足|服务于|面向|具有|适配)([\u4e00-\u9fff]{2,12}?)"
-    r"(?:产业|实际|特色|区域|地区|智能制造|工业机器视觉)"
-)
 _METRIC_WORDS = (
     "数量",
     "比例",
@@ -860,6 +769,21 @@ def _time_boundary(query_time_range: TimeRange | None) -> str | None:
     return value or None
 
 
+def _reverse_retrieval_query(hypothesis: Hypothesis) -> str:
+    """Reverse-retrieval query for a hypothesis (issue #14 three-way split).
+
+    Reverse retrieval opposes the hypothesis's ``refute_condition`` (searching
+    for evidence that the falsification condition holds => refuting evidence),
+    not the hypothesis statement itself. Falls back to ``verification_query``
+    then ``text`` for non-six-angle hypotheses (graceful degradation).
+    """
+
+    return (
+        hypothesis.refute_condition
+        or hypothesis.verification_query
+        or hypothesis.text
+    )
+
 
 def _forward_target_text(argument: Argument, paragraph: ParagraphRecord) -> str:
     """Return only source-grounded text for forward verification.
@@ -885,31 +809,6 @@ def _forward_target_text(argument: Argument, paragraph: ParagraphRecord) -> str:
         return anchor
     return ""
 
-def _external_verification_query(
-    hypothesis: Hypothesis,
-    session_context: SessionContext | None = None,
-) -> str:
-    """Return the canonical Hypothesis query without semantic reconstruction.
-
-    Scope, revision purpose and authority preferences are compiled once by
-    Hypothesis admission into ``contract.search_query``.  Retrieval is a
-    transport boundary: it may redact PII later, but it must not infer a
-    domain, replace the model's question, append a second policy, or silently
-    truncate the handoff.  Provider-specific hard limits are applied (and
-    audited) only at the actual provider dispatch layer.
-    """
-
-    del session_context  # Dynamic context is already part of the contract query.
-    contract = hypothesis.contract
-    candidates = [
-        contract.search_query if contract is not None else "",
-        hypothesis.verification_query,
-        contract.verification_question if contract is not None else "",
-        hypothesis.text,
-    ]
-    return next((str(value).strip() for value in candidates if str(value).strip()), "")
-
-
 def build_search_agent_payload(
     argument_tree: list[Argument],
     hypotheses: dict[str, list[Hypothesis]],
@@ -922,9 +821,9 @@ def build_search_agent_payload(
     V12 ``ainvoke`` 单段输入（``paragraph: ParagraphInput``），故适配器按段展开为多条
     payload、逐段 ainvoke、汇总 citations。每段 payload：
 
-    - ``forward_items``：仅兼容没有 External Hypothesis 的显式正向检索调用。全文修订
-      已有 External Hypothesis 时只发送 reverse item，避免段落原文/课程清单再次生成一条
-      低质量 Query 并稀释真正的 verification query。
+    - ``forward_items``：该段 ``argument_tree_ids`` 对应的 ``Argument`` 节点，每节点一条
+      :class:`ForwardItem`。``target_text`` 只取解析器已证明位于 canonical 原文中的
+      ``content`` 或 ``source_anchor``；LLM 合成概括和未映射节点不会进入检索。
     - ``reverse_items``：该段节点的 ``hypotheses``，每条假说一个 :class:`ReverseItem`。
       ``target_text`` 始终承载待裁决的 ``hypothesis.text``；``retrieval_query`` 仅承载
       检索用 ``verification_query``。Evidence Judge 不得裁决检索问题本身。
@@ -968,12 +867,11 @@ def build_search_agent_payload(
         forward_items: list[ForwardItem] = []
         reverse_items: list[ReverseItem] = []
         for argument_id in record.argument_tree_ids:
-            # Full-document revision searches the generated External
-            # Hypothesis, not the source paragraph a second time.  Keeping a
-            # forward item here produced duplicate calls whose query was often
-            # a course/table dump and could override the useful verification
-            # question.  Forward items remain for the legacy no-hypothesis API.
-            if has_external_hypotheses:
+            # Full-document retrieval passes only external hypotheses.  In
+            # that mode an argument may become a forward item only when an
+            # external task explicitly references it.  This makes internal
+            # claims structurally unable to enter WEB/Structured.
+            if has_external_hypotheses and argument_id not in external_argument_ids:
                 continue
             argument = argument_ids_by_para.get(argument_id)
             if argument is None:
@@ -1015,10 +913,9 @@ def build_search_agent_payload(
                         f"{record.paragraph_id!r}"
                     )
                 adjudication_claim = hypothesis.text
-                retrieval_query = _external_verification_query(
-                    hypothesis,
-                    session_context,
-                )
+                # Three-way split (issue #14): reverse retrieval opposes the
+                # refute_condition, not the hypothesis statement.
+                retrieval_query = _reverse_retrieval_query(hypothesis)
                 reverse_items.append(
                     ReverseItem(
                         item_id=hypothesis.hypothesis_id,
@@ -1046,10 +943,9 @@ def build_search_agent_payload(
                         f"argument_id={hypothesis.argument_id!r}"
                     )
             adjudication_claim = hypothesis.text
-            retrieval_query = _external_verification_query(
-                hypothesis,
-                session_context,
-            )
+            # Three-way split (issue #14): reverse retrieval opposes the
+            # refute_condition, not the hypothesis statement.
+            retrieval_query = _reverse_retrieval_query(hypothesis)
             reverse_items.append(
                 ReverseItem(
                     item_id=hypothesis.hypothesis_id,
@@ -1064,21 +960,6 @@ def build_search_agent_payload(
             existing_reverse_ids.add(hypothesis.hypothesis_id)
         if not forward_items and not reverse_items:
             continue
-        # Preserve the exact Hypothesis (假说) -> query handoff in the internal
-        # request.  Search providers may normalize or expand a query later,
-        # but the original verification question must remain auditable and
-        # must never be reconstructed from paragraph text.
-        hypothesis_items = [
-            {
-                "item_id": item.item_id,
-                "paragraph_id": record.paragraph_id,
-                "target_text": item.target_text,
-                "retrieval_query": item.retrieval_query or "",
-                "relation_to_original": item.relation_to_original,
-                "required_slots": list(item.required_slots),
-            }
-            for item in reverse_items
-        ]
         context_path = [
             {
                 "level": 1,
@@ -1094,7 +975,7 @@ def build_search_agent_payload(
                 not has_external_hypotheses
                 or argument_id in external_argument_ids
             )
-        ]
+        ][:3]
         payloads.append(
             SearchAgentInputState(
                 request_id=request_id,
@@ -1105,7 +986,6 @@ def build_search_agent_payload(
                     "paragraph_text": redacted_para,
                     "forward_items": forward_items,
                     "reverse_items": reverse_items,
-                    "hypothesis_items": hypothesis_items,
                     "argument_context": ArgumentContext(
                         argument_path=context_path,
                         boundary=boundary,
@@ -1133,15 +1013,6 @@ def build_search_agent_payload(
                     else None
                 ),
                 retrieval_policy={
-                    "coverage_ledger": {
-                        "paragraph_id": record.paragraph_id,
-                        "content_unit_seen": True,
-                        "external_hypothesis_count": len(reverse_items),
-                        "external_hypothesis_ids": [item.item_id for item in reverse_items],
-                        "query_handoff_count": len(
-                            [item for item in reverse_items if item.retrieval_query]
-                        ),
-                    },
                     "query_time_range": (
                         query_time_range.model_dump(mode="json")
                         if query_time_range is not None
@@ -1207,6 +1078,142 @@ def build_single_search_agent_payload(
             "original_items": items,
         },
     )
+
+
+def build_search_agent_payload_from_edit_points(
+    paragraph_edit_points: dict[str, list[dict[str, Any]]],
+    session_context: SessionContext,
+    paragraph_list: list[ParagraphRecord],
+    query_time_range: TimeRange | None = None,
+) -> list[SearchAgentInputState]:
+    """从 paragraph_edit_points 构造 SearchAgent payload（issue #25）。
+
+    只处理 edit_class=RETRIEVAL_AUGMENTED 的 edit_point，将其 retrieval_query
+    转换为 ReverseItem 进行检索。
+
+    Args:
+        paragraph_edit_points: 按段落 ID 分组的 EditPoint 列表
+        session_context: 会话上下文
+        paragraph_list: 段落列表
+        query_time_range: 查询时间范围
+
+    Returns:
+        SearchAgentInputState 列表，每个段落一条（如果有需要检索的 edit_point）
+    """
+    document_id = _document_fingerprint(paragraph_list)
+    request_id = session_context.session_id or str(uuid.uuid4())
+    user_id = session_context.user_id or None
+    paragraph_by_id = {p.paragraph_id: p for p in paragraph_list}
+    organization_name = _organization_name(paragraph_list)
+    program_context = session_context.program_context
+    boundary = _time_boundary(query_time_range)
+
+    payloads: list[SearchAgentInputState] = []
+
+    for paragraph_id, edit_points_raw in paragraph_edit_points.items():
+        paragraph = paragraph_by_id.get(paragraph_id)
+        if paragraph is None:
+            continue
+
+        # 只处理 RETRIEVAL_AUGMENTED 类型的 edit_point
+        retrieval_edit_points = [
+            ep
+            for ep in edit_points_raw
+            if ep.get("edit_class") == "RETRIEVAL_AUGMENTED"
+        ]
+
+        if not retrieval_edit_points:
+            continue
+
+        redacted_para = redact_query(paragraph.original_content)
+        reverse_items: list[ReverseItem] = []
+
+        # 为每个 RETRIEVAL_AUGMENTED edit_point 创建一个 ReverseItem
+        for idx, edit_point in enumerate(retrieval_edit_points):
+            retrieval_query = edit_point.get("retrieval_query")
+            if not retrieval_query:
+                continue
+
+            # 使用 paragraph_id + index 作为唯一 item_id
+            item_id = f"{paragraph_id}-ep{idx}"
+            reverse_items.append(
+                ReverseItem(
+                    item_id=item_id,
+                    target_text=redact_query(retrieval_query),
+                    retrieval_query=redact_query(retrieval_query),
+                    relation_to_original="expand",  # edit_point 默认使用 expand 关系
+                    required_slots=_required_slots(retrieval_query),
+                )
+            )
+
+        if not reverse_items:
+            continue
+
+        # 构造 argument_context（简化版本，只包含段落摘要）
+        context_path = [
+            {
+                "level": 1,
+                "node_id": paragraph_id,
+                "text": paragraph.summary or redacted_para[:180],
+            }
+        ]
+
+        payloads.append(
+            SearchAgentInputState(
+                request_id=request_id,
+                document_id=document_id,
+                user_id=user_id,
+                paragraph={
+                    "paragraph_id": paragraph_id,
+                    "paragraph_text": redacted_para,
+                    "forward_items": [],  # edit_point 模式不使用 forward_items
+                    "reverse_items": reverse_items,
+                    "argument_context": ArgumentContext(
+                        argument_path=context_path,
+                        boundary=boundary,
+                    ),
+                },
+                organization_context=(
+                    {
+                        **(
+                            {"organization_name": organization_name}
+                            if organization_name
+                            else {}
+                        ),
+                        **(
+                            {"region": program_context.employment_region}
+                            if program_context is not None
+                            and program_context.employment_region
+                            else {}
+                        ),
+                    }
+                    if organization_name
+                    or (
+                        program_context is not None
+                        and program_context.employment_region
+                    )
+                    else None
+                ),
+                retrieval_policy={
+                    "query_time_range": (
+                        query_time_range.model_dump(mode="json")
+                        if query_time_range is not None
+                        else None
+                    ),
+                    "document_metadata": {
+                        "paragraph_count": len(paragraph_list),
+                        "document_fingerprint": document_id,
+                    },
+                    "program_context": (
+                        program_context.model_dump(mode="json", exclude_none=True)
+                        if program_context is not None
+                        else None
+                    ),
+                },
+            )
+        )
+
+    return payloads
 
 
 # --------------------------------------------------------------------------- #

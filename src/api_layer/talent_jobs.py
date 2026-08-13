@@ -1303,7 +1303,7 @@ class TalentProgramJobService:
                     else None
                 ),
             )
-        elif node_name == "hypothesis_propose":
+        elif node_name == "paragraph_planner":
             await self._transition(record, BusinessStageCode.CLAIM_EXTRACTION)
             await self._progress(
                 record,
@@ -1363,7 +1363,7 @@ class TalentProgramJobService:
             },
         )
         eligible_paragraphs = sum(
-            int(bool(getattr(value, "rewrite_required", False) if not isinstance(value, dict) else value.get("rewrite_required")))
+            int(bool(getattr(value, "rewrite_type", None) if not isinstance(value, dict) else value.get("rewrite_type")))
             for value in decisions.values()
         )
         planned = len(decisions)

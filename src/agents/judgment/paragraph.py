@@ -15,56 +15,21 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from typing import Protocol
+from typing import Any, Protocol
 
-from agents.hypothesis.table_checks import TABLE_DIAGNOSTIC_GENERATION_METHOD
-from agents.retrieval.source_quality import (
-    filter_web_bundle_sources,
-    source_claim_admission,
-)
 from domain import (
     AISearchEvidenceBundle,
     AISearchEvidenceType,
     AISearchSourceConfidence,
-    ClaimType,
-    EvidenceClaim,
-    EvidenceClaimAdmission,
-    EvidenceOutcome,
     Hypothesis,
-    HypothesisProblemAtom,
-    ParagraphJudgmentAction,
     ParagraphJudgmentDecision,
-    ParagraphJudgmentDecisionKind,
-    ParagraphJudgmentDiagnosis,
-    ParagraphJudgmentItemDecision,
-    ParagraphJudgmentItemOrigin,
-    ParagraphJudgmentRewritePlan,
     ParagraphJudgmentRewriteType,
     ParagraphRecord,
-    RewriteActionContract,
-    RewriteActionOrigin,
-    RewriteActionPriority,
-    RewriteActionType,
-    SemanticAcceptancePredicate,
-    SemanticCitationObligation,
-    SemanticMateriality,
-    SemanticPredicateType,
-    SemanticRevisionContract,
-    SemanticRevisionPlan,
-    SemanticTargetSpan,
     SessionContext,
     TimeRange,
 )
 
 _logger = logging.getLogger(__name__)
-
-
-def _is_table_non_executable_diagnostic(item: Hypothesis) -> bool:
-    return bool(
-        item.generation_method == TABLE_DIAGNOSTIC_GENERATION_METHOD
-        and item.contract is not None
-        and "NON_EXECUTABLE_DIAGNOSTIC" in item.contract.admission_reasons
-    )
 
 
 class ParagraphJudgmentLlmClient(Protocol):
@@ -110,102 +75,38 @@ class FakeParagraphJudgmentLlmClient:
                 session_context,
                 query_time_range,
             )
-        actionable_internal = [
-            item
-            for item in internal_claims
-            if not _is_table_non_executable_diagnostic(item)
-        ]
-        diagnostic_internal = [
-            item
-            for item in internal_claims
-            if _is_table_non_executable_diagnostic(item)
-        ]
+        has_web_evidence = any(bundle.sources for bundle in ai_search_bundles)
         rewrite_type = (
-            ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-            if actionable_internal
+            ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
+            if has_web_evidence
+            else ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+            if internal_claims
             else None
         )
-        title = (
-            "表格存在待人工核对项"
-            if diagnostic_internal and rewrite_type is None
-            else "段落内容保持完整"
-            if rewrite_type is None
-            else "段落问题需要处理"
-        )
-        content = (
-            "；".join(item.text for item in diagnostic_internal)
-            if diagnostic_internal and rewrite_type is None
-            else "本段主题、事实边界和表达关系清楚，与当前方案上下文一致，无需改写。"
-            if rewrite_type is None
-            else "本段存在上游已定位的内部问题，需要按所选动作局部处理并保留其余内容。"
-        )
-        item_ref_map = {
-            f"I{index}": item.hypothesis_id
-            for index, item in enumerate(internal_claims, start=1)
-        }
-        item_decisions = []
-        for index, item in enumerate(internal_claims, start=1):
-            diagnostic_only = _is_table_non_executable_diagnostic(item)
-            item_decisions.append(
-                ParagraphJudgmentItemDecision(
-                    item_ref=f"I{index}",
-                    origin=ParagraphJudgmentItemOrigin.INTERNAL_ISSUE,
-                    outcome=(
-                        EvidenceOutcome.INCONCLUSIVE
-                        if diagnostic_only
-                        else EvidenceOutcome.CONFIRMED
-                    ),
-                    action=(
-                        None
-                        if diagnostic_only
-                        else ParagraphJudgmentAction(
-                            type=RewriteActionType.RESTRUCTURE_SENTENCE,
-                            target_text=(
-                                item.source_claim or paragraph.original_content
-                            ),
-                            instruction=item.text,
-                        )
-                    ),
-                )
+        if rewrite_type is None:
+            title, content = _pass_explanation(paragraph)
+            plan = basis = ""
+        else:
+            title, content, plan, basis = _rewrite_explanation(
+                paragraph,
+                internal_claims,
+                ai_search_bundles,
+                structured_snapshots,
             )
-        decision_kind = (
-            ParagraphJudgmentDecisionKind.REWRITE
-            if rewrite_type is not None
-            else ParagraphJudgmentDecisionKind.KEEP
-        )
         return ParagraphJudgmentDecision(
             paragraph_id=paragraph.paragraph_id,
-            decision=decision_kind,
-            diagnosis=ParagraphJudgmentDiagnosis(title=title, content=content),
-            item_decisions=item_decisions,
-            rewrite_plan=(
-                ParagraphJudgmentRewritePlan(
-                    reason="处理已确认的段落内部问题。",
-                    basis="依据当前段落中的上游问题定位。",
-                )
-                if rewrite_type is not None
-                else None
-            ),
-            rewrite_required=rewrite_type is not None,
             rewrite_type=rewrite_type,
             diagnosis_title=title,
             diagnosis_content=content,
-            revision_reason_plan="处理已确认的段落内部问题。" if rewrite_type else "",
-            revision_basis="依据当前段落中的上游问题定位。" if rewrite_type else "",
+            revision_reason_plan=plan,
+            revision_basis=basis,
             reason="FAKE_PARAGRAPH_JUDGMENT",
             basis="fake",
             rewrite_instruction=(
-                "按所选动作局部处理当前段落。"
+                "将每个已接受的工作事项整合为一段完整的修订段落。"
                 if rewrite_type is not None
-                else ""
+                else "保留原段落。"
             ),
-            metadata={
-                "canonical_judgment_v2": True,
-                "judgment_provider": "fake",
-                "item_ref_map": item_ref_map,
-                "claim_ref_map": {},
-                "structured_ref_map": {},
-            },
         )
 
 
@@ -233,9 +134,8 @@ def _external_evidence_instruction() -> str:
     """Safe minimum instruction when a source-backed Judgment omits one."""
 
     return (
-        "Retain the paragraph's verified local requirements. Use the selected AI Search "
-        "evidence to add or qualify only its directly supported factual basis, scope, or "
-        "conditions; do not weaken stricter local requirements or add unsupported facts."
+        "保留段落中已核实的本地要求。仅使用所选 AI Search 证据补充或限定其直接支持的"
+        "事实依据、范围或条件；不得削弱更严格的本地要求，也不得添加无证据支持的事实。"
     )
 
 
@@ -243,19 +143,16 @@ def _external_attribution_guard() -> str:
     """Keep source-specific facts from becoming facts about the current programme."""
 
     return (
-        "Attribution guard: identify each selected source's actual institution, programme, "
-        "population, region, and policy scope. State a source fact as a current local fact "
-        "only when it explicitly concerns this programme or institution, its current region, "
-        "or an applicable national scope. Otherwise frame it as an external reference, "
-        "comparative example, benchmark, or minimum; never infer a current-institution, "
-        "current-programme, or current-city fact from it. An external institution's procedure "
-        "is a reference practice whose local implementation follows current institutional rules. "
-        "An external outcome, rate, ratio, threshold, credit, class-hour, duration, or staffing "
-        "value remains an external example, never a new local achievement, target, minimum, or "
-        "mandatory requirement. Preserve stricter original local values and normative "
-        "requirements. A single external case shows reference value, not universal effectiveness; "
-        "a national source may be described only at national scope unless it directly establishes "
-        "local applicability."
+        "归属守卫：识别每个所选来源实际的机构、专业、人群、地区与政策适用范围。"
+        "仅当来源事实明确涉及本专业或本机构、当前所在地区、或适用的国家层面范围时，"
+        "才能将其表述为当前本地事实；否则应将其定位为外部参考、比较案例、基准或下限，"
+        "绝不能由此推断出当前机构、当前专业或当前城市的事实。"
+        "外部机构的流程只是参考做法，本地实施须遵循本机构现行规则。"
+        "外部的成果、比率、比例、阈值、学分、学时、时长或编制数值始终保持为外部示例，"
+        "绝不成为本地的新成就、目标、下限或强制要求。"
+        "保留原文中更严格的本地数值与规范性要求。"
+        "单个外部案例只体现参考价值，不代表普遍有效性；"
+        "国家层面来源只能按国家范围描述，除非其直接确立了对本地的适用性。"
     )
 
 
@@ -493,7 +390,7 @@ def _paragraph_elements(paragraph: ParagraphRecord) -> list[str]:
         rows = [row for row in paragraph.original_content.splitlines() if "|" in row]
         values = [
             complete_unit(value)
-            for row in rows
+            for row in rows[:3]
             for value in row.strip(" |").split("|")
             if value.strip() and not re.fullmatch(r"[-: ]+", value)
         ]
@@ -660,30 +557,71 @@ def _repair_pass_explanation(
     title: str,
     content: str,
 ) -> tuple[str, str, bool]:
-    """Sanitize presentation without second-guessing a usable LLM diagnosis."""
+    """Preserve usable Judgment semantics and repair only their PASS conclusion."""
 
     clean_title = re.sub(r"\s+", " ", title or "").strip()
     clean_content = re.sub(r"\s+", " ", content or "").strip()
-    internal_artifact = re.compile(
-        r"SECTION_BLOCK|HEADING|事项\s*\d+|(?:task|candidate|scenario|query)_|"
-        r"\[\s*\{|\{\s*\"",
-        re.I,
+    contradictory = bool(
+        re.search(
+            r"(?:需要|需|应当|应|建议)(?:根据[^。；]{0,24})?"
+            r"(?:进一步|继续|适当)?(?:调整|修改|优化|补充|完善|明确|改进|纠正|修订|处理|关注)|"
+            r"(?<!不)存在[^。；]{0,30}(?:问题|不足|缺失|冲突)",
+            clean_content,
+        )
     )
-    content_unusable = (
+    content_malformed = (
         not clean_content
-        or internal_artifact.search(clean_content)
+        or len(clean_content) < 42
+        or re.search(
+            r"准确标示了本节的讨论主题及其章节位置|"
+            r"正文从.+?与.+?展开具体说明",
+            clean_content,
+        )
+        or re.search(
+            r"SECTION_BLOCK|HEADING|事项\s*\d+|(?:task|candidate|scenario|query)_|"
+            r"\[\s*\{|\{\s*\"",
+            clean_content,
+            re.I,
+        )
         or any(
             clean_content.count(left) != clean_content.count(right)
             for left, right in (("（", "）"), ("(", ")"), ("“", "”"), ("《", "》"))
         )
     )
-    if content_unusable:
+    if contradictory and not content_malformed:
+        repaired = _remove_pass_contradictory_sentences(clean_content)
+        if len(repaired) >= 42:
+            clean_content = repaired
+        else:
+            content_malformed = True
+    if content_malformed:
         fallback_title, fallback_content = _pass_explanation(paragraph)
         return fallback_title, fallback_content, True
-    title_unusable = not clean_title or bool(internal_artifact.search(clean_title))
-    if title_unusable:
+    title_malformed = (
+        not clean_title
+        or len(clean_title) > 40
+        or re.search(
+            r"(?:要素与流程衔接完整|主题与层级定位清晰|内容结构完整)$",
+            clean_title,
+        )
+        or re.search(
+            r"SECTION_BLOCK|HEADING|事项\s*\d+|(?:task|candidate|scenario|query)_|"
+            r"\[\s*\{|\{\s*\"",
+            clean_title,
+            re.I,
+        )
+        or not _pass_title_matches_paragraph(paragraph, clean_title)
+    )
+    if title_malformed:
         clean_title = _specific_pass_title(paragraph, _paragraph_kind(paragraph))
-    return clean_title, clean_content, title_unusable
+    if not _valid_pass_semantics(clean_title, clean_content):
+        conclusion = {
+            "HEADING": "上述主题与层级无需调整，应保留原标题。",
+            "TABLE": "上述表格关系无需调整，应保留原表。",
+            "LIST": "上述分类关系无需调整，应保留原清单。",
+        }.get(_paragraph_kind(paragraph), "上述内容未形成可执行缺口，应保留原文。")
+        clean_content = f"{clean_content.rstrip('。！？；')}。{conclusion}"
+    return clean_title, clean_content, title_malformed or contradictory
 
 
 def _pass_title_matches_paragraph(paragraph: ParagraphRecord, title: str) -> bool:
@@ -929,36 +867,17 @@ def _time_scopes(text: str) -> tuple[list[str], int]:
     return list(dict.fromkeys(accepted)), prevented
 
 
-_PAGE_RESIDUE_RE = re.compile(
-    r"(?:记者\s|通讯员\s|责任编辑|来源[:：]|原标题[:：]|中国网|点击查看|"
-    r"上一篇|下一篇|版权所有|ICP备|登录|注册|首页\s*[>＞])",
-    re.I,
-)
-_TRUNCATED_FRAGMENT_RE = re.compile(r"(?:[一二三四五六七八九十着于为与及和的]\d|[…\.]{2,})$")
-
-
 def _claim_sentences(value: object, *, limit: int = 4) -> list[str]:
-    """Return clean, bounded atomic claims; never return a raw page blob."""
+    """Return bounded, independently scoped claims instead of one source blob."""
 
-    text = re.sub(r"<[^>]+>", " ", str(value or "")).replace("｡", "。")
-    text = re.sub(r"\s+", " ", text).strip(" ，。；：、")
+    text = re.sub(r"\s+", " ", str(value or "")).strip(" ，。；：、")
     if not text:
         return []
-    claims: list[str] = []
-    for raw in re.split(r"[。！？；\n]+|(?<=[.!?])\s+", text):
-        claim = raw.strip(" ，。；：、")
-        if not 6 <= len(claim) <= 220:
-            continue
-        if _PAGE_RESIDUE_RE.search(claim) or _TRUNCATED_FRAGMENT_RE.search(claim):
-            continue
-        # A claim must contain an independent predicate or a quantitative fact.
-        if not re.search(
-            r"(?:是|为|有|达|占|需|应|可|能|不得|必须|包括|要求|规定|"
-            r"提高|降低|超过|不少于|不低于|\d+(?:\.\d+)?\s*(?:%|学分|学时|人|年))",
-            claim,
-        ):
-            continue
-        claims.append(claim)
+    claims = [
+        row.strip(" ，。；：、")
+        for row in re.split(r"[。！？；\n]+", text)
+        if len(row.strip(" ，。；：、")) >= 6
+    ]
     return list(dict.fromkeys(claims))[:limit]
 
 
@@ -1051,101 +970,12 @@ def _policy_authority(source_text: str) -> str:
     return "public_reference"
 
 
-_TASK_TOKEN_STOP = {
-    "原文",
-    "内容",
-    "要求",
-    "相关",
-    "是否",
-    "进行",
-    "可以",
-    "需要",
-    "课程",
-    "专业",
-}
-
-
-def _task_relevant(claim: str, target_text: str, evidence_requirement: str) -> bool:
-    """Conservative lexical gate before a claim can affect one specific task."""
-
-    task_text = f"{target_text} {evidence_requirement}"
-    target_units = {
-        unit.casefold() for _value, unit in _MEASURE_RE.findall(target_text)
-    }
-    claim_units = {unit.casefold() for _value, unit in _MEASURE_RE.findall(claim)}
-    if target_units and not target_units.intersection(claim_units):
-        return False
-    claim_numbers = set(re.findall(r"\d+(?:\.\d+)?", claim))
-    task_numbers = set(re.findall(r"\d+(?:\.\d+)?", task_text))
-    if claim_numbers.intersection(task_numbers):
-        return True
-
-    def tokens(value: str) -> set[str]:
-        result: set[str] = set()
-        for run in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z]{3,}", value):
-            if run in _TASK_TOKEN_STOP:
-                continue
-            if re.fullmatch(r"[\u4e00-\u9fff]+", run):
-                result.update(run[index : index + 2] for index in range(len(run) - 1))
-            else:
-                result.add(run.casefold())
-        return result
-
-    overlap = tokens(claim).intersection(tokens(task_text))
-    target_relations = {
-        marker
-        for marker in ("比例", "占比", "不低于", "不少于", "至少", "学分", "学时", "毕业", "聘任", "评价")
-        if marker in target_text
-    }
-    if target_relations and not any(marker in claim for marker in target_relations):
-        # 比例/占比 are equivalent relation words.
-        if not ({"比例", "占比"}.intersection(target_relations) and re.search(r"(?:比例|占比|%)", claim)):
-            return False
-    return len(overlap) >= 2
-
-
-def _atomic_claim_fields(
-    claim_text: str,
-    *,
-    subject: str = "",
-) -> dict[str, object]:
-    measure = re.search(
-        r"(\d+(?:\.\d+)?)\s*(%|学分|学时|课时|小时|周|月|年|人|次|"
-        r"credits?|hours?|weeks?|months?|years?)",
-        claim_text,
-        re.I,
-    )
-    if any(marker in claim_text for marker in ("不低于", "不少于", "至少", "最低")):
-        relation = "MINIMUM_REQUIREMENT"
-    elif any(marker in claim_text for marker in ("不得", "禁止", "严禁")):
-        relation = "PROHIBITS"
-    elif any(marker in claim_text for marker in ("必须", "应当", "要求")):
-        relation = "REQUIRES"
-    elif any(marker in claim_text for marker in ("建议", "宜", "可")):
-        relation = "RECOMMENDS_OR_PERMITS"
-    else:
-        relation = "STATES"
-    return {
-        "atomic_claim_text": claim_text,
-        "subject": subject,
-        "relation": relation,
-        "object": claim_text,
-        "value": measure.group(1) if measure else "",
-        "unit": measure.group(2) if measure else "",
-    }
-
-
 def _build_evidence_scope_contract(
     *,
     paragraph: ParagraphRecord,
     sources: list[object],
     snapshots: list[dict[str, object]],
     session_context: SessionContext,
-    claim_type: ClaimType = ClaimType.DESCRIPTIVE_CONTENT,
-    origin_task_id: str = "",
-    target_text: str = "",
-    evidence_requirement: str = "",
-    verified_claims: list[EvidenceClaim] | None = None,
 ) -> dict[str, object]:
     paragraph_text = f"{paragraph.original_content} {paragraph.summary}"
     program_context = session_context.program_context
@@ -1165,30 +995,8 @@ def _build_evidence_scope_contract(
     region_false_positive_prevented_count = 0
     time_false_positive_prevented_count = 0
 
-    for verified in verified_claims or []:
-        row = verified.model_dump(mode="json")
-        row.update(
-            {
-                "claim": verified.claim_text,
-                "source_title": verified.source_title or None,
-                "policy_authority": verified.authority_type,
-                "professional_field": verified.professional_scope,
-                "applicable": verified.admission is EvidenceClaimAdmission.WRITABLE,
-                "writable": verified.admission is EvidenceClaimAdmission.WRITABLE,
-                "admission": verified.admission.value,
-                "claim_class": verified.admission.value,
-                "citation_required": verified.admission is EvidenceClaimAdmission.WRITABLE,
-            }
-        )
-        selected_claims.append(row)
-        if verified.admission is EvidenceClaimAdmission.WRITABLE:
-            admitted_claims.append(row)
-        else:
-            mismatch_dimensions.update(verified.scope_mismatch_dimensions)
-
     for source in sources:
         source_id = str(getattr(source, "source_id", "") or "")
-        source_url = str(getattr(source, "url", "") or "")
         source_title = str(getattr(source, "title", "") or "").strip()
         source_context = " ".join(
             str(getattr(source, field, "") or "")
@@ -1197,11 +1005,7 @@ def _build_evidence_scope_contract(
         claim_texts = _claim_sentences(
             getattr(source, "summary", "") or getattr(source, "snippet", "")
         )
-        source_admission, authority_type, authority_reason = source_claim_admission(
-            source,
-            claim_type=claim_type,
-        )
-        for claim_index, claim in enumerate(claim_texts):
+        for claim in claim_texts:
             scoped_text = f"{claim} {source_context}"
             regions, region_prevented = _regions(
                 scoped_text,
@@ -1241,53 +1045,17 @@ def _build_evidence_scope_contract(
                 current_business, business, kind="business"
             ):
                 dimensions.append("business_scenario")
-            if authority == "school_example" and claim_type in {
-                ClaimType.NORMATIVE_REQUIREMENT,
-                ClaimType.PROGRAM_CONFIGURATION,
-                ClaimType.EXTERNAL_COMPLIANCE,
-            }:
-                dimensions.append("institution_specific_rule")
             # A source-specific local example may remain selected for audit,
             # but it is not a writable claim when its explicit scope differs.
-            admission = source_admission
-            if dimensions:
-                admission = EvidenceClaimAdmission.SUPPORT_ONLY
-            relevance_mismatch = bool(
-                origin_task_id
-                and not _task_relevant(claim, target_text, evidence_requirement)
-            )
-            if relevance_mismatch:
-                admission = EvidenceClaimAdmission.REJECTED
-            elif authority in {"school_example", "public_reference"} and claim_type in {
-                ClaimType.EXTERNAL_QUANTIFIED_CLAIM,
-                ClaimType.EXTERNAL_COMPLIANCE,
-                ClaimType.NORMATIVE_REQUIREMENT,
-                ClaimType.PROGRAM_CONFIGURATION,
-            }:
-                # A news report or another school's rule can contextualise a
-                # decision, but may not be transferred into the current plan.
-                admission = EvidenceClaimAdmission.SUPPORT_ONLY
-            writable = bool(claim) and admission is EvidenceClaimAdmission.WRITABLE
-            target_subject = (
-                program_context.major_name or "" if program_context is not None else ""
-            )
+            writable = bool(claim) and not dimensions
             claim_row: dict[str, object] = {
-                "claim_id": (
-                    f"claim-{origin_task_id or 'unscoped'}-{source_id or 'source'}-{claim_index}"
-                ),
-                "origin_task_id": origin_task_id,
                 "claim": claim,
-                **_atomic_claim_fields(claim, subject=target_subject),
                 "source_id": source_id,
-                "source_url": source_url,
                 "source_title": source_title or None,
-                "source_summary": claim,
                 "region": regions,
                 "education_level": education,
                 "institution_type": institutions,
-                "entity_scope": next(iter(institutions), "") or target_subject,
                 "policy_authority": authority,
-                "authority_type": authority_type,
                 "professional_field": (
                     program_context.major_name if program_context is not None else None
                 ),
@@ -1298,20 +1066,6 @@ def _build_evidence_scope_contract(
                 else None,
                 "applicable": writable,
                 "writable": writable,
-                "admission": admission.value,
-                "allowed_operations": (
-                    ["FACT_CORRECTION", "INSERT_EVIDENCE"] if writable else []
-                ),
-                "target_subject": target_subject,
-                "claim_class": admission.value,
-                "citation_required": admission is EvidenceClaimAdmission.WRITABLE,
-                "rejection_reason": (
-                    "TASK_TARGET_MISMATCH"
-                    if relevance_mismatch
-                    else "SCOPE_MISMATCH"
-                    if dimensions
-                    else authority_reason
-                ),
                 "scope_mismatch_dimensions": dimensions,
             }
             selected_claims.append(claim_row)
@@ -1363,37 +1117,14 @@ def _build_evidence_scope_contract(
             }
         )
         if summary and rows:
-            structured_relevance_mismatch = bool(
-                origin_task_id
-                and not _task_relevant(summary, target_text, evidence_requirement)
-            )
-            structured_admission = (
-                EvidenceClaimAdmission.REJECTED
-                if structured_relevance_mismatch
-                else EvidenceClaimAdmission.WRITABLE
-            )
             claim_row = {
-                "claim_id": f"claim-{snapshot.get('structured_result_id') or 'structured'}",
-                "origin_task_id": origin_task_id,
                 "claim": summary,
-                **_atomic_claim_fields(
-                    summary,
-                    subject=(
-                        program_context.major_name or ""
-                        if program_context is not None
-                        else ""
-                    ),
-                ),
                 "source_id": str(snapshot.get("structured_result_id") or ""),
                 "source_title": "selected_structured_result",
                 "region": [],
                 "education_level": [],
                 "institution_type": [],
-                "entity_scope": (
-                    program_context.major_name or "" if program_context is not None else ""
-                ),
                 "policy_authority": "sample_data",
-                "authority_type": "FIRST_PARTY",
                 "professional_field": (
                     program_context.major_name if program_context is not None else None
                 ),
@@ -1401,31 +1132,12 @@ def _build_evidence_scope_contract(
                 "time_scope": sorted(months),
                 "sample_scope": "selected_rows_only",
                 "returned_dimensions": dimensions,
-                "applicable": not structured_relevance_mismatch,
-                "writable": not structured_relevance_mismatch,
-                "admission": structured_admission.value,
-                "claim_class": structured_admission.value,
-                "citation_required": not structured_relevance_mismatch,
-                "allowed_operations": (
-                    ["FACT_CORRECTION", "INSERT_EVIDENCE"]
-                    if not structured_relevance_mismatch
-                    else []
-                ),
-                "target_subject": (
-                    program_context.major_name or ""
-                    if program_context is not None
-                    else ""
-                ),
-                "rejection_reason": (
-                    "TASK_TARGET_MISMATCH"
-                    if structured_relevance_mismatch
-                    else "ADMITTED"
-                ),
+                "applicable": True,
+                "writable": True,
                 "scope_mismatch_dimensions": [],
             }
             selected_claims.append(claim_row)
-            if not structured_relevance_mismatch:
-                admitted_claims.append(claim_row)
+            admitted_claims.append(claim_row)
     structured_dimensions = list(dict.fromkeys(structured_dimensions))
     allowed_claims = list(
         dict.fromkeys(
@@ -1825,1565 +1537,6 @@ def _valid_revision_basis_text(
     )
 
 
-_BOUND_RE = re.compile(
-    r"(?:不低于|不少于|至少|最低|minimum(?:\s+of)?|at\s+least)\s*"
-    r"(\d+(?:\.\d+)?)\s*(%|学分|学时|课时|小时|周|月|年|人|次|credits?|hours?|weeks?|years?)",
-    re.I,
-)
-_COURSE_ATTRIBUTE_MARKERS = ("必修", "选修", "限选", "任选", "required", "elective")
-_PROTECTED_FORM_RE = re.compile(
-    r"(?:签名|签字|盖章|印章|审批|审核|负责人|日期|年\s*月\s*日)\s*[:：]?\s*"
-    r"(?:[_＿—\-\s]{2,}|[|｜]\s*[|｜]|$)",
-    re.I | re.M,
-)
-_EXECUTABLE_ACTIONS = frozenset(
-    {
-        RewriteActionType.FIX_TYPO,
-        RewriteActionType.REMOVE_DUPLICATION,
-        RewriteActionType.RESTRUCTURE_SENTENCE,
-        RewriteActionType.NORMALIZE_TERM,
-        RewriteActionType.REPAIR_STRUCTURE,
-        RewriteActionType.RESOLVE_INTERNAL_CONFLICT,
-        RewriteActionType.FACT_CORRECTION,
-        RewriteActionType.INSERT_EVIDENCE,
-        RewriteActionType.STRENGTHEN_WITH_EVIDENCE,
-        RewriteActionType.PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT,
-        RewriteActionType.NARROW_CLAIM,
-        RewriteActionType.STATE_EVIDENCE_BOUNDARY,
-        RewriteActionType.ADD_SCOPE_BOUNDARY,
-        RewriteActionType.QUALIFY_UNSUPPORTED_ASSERTION,
-        RewriteActionType.LINK_EXISTING_REQUIREMENTS,
-    }
-)
-
-
-def _typed_evidence_claims(contract: dict[str, object]) -> list[EvidenceClaim]:
-    claims: list[EvidenceClaim] = []
-    for index, raw in enumerate(contract.get("selected_claims", [])):
-        if not isinstance(raw, dict):
-            continue
-        admission_raw = str(raw.get("admission") or "REJECTED")
-        try:
-            admission = EvidenceClaimAdmission(admission_raw)
-        except ValueError:
-            admission = EvidenceClaimAdmission.REJECTED
-        allowed_operations: list[RewriteActionType] = []
-        for value in raw.get("allowed_operations", []):
-            try:
-                allowed_operations.append(RewriteActionType(str(value)))
-            except ValueError:
-                continue
-
-        def first(raw_row: dict[str, object], name: str) -> str:
-            value = raw_row.get(name)
-            if isinstance(value, list):
-                return str(value[0]) if value else ""
-            return str(value or "")
-
-        claim_text = str(raw.get("claim") or raw.get("atomic_claim_text") or "")
-        subject = str(raw.get("subject") or raw.get("target_subject") or "")
-        atomic = _atomic_claim_fields(claim_text, subject=subject)
-        claims.append(
-            EvidenceClaim(
-                claim_id=str(raw.get("claim_id") or f"claim-{index}"),
-                origin_task_id=str(raw.get("origin_task_id") or ""),
-                source_id=str(raw.get("source_id") or ""),
-                source_url=str(raw.get("source_url") or ""),
-                source_title=str(raw.get("source_title") or ""),
-                source_summary=str(raw.get("source_summary") or ""),
-                derived_from=str(raw.get("derived_from") or "SOURCE_SUMMARY_ONLY"),
-                claim_text=claim_text,
-                atomic_claim_text=str(
-                    raw.get("atomic_claim_text") or atomic["atomic_claim_text"]
-                ),
-                subject=subject,
-                relation=str(raw.get("relation") or atomic["relation"]),
-                object=str(raw.get("object") or atomic["object"]),
-                value=str(raw.get("value") or atomic["value"]),
-                unit=str(raw.get("unit") or atomic["unit"]),
-                authority_type=str(raw.get("authority_type") or "OTHER"),
-                education_level=first(raw, "education_level"),
-                region=first(raw, "region"),
-                institution_type=first(raw, "institution_type"),
-                entity_scope=str(raw.get("entity_scope") or first(raw, "institution_type")),
-                professional_scope=str(raw.get("professional_field") or ""),
-                time_scope=first(raw, "time_scope") or "UNKNOWN",
-                normative_strength=(
-                    "MUST"
-                    if any(x in str(raw.get("claim") or "") for x in ("必须", "应当", "不得"))
-                    else "SHOULD"
-                    if any(x in str(raw.get("claim") or "") for x in ("建议", "宜", "应"))
-                    else "CASE"
-                ),
-                admission=admission,
-                claim_class=admission,
-                allowed_operations=allowed_operations,
-                citation_required=bool(raw.get("citation_required", admission is EvidenceClaimAdmission.WRITABLE)),
-                target_subject=subject,
-                target_relation=str(raw.get("target_relation") or ""),
-                admission_reasons=[str(value) for value in raw.get("admission_reasons", [])],
-                scope_mismatch_dimensions=[
-                    str(value) for value in raw.get("scope_mismatch_dimensions", [])
-                ],
-                rejection_reason=str(raw.get("rejection_reason") or ""),
-            )
-        )
-    return claims
-
-
-_MEASURE_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(%|学分|学时|课时|小时|周|月|年|人|次|credits?|hours?|weeks?|years?)",
-    re.I,
-)
-
-
-def _claim_match_atoms(value: str) -> set[str]:
-    result = {
-        token.casefold()
-        for token in re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", value)
-    }
-    for run in re.findall(r"[\u4e00-\u9fff]{2,}", value):
-        result.update(run[index : index + 2] for index in range(len(run) - 1))
-    return result
-
-
-def _claim_target_relevance(target: str, claim: EvidenceClaim) -> int:
-    """Rank an atomic Claim against the exact document target, not its Source."""
-
-    target_atoms = _claim_match_atoms(target)
-    claim_atoms = _claim_match_atoms(claim.claim_text)
-    overlap = len(target_atoms.intersection(claim_atoms))
-    if not overlap:
-        return 0
-    score = overlap
-    target_measure_contexts = [
-        target[max(0, match.start() - 12) : match.end() + 12]
-        for match in _MEASURE_RE.finditer(target)
-    ]
-    claim_measure_contexts = [
-        claim.claim_text[max(0, match.start() - 12) : match.end() + 12]
-        for match in _MEASURE_RE.finditer(claim.claim_text)
-    ]
-    if target_measure_contexts and claim_measure_contexts:
-        score += max(
-            len(_claim_match_atoms(left).intersection(_claim_match_atoms(right)))
-            for left in target_measure_contexts
-            for right in claim_measure_contexts
-        ) * 4
-    if any(marker in target for marker in ("不低于", "不得低于", "至少", "要求")) and any(
-        marker in claim.claim_text for marker in ("不低于", "不得低于", "至少", "超过", "要求")
-    ):
-        score += 12
-    return score
-
-
-def _most_relevant_claims(
-    target: str,
-    claims: list[EvidenceClaim],
-    *,
-    evidence_requirement: str = "",
-) -> list[EvidenceClaim]:
-    requirement = evidence_requirement.strip()
-    enforce_requirement = bool(
-        requirement
-        and "可追溯一手来源" not in requirement
-        and "直接对应原文主体" not in requirement
-        and not any(claim.source_url for claim in claims)
-    )
-    target_atoms = _claim_match_atoms(target)
-    requirement_atoms = _claim_match_atoms(requirement) - target_atoms
-    scored: list[tuple[EvidenceClaim, int]] = []
-    for claim in claims:
-        score = _claim_target_relevance(target, claim)
-        if enforce_requirement and len(requirement_atoms) >= 4:
-            requirement_hits = requirement_atoms.intersection(
-                _claim_match_atoms(claim.claim_text)
-            )
-            if len(requirement_hits) < 2:
-                score = 0
-            else:
-                score += len(requirement_hits) * 6
-        scored.append((claim, score))
-    best = max((score for _, score in scored), default=0)
-    return [claim for claim, score in scored if best > 0 and score == best]
-
-
-def _select_action_claims(
-    target: str,
-    claims: list[EvidenceClaim],
-    *,
-    evidence_requirement: str = "",
-    target_fact_atoms: list[str] | tuple[str, ...] = (),
-) -> tuple[list[EvidenceClaim], dict[str, object]]:
-    """Select every evidence Claim needed by one executable Action.
-
-    ``_most_relevant_claims`` intentionally returns only the highest-scoring
-    Claims because it is also used to classify the task-level evidence
-    outcome.  Action authorization has a different obligation: a compound
-    target must retain one (or more) Claims for *each* covered fact atom.  The
-    old ``direct_*[:1]`` projection silently discarded the other atoms.  This
-    helper therefore performs a small, deterministic coverage pass over the
-    original admission-filtered candidates and emits an audit record.
-    """
-
-    available = list(dict.fromkeys(claim.claim_id for claim in claims if claim.claim_id))
-    atoms = list(
-        dict.fromkeys(
-            str(value).strip()
-            for value in target_fact_atoms
-            if str(value).strip()
-        )
-    )
-    units = atoms or [target.strip()]
-    selected_ids: list[str] = []
-    covered: list[str] = []
-    uncovered: list[str] = []
-
-    if atoms:
-        strategy = "FACT_ATOM_COVERAGE"
-        for unit in units:
-            scored = [
-                (claim, _claim_target_relevance(unit, claim))
-                for claim in claims
-            ]
-            best = max((score for _, score in scored), default=0)
-            winners = [claim for claim, score in scored if best > 0 and score == best]
-            if winners:
-                covered.append(unit)
-                for claim in winners:
-                    if claim.claim_id and claim.claim_id not in selected_ids:
-                        selected_ids.append(claim.claim_id)
-            else:
-                uncovered.append(unit)
-        # If atom extraction produced no usable match, do not authorize an
-        # unrelated lower-quality Claim merely because it exists.  This is a
-        # fail-closed path and is explicitly visible in the audit below.
-    else:
-        strategy = "TARGET_TOP_SCORE_ALL_TIES"
-        winners = _most_relevant_claims(
-            target,
-            claims,
-            evidence_requirement=evidence_requirement,
-        )
-        for claim in winners:
-            if claim.claim_id and claim.claim_id not in selected_ids:
-                selected_ids.append(claim.claim_id)
-        if winners:
-            covered.append(target.strip())
-        else:
-            uncovered.append(target.strip())
-
-    selected = [claim for claim in claims if claim.claim_id in set(selected_ids)]
-    omitted = [claim_id for claim_id in available if claim_id not in set(selected_ids)]
-    omission_reasons = {
-        claim_id: (
-            "NO_TARGET_COVERAGE"
-            if uncovered and not selected_ids
-            else "LOWER_RELEVANCE_OR_NOT_REQUIRED"
-        )
-        for claim_id in omitted
-    }
-    audit: dict[str, object] = {
-        "available_claim_ids": available,
-        "selected_claim_ids": [claim.claim_id for claim in selected],
-        "omitted_claim_ids": omitted,
-        "omission_reasons": omission_reasons,
-        "target_fact_atoms": atoms,
-        "covered_target_fact_atoms": covered,
-        "uncovered_target_fact_atoms": uncovered,
-        "selection_strategy": strategy,
-        "fail_closed": bool(uncovered and not selected_ids),
-    }
-    return selected, audit
-
-
-def _task_evidence_outcome(
-    paragraph: ParagraphRecord,
-    task: Hypothesis,
-    claims: list[EvidenceClaim],
-) -> EvidenceOutcome:
-    """Resolve one explicit outcome for one external task; never collapse tasks."""
-
-    usable = [
-        claim
-        for claim in claims
-        if claim.admission
-        in {EvidenceClaimAdmission.WRITABLE, EvidenceClaimAdmission.SUPPORT_ONLY}
-    ]
-    if not usable:
-        if any(claim.rejection_reason == "SCOPE_MISMATCH" for claim in claims):
-            return EvidenceOutcome.SCOPE_MISMATCH
-        return EvidenceOutcome.NO_ADMISSIBLE_DIRECT_CLAIM
-
-    target = task.source_claim if task.source_claim in paragraph.original_content else paragraph.original_content
-    direct_usable = _most_relevant_claims(
-        target,
-        usable,
-        evidence_requirement=task.evidence_requirement,
-    )
-    if not direct_usable:
-        return EvidenceOutcome.NO_ADMISSIBLE_DIRECT_CLAIM
-    if (
-        not any(
-            claim.admission is EvidenceClaimAdmission.WRITABLE
-            for claim in direct_usable
-        )
-        and any(claim.rejection_reason == "SCOPE_MISMATCH" for claim in direct_usable)
-    ):
-        return EvidenceOutcome.SCOPE_MISMATCH
-    direct_writable = [
-        claim
-        for claim in direct_usable
-        if claim.admission is EvidenceClaimAdmission.WRITABLE
-    ]
-    # Resolve target-level partiality before numeric equality/strictness. A
-    # matching value for one target atom must not make a multi-atom target look
-    # fully supported while another target atom is unresolved.
-    contract_fact_atoms = [
-        str(value).strip()
-        for value in list(
-            getattr(task.contract, "target_fact_atoms", [])
-            if task.contract is not None
-            else []
-        )
-        if str(value).strip()
-    ]
-    fact_atoms = list(dict.fromkeys(contract_fact_atoms))
-    supported_fact_atoms: list[str] = []
-    unresolved_fact_atoms: list[str] = []
-    for fact_atom in fact_atoms:
-        matched = _most_relevant_claims(
-            fact_atom,
-            claims,
-            evidence_requirement="",
-        )
-        if any(
-            claim.admission is EvidenceClaimAdmission.WRITABLE
-            for claim in matched
-        ):
-            supported_fact_atoms.append(fact_atom)
-        else:
-            unresolved_fact_atoms.append(fact_atom)
-    target_tokens = _claim_match_atoms(target)
-    supported_tokens = set().union(
-        *(
-            _claim_match_atoms(claim.claim_text).intersection(target_tokens)
-            for claim in direct_writable
-        ),
-        set(),
-    )
-    unresolved_tokens = set().union(
-        *(
-            _claim_match_atoms(claim.claim_text).intersection(target_tokens)
-            for claim in claims
-            if claim.admission is not EvidenceClaimAdmission.WRITABLE
-            and _claim_target_relevance(target, claim) > 0
-        ),
-        set(),
-    ) - supported_tokens
-    genuinely_partial = bool(
-        direct_writable
-        and (
-            supported_fact_atoms
-            and unresolved_fact_atoms
-            or len(target_tokens) >= 4
-            and len(supported_tokens) >= 2
-            and len(unresolved_tokens) >= 2
-        )
-    )
-    if genuinely_partial:
-        return EvidenceOutcome.PARTIALLY_SUPPORTS
-    original_measures = {
-        (unit.casefold(), float(value)) for value, unit in _MEASURE_RE.findall(target)
-    }
-    evidence_measures = {
-        (unit.casefold(), float(value))
-        for claim in direct_writable
-        for value, unit in _MEASURE_RE.findall(claim.claim_text)
-    }
-    for unit, original_value in sorted(original_measures, key=lambda row: -row[1]):
-        comparable = [value for claim_unit, value in evidence_measures if claim_unit == unit]
-        if comparable:
-            evidence_value = max(comparable)
-            if original_value > evidence_value:
-                return EvidenceOutcome.ORIGINAL_ALREADY_STRICTER
-            if original_value == evidence_value:
-                return EvidenceOutcome.SUPPORTS_ORIGINAL
-
-    claim_text = " ".join(claim.claim_text for claim in direct_writable)
-    if any(marker in claim_text for marker in ("不支持", "无法支持", "与其相反", "并非")):
-        return EvidenceOutcome.REFUTES_HYPOTHESIS
-    if direct_writable:
-        return EvidenceOutcome.SUPPORTS_HYPOTHESIS
-    if any(claim.rejection_reason == "SCOPE_MISMATCH" for claim in claims):
-        return EvidenceOutcome.SCOPE_MISMATCH
-    return EvidenceOutcome.INCONCLUSIVE
-
-
-def _internal_actions(
-    paragraph: ParagraphRecord,
-    claims: list[Hypothesis],
-) -> list[RewriteActionContract]:
-    actions: list[RewriteActionContract] = []
-    original = paragraph.original_content
-    protected = [match.group(0) for match in _BOUND_RE.finditer(original)]
-
-    def add_deterministic(
-        action_type: RewriteActionType,
-        target: str,
-        expected: str,
-    ) -> None:
-        if any(action.action_type is action_type and action.target_text == target for action in actions):
-            return
-        actions.append(
-            RewriteActionContract(
-                action_id=f"action-{paragraph.paragraph_id}-deterministic-{len(actions)}",
-                action_type=action_type,
-                origin_type=RewriteActionOrigin.DOCUMENT_INTERNAL,
-                priority=(
-                    RewriteActionPriority.PRIMARY
-                    if not actions
-                    else RewriteActionPriority.SECONDARY
-                ),
-                target_text=target,
-                expected_change=expected,
-                must_preserve=protected,
-                forbidden_changes=["新增原文没有的事实", "改变课程属性或规范强度"],
-            )
-        )
-
-    # General heading truncation: a heading ending in “能力模” is an incomplete
-    # lexical unit, independently observable without relying on an LLM hypothesis.
-    heading_typo = re.search(r"(?m)^#{1,6}\s*[^\n]*?(能力模)\s*$", original)
-    if heading_typo:
-        add_deterministic(RewriteActionType.FIX_TYPO, "能力模", "能力模块")
-
-    duplicate = ""
-    logical_units = re.split(r"(?:</p>|[。；\n])", original, flags=re.I)
-    for logical_unit in logical_units:
-        parenthetical_units = re.findall(
-            r"[\u4e00-\u9fffA-Za-z0-9]+(?:（[^）\n]{2,40}）|\([^\)\n]{2,40}\))",
-            logical_unit,
-        )
-        duplicate = next(
-            (unit for unit in parenthetical_units if parenthetical_units.count(unit) > 1),
-            "",
-        )
-        if duplicate:
-            break
-    if duplicate:
-        add_deterministic(
-            RewriteActionType.REMOVE_DUPLICATION,
-            duplicate,
-            "删除完全重复项，仅保留一次完整表述",
-        )
-
-    credit_matches = list(re.finditer(r"共\s*(\d+(?:\.\d+)?)\s*学分", original))
-    if len(credit_matches) >= 3:
-        component_total = sum(float(match.group(1)) for match in credit_matches[:-1])
-        stated_total = float(credit_matches[-1].group(1))
-        if component_total != stated_total:
-            expected_total = f"{component_total:g}"
-            add_deterministic(
-                RewriteActionType.RESOLVE_INTERNAL_CONFLICT,
-                credit_matches[-1].group(0),
-                f"按前述分项合计，将段末总学分由{stated_total:g}修正为{expected_total}学分",
-            )
-
-    for index, claim in enumerate(claims):
-        if _is_table_non_executable_diagnostic(claim):
-            continue
-        target = (claim.source_claim or "").strip()
-        if not target or target not in original:
-            continue
-        instruction = " ".join(
-            value
-            for value in (claim.text, claim.supported_action, claim.inconclusive_action)
-            if value
-        )
-        action_type: RewriteActionType | None = None
-        expected = ""
-        required_atoms: list[str] = []
-        replacement = re.search(
-            r"[‘“\"']([^’”\"']+)[’”\"']\s*(?:改为|更正为|替换为)\s*"
-            r"[‘“\"']([^’”\"']+)[’”\"']",
-            instruction,
-        )
-        if replacement:
-            action_type = RewriteActionType.FIX_TYPO
-            target = replacement.group(1)
-            expected = replacement.group(2)
-        elif claim.claim_type_hint is ClaimType.INTERNAL_ARITHMETIC or any(
-            marker in instruction for marker in ("计算冲突", "合计冲突", "总计错误", "文内矛盾")
-        ):
-            action_type = RewriteActionType.RESOLVE_INTERNAL_CONFLICT
-            expected = claim.supported_action or "消除可确定的文内计算冲突"
-        elif "重复" in instruction:
-            # A model allegation is not deterministic proof.  Reuse the same
-            # structural verifier as Hypothesis Admission so a recurring term
-            # in different semantic roles cannot become a deletion Action.
-            from agents.hypothesis.admission import deterministic_duplicate_target
-
-            proven_duplicate = deterministic_duplicate_target(original)
-            duplicate_target = (
-                target
-                if proven_duplicate and original.count(target) > 1
-                else proven_duplicate
-            )
-            if duplicate_target:
-                action_type = RewriteActionType.REMOVE_DUPLICATION
-                target = duplicate_target
-                expected = "删除一个完全重复项，并保留一次完整表述"
-        elif any(marker in instruction for marker in ("标题不完整", "层级错误", "结构错误", "修复标题")):
-            action_type = RewriteActionType.REPAIR_STRUCTURE
-            expected = claim.supported_action or "修复明确的结构问题"
-        elif any(marker in instruction for marker in ("术语不一致", "术语统一", "规范术语")):
-            action_type = RewriteActionType.NORMALIZE_TERM
-            expected = claim.supported_action or "统一目标术语"
-        elif any(
-            marker in instruction
-            for marker in (
-                "未明确说明如何确保",
-                "未说明如何确保",
-                "缺少具体措施",
-                "未明确具体措施",
-                "缺少衔接关系",
-                "未形成闭环",
-            )
-        ):
-            sentences = [
-                row.strip()
-                for row in re.split(r"(?<=[。！？；])|\n+", original)
-                if row.strip() and not row.strip().startswith("#")
-            ]
-            action_markers = (
-                "审核",
-                "评价",
-                "管理",
-                "保障",
-                "落实",
-                "监控",
-                "检查",
-                "审查",
-            )
-            target_sentence = next(
-                (
-                    sentence
-                    for sentence in reversed(sentences)
-                    if any(marker in sentence for marker in action_markers)
-                ),
-                "",
-            )
-            target_index = (
-                sentences.index(target_sentence) if target_sentence in sentences else -1
-            )
-            context_sentence = next(
-                (
-                    sentence
-                    for sentence in reversed(sentences[:target_index])
-                    if re.search(r"(?:应|需|必须|要求|原则)", sentence)
-                ),
-                "",
-            )
-            subject_match = re.search(
-                r"([\u4e00-\u9fffA-Za-z0-9]{2,16})(?:应|需|必须|要求)",
-                context_sentence,
-            )
-            context_atom = subject_match.group(1) if subject_match else ""
-            action_atom = next(
-                (marker for marker in action_markers if marker in target_sentence),
-                "",
-            )
-            if (
-                target_sentence
-                and context_atom
-                and action_atom
-                and context_atom not in target_sentence
-            ):
-                action_type = RewriteActionType.LINK_EXISTING_REQUIREMENTS
-                target = target_sentence
-                required_atoms = [context_atom, action_atom]
-                expected = (
-                    f"在目标句中明确“{action_atom}”覆盖前文已有的“{context_atom}”要求，"
-                    "形成可读的内部落实关系；不得新增主体、制度、标准、频次、数值或外部事实"
-                )
-        elif any(marker in instruction for marker in ("长句", "衔接", "句式", "语序", "层次不清")):
-            # Readability prose such as "优化句式/衔接" has no deterministic
-            # completion predicate.  Until Judgment supplies a concrete
-            # split/merge/order contract, it is a diagnosis note rather than an
-            # executable Action; otherwise synonym swaps become fake revisions.
-            continue
-        if action_type is None:
-            continue
-        if actions and action_type is RewriteActionType.RESTRUCTURE_SENTENCE:
-            # Do not let a vague paraphrase displace a concrete deterministic issue.
-            continue
-        actions.append(
-            RewriteActionContract(
-                action_id=f"action-{paragraph.paragraph_id}-internal-{index}",
-                action_type=action_type,
-                origin_task_id=claim.hypothesis_id,
-                origin_type=RewriteActionOrigin.DOCUMENT_INTERNAL,
-                priority=(
-                    RewriteActionPriority.PRIMARY
-                    if not actions
-                    else RewriteActionPriority.SECONDARY
-                ),
-                target_text=target,
-                expected_change=expected,
-                required_atoms=required_atoms,
-                must_preserve=protected,
-                forbidden_changes=["新增原文没有的事实", "改变课程属性或规范强度"],
-            )
-        )
-    return actions
-
-
-def _judgment_actions(
-    paragraph: ParagraphRecord,
-    internal_claims: list[Hypothesis],
-    external_tasks: list[Hypothesis],
-    evidence_claims_by_task: dict[str, list[EvidenceClaim]],
-    outcomes: dict[str, EvidenceOutcome],
-    *,
-    selection_audits: dict[str, dict[str, object]] | None = None,
-) -> list[RewriteActionContract]:
-    actions = _internal_actions(paragraph, internal_claims)
-    for task in external_tasks:
-        task_id = task.hypothesis_id
-        target = (task.source_claim or "").strip() or paragraph.original_content
-        if target not in paragraph.original_content:
-            raise ValueError(
-                f"external task {task_id} lacks an exact paragraph target"
-            )
-        outcome = outcomes[task_id]
-        task_claims = evidence_claims_by_task.get(task_id, [])
-        writable = [
-            claim
-            for claim in task_claims
-            if claim.admission is EvidenceClaimAdmission.WRITABLE
-        ]
-        usable = [
-            claim
-            for claim in task_claims
-            if claim.admission
-            in {EvidenceClaimAdmission.WRITABLE, EvidenceClaimAdmission.SUPPORT_ONLY}
-        ]
-        target_fact_atoms = list(
-            dict.fromkeys(
-                str(value).strip()
-                for value in (
-                    list(getattr(task.contract, "target_fact_atoms", []))
-                    if task.contract is not None
-                    else []
-                )
-                if str(value).strip()
-            )
-        )
-        selected_audit: dict[str, object] = {}
-        forced_document_patch: bool | None = None
-        diagnosis_valid = bool(
-            task.contract is not None
-            and task.contract.problem_atoms
-            and task.contract.admission_status.value == "ADMITTED"
-            and outcome is not EvidenceOutcome.REFUTES_HYPOTHESIS
-        )
-        if outcome is EvidenceOutcome.SUPPORTS_HYPOTHESIS:
-            action_type = (
-                RewriteActionType.FACT_CORRECTION
-                if task.relation.value == "oppose"
-                else RewriteActionType.STRENGTHEN_WITH_EVIDENCE
-            )
-            expected = "依据准入的原子证据修正目标事实，不复制来源页文或新增未证实细节"
-            selected_claims, selected_audit = _select_action_claims(
-                target,
-                writable,
-                evidence_requirement=task.evidence_requirement,
-                target_fact_atoms=target_fact_atoms,
-            )
-            selected = [claim.claim_id for claim in selected_claims]
-        elif outcome is EvidenceOutcome.REFUTES_HYPOTHESIS:
-            action_type = RewriteActionType.PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS
-            expected = "撤回该修订假设，保留原文事实并删除与反证冲突的外部归因"
-            selected_claims, selected_audit = _select_action_claims(
-                target,
-                usable,
-                evidence_requirement=task.evidence_requirement,
-                target_fact_atoms=target_fact_atoms,
-            )
-            selected = [claim.claim_id for claim in selected_claims]
-        elif outcome is EvidenceOutcome.SUPPORTS_ORIGINAL:
-            action_type = RewriteActionType.STRENGTHEN_WITH_EVIDENCE
-            expected = "保持原文结论，只补充与目标直接相关且可归因的简洁证据语境"
-            selected_claims, selected_audit = _select_action_claims(
-                target,
-                usable,
-                evidence_requirement=task.evidence_requirement,
-                target_fact_atoms=target_fact_atoms,
-            )
-            selected = [claim.claim_id for claim in selected_claims]
-        elif outcome is EvidenceOutcome.ORIGINAL_ALREADY_STRICTER:
-            action_type = RewriteActionType.PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT
-            expected = "保留原文更严格的数值要求；仅说明外部材料是较低基线，不得下调原值"
-            selected_claims, selected_audit = _select_action_claims(
-                target,
-                usable,
-                evidence_requirement=task.evidence_requirement,
-                target_fact_atoms=target_fact_atoms,
-            )
-            selected = [claim.claim_id for claim in selected_claims]
-        elif outcome is EvidenceOutcome.PARTIALLY_SUPPORTS:
-            action_type = RewriteActionType.NARROW_CLAIM
-            expected = "将目标表述收窄到证据实际支持的主体、范围和条件，并保留未决边界"
-            # A partial outcome authorises only the target-relevant writable
-            # atom. Reference-only/rejected claims may explain the boundary,
-            # but must never become the source of a正文 mutation.
-            selected_claims, selected_audit = _select_action_claims(
-                target,
-                writable,
-                evidence_requirement=task.evidence_requirement,
-                target_fact_atoms=target_fact_atoms,
-            )
-            selected = [claim.claim_id for claim in selected_claims]
-        elif outcome is EvidenceOutcome.SCOPE_MISMATCH:
-            problem_atoms = {
-                str(getattr(atom, "value", atom)).upper()
-                for atom in (
-                    task.contract.problem_atoms
-                    if task.contract is not None
-                    else []
-                )
-            }
-            unsupported_assertion = bool(
-                any(
-                    marker in problem
-                    for problem in problem_atoms
-                    for marker in (
-                        "UNSUPPORTED",
-                        "EXTERNAL_ASSERTION",
-                        "OVERCLAIM",
-                        "SCOPE",
-                    )
-                )
-                and re.search(
-                    r"(?:已|目前|现有|建成|建有|拥有|打造了|国际级|国家级|省级|唯一|全部)",
-                    target,
-                )
-            )
-            if diagnosis_valid and unsupported_assertion:
-                action_type = RewriteActionType.QUALIFY_UNSUPPORTED_ASSERTION
-                expected = (
-                    "仅处理目标中无法跨范围验证的既成事实：将其改为本方案可执行的建设目标、"
-                    "实施安排或明确条件；不得添加‘在本方案现有范围内’等空泛限定语，"
-                    "不得写入外校事实、检索过程或来源适用性说明"
-                )
-                forced_document_patch = True
-            else:
-                action_type = RewriteActionType.PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS
-                expected = (
-                    "证据适用范围与目标不一致，且没有安全、具体的正文改进获授权；保留原文，"
-                    "不得插入通用范围短语或外部事实"
-                )
-                forced_document_patch = False
-            selected = []
-        elif outcome is EvidenceOutcome.INCONCLUSIVE:
-            action_type = RewriteActionType.STATE_EVIDENCE_BOUNDARY
-            expected = (
-                "仅用原文事实重述目标句，去除没有原文依据的绝对化或外部归因；"
-                "正文不得提及检索、证据不足、来源或待核验"
-            )
-            selected_claims, selected_audit = _select_action_claims(
-                target,
-                usable,
-                evidence_requirement=task.evidence_requirement,
-                target_fact_atoms=target_fact_atoms,
-            )
-            selected = [claim.claim_id for claim in selected_claims]
-        else:
-            action_type = RewriteActionType.QUALIFY_UNSUPPORTED_ASSERTION
-            expected = (
-                "将目标句改写为主体明确的本方案表述，仅重组原文已有事实；"
-                "不得新增事实，也不得在正文提及检索、证据、来源或核验过程"
-            )
-            selected = []
-        selected_claims = [
-            claim for claim in task_claims if claim.claim_id in set(selected)
-        ]
-        if selection_audits is not None and selected_audit:
-            selection_audits[task_id] = selected_audit
-        # Evidence sufficiency selects the direction and authorises external
-        # atoms; it does not erase an independently admitted document defect.
-        # When evidence is inconclusive/mismatched, execute only the bounded
-        # document-facing qualification encoded above.
-        document_patch_required = (
-            forced_document_patch
-            if forced_document_patch is not None
-            else bool(
-                diagnosis_valid
-                or selected
-                and action_type
-                in {
-                    RewriteActionType.FACT_CORRECTION,
-                    RewriteActionType.INSERT_EVIDENCE,
-                    RewriteActionType.STRENGTHEN_WITH_EVIDENCE,
-                    RewriteActionType.PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT,
-                    RewriteActionType.NARROW_CLAIM,
-                }
-            )
-        )
-        actions.append(
-            RewriteActionContract(
-                action_id=f"action-{paragraph.paragraph_id}-external-{task_id}",
-                action_type=action_type,
-                origin_task_id=task_id,
-                origin_type=RewriteActionOrigin.EXTERNAL_SEARCH,
-                evidence_outcome=outcome,
-                priority=RewriteActionPriority.PRIMARY,
-                target_text=target,
-                expected_change=expected,
-                must_preserve=["未被证据触及的原文内容、结构、数值和规范强度"],
-                forbidden_changes=[
-                    "跨主体、跨地区、跨学校或跨教育层次外推",
-                    "复制记者电头、网页正文、截断片段或完整来源摘要",
-                ],
-                selected_claim_ids=selected,
-                selected_source_ids=list(
-                    dict.fromkeys(claim.source_id for claim in selected_claims if claim.source_id)
-                ),
-                selected_source_urls=list(
-                    dict.fromkeys(claim.source_url for claim in selected_claims if claim.source_url)
-                ),
-                required_atoms=[
-                    "DIAGNOSIS_VALID" if diagnosis_valid else "DIAGNOSIS_INVALID",
-                    (
-                        "EVIDENCE_SUFFICIENT"
-                        if any(claim.admission is EvidenceClaimAdmission.WRITABLE for claim in selected_claims)
-                        else "EVIDENCE_INSUFFICIENT"
-                    ),
-                ],
-                document_patch_required=document_patch_required,
-            )
-        )
-    attributes = [
-        marker for marker in _COURSE_ATTRIBUTE_MARKERS if marker.casefold() in paragraph.original_content.casefold()
-    ]
-    if attributes:
-        actions.append(
-            RewriteActionContract(
-                action_id=f"action-{paragraph.paragraph_id}-preserve-course-attribute",
-                action_type=RewriteActionType.PRESERVE_COURSE_ATTRIBUTE,
-                origin_type=RewriteActionOrigin.PROTECTION,
-                priority=RewriteActionPriority.PROTECTION,
-                target_text="、".join(attributes),
-                expected_change="保持课程属性不变",
-                must_preserve=attributes,
-                document_patch_required=False,
-            )
-        )
-    if _PROTECTED_FORM_RE.search(paragraph.original_content):
-        actions.append(
-            RewriteActionContract(
-                action_id=f"action-{paragraph.paragraph_id}-protect-field",
-                action_type=RewriteActionType.PROTECT_FIELD,
-                origin_type=RewriteActionOrigin.PROTECTION,
-                priority=RewriteActionPriority.PROTECTION,
-                target_text=_PROTECTED_FORM_RE.search(paragraph.original_content).group(0),
-                expected_change="保持人工填写字段为空",
-                forbidden_changes=["填写签名、盖章、审批或人工日期"],
-                document_patch_required=False,
-            )
-        )
-    return actions
-
-
-def _selected_action_sources(
-    actions: list[RewriteActionContract],
-    claims: list[EvidenceClaim],
-    valid_source_ids: set[str],
-    bundles: list[AISearchEvidenceBundle],
-) -> tuple[list[EvidenceClaim], list[str], list[str]]:
-    """Reconstruct final sources solely from claims used by body patches."""
-
-    used_claim_ids = {
-        claim_id
-        for action in actions
-        if action.document_patch_required
-        for claim_id in action.selected_claim_ids
-    }
-    used_claims = [claim for claim in claims if claim.claim_id in used_claim_ids]
-    source_ids = list(
-        dict.fromkeys(
-            sorted(
-                claim.source_id
-                for claim in used_claims
-                if claim.source_id and claim.source_id in valid_source_ids
-            )
-        )
-    )[:5]
-    selected = set(source_ids)
-    source_urls = list(
-        dict.fromkeys(
-            [
-                *(
-                    claim.source_url
-                    for claim in used_claims
-                    if claim.source_id in selected and claim.source_url
-                ),
-                *(
-                    str(source.url)
-                    for bundle in bundles
-                    for source in bundle.sources
-                    if source.source_id in selected and source.url
-                ),
-            ]
-        )
-    )[:5]
-    return used_claims, source_ids, source_urls
-
-
-def _align_rewrite_explanations(
-    diagnosis_title: str,
-    diagnosis_content: str,
-    revision_reason_plan: str,
-    reason: str,
-    actions: list[RewriteActionContract],
-) -> tuple[str, str, str, str]:
-    """Remove KEEP prose when executable actions authorize a body rewrite."""
-
-    if not actions:
-        return diagnosis_title, diagnosis_content, revision_reason_plan, reason
-    contradictory_keep = re.compile(
-        r"(?:应|建议|无需|不必)?(?:继续)?保留原文|无需修改|不作修改|保持不变"
-    )
-    action_summary = "、".join(
-        dict.fromkeys(action.action_type.value for action in actions)
-    )
-    if contradictory_keep.search(diagnosis_content):
-        diagnosis_content = (
-            f"该段已授权执行{action_summary}；修订仅限动作合同指定的目标文本和保护约束。"
-        )
-    if contradictory_keep.search(diagnosis_title):
-        diagnosis_title = "执行已授权的局部修订"
-    if contradictory_keep.search(revision_reason_plan):
-        revision_reason_plan = (
-            f"按已授权的{action_summary}修改目标内容，并保持未授权事实、数值和结构不变。"
-        )
-    if contradictory_keep.search(reason):
-        reason = f"AUTHORIZED_REWRITE_ACTIONS:{action_summary}"
-    return diagnosis_title, diagnosis_content, revision_reason_plan, reason
-
-
-_EXACT_SEMANTIC_ACTIONS = frozenset(
-    {
-        RewriteActionType.FIX_TYPO,
-        RewriteActionType.NORMALIZE_TERM,
-        RewriteActionType.REMOVE_DUPLICATION,
-        RewriteActionType.RESOLVE_INTERNAL_CONFLICT,
-    }
-)
-_CLAIM_MATERIALIZING_ACTIONS = frozenset(
-    {
-        RewriteActionType.FACT_CORRECTION,
-        RewriteActionType.INSERT_EVIDENCE,
-        RewriteActionType.STRENGTHEN_WITH_EVIDENCE,
-        RewriteActionType.PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS,
-        RewriteActionType.PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT,
-        RewriteActionType.NARROW_CLAIM,
-        RewriteActionType.STATE_EVIDENCE_BOUNDARY,
-        RewriteActionType.ADD_SCOPE_BOUNDARY,
-        RewriteActionType.QUALIFY_UNSUPPORTED_ASSERTION,
-    }
-)
-
-
-def _action_expected_literal(action: RewriteActionContract) -> str:
-    expected = action.expected_change.strip()
-    if action.action_type in {RewriteActionType.FIX_TYPO, RewriteActionType.NORMALIZE_TERM}:
-        match = re.search(
-            r"(?:改为|更正为|替换为|修改为|统一为)\s*[‘“\"']?([^’”\"'；。]+)", expected
-        )
-        return (match.group(1) if match else expected).strip(" ‘“\"'’”")
-    if action.action_type is RewriteActionType.RESOLVE_INTERNAL_CONFLICT:
-        match = re.search(
-            r"(?:修正|更正|调整)[^。；]{0,48}?(?:为|至)\s*[‘“\"']?(?:共\s*)?"
-            r"(\d+(?:\.\d+)?\s*(?:学分|学时|课时|小时|周|月|年|%))|"
-            r"(?:总(?:计|学分)(?:为|至))\s*"
-            r"(\d+(?:\.\d+)?\s*(?:学分|学时|课时|小时|周|月|年|%))",
-            expected,
-        )
-        if match:
-            return next(
-                value.replace(" ", "") for value in match.groups() if value
-            )
-        return ""
-    return ""
-
-
-def _action_replacement_pair(action: RewriteActionContract) -> tuple[str, str] | None:
-    if action.action_type not in {
-        RewriteActionType.FIX_TYPO,
-        RewriteActionType.NORMALIZE_TERM,
-    }:
-        return None
-    match = re.search(
-        r"(?:将|把)\s*[‘“\"'](?P<old>[^’”\"']{1,80})[’”\"']"
-        r"[^。；]{0,40}?(?:改为|更正为|替换为|修改为|统一为)\s*"
-        r"[‘“\"'](?P<new>[^’”\"']{1,80})[’”\"']",
-        action.expected_change or "",
-    )
-    if match is None:
-        return None
-    old = match.group("old").strip()
-    new = match.group("new").strip()
-    return (old, new) if old and new and old != new else None
-
-
-def _remove_entire_target_requested(expected_change: str) -> bool:
-    value = re.sub(r"\s+", "", expected_change or "")
-    return bool(
-        re.search(r"(?:删除|移除|删去)(?:该|此|上述|重复的)?(?:整句|句子|表述|内容)", value)
-        or re.search(r"(?:删除|移除|删去)重复的句子", value)
-    )
-
-
-def _repeated_action_atom(paragraph: ParagraphRecord, action: RewriteActionContract) -> str:
-    """Recover the repeated atomic unit from an LLM's wider target span."""
-
-    candidates = re.findall(
-        r"[\u4e00-\u9fffA-Za-z0-9]+(?:（[^）\n]{2,80}）|\([^\)\n]{2,80}\))",
-        action.target_text,
-    )
-    repeated = next(
-        (
-            value
-            for value in candidates
-            if candidates.count(value) > 1
-            and paragraph.original_content.count(value) > 1
-        ),
-        "",
-    )
-    return repeated or action.target_text
-
-
-def _local_numeric_components(
-    original: str,
-    *,
-    target_start: int,
-    expected_change: str,
-    unit: str,
-) -> list[str]:
-    """Select the nearby components named by the Action, not every prior number."""
-
-    prefix = original[:target_start]
-    clauses = [
-        row.strip()
-        for row in re.split(r"[；;。\n]+", prefix)
-        if row.strip()
-    ]
-    meaningful = {
-        token
-        for run in re.findall(r"[\u4e00-\u9fff]{3,}", expected_change)
-        for token in (run[index : index + 2] for index in range(len(run) - 1))
-        if token not in {"更正", "学分", "总数", "匹配", "前文", "提到", "具体", "数目", "之和"}
-    }
-    scored: list[tuple[int, int, str]] = []
-    for index, clause in enumerate(clauses):
-        values = [
-            match.group(1)
-            for match in _MEASURE_RE.finditer(clause)
-            if match.group(2).casefold() == unit.casefold()
-        ]
-        if not values:
-            continue
-        score = sum(token in clause for token in meaningful)
-        if score:
-            scored.extend((score, index, value) for value in values)
-    focused = [row for row in scored if row[0] >= 2]
-    if len(focused) >= 2:
-        return [row[2] for row in sorted(focused, key=lambda row: row[1])]
-    nearby = [
-        match.group(1)
-        for match in _MEASURE_RE.finditer("；".join(clauses[-3:]))
-        if match.group(2).casefold() == unit.casefold()
-    ]
-    # A terminal total commonly sums three adjacent semicolon-delimited
-    # components.  Truncating this list to two made a valid 4+4+4=12 contract
-    # internally impossible.  The three-clause window above is already the
-    # locality bound, so retain every same-unit component in that window.
-    return nearby
-
-
-def _local_target_anchor(
-    paragraph: ParagraphRecord,
-    action: RewriteActionContract,
-    diagnosis_text: str,
-) -> str:
-    target = action.target_text.strip()
-    original = paragraph.original_content
-    replacement_source = re.search(
-        r"(?:将|把)(?:提到的|原文中的)?\s*[‘“\"']?([^’”\"'，,；。]{1,80})"
-        r"[’”\"']?\s*(?:替换|改|更正)(?:为|成)",
-        action.expected_change,
-    )
-    if replacement_source:
-        old_text = replacement_source.group(1).strip()
-        if old_text and old_text not in target and old_text in original:
-            for row in re.split(r"(?<=[。！？；])|\n+", original):
-                if old_text in row and row.strip():
-                    return re.sub(r"^#+\s*", "", row.strip())
-    if target and target in original and target != original and len(target) <= 900:
-        return target
-    candidates = [
-        row.strip()
-        for row in re.split(r"(?<=[。！？；])|\n+", original)
-        if 8 <= len(row.strip()) <= 900 and not row.strip().startswith("#")
-    ]
-    if not candidates:
-        return target or original
-
-    def tokens(value: str) -> set[str]:
-        result: set[str] = set()
-        for run in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z]{3,}", value):
-            if re.fullmatch(r"[\u4e00-\u9fff]+", run):
-                result.update(run[index : index + 2] for index in range(len(run) - 1))
-            else:
-                result.add(run.casefold())
-        return result
-
-    wanted = tokens(f"{diagnosis_text} {action.expected_change}")
-    return max(candidates, key=lambda row: (len(tokens(row) & wanted), len(row)))
-
-
-def _complete_sentence_anchor(original: str, anchor: str) -> str:
-    """Expand a clause-level boundary target to its containing prose sentence."""
-
-    if not anchor or re.search(r"[。！？；]$", anchor):
-        return anchor
-    start = original.find(anchor)
-    if start < 0:
-        return anchor
-    end = start + len(anchor)
-    right_match = re.search(r"[。！？；]", original[end:])
-    if right_match is None:
-        return anchor
-    sentence_end = end + right_match.end()
-    next_tag = original.find("<", end)
-    if next_tag >= 0 and next_tag < sentence_end:
-        # Do not cross an HTML cell boundary to manufacture a larger target.
-        return anchor
-    left_candidates = [
-        original.rfind(marker, 0, start)
-        for marker in ("。", "！", "？", "；", "\n", ">")
-    ]
-    sentence_start = max(left_candidates) + 1
-    expanded = original[sentence_start:sentence_end].strip()
-    if anchor not in expanded or len(expanded) > 900:
-        return anchor
-    return expanded
-
-
-def _action_target_occurrences(
-    actions: list[RewriteActionContract],
-    items: list[Hypothesis],
-) -> dict[str, int]:
-    """Carry parser-proven target occurrences into the executable plan.
-
-    ``RewriteActionContract`` intentionally keeps the public Action shape
-    compact, while Hypothesis already owns parser-proven row/cell coordinates.
-    Join them by ``origin_task_id`` so a repeated short value or identical HTML
-    row can never silently collapse to the first textual occurrence.
-    """
-
-    item_by_id = {item.hypothesis_id: item for item in items}
-    occurrences: dict[str, int] = {}
-    for action in actions:
-        item = item_by_id.get(action.origin_task_id)
-        if item is None or item.contract is None:
-            continue
-        target = action.target_text.strip()
-        matching = {
-            span.occurrence
-            for span in item.contract.target_spans
-            if span.anchor_text.strip() == target
-        }
-        if len(matching) == 1:
-            occurrences[action.action_id] = next(iter(matching))
-    return occurrences
-
-
-def _nth_occurrence_start(text: str, anchor: str, occurrence: int) -> int:
-    """Return the start of one 1-based exact occurrence, or ``-1``."""
-
-    cursor = 0
-    for _ in range(max(1, occurrence)):
-        start = text.find(anchor, cursor)
-        if start < 0:
-            return -1
-        cursor = start + len(anchor)
-    return start
-
-
-def _semantic_contract_for_decision(
-    paragraph: ParagraphRecord,
-    *,
-    decision: ParagraphJudgmentDecision,
-    actions: list[RewriteActionContract],
-    evidence_claims: list[EvidenceClaim],
-    task_outcomes: dict[str, EvidenceOutcome],
-    action_target_occurrences: dict[str, int] | None = None,
-) -> SemanticRevisionContract | None:
-    """Compile Judgment output into the only executable production contract."""
-
-    ordered = [action for action in actions if action.action_type in _EXECUTABLE_ACTIONS]
-    if not ordered:
-        return None
-    claim_by_id = {claim.claim_id: claim for claim in evidence_claims}
-    occurrence_by_action = dict(action_target_occurrences or {})
-    span_by_anchor: dict[tuple[str, int], SemanticTargetSpan] = {}
-    action_span: dict[str, str] = {}
-    for action in ordered:
-        anchor = _local_target_anchor(
-            paragraph,
-            action,
-            f"{decision.diagnosis_title} {decision.diagnosis_content}",
-        )
-        if action.action_type in {
-            RewriteActionType.ADD_SCOPE_BOUNDARY,
-            RewriteActionType.STATE_EVIDENCE_BOUNDARY,
-            RewriteActionType.QUALIFY_UNSUPPORTED_ASSERTION,
-        }:
-            anchor = _complete_sentence_anchor(paragraph.original_content, anchor)
-        if not anchor or anchor not in paragraph.original_content:
-            continue
-        declared_occurrence = (
-            occurrence_by_action.get(action.action_id)
-            if anchor == action.target_text.strip()
-            else None
-        )
-        if declared_occurrence is not None:
-            occurrence = max(1, declared_occurrence)
-            start = _nth_occurrence_start(
-                paragraph.original_content,
-                anchor,
-                occurrence,
-            )
-        else:
-            # Non-table legacy/prose Actions do not carry parser coordinates.
-            # Retain their established first-occurrence semantics. Table
-            # Actions always enter through ``declared_occurrence`` above, so a
-            # repeated short cell or duplicate row cannot use this fallback.
-            occurrence = 1
-            start = paragraph.original_content.find(anchor)
-        if start < 0:
-            continue
-        span_key = (anchor, occurrence)
-        span = span_by_anchor.get(span_key)
-        if span is None:
-            span = SemanticTargetSpan(
-                span_id=f"span-{paragraph.paragraph_id}-{len(span_by_anchor)}",
-                anchor=anchor,
-                occurrence=max(1, occurrence),
-                prefix_context=paragraph.original_content[max(0, start - 32) : start],
-                suffix_context=paragraph.original_content[
-                    start + len(anchor) : start + len(anchor) + 32
-                ],
-                action_ids=[],
-            )
-            span_by_anchor[span_key] = span
-        span.action_ids.append(action.action_id)
-        action_span[action.action_id] = span.span_id
-
-    predicates_by_action: dict[str, list[SemanticAcceptancePredicate]] = {}
-    effects: list[SemanticAcceptancePredicate] = []
-    obligations: list[SemanticCitationObligation] = []
-    for action in ordered:
-        span_id = action_span.get(action.action_id, "")
-        literal = _action_expected_literal(action)
-        predicates: list[SemanticAcceptancePredicate] = []
-        if not action.document_patch_required:
-            preservation_atoms = (
-                [value for value in action.must_preserve if value]
-                if action.origin_type is RewriteActionOrigin.PROTECTION
-                and action.must_preserve
-                else [action.target_text]
-            )
-            predicates.extend(
-                SemanticAcceptancePredicate(
-                    predicate_id=f"predicate-{action.action_id}-preserve-{index}",
-                    predicate_type=SemanticPredicateType.FACT_ATOM_PRESERVED,
-                    action_id=action.action_id,
-                    span_id=span_id,
-                    old_text=atom,
-                )
-                for index, atom in enumerate(preservation_atoms)
-            )
-        elif action.action_type in {RewriteActionType.FIX_TYPO, RewriteActionType.NORMALIZE_TERM}:
-            replacement_pair = _action_replacement_pair(action)
-            exact_old, exact_new = (
-                replacement_pair
-                if replacement_pair is not None
-                and paragraph.original_content.count(replacement_pair[0]) == 1
-                else (action.target_text, literal)
-            )
-            predicates.append(
-                SemanticAcceptancePredicate(
-                    predicate_id=f"predicate-{action.action_id}-exact",
-                    predicate_type=SemanticPredicateType.EXACT_REPLACEMENT,
-                    action_id=action.action_id,
-                    span_id=span_id,
-                    old_text=exact_old,
-                    new_text=exact_new,
-                )
-            )
-        elif action.action_type is RewriteActionType.REMOVE_DUPLICATION:
-            repeated_atom = _repeated_action_atom(paragraph, action)
-            predicates.append(
-                SemanticAcceptancePredicate(
-                    predicate_id=f"predicate-{action.action_id}-count",
-                    predicate_type=SemanticPredicateType.COUNT_EQUALS,
-                    action_id=action.action_id,
-                    span_id=span_id,
-                    old_text=repeated_atom,
-                    expected_count=(
-                        0
-                        if paragraph.original_content.count(repeated_atom) == 1
-                        and _remove_entire_target_requested(action.expected_change)
-                        else 1
-                    ),
-                )
-            )
-        elif action.action_type is RewriteActionType.RESOLVE_INTERNAL_CONFLICT:
-            conflict_predicates = [
-                    SemanticAcceptancePredicate(
-                        predicate_id=f"predicate-{action.action_id}-old-absent",
-                        predicate_type=SemanticPredicateType.OLD_TEXT_ABSENT,
-                        action_id=action.action_id,
-                        span_id=span_id,
-                        old_text=action.target_text,
-                    ),
-                    SemanticAcceptancePredicate(
-                        predicate_id=f"predicate-{action.action_id}-new-present",
-                        predicate_type=SemanticPredicateType.NEW_TEXT_PRESENT,
-                        action_id=action.action_id,
-                        span_id=span_id,
-                        new_text=literal,
-                    ),
-                ]
-            expected_measure = _MEASURE_RE.search(literal)
-            target_start = paragraph.original_content.rfind(action.target_text)
-            if expected_measure and target_start >= 0:
-                expected_unit = expected_measure.group(2)
-                component_values = _local_numeric_components(
-                    paragraph.original_content,
-                    target_start=target_start,
-                    expected_change=action.expected_change,
-                    unit=expected_unit,
-                )
-                if len(component_values) >= 2:
-                    conflict_predicates.append(
-                        SemanticAcceptancePredicate(
-                            predicate_id=f"predicate-{action.action_id}-numeric-sum",
-                            predicate_type=SemanticPredicateType.NUMERIC_SUM_EQUALS,
-                            action_id=action.action_id,
-                            span_id=span_id,
-                            expected_value=expected_measure.group(1),
-                            component_values=component_values,
-                            unit=expected_unit,
-                        )
-                    )
-            predicates.extend(conflict_predicates)
-        elif action.action_type is RewriteActionType.LINK_EXISTING_REQUIREMENTS:
-            predicates.extend(
-                [
-                    SemanticAcceptancePredicate(
-                        predicate_id=f"predicate-{action.action_id}-materiality",
-                        predicate_type=SemanticPredicateType.MINIMUM_MATERIALITY,
-                        action_id=action.action_id,
-                        span_id=span_id,
-                        old_text=action.target_text,
-                    ),
-                    SemanticAcceptancePredicate(
-                        predicate_id=f"predicate-{action.action_id}-relation",
-                        predicate_type=SemanticPredicateType.EXISTING_RELATION_LINKED,
-                        action_id=action.action_id,
-                        span_id=span_id,
-                        old_text=action.target_text,
-                        required_atoms=list(action.required_atoms),
-                    ),
-                ]
-            )
-        else:
-            predicates.append(
-                SemanticAcceptancePredicate(
-                    predicate_id=f"predicate-{action.action_id}-materiality",
-                    predicate_type=SemanticPredicateType.MINIMUM_MATERIALITY,
-                    action_id=action.action_id,
-                    span_id=span_id,
-                    old_text=next(
-                        (
-                            value.anchor
-                            for value in span_by_anchor.values()
-                            if value.span_id == span_id
-                        ),
-                        "",
-                    ),
-                )
-            )
-        materializable_claim_ids: list[str] = []
-        for claim_id in action.selected_claim_ids:
-            claim = claim_by_id.get(claim_id)
-            if (
-                claim is None
-                or claim.admission is not EvidenceClaimAdmission.WRITABLE
-                or not action.document_patch_required
-                or action.action_type not in _CLAIM_MATERIALIZING_ACTIONS
-            ):
-                continue
-            materializable_claim_ids.append(claim_id)
-            if claim.source_id and claim.citation_required:
-                obligations.append(
-                    SemanticCitationObligation(
-                        obligation_id=f"citation-{action.action_id}-{claim_id}",
-                        action_id=action.action_id,
-                        claim_id=claim_id,
-                        source_id=claim.source_id,
-                        span_id=span_id,
-                    )
-                )
-        if materializable_claim_ids:
-            # selected_claim_ids are the evidence candidates authorized by
-            # Judgment. Rewrite chooses the smallest sufficient subset and the
-            # validator proves that at least one chosen Claim is present in the
-            # actual diff. Requiring every candidate caused evidence stuffing.
-            predicates.append(
-                SemanticAcceptancePredicate(
-                    predicate_id=f"predicate-{action.action_id}-claim-any",
-                    predicate_type=SemanticPredicateType.CLAIM_MATERIALIZED,
-                    action_id=action.action_id,
-                    span_id=span_id,
-                )
-            )
-        predicates_by_action[action.action_id] = predicates
-        effects.extend(predicates)
-
-    # Universal closure checks are plan effects, not model-authored self checks.
-    effects.extend(
-        [
-            SemanticAcceptancePredicate(
-                predicate_id=f"predicate-{paragraph.paragraph_id}-no-unplanned",
-                predicate_type=SemanticPredicateType.NO_UNPLANNED_DIFF,
-            ),
-            SemanticAcceptancePredicate(
-                predicate_id=f"predicate-{paragraph.paragraph_id}-structure",
-                predicate_type=SemanticPredicateType.STRUCTURE_PRESERVED,
-            ),
-            SemanticAcceptancePredicate(
-                predicate_id=f"predicate-{paragraph.paragraph_id}-normative",
-                predicate_type=SemanticPredicateType.NORMATIVE_STRENGTH_PRESERVED,
-            ),
-        ]
-    )
-    mutating_ordered = [action for action in ordered if action.document_patch_required]
-    exact_only = bool(mutating_ordered) and all(
-        action.action_type in _EXACT_SEMANTIC_ACTIONS for action in mutating_ordered
-    )
-    materiality = (
-        SemanticMateriality.PRESERVATION_ONLY
-        if not mutating_ordered
-        else SemanticMateriality.EXACT_FIX
-        if exact_only
-        else SemanticMateriality.CLAIM_GROUNDED_CHANGE
-        if obligations
-        else SemanticMateriality.STRUCTURAL_CHANGE
-    )
-    locked = [
-        line.strip()
-        for line in paragraph.original_content.splitlines()
-        if line.strip().startswith("#")
-    ]
-    html_tags = re.findall(
-        r"</?(?:table|thead|tbody|tr|td|th)\b[^>]*>", paragraph.original_content, re.I
-    )
-    if html_tags:
-        locked.append("HTML_TAG_SEQUENCE:" + "|".join(tag.casefold() for tag in html_tags))
-    diagnosis_ids = list(
-        dict.fromkeys(
-            action.origin_task_id or f"diagnosis-{paragraph.paragraph_id}-{index}"
-            for index, action in enumerate(ordered)
-            if action.origin_type is not RewriteActionOrigin.PROTECTION
-        )
-    )
-    preserved = list(
-        dict.fromkeys(
-            [
-                *[match.group(0) for match in _BOUND_RE.finditer(paragraph.original_content)],
-                *(
-                    value
-                    for action in actions
-                    for value in action.must_preserve
-                    if value and value in paragraph.original_content
-                ),
-            ]
-        )
-    )
-    authorized_claims = [
-        claim
-        for claim in evidence_claims
-        if claim.claim_id
-        in {claim_id for action in ordered for claim_id in action.selected_claim_ids}
-        and claim.admission
-        in {EvidenceClaimAdmission.WRITABLE, EvidenceClaimAdmission.SUPPORT_ONLY}
-    ]
-    claim_operations: dict[str, list[RewriteActionType]] = {}
-    for claim in authorized_claims:
-        selected_action_types = [
-            action.action_type
-            for action in ordered
-            if claim.claim_id in action.selected_claim_ids
-        ]
-        claim_operations[claim.claim_id] = (
-            list(dict.fromkeys([*claim.allowed_operations, *selected_action_types]))
-            if claim.admission is EvidenceClaimAdmission.WRITABLE
-            else [
-                operation
-                for operation in claim.allowed_operations
-                if operation
-                in {
-                    RewriteActionType.PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS,
-                    RewriteActionType.PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT,
-                    RewriteActionType.STATE_EVIDENCE_BOUNDARY,
-                    RewriteActionType.NARROW_CLAIM,
-                }
-            ]
-        )
-    plan = SemanticRevisionPlan(
-        contract_id=f"semantic-{paragraph.paragraph_id}",
-        paragraph_id=paragraph.paragraph_id,
-        diagnosis_ids=diagnosis_ids,
-        origin_task_ids=list(
-            dict.fromkeys(action.origin_task_id for action in ordered if action.origin_task_id)
-        ),
-        problem_atoms=[action.action_type.value for action in ordered],
-        exact_target_spans=list(span_by_anchor.values()),
-        required_effects=effects,
-        forbidden_effects=list(
-            dict.fromkeys(
-                value for action in actions for value in action.forbidden_changes if value
-            )
-        ),
-        preserved_fact_atoms=preserved,
-        materiality_requirement=materiality,
-        external_task_outcomes=task_outcomes,
-        authorized_claims=authorized_claims,
-        claim_allowed_operations=claim_operations,
-        citation_obligations=obligations,
-        ordered_actions=ordered,
-        action_acceptance_predicates=predicates_by_action,
-        locked_structure=locked,
-    )
-    return SemanticRevisionContract(plan=plan)
-
-
 def _fallback_decision(
     paragraph: ParagraphRecord,
     internal_claims: list[Hypothesis],
@@ -3413,18 +1566,17 @@ def _fallback_decision(
         ) = _rewrite_explanation(paragraph, internal_claims, bundles, snapshots)
     return ParagraphJudgmentDecision(
         paragraph_id=paragraph.paragraph_id,
-        rewrite_required=rewrite_type is not None,
         rewrite_type=rewrite_type,
         diagnosis_title=diagnosis_title,
         diagnosis_content=diagnosis_content,
         revision_reason_plan=revision_reason_plan,
         revision_basis=revision_basis,
         reason="DETERMINISTIC_PARAGRAPH_JUDGMENT",
-        basis="aggregated retrieval and internal claims",
+        basis="汇总检索结果与内部主张",
         rewrite_instruction=(
-            "Integrate the adopted evidence into a complete revised paragraph."
+            "将已采纳的证据整合为一段完整的修订段落。"
             if rewrite_type is not None
-            else "Preserve the original paragraph."
+            else "保留原段落。"
         ),
         confidence=0.78,
         source_ids=source_ids,
@@ -3448,6 +1600,118 @@ def _fallback_decision(
             if has_answer
             else AISearchSourceConfidence.UNKNOWN
         ),
+    )
+
+
+def _credibility_adjudication_decision(
+    paragraph: ParagraphRecord,
+    edit_points: list[dict[str, Any]],
+    credibility: dict[str, Any],
+    bundles: list[AISearchEvidenceBundle],
+) -> ParagraphJudgmentDecision:
+    """依据 credibility_judge 逐 EditPoint 的 KEEP/REWRITE 信号做段落级裁决（issue #21）。
+
+    非生成式：不调用 LLM，只把 credibility_judge 已给出的逐点信号聚合为一个
+    段落裁决——任一 EditPoint 被判 REWRITE 则本段改写，全部 KEEP 则保留原文。
+    """
+
+    paragraph_id = paragraph.paragraph_id
+
+    def edit_point_for(row: dict[str, Any]) -> dict[str, Any]:
+        index = row.get("edit_point_index")
+        if isinstance(index, int) and 0 <= index < len(edit_points):
+            return edit_points[index]
+        return {}
+
+    ep_judgments = [
+        row
+        for row in credibility.get("edit_point_judgments", [])
+        if isinstance(row, dict)
+    ]
+    rewrite_rows = [
+        row for row in ep_judgments if row.get("rewrite_signal") == "REWRITE"
+    ]
+    source_ids, source_urls = _bundle_sources(bundles)
+    if not rewrite_rows:
+        diagnosis_title, diagnosis_content = _pass_explanation(paragraph)
+        keep_reasons = list(
+            dict.fromkeys(
+                reason
+                for row in ep_judgments
+                if (reason := str(row.get("rewrite_reason") or "").strip())
+            )
+        )
+        return ParagraphJudgmentDecision(
+            paragraph_id=paragraph_id,
+            rewrite_type=None,
+            diagnosis_title=diagnosis_title,
+            diagnosis_content=diagnosis_content,
+            reason="CREDIBILITY_JUDGMENT_ADJUDICATED",
+            basis="；".join(keep_reasons[:3]) or "可信度判断未给出改写信号",
+            rewrite_instruction="保留原段落。",
+            confidence=0.9,
+            source_ids=source_ids,
+            source_urls=source_urls,
+        )
+
+    # edit_class → rewrite_type：RETRIEVAL_AUGMENTED 且证据不足/无关 → 事实修正；
+    # RETRIEVAL_AUGMENTED 且证据可用 → 证据增强；其余 → 编辑性改写。
+    # 多个 REWRITE 信号并存时按 FACT_CORRECTION > EVIDENCE_ENHANCEMENT >
+    # EDITORIAL_REWRITE 取最强裁决。
+    rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+    for row in rewrite_rows:
+        if str(edit_point_for(row).get("edit_class") or "") != "RETRIEVAL_AUGMENTED":
+            continue
+        if row.get("citation_quality") in {"insufficient", "irrelevant"}:
+            rewrite_type = ParagraphJudgmentRewriteType.FACT_CORRECTION
+            break
+        rewrite_type = ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
+
+    def row_instruction(row: dict[str, Any]) -> str:
+        refined = str(row.get("refined_rewrite_instruction") or "").strip()
+        if refined:
+            return refined
+        reason = str(row.get("rewrite_reason") or "").strip()
+        if reason:
+            return reason
+        return str(edit_point_for(row).get("scope_description") or "").strip()
+
+    items = list(
+        dict.fromkeys(
+            value for row in rewrite_rows if (value := row_instruction(row))
+        )
+    )
+    rewrite_instruction = (
+        f"据可信度判断的改写信号处理本段全部改写点：{'；'.join(items)}。"
+        if items
+        else "据可信度判断的改写信号改写本段。"
+    )
+    reasons = list(
+        dict.fromkeys(
+            reason
+            for row in rewrite_rows
+            if (reason := str(row.get("rewrite_reason") or "").strip())
+        )
+    )
+    reason_summary = "；".join(reasons[:3])
+    topic = _short(_heading_topic(paragraph), 12)
+    return ParagraphJudgmentDecision(
+        paragraph_id=paragraph_id,
+        rewrite_type=rewrite_type,
+        diagnosis_title=f"{topic}表述需改写",
+        diagnosis_content=(
+            f"可信度判断对本段 {len(rewrite_rows)} 处改写点给出 REWRITE 信号"
+            + (f"：{reason_summary}。" if reason_summary else "。")
+            + "其余未见缺陷的部分保持原文。"
+        ),
+        revision_reason_plan=rewrite_instruction,
+        revision_basis=reason_summary or "依据 credibility_judge 的逐点可信度判断",
+        reason="CREDIBILITY_JUDGMENT_ADJUDICATED",
+        basis=reason_summary or "依据 credibility_judge 的逐点 REWRITE 信号裁决",
+        rewrite_instruction=rewrite_instruction,
+        confidence=0.9,
+        source_ids=source_ids,
+        source_urls=source_urls,
     )
 
 
@@ -3524,7 +1788,7 @@ def _is_retryable_judgment_error(exc: BaseException) -> bool:
     )
 
 
-def _legacy_judge_paragraphs_non_authoritative(
+def judge_paragraphs(
     *,
     paragraph_list: list[ParagraphRecord],
     internal_claims: dict[str, list[Hypothesis]],
@@ -3534,8 +1798,16 @@ def _legacy_judge_paragraphs_non_authoritative(
     session_context: SessionContext,
     query_time_range: TimeRange,
     llm: ParagraphJudgmentLlmClient | None,
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    credibility_judgments: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, ParagraphJudgmentDecision]:
-    """Return exactly one decision per input paragraph, with no prose output."""
+    """Return exactly one decision per input paragraph, with no prose output.
+
+    issue #21 拓扑下（``credibility_judgments`` 非空且覆盖该段），judgment 只做
+    非生成式段落级裁决：把 credibility_judge 的逐 EditPoint KEEP/REWRITE 信号
+    聚合为一个段落裁决；#21 channel 缺失（None/空）时保持 legacy
+    hypothesis 五合一裁决路径不变。
+    """
 
     internal_by_paragraph = _by_paragraph(internal_claims)
     external_by_paragraph = _by_paragraph(external_search_tasks)
@@ -3553,15 +1825,21 @@ def _legacy_judge_paragraphs_non_authoritative(
         paragraph_id = paragraph.paragraph_id
         claims = internal_by_paragraph.get(paragraph_id, [])
         tasks = external_by_paragraph.get(paragraph_id, [])
-        bundles = [
-            filter_web_bundle_sources(
-                bundle,
-                paragraph=paragraph,
-                session_context=session_context,
-            )[0]
-            for bundle in bundles_by_paragraph.get(paragraph_id, [])
-        ]
+        # issue #35：安全黑名单在 retrieval 产出处已逐 bundle 过滤并落盘
+        # （ai_search_bundles 的唯一生产者），此处直接使用，不二次过滤。
+        bundles = list(bundles_by_paragraph.get(paragraph_id, []))
         snapshots = snapshots_by_paragraph.get(paragraph_id, [])
+        credibility = (credibility_judgments or {}).get(paragraph_id)
+        if credibility_judgments and isinstance(credibility, dict):
+            # issue #21 拓扑：credibility_judge 已完成逐 EditPoint KEEP/REWRITE
+            # 判断，judgment 据此做确定性段落级 adjudication；legacy
+            # hypothesis channel 恒空，不走五合一裁决与后续证据归一化。
+            return _credibility_adjudication_decision(
+                paragraph,
+                list((paragraph_edit_points or {}).get(paragraph_id, [])),
+                credibility,
+                bundles,
+            )
         if llm is None or not (claims or tasks or bundles or snapshots):
             decision = _fallback_decision(paragraph, claims, tasks, bundles, snapshots)
         else:
@@ -3613,16 +1891,8 @@ def _legacy_judge_paragraphs_non_authoritative(
             sources=selected_sources,
             snapshots=selected_snapshots,
             session_context=session_context,
-            claim_type=(
-                tasks[0].claim_type_hint
-                if tasks
-                else claims[0].claim_type_hint
-                if claims
-                else ClaimType.DESCRIPTIVE_CONTENT
-            ),
         )
         rewrite_type = decision.rewrite_type
-        rewrite_required = bool(decision.rewrite_required and rewrite_type is not None)
         decision_reason = decision.reason
         decision_basis = decision.basis
         has_selected_external_evidence = bool(
@@ -3648,7 +1918,6 @@ def _legacy_judge_paragraphs_non_authoritative(
             # that can leave a source-backed external task unchanged.  A model
             # may retain FACT_CORRECTION only for a clear contradiction; every
             # other source-backed external decision remains evidence-based.
-            rewrite_required = True
             rewrite_type = (
                 ParagraphJudgmentRewriteType.FACT_CORRECTION
                 if rewrite_type is ParagraphJudgmentRewriteType.FACT_CORRECTION
@@ -3663,15 +1932,18 @@ def _legacy_judge_paragraphs_non_authoritative(
                 decision.rewrite_instruction or _external_evidence_instruction()
             )
         elif external_no_safe_allowed_claim:
-            # A selected Source ID is not write authorization.  Reference-only
-            # evidence can accompany diagnosis, but only an independent,
-            # executable document-internal action may keep this paragraph in
-            # Rewrite.
-            rewrite_required = bool(claims)
+            # Evidence limitations constrain what Rewrite may say; they do not
+            # cancel a final Search-backed REWRITE obligation.  Keep the
+            # external route and let the single Rewrite call produce a
+            # document-constrained candidate/fallback.
             rewrite_type = (
-                ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-                if rewrite_required
-                else None
+                rewrite_type
+                if rewrite_type
+                in {
+                    ParagraphJudgmentRewriteType.FACT_CORRECTION,
+                    ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
+                }
+                else ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
             )
             reason = " | ".join(
                 part
@@ -3682,14 +1954,15 @@ def _legacy_judge_paragraphs_non_authoritative(
                 )
                 if part
             )
-            rewrite_instruction = decision.rewrite_instruction if claims else ""
+            rewrite_instruction = _with_external_attribution_guard(
+                decision.rewrite_instruction or _external_evidence_instruction()
+            )
         elif tasks and not normalized_source_ids and not structured_result_ids:
             # For an EXTERNAL_SEARCH task, answer-only/filtered-out evidence
             # cannot authorize factual prose changes. It must not erase an
             # independent paragraph-internal item targeting the same paragraph.
-            if not rewrite_required and claims:
+            if rewrite_type is None and claims:
                 rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-                rewrite_required = True
             reason = " | ".join(
                 part
                 for part in (
@@ -3700,7 +1973,7 @@ def _legacy_judge_paragraphs_non_authoritative(
                     and rewrite_type
                     is ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
                     else "SAFE_REWRITE_WITH_EVIDENCE_WARNING"
-                    if rewrite_required
+                    if rewrite_type is not None
                     else "",
                 )
                 if part
@@ -3717,7 +1990,7 @@ def _legacy_judge_paragraphs_non_authoritative(
         ):
             # AI Search answer-only is a successful retrieval signal, but it
             # is not source-backed evidence for a factual rewrite.
-            if rewrite_required:
+            if rewrite_type is not None:
                 reason = " | ".join(
                     part
                     for part in (decision_reason, "NO_EXTERNAL_EVIDENCE_SAFE_REWRITE")
@@ -3726,14 +1999,12 @@ def _legacy_judge_paragraphs_non_authoritative(
                 rewrite_instruction = decision.rewrite_instruction
             elif claims:
                 rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-                rewrite_required = True
                 reason = " | ".join(
                     part for part in (decision_reason, "NO_EXTERNAL_EVIDENCE") if part
                 )
                 rewrite_instruction = decision.rewrite_instruction
             else:
                 rewrite_type = None
-                rewrite_required = False
                 reason = " | ".join(
                     part for part in (decision_reason, "NO_EXTERNAL_EVIDENCE") if part
                 )
@@ -3743,7 +2014,7 @@ def _legacy_judge_paragraphs_non_authoritative(
             rewrite_instruction = decision.rewrite_instruction
         internal_instruction_conflict_ids: list[str] = []
         non_executable_internal_claim_ids: list[str] = []
-        if rewrite_required:
+        if rewrite_type is not None:
             if bool(scope_contract.get("fact_closed")):
                 rewrite_instruction, internal_instruction_conflict_ids = (
                     _normalize_fact_closed_instruction(
@@ -3760,7 +2031,7 @@ def _legacy_judge_paragraphs_non_authoritative(
                     reason = " | ".join(
                         part for part in (
                             reason,
-                            "FACT_CLOSED_INTERNAL_ITEM_NON_EXECUTABLE",
+                            "FACT_CLOSED_INTERNAL_ITEM_USE_SAFE_REWRITE",
                         )
                         if part
                     )
@@ -3769,7 +2040,7 @@ def _legacy_judge_paragraphs_non_authoritative(
                     rewrite_instruction,
                     claims,
                 )
-        if rewrite_required:
+        if rewrite_type is not None:
             rewrite_instruction = " ".join(
                 part
                 for part in (
@@ -3778,7 +2049,7 @@ def _legacy_judge_paragraphs_non_authoritative(
                 )
                 if part
             )
-        if not rewrite_required:
+        if rewrite_type is None:
             # PASS explanation is downstream metadata for an already frozen
             # KEEP result; it is never an input to the decision.
             diagnosis_title, diagnosis_content, _ = _repair_pass_explanation(
@@ -3852,353 +2123,10 @@ def _legacy_judge_paragraphs_non_authoritative(
         decision_metadata["external_no_safe_allowed_claim"] = (
             external_no_safe_allowed_claim
         )
-        task_scope_contracts: dict[str, dict[str, object]] = {}
-        evidence_claims_by_task: dict[str, list[EvidenceClaim]] = {}
-        task_outcomes: dict[str, EvidenceOutcome] = {}
-        for task in tasks:
-            task_id = task.hypothesis_id
-            matching_bundles = [
-                bundle
-                for bundle in bundles
-                if task_id in {bundle.item_id, bundle.task_id, bundle.query_id}
-            ]
-            packet_claims = [
-                claim
-                for bundle in matching_bundles
-                if bundle.verified_packet is not None
-                for claim in bundle.verified_packet.claims
-                if claim.origin_task_id == task_id
-            ]
-            task_contract = _build_evidence_scope_contract(
-                paragraph=paragraph,
-                sources=(
-                    []
-                    if packet_claims
-                    else [source for bundle in matching_bundles for source in bundle.sources]
-                ),
-                snapshots=[],
-                session_context=session_context,
-                claim_type=task.claim_type_hint,
-                origin_task_id=task_id,
-                target_text=task.source_claim,
-                evidence_requirement=(
-                    task.evidence_requirement or task.verification_query
-                ),
-                verified_claims=packet_claims,
-            )
-            task_claims = _typed_evidence_claims(task_contract)
-            task_scope_contracts[task_id] = task_contract
-            evidence_claims_by_task[task_id] = task_claims
-            task_outcomes[task_id] = _task_evidence_outcome(
-                paragraph,
-                task,
-                task_claims,
-            )
-        if task_scope_contracts:
-            task_selected_claims = [
-                row
-                for contract in task_scope_contracts.values()
-                for row in contract.get("selected_claims", [])
-                if isinstance(row, dict)
-            ]
-            task_admitted_claims = [
-                row
-                for contract in task_scope_contracts.values()
-                for row in contract.get("admitted_claims", [])
-                if isinstance(row, dict)
-            ]
-            scope_contract.update(
-                {
-                    "selected_claims": task_selected_claims,
-                    "admitted_claims": task_admitted_claims,
-                    "allowed_evidence_claims": list(
-                        dict.fromkeys(
-                            str(row.get("claim") or "")
-                            for row in task_admitted_claims
-                            if row.get("claim")
-                        )
-                    ),
-                    "has_safe_allowed_claim": bool(task_admitted_claims),
-                    "fact_closed": not task_admitted_claims,
-                }
-            )
-        evidence_claims = [
-            claim
-            for task in tasks
-            for claim in evidence_claims_by_task.get(task.hypothesis_id, [])
-        ] or _typed_evidence_claims(scope_contract)
-        evidence_outcome = (
-            task_outcomes[tasks[0].hypothesis_id]
-            if tasks
-            else EvidenceOutcome.NO_ADMISSIBLE_DIRECT_CLAIM
-        )
-        external_claim_selection_audit: dict[str, dict[str, object]] = {}
-        actions = _judgment_actions(
-            paragraph,
-            claims,
-            tasks,
-            evidence_claims_by_task,
-            task_outcomes,
-            selection_audits=external_claim_selection_audit,
-        )
-        writable_claim_ids = {
-            claim.claim_id
-            for claim in evidence_claims
-            if claim.admission is EvidenceClaimAdmission.WRITABLE
-        }
-        used_claims, normalized_source_ids, normalized_source_urls = (
-            _selected_action_sources(
-                actions,
-                evidence_claims,
-                valid_source_ids,
-                bundles,
-            )
-        )
-        executable_actions = [
-            action for action in actions if action.action_type in _EXECUTABLE_ACTIONS
-        ]
-        mutating_actions = [
-            action for action in executable_actions if action.document_patch_required
-        ]
-        all_external_actions = [
-            action
-            for action in executable_actions
-            if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
-        ]
-        external_actions = [
-            action
-            for action in mutating_actions
-            if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
-        ]
-        internal_actions = [
-            action for action in mutating_actions if action not in external_actions
-        ]
-        claim_by_id = {claim.claim_id: claim for claim in evidence_claims}
-        external_factual_actions = [
-            action
-            for action in all_external_actions
-            if action.action_type in _CLAIM_MATERIALIZING_ACTIONS
-            and action.selected_claim_ids
-        ]
-        query_restatement_used = sum(
-            1
-            for action in external_factual_actions
-            for claim_id in action.selected_claim_ids
-            if claim_by_id.get(claim_id) is not None
-            and claim_by_id[claim_id].rejection_reason == "QUERY_RESTATEMENT"
-        )
-        scope_mismatch_used_as_writable = sum(
-            claim.admission is EvidenceClaimAdmission.WRITABLE
-            and (
-                claim.rejection_reason == "SCOPE_MISMATCH"
-                or bool(claim.scope_mismatch_dimensions)
-            )
-            for claim in evidence_claims
-        )
-        scope_mismatch_citation = sum(
-            claim.citation_required
-            and (
-                claim.rejection_reason == "SCOPE_MISMATCH"
-                or bool(claim.scope_mismatch_dimensions)
-            )
-            for claim in evidence_claims
-        )
-        ungrounded_external = sum(
-            1
-            for action in external_factual_actions
-            for claim_id in action.selected_claim_ids
-            if claim_by_id.get(claim_id) is None
-            or claim_by_id[claim_id].admission is not EvidenceClaimAdmission.WRITABLE
-            or not claim_by_id[claim_id].source_id
-            or not claim_by_id[claim_id].source_url
-        )
-        external_factual_missing_url = sum(
-            not action.selected_source_urls for action in external_factual_actions
-        )
-        expected_action_types = {
-            EvidenceOutcome.SUPPORTS_HYPOTHESIS: {
-                RewriteActionType.FACT_CORRECTION,
-                RewriteActionType.STRENGTHEN_WITH_EVIDENCE,
-            },
-            EvidenceOutcome.REFUTES_HYPOTHESIS: {
-                RewriteActionType.PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS,
-            },
-            EvidenceOutcome.SUPPORTS_ORIGINAL: {
-                RewriteActionType.STRENGTHEN_WITH_EVIDENCE,
-            },
-            EvidenceOutcome.ORIGINAL_ALREADY_STRICTER: {
-                RewriteActionType.PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT,
-            },
-            EvidenceOutcome.PARTIALLY_SUPPORTS: {RewriteActionType.NARROW_CLAIM},
-            EvidenceOutcome.SCOPE_MISMATCH: {
-                RewriteActionType.PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS,
-                RewriteActionType.QUALIFY_UNSUPPORTED_ASSERTION,
-                RewriteActionType.NARROW_CLAIM,
-            },
-            EvidenceOutcome.INCONCLUSIVE: {RewriteActionType.STATE_EVIDENCE_BOUNDARY},
-            EvidenceOutcome.NO_ADMISSIBLE_DIRECT_CLAIM: {
-                RewriteActionType.QUALIFY_UNSUPPORTED_ASSERTION,
-            },
-        }
-        evidence_action_conflicts = sum(
-            action.action_type not in expected_action_types.get(
-                action.evidence_outcome, {action.action_type}
-            )
-            for action in all_external_actions
-        )
-        diagnosis_valid_task_ids = {
-            task.hypothesis_id
-            for task in tasks
-            if task.contract is not None
-            and task.contract.problem_atoms
-            and task.contract.admission_status.value == "ADMITTED"
-            and task_outcomes.get(task.hypothesis_id)
-            is not EvidenceOutcome.REFUTES_HYPOTHESIS
-        }
-        problem_pass_conflicts = len(
-            diagnosis_valid_task_ids
-            - {
-                action.origin_task_id
-                for action in external_actions
-                if action.document_patch_required
-            }
-        )
-        # Action admission, rather than a model's generic rewrite flag or a
-        # Source ID, is authoritative at the Rewrite boundary.
-        rewrite_required = bool(mutating_actions)
-        if external_actions:
-            evidence_backed_external = [
-                action
-                for action in external_actions
-                if set(action.selected_claim_ids).intersection(writable_claim_ids)
-            ]
-            rewrite_type = (
-                ParagraphJudgmentRewriteType.FACT_CORRECTION
-                if any(
-                    action.action_type is RewriteActionType.FACT_CORRECTION
-                    for action in external_actions
-                )
-                else ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
-                if evidence_backed_external
-                else ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-            )
-        elif internal_actions:
-            rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-            normalized_source_ids = []
-            normalized_source_urls = []
-            structured_result_ids = []
-        else:
-            rewrite_type = None
-            normalized_source_ids = []
-            normalized_source_urls = []
-            structured_result_ids = []
-            rewrite_instruction = ""
-            revision_reason_plan = ""
-            revision_basis = ""
-            reason = " | ".join(
-                part
-                for part in (
-                    reason,
-                    evidence_outcome.value,
-                    "NO_EXECUTABLE_REWRITE_ACTION",
-                )
-                if part
-            )
-        if mutating_actions:
-            rewrite_instruction = "；".join(
-                f"{action.action_type.value}: 对“{action.target_text}”执行“{action.expected_change}”"
-                for action in mutating_actions
-            )
-            (
-                diagnosis_title,
-                diagnosis_content,
-                revision_reason_plan,
-                reason,
-            ) = _align_rewrite_explanations(
-                diagnosis_title,
-                diagnosis_content,
-                revision_reason_plan,
-                reason,
-                mutating_actions,
-            )
-            if all_external_actions:
-                if used_claims and normalized_source_ids:
-                    used_claim_text = "；".join(
-                        claim.claim_text[:120] for claim in used_claims
-                    )
-                    revision_basis = (
-                        "仅依据授权 Action 实际选中的准入 Claim："
-                        f"{used_claim_text}；source_id={','.join(normalized_source_ids)}。"
-                    )
-                else:
-                    revision_basis = (
-                        "外部结果未授权可写入正文的 Claim；本次动作仅处理原文中已确认的具体问题，"
-                        "不采用范围不匹配的外部事实。"
-                    )
-                decision_basis = revision_basis
-        decision_metadata["evidence_outcome"] = evidence_outcome.value
-        decision_metadata["external_task_outcomes"] = {
-            task_id: outcome.value for task_id, outcome in task_outcomes.items()
-        }
-        decision_metadata["external_task_scope_contracts"] = task_scope_contracts
-        decision_metadata["external_claim_selection_audit"] = (
-            external_claim_selection_audit
-        )
-        decision_metadata["external_task_outcome_count"] = len(task_outcomes)
-        decision_metadata["external_task_action_count"] = len(all_external_actions)
-        decision_metadata["external_task_applied_or_planned_count"] = len(
-            {action.origin_task_id for action in all_external_actions}
-        )
-        decision_metadata["external_task_drop_count"] = len(
-            set(task_outcomes)
-            - {action.origin_task_id for action in all_external_actions}
-        )
-        decision_metadata.update(
-            {
-                "query_restatement_used_as_evidence_count": query_restatement_used,
-                "scope_mismatch_used_as_writable_count": scope_mismatch_used_as_writable,
-                "scope_mismatch_citation_obligation_count": scope_mismatch_citation,
-                "ungrounded_external_claim_used_count": ungrounded_external,
-                "judgment_problem_pass_conflict_count": problem_pass_conflicts,
-                "evidence_action_conflict_count": evidence_action_conflicts,
-                "external_factual_action_missing_url_count": external_factual_missing_url,
-                "external_factual_action_count": len(external_factual_actions),
-                "grounded_external_task_ids": sorted(
-                    {
-                        action.origin_task_id
-                        for action in external_factual_actions
-                        if action.selected_source_ids and action.selected_source_urls
-                    }
-                ),
-            }
-        )
-        decision_metadata["rewrite_action_ids"] = [
-            action.action_id for action in actions
-        ]
-        contract_decision = decision.model_copy(
-            update={
-                "diagnosis_title": diagnosis_title,
-                "diagnosis_content": diagnosis_content,
-                "reason": reason,
-            }
-        )
-        semantic_contract = _semantic_contract_for_decision(
-            paragraph,
-            decision=contract_decision,
-            actions=actions,
-            evidence_claims=evidence_claims,
-            task_outcomes=task_outcomes,
-            action_target_occurrences=_action_target_occurrences(
-                actions,
-                [*claims, *tasks],
-            ),
-        )
-        rewrite_required = bool(rewrite_required and semantic_contract is not None)
         return decision.model_copy(
             update={
                 "paragraph_id": paragraph_id,
-                "rewrite_required": rewrite_required,
-                "rewrite_type": rewrite_type if rewrite_required else None,
+                "rewrite_type": rewrite_type,
                 "diagnosis_title": diagnosis_title,
                 "diagnosis_content": diagnosis_content,
                 "revision_reason_plan": revision_reason_plan,
@@ -4206,28 +2134,11 @@ def _legacy_judge_paragraphs_non_authoritative(
                 "reason": reason,
                 "basis": decision_basis,
                 "rewrite_instruction": rewrite_instruction,
-                "protected_constraints": list(
-                    dict.fromkeys(
-                        [
-                            *decision.protected_constraints,
-                            *(
-                                value
-                                for action in actions
-                                for value in [*action.must_preserve, *action.forbidden_changes]
-                            ),
-                        ]
-                    )
-                ),
                 "internal_claim_ids": [row.hypothesis_id for row in claims],
                 "external_task_ids": [row.hypothesis_id for row in tasks],
                 "source_ids": normalized_source_ids,
                 "source_urls": normalized_source_urls,
                 "structured_result_ids": structured_result_ids,
-                "evidence_outcome": evidence_outcome,
-                "external_task_outcomes": task_outcomes,
-                "evidence_claims": evidence_claims,
-                "actions": actions,
-                "semantic_contract": semantic_contract,
                 "metadata": decision_metadata,
             }
         )
@@ -4312,587 +2223,7 @@ def _legacy_judge_paragraphs_non_authoritative(
             f"paragraph Judgment did not return all decisions: {missing_ids}"
         )
     decisions = {decision.paragraph_id: decision for decision in completed}
-    expected_task_ids = [
-        task.hypothesis_id
-        for rows in external_search_tasks.values()
-        for task in rows
-    ]
-    outcome_task_ids = {
-        task_id
-        for decision in decisions.values()
-        for task_id in decision.external_task_outcomes
-    }
-    external_action_task_ids = [
-        action.origin_task_id
-        for decision in decisions.values()
-        for action in decision.actions
-        if action.origin_type is RewriteActionOrigin.EXTERNAL_SEARCH
-    ]
-    expected_set = set(expected_task_ids)
-    action_set = set(external_action_task_ids)
-    missing_outcomes = sorted(expected_set - outcome_task_ids)
-    missing_actions = sorted(expected_set - action_set)
-    duplicate_actions = sorted(
-        task_id
-        for task_id in action_set
-        if external_action_task_ids.count(task_id) != 1
-    )
-    unexpected_actions = sorted(action_set - expected_set)
-    if missing_outcomes or missing_actions or duplicate_actions or unexpected_actions:
-        raise RuntimeError(
-            "external task zero-drop contract violated: "
-            f"missing_outcomes={missing_outcomes}, missing_actions={missing_actions}, "
-            f"duplicate_actions={duplicate_actions}, unexpected_actions={unexpected_actions}"
-        )
     return decisions
-
-
-_NON_MUTATING_LLM_ACTIONS = {
-    RewriteActionType.PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS,
-    RewriteActionType.PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT,
-    RewriteActionType.PRESERVE_VALUE,
-    RewriteActionType.PRESERVE_COURSE_ATTRIBUTE,
-    RewriteActionType.PROTECT_FIELD,
-}
-
-
-def _compile_llm_judgment(
-    *,
-    paragraph: ParagraphRecord,
-    decision: ParagraphJudgmentDecision,
-    internal_items: list[Hypothesis],
-    external_items: list[Hypothesis],
-    bundles: list[AISearchEvidenceBundle],
-) -> ParagraphJudgmentDecision:
-    """Map short references into the existing Rewrite contract without re-judging."""
-
-    if not decision.metadata.get("canonical_judgment_v2"):
-        raise ValueError("production paragraph Judgment must use the canonical v2 output")
-    item_ref_map = {
-        str(ref): str(item_id)
-        for ref, item_id in dict(decision.metadata.get("item_ref_map") or {}).items()
-    }
-    claim_ref_map = {
-        str(ref): str(claim_id)
-        for ref, claim_id in dict(decision.metadata.get("claim_ref_map") or {}).items()
-    }
-    structured_ref_map = {
-        str(ref): str(result_id)
-        for ref, result_id in dict(
-            decision.metadata.get("structured_ref_map") or {}
-        ).items()
-    }
-    claims_by_id = {
-        claim.claim_id: claim
-        for bundle in bundles
-        if bundle.verified_packet is not None
-        for claim in bundle.verified_packet.claims
-    }
-    diagnostic_item_ids = {
-        item.hypothesis_id
-        for item in internal_items
-        if _is_table_non_executable_diagnostic(item)
-    }
-    actions: list[RewriteActionContract] = []
-    external_task_outcomes: dict[str, EvidenceOutcome] = {}
-    used_claim_ids: list[str] = []
-    used_structured_ids: list[str] = []
-    for index, item in enumerate(decision.item_decisions):
-        origin_item_id = (
-            item_ref_map.get(item.item_ref or "", "")
-            if item.item_ref is not None
-            else f"paragraph-direct-{paragraph.paragraph_id}-{index}"
-        )
-        if item.item_ref is not None and not origin_item_id:
-            raise ValueError(f"unknown Judgment item_ref: {item.item_ref}")
-        if item.origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE:
-            external_task_outcomes[origin_item_id] = item.outcome
-        if origin_item_id in diagnostic_item_ids and item.action is not None:
-            raise ValueError(
-                "NON_EXECUTABLE table diagnostic cannot carry a Judgment Action"
-            )
-        if item.action is None:
-            continue
-        if (
-            decision.decision is ParagraphJudgmentDecisionKind.KEEP
-            and item.action.type not in _NON_MUTATING_LLM_ACTIONS
-        ):
-            raise ValueError("KEEP Judgment cannot carry a mutating Action")
-        selected_claim_ids = [
-            claim_ref_map[ref]
-            for ref in item.action.used_claim_refs
-            if ref in claim_ref_map
-        ]
-        if len(selected_claim_ids) != len(item.action.used_claim_refs):
-            raise ValueError("Judgment Action contains an unmapped Claim ref")
-        selected_claims = [
-            claims_by_id[claim_id]
-            for claim_id in selected_claim_ids
-            if claim_id in claims_by_id
-        ]
-        if len(selected_claims) != len(selected_claim_ids):
-            raise ValueError("Judgment Claim ref no longer exists in prepared evidence")
-        selected_structured_ids = [
-            structured_ref_map[ref]
-            for ref in item.action.used_structured_refs
-            if ref in structured_ref_map
-        ]
-        if len(selected_structured_ids) != len(item.action.used_structured_refs):
-            raise ValueError("Judgment Action contains an unmapped Structured ref")
-        used_claim_ids.extend(selected_claim_ids)
-        used_structured_ids.extend(selected_structured_ids)
-        rewrite_plan = decision.rewrite_plan
-        actions.append(
-            RewriteActionContract(
-                action_id=f"action-{paragraph.paragraph_id}-llm-{index}",
-                action_type=item.action.type,
-                origin_task_id=origin_item_id,
-                origin_type=(
-                    RewriteActionOrigin.EXTERNAL_SEARCH
-                    if item.origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE
-                    else RewriteActionOrigin.DOCUMENT_INTERNAL
-                ),
-                evidence_outcome=item.outcome,
-                priority=RewriteActionPriority.PRIMARY,
-                target_text=item.action.target_text,
-                expected_change=item.action.instruction,
-                must_preserve=list(rewrite_plan.must_preserve if rewrite_plan else []),
-                forbidden_changes=list(
-                    rewrite_plan.forbidden_changes if rewrite_plan else []
-                ),
-                selected_claim_ids=selected_claim_ids,
-                selected_structured_result_ids=selected_structured_ids,
-                selected_source_ids=list(
-                    dict.fromkeys(
-                        claim.source_id for claim in selected_claims if claim.source_id
-                    )
-                ),
-                selected_source_urls=list(
-                    dict.fromkeys(
-                        claim.source_url for claim in selected_claims if claim.source_url
-                    )
-                ),
-                document_patch_required=(
-                    decision.decision is ParagraphJudgmentDecisionKind.REWRITE
-                    and item.action.type not in _NON_MUTATING_LLM_ACTIONS
-                ),
-            )
-        )
-
-    selected_claims = [
-        claims_by_id[claim_id]
-        for claim_id in dict.fromkeys(used_claim_ids)
-    ]
-    selected_source_ids = list(
-        dict.fromkeys(claim.source_id for claim in selected_claims if claim.source_id)
-    )
-    selected_source_urls = list(
-        dict.fromkeys(claim.source_url for claim in selected_claims if claim.source_url)
-    )
-    rewrite_instruction = "；".join(
-        item.action.instruction
-        for item in decision.item_decisions
-        if item.action is not None
-    )
-    semantic_contract: SemanticRevisionContract | None = None
-    if decision.decision is ParagraphJudgmentDecisionKind.REWRITE:
-        if not any(action.document_patch_required for action in actions):
-            raise ValueError("REWRITE Judgment requires a mutating Action")
-        semantic_contract = _semantic_contract_for_decision(
-            paragraph,
-            decision=decision,
-            actions=actions,
-            evidence_claims=selected_claims,
-            task_outcomes=external_task_outcomes,
-            action_target_occurrences=_action_target_occurrences(
-                actions,
-                [*internal_items, *external_items],
-            ),
-        )
-        if semantic_contract is None:
-            raise ValueError("REWRITE Judgment did not compile to an executable contract")
-
-    metadata = dict(decision.metadata)
-    metadata.update(
-        {
-            "external_task_outcomes": {
-                task_id: outcome.value
-                for task_id, outcome in external_task_outcomes.items()
-            },
-            "external_task_outcome_count": len(external_task_outcomes),
-            "external_task_action_count": sum(
-                item.origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE
-                and item.action is not None
-                for item in decision.item_decisions
-            ),
-            "external_task_drop_count": len(
-                {item.hypothesis_id for item in external_items}
-                - set(external_task_outcomes)
-            ),
-            "table_non_executable_diagnostic_count": len(
-                diagnostic_item_ids
-            ),
-            "non_executable_internal_claim_ids": sorted(
-                diagnostic_item_ids
-            ),
-            "rewrite_action_ids": [action.action_id for action in actions],
-        }
-    )
-    first_outcome = next(
-        iter(external_task_outcomes.values()), EvidenceOutcome.INSUFFICIENT
-    )
-    return decision.model_copy(
-        update={
-            "rewrite_required": decision.decision
-            is ParagraphJudgmentDecisionKind.REWRITE,
-            "rewrite_type": decision.rewrite_type,
-            "diagnosis_title": decision.diagnosis.title if decision.diagnosis else "",
-            "diagnosis_content": (
-                decision.diagnosis.content if decision.diagnosis else ""
-            ),
-            "revision_reason_plan": (
-                decision.rewrite_plan.reason if decision.rewrite_plan else ""
-            ),
-            "revision_basis": (
-                decision.rewrite_plan.basis if decision.rewrite_plan else ""
-            ),
-            "reason": decision.rewrite_plan.reason
-            if decision.rewrite_plan
-            else decision.diagnosis_content,
-            "basis": decision.rewrite_plan.basis
-            if decision.rewrite_plan
-            else decision.diagnosis_content,
-            "rewrite_instruction": rewrite_instruction,
-            "protected_constraints": list(
-                dict.fromkeys(
-                    [
-                        *(
-                            decision.rewrite_plan.must_preserve
-                            if decision.rewrite_plan
-                            else []
-                        ),
-                        *(
-                            decision.rewrite_plan.forbidden_changes
-                            if decision.rewrite_plan
-                            else []
-                        ),
-                    ]
-                )
-            ),
-            "internal_claim_ids": [item.hypothesis_id for item in internal_items],
-            "external_task_ids": [item.hypothesis_id for item in external_items],
-            "source_ids": selected_source_ids,
-            "source_urls": selected_source_urls,
-            "structured_result_ids": list(dict.fromkeys(used_structured_ids)),
-            "evidence_outcome": first_outcome,
-            "external_task_outcomes": external_task_outcomes,
-            "evidence_claims": selected_claims,
-            "actions": actions,
-            "semantic_contract": semantic_contract,
-            "metadata": metadata,
-        }
-    )
-
-
-def _judge_paragraphs_llm_authority(
-    *,
-    paragraph_list: list[ParagraphRecord],
-    internal_claims: dict[str, list[Hypothesis]],
-    external_search_tasks: dict[str, list[Hypothesis]],
-    ai_search_bundles: dict[str, AISearchEvidenceBundle],
-    structured_snapshots: list[dict[str, object]],
-    session_context: SessionContext,
-    query_time_range: TimeRange,
-    llm: ParagraphJudgmentLlmClient | None,
-) -> dict[str, ParagraphJudgmentDecision]:
-    """Invoke the same LLM Judgment capability exactly once for every paragraph."""
-
-    if llm is None:
-        raise RuntimeError("paragraph Judgment LLM is required for every valid paragraph")
-    internal_by_paragraph = _by_paragraph(internal_claims)
-    external_by_paragraph = _by_paragraph(external_search_tasks)
-    bundles_by_paragraph: dict[str, list[AISearchEvidenceBundle]] = defaultdict(list)
-    for bundle in ai_search_bundles.values():
-        if bundle.paragraph_id:
-            bundles_by_paragraph[bundle.paragraph_id].append(bundle)
-    snapshots_by_paragraph: dict[str, list[dict[str, object]]] = defaultdict(list)
-    for row in structured_snapshots:
-        paragraph_id = str(row.get("paragraph_id") or "")
-        if paragraph_id:
-            snapshots_by_paragraph[paragraph_id].append(row)
-
-    def deterministic_internal_decision(
-        paragraph: ParagraphRecord,
-        items: list[Hypothesis],
-    ) -> ParagraphJudgmentDecision | None:
-        """Close only machine-verifiable document-internal defects.
-
-        This is the narrow Deterministic Map（确定性映射）borrowed from the
-        reference architecture.  It bypasses Judgment LLM only when every item
-        was explicitly admitted as a deterministic internal contract and the
-        paragraph itself proves the typo, duplication, arithmetic conflict,
-        term inconsistency, or structure defect.  Open-world facts, Search
-        evidence and prose-quality judgments always remain model decisions.
-        """
-
-        if not items:
-            return None
-        diagnostic_items = [
-            item for item in items if _is_table_non_executable_diagnostic(item)
-        ]
-        actionable_items = [
-            item for item in items if not _is_table_non_executable_diagnostic(item)
-        ]
-        allowed_atoms = {
-            HypothesisProblemAtom.EXACT_TYPO,
-            HypothesisProblemAtom.EXACT_DUPLICATION,
-            HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT,
-            HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT,
-            HypothesisProblemAtom.INCONSISTENT_TERM,
-            HypothesisProblemAtom.STRUCTURE_DEFECT,
-        }
-        if any(
-            item.contract is None
-            or "DETERMINISTIC_INTERNAL_CONTRACT"
-            not in item.contract.admission_reasons
-            or not item.contract.problem_atoms
-            or not set(item.contract.problem_atoms).issubset(allowed_atoms)
-            for item in actionable_items
-        ):
-            return None
-        if any(
-            item.contract is None
-            or item.contract.problem_atoms
-            or "NON_EXECUTABLE_DIAGNOSTIC"
-            not in item.contract.admission_reasons
-            for item in diagnostic_items
-        ):
-            return None
-        actions = _internal_actions(paragraph, actionable_items)
-        if actionable_items and not actions:
-            return None
-
-        def item_for_action(
-            action: RewriteActionContract,
-            covered_ids: set[str],
-        ) -> Hypothesis | None:
-            preferred: tuple[HypothesisProblemAtom, ...]
-            if action.action_type is RewriteActionType.REMOVE_DUPLICATION:
-                preferred = (HypothesisProblemAtom.EXACT_DUPLICATION,)
-            elif action.action_type is RewriteActionType.RESOLVE_INTERNAL_CONFLICT:
-                preferred = (
-                    HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT,
-                    HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT,
-                )
-            elif action.action_type is RewriteActionType.FIX_TYPO:
-                preferred = (HypothesisProblemAtom.EXACT_TYPO,)
-            elif action.action_type is RewriteActionType.NORMALIZE_TERM:
-                preferred = (HypothesisProblemAtom.INCONSISTENT_TERM,)
-            else:
-                preferred = (HypothesisProblemAtom.STRUCTURE_DEFECT,)
-            return next(
-                (
-                    item
-                    for item in actionable_items
-                    if item.hypothesis_id not in covered_ids
-                    if item.contract is not None
-                    and any(atom in item.contract.problem_atoms for atom in preferred)
-                ),
-                None,
-            )
-
-        owned_actions: list[RewriteActionContract] = []
-        covered_ids: set[str] = set()
-        for action in actions:
-            owner = item_for_action(action, covered_ids)
-            if owner is None:
-                continue
-            covered_ids.add(owner.hypothesis_id)
-            owned_actions.append(
-                action.model_copy(update={"origin_task_id": owner.hypothesis_id})
-            )
-        if covered_ids != {item.hypothesis_id for item in actionable_items}:
-            return None
-
-        changes = "；".join(action.expected_change for action in owned_actions)
-        diagnostic_notes = list(
-            dict.fromkeys(item.text.strip() for item in diagnostic_items if item.text.strip())
-        )
-        diagnostic_text = "；".join(diagnostic_notes)
-        has_rewrite = bool(owned_actions)
-        if has_rewrite:
-            diagnosis_content = f"依据当前段落可直接确认：{changes}。"
-            if diagnostic_text:
-                diagnosis_content = (
-                    f"{diagnosis_content} 另有非执行型人工核对项："
-                    f"{diagnostic_text}"
-                )
-            diagnosis_title = "原文内部存在可直接核验的问题"
-        else:
-            diagnosis_title = "表格存在待人工核对项（未自动改写）"
-            diagnosis_content = diagnostic_text
-        diagnosis = ParagraphJudgmentDiagnosis(
-            title=diagnosis_title,
-            content=diagnosis_content,
-        )
-        item_ref_by_id = {
-            item.hypothesis_id: f"I{index}"
-            for index, item in enumerate(items, start=1)
-        }
-        action_by_owner = {
-            action.origin_task_id: action for action in owned_actions
-        }
-        item_decisions = []
-        for item in items:
-            action = action_by_owner.get(item.hypothesis_id)
-            item_decisions.append(
-                ParagraphJudgmentItemDecision(
-                    item_ref=item_ref_by_id[item.hypothesis_id],
-                    origin=ParagraphJudgmentItemOrigin.INTERNAL_ISSUE,
-                    outcome=(
-                        EvidenceOutcome.CONFIRMED
-                        if action is not None
-                        else EvidenceOutcome.INCONCLUSIVE
-                    ),
-                    action=(
-                        ParagraphJudgmentAction(
-                            type=action.action_type,
-                            target_text=action.target_text,
-                            instruction=action.expected_change,
-                        )
-                        if action is not None
-                        else None
-                    ),
-                )
-            )
-        internal_basis = (
-            "依据原文内部可复核的文字、重复项或计算关系完成修订。"
-        )
-        decision = ParagraphJudgmentDecision(
-            paragraph_id=paragraph.paragraph_id,
-            decision=(
-                ParagraphJudgmentDecisionKind.REWRITE
-                if has_rewrite
-                else ParagraphJudgmentDecisionKind.KEEP
-            ),
-            diagnosis=diagnosis,
-            item_decisions=item_decisions,
-            rewrite_plan=(
-                ParagraphJudgmentRewritePlan(
-                    reason=changes,
-                    basis=internal_basis,
-                    must_preserve=[],
-                    forbidden_changes=[
-                        "新增原文没有的事实",
-                        "改变课程属性或规范强度",
-                    ],
-                )
-                if has_rewrite
-                else None
-            ),
-            rewrite_required=has_rewrite,
-            rewrite_type=(
-                ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-                if has_rewrite
-                else None
-            ),
-            diagnosis_title=diagnosis.title,
-            diagnosis_content=diagnosis.content,
-            revision_reason_plan=changes if has_rewrite else "",
-            revision_basis=internal_basis if has_rewrite else "",
-            reason=diagnosis.content,
-            basis=(internal_basis if has_rewrite else "源表信息不足以确定唯一修订值。"),
-            rewrite_instruction=changes if has_rewrite else "",
-            internal_claim_ids=[item.hypothesis_id for item in items],
-            actions=owned_actions,
-            metadata={
-                "canonical_judgment_v2": True,
-                "judgment_provider": "DETERMINISTIC_INTERNAL_MAP",
-                "deterministic_internal_contract": True,
-                "judgment_contract_rejected": False,
-                "table_non_executable_diagnostic_count": len(
-                    diagnostic_items
-                ),
-                "non_executable_internal_claim_ids": [
-                    item.hypothesis_id for item in diagnostic_items
-                ],
-                "item_ref_map": {
-                    ref: item_id for item_id, ref in item_ref_by_id.items()
-                },
-            },
-        )
-        if not has_rewrite:
-            return decision
-        contract = _semantic_contract_for_decision(
-            paragraph,
-            decision=decision,
-            actions=owned_actions,
-            evidence_claims=[],
-            task_outcomes={},
-            action_target_occurrences=_action_target_occurrences(
-                owned_actions,
-                items,
-            ),
-        )
-        if contract is None:
-            return None
-        return decision.model_copy(update={"semantic_contract": contract})
-
-    def judge_one(paragraph: ParagraphRecord) -> ParagraphJudgmentDecision:
-        paragraph_id = paragraph.paragraph_id
-        internal_items = list(internal_by_paragraph.get(paragraph_id, []))
-        external_items = list(external_by_paragraph.get(paragraph_id, []))
-        bundles = list(bundles_by_paragraph.get(paragraph_id, []))
-        if not external_items:
-            deterministic = deterministic_internal_decision(
-                paragraph,
-                internal_items,
-            )
-            if deterministic is not None:
-                return deterministic
-        raw_decision = llm.judge_paragraph(
-            paragraph,
-            internal_items,
-            external_items,
-            bundles,
-            list(snapshots_by_paragraph.get(paragraph_id, [])),
-            session_context,
-            query_time_range,
-        )
-        if raw_decision.metadata.get("judgment_contract_rejected"):
-            # The same real LLM call still supplied the diagnosis/decision,
-            # but its tool payload is deliberately non-executable. Do not run
-            # semantic compilation or manufacture a Python fallback Action.
-            return raw_decision
-        return _compile_llm_judgment(
-            paragraph=paragraph,
-            decision=raw_decision,
-            internal_items=internal_items,
-            external_items=external_items,
-            bundles=bundles,
-        )
-
-    if len(paragraph_list) <= 1 or _max_workers() == 1:
-        completed = [judge_one(paragraph) for paragraph in paragraph_list]
-    else:
-        workers = min(_max_workers(), len(paragraph_list))
-        with ThreadPoolExecutor(
-            max_workers=workers,
-            thread_name_prefix="paragraph-judgment",
-        ) as executor:
-            futures = [
-                executor.submit(copy_context().run, judge_one, paragraph)
-                for paragraph in paragraph_list
-            ]
-            completed = [future.result() for future in futures]
-    if len(completed) != len(paragraph_list):
-        raise RuntimeError("paragraph Judgment did not return all decisions")
-    return {decision.paragraph_id: decision for decision in completed}
-
-
-# The legacy function remains importable only for checkpoint archaeology. The
-# production symbol below makes its Python semantic routing non-authoritative.
-judge_paragraphs = _judge_paragraphs_llm_authority
 
 
 __all__ = [

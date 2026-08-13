@@ -1,13 +1,13 @@
 """真实装配入口：把真实 LLM adapter + 交互式 CLI 闸门装进 Orchestrator 跑通。
 
-把 :func:`agents.assembly.create_real_agents` 的真实解析、假设生成、检索与重写 seam
+把 :func:`agents.assembly.create_real_agents` 的真实解析、检索与重写 seam
 接入 provider（DashScope 等 OpenAI-compatible），HITL-1 / HITL-2 使用交互式 CLI 闸门。
 SearchAgent 在一次报告级 Batch 中真实执行 Web、KB、Structured 与 Evidence Judge，输出
 ``citations + EvidenceDecision``；HypoArgus ``decision_apply`` 只做确定性状态映射以及
 Merge / Impact / Consistency，不再调用第二个事实 Judgment LLM。Rewrite 仅处理通过证据裁决、
 业务整合和 Citation 准入三重门控的修改动作。
 
-用法：
+用法:
 
 .. code-block:: bash
 
@@ -36,12 +36,16 @@ from agents.assembly import create_real_agents
 from agents.hitl1 import Hitl1Action, Hitl1Question, Hitl1Reply
 from agents.hitl2 import Hitl2Action, Hitl2Question, Hitl2Reply
 from agents.retrieval import lazy_search_agent_runtime
+from agents.retrieval.structured_prefetch import build_real_structured_prefetch_client
 from domain import SessionContext
 from infra.llm_adapters import (
-    QwenHypothesisLlmClient,
+    QwenCredibilityJudgeLlmClient,
+    QwenDocumentSummarizeLlmClient,
     QwenParagraphJudgmentLlmClient,
+    QwenParagraphPlannerLlmClient,
     QwenParagraphRewriteLlmClient,
     QwenParseLlmClient,
+    QwenScenarioSelectorLlmClient,
 )
 from infra.llm_provider import build_node_chat_model, build_qwen_chat_model
 from infra.observability import build_langfuse_callback
@@ -87,21 +91,50 @@ def _build_session_config(session_id: str) -> dict[str, object]:
 
 def _build_node_chats(
     chat_model: BaseChatModel | None,
-) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel, BaseChatModel]:
-    """四个 HypoArgus LLM 子智能体各自的 chat；事实 Judge 在 SearchAgent 内。
+) -> tuple[BaseChatModel, BaseChatModel, BaseChatModel]:
+    """三个 HypoArgus LLM 子智能体各自的 chat；事实 Judge 在 SearchAgent 内。
 
     注入 ``chat_model`` 则三者共用(override 整条链路,
     测试 / CLI ``--model`` 用);否则按节点规则各建 ``build_node_chat_model(<NODE>)``——
-    ``PARSE``/``HYPOTHESIS``/``JUDGMENT``/``REWRITE`` 命名空间未配置则回退主智能体。
+    ``PARSE``/``JUDGMENT``/``REWRITE`` 命名空间未配置则回退主智能体。
     """
 
     if chat_model is not None:
-        return chat_model, chat_model, chat_model, chat_model
+        return chat_model, chat_model, chat_model
     return (
         build_node_chat_model("PARSE"),
-        build_node_chat_model("HYPOTHESIS"),
         build_node_chat_model("JUDGMENT"),
         build_node_chat_model("REWRITE"),
+    )
+
+
+def _build_planner_link_clients(
+    chat_model: BaseChatModel | None,
+) -> tuple[
+    QwenDocumentSummarizeLlmClient,
+    QwenParagraphPlannerLlmClient,
+    QwenCredibilityJudgeLlmClient,
+    QwenScenarioSelectorLlmClient,
+]:
+    """planner 链路四节点（document_summarize / paragraph_planner / credibility_judge /
+    structured_prefetch 的 scenario 选择）的真实 client。
+
+    注入 ``chat_model`` 则四者共用；否则按节点规则各建 ``<NODE>_LLM_*``
+    （未配置回退主智能体 DashScope）。
+    """
+
+    if chat_model is not None:
+        return (
+            QwenDocumentSummarizeLlmClient(chat_model),
+            QwenParagraphPlannerLlmClient(chat_model),
+            QwenCredibilityJudgeLlmClient(chat_model),
+            QwenScenarioSelectorLlmClient(chat_model),
+        )
+    return (
+        QwenDocumentSummarizeLlmClient(build_node_chat_model("DOCUMENT_SUMMARIZE")),
+        QwenParagraphPlannerLlmClient(build_node_chat_model("PARAGRAPH_PLANNER")),
+        QwenCredibilityJudgeLlmClient(build_node_chat_model("CREDIBILITY_JUDGE")),
+        QwenScenarioSelectorLlmClient(build_node_chat_model("STRUCTURED_PREFETCH")),
     )
 
 
@@ -116,7 +149,7 @@ def run_real_pipeline(
 ) -> RunResult:
     """驱动「真实 LLM + 交互闸门」整条流水线。
 
-    默认：``chat_model`` 为 None 时三个 HypoArgus LLM 子智能体（parse/hypothesis/rewrite）各按节点规则
+    默认：``chat_model`` 为 None 时三个 HypoArgus LLM 子智能体（parse/judgment/rewrite）各按节点规则
     经 :func:`infra.llm_provider.build_node_chat_model` 解析 ``<NODE>_LLM_*``（未配置则回退
     ``DASHSCOPE_*``）；注入 ``chat_model`` 则三者共用之（测试 / CLI ``--model`` override）。
     两闸门用 CLI 交互式。
@@ -130,15 +163,25 @@ def run_real_pipeline(
     经 ``RunnableConfig.callbacks`` 线程贯穿整条 Agent 链路（ADR-0017）。
     """
 
-    parse_chat, hypo_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
+    parse_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
+    (
+        summarize_client,
+        planner_client,
+        judge_client,
+        scenario_selector_client,
+    ) = _build_planner_link_clients(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=hitl1_gate or CliHitl1Gate(),  # type: ignore[arg-type]
-        hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
         rewrite_llm=QwenParagraphRewriteLlmClient(rewrite_chat),
         paragraph_judgment_llm=QwenParagraphJudgmentLlmClient(judgment_chat),
         hitl2_gate=hitl2_gate or CliHitl2Gate(),  # type: ignore[arg-type]
         retrieval_runtime=lazy_search_agent_runtime(),  # Structured Intent + Evidence Judge 均启用；进程级单例。
+        structured_prefetch_client=build_real_structured_prefetch_client(),
+        scenario_selector_llm=scenario_selector_client,
+        document_summarize_llm=summarize_client,
+        paragraph_planner_llm=planner_client,
+        credibility_judge_llm=judge_client,
     )
     ctx = session_context or SessionContext(
         session_id=os.environ.get("HYPOARGUS_SESSION_ID", ""),
@@ -360,15 +403,25 @@ async def arun_real_pipeline(
     resume）。``input_fn`` / ``out_fn`` 可注入供单测脚本化驱动。
     """
 
-    parse_chat, hypo_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
+    parse_chat, judgment_chat, rewrite_chat = _build_node_chats(chat_model)
+    (
+        summarize_client,
+        planner_client,
+        judge_client,
+        scenario_selector_client,
+    ) = _build_planner_link_clients(chat_model)
     agents = create_real_agents(
         llm=QwenParseLlmClient(parse_chat),
         hitl1_gate=InterruptHitl1Gate(),
-        hypothesis_llm=QwenHypothesisLlmClient(hypo_chat),
         rewrite_llm=QwenParagraphRewriteLlmClient(rewrite_chat),
         paragraph_judgment_llm=QwenParagraphJudgmentLlmClient(judgment_chat),
         hitl2_gate=InterruptHitl2Gate(),
         retrieval_runtime=lazy_search_agent_runtime(),  # CLI 一次性路径同样可用真实检索（PRD story 14）。
+        structured_prefetch_client=build_real_structured_prefetch_client(),
+        scenario_selector_llm=scenario_selector_client,
+        document_summarize_llm=summarize_client,
+        paragraph_planner_llm=planner_client,
+        credibility_judge_llm=judge_client,
     )
     ctx = session_context or SessionContext(
         session_id=os.environ.get("HYPOARGUS_SESSION_ID", ""),

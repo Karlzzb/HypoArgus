@@ -27,7 +27,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from agents.hitl2.contract import (
+    CitationReference,
     ConfirmRewriteOp,
+    EditPointReview,
     EditRewriteOp,
     Hitl2Action,
     Hitl2Gate,
@@ -73,6 +75,9 @@ class Hitl2Confirmation:
 def build_review(
     original_paragraphs: OriginalParagraphs,
     proposed_rewrites: dict[str, str],
+    paragraph_edit_points: dict[str, list[dict[str, object]]] | None = None,
+    credibility_judgments: dict[str, dict[str, object]] | None = None,
+    ai_search_bundles: dict[str, object] | None = None,
 ) -> Hitl2Review:
     """构建终稿确认呈现：被触达段的原文 × 提议重写文本。
 
@@ -80,19 +85,127 @@ def build_review(
     只呈现 ``proposed_rewrites`` 中的段（rewrite_loop 已判定为触达）；``original_text``
     按 ``paragraph_id`` 从只读表取该段原文（不整篇加载）。``has_pending`` = 是否存在任何
     提议重写，驱动硬闸门的「一键通过」与「禁自动采纳」分支。
+
+    Issue #27 扩展：当提供 paragraph_edit_points 和 credibility_judgments 时，
+    在 ParagraphRewriteReview 中填充 edit_points 字段，展示细粒度改写信息。
     """
 
     paragraphs: list[ParagraphRewriteReview] = []
     for paragraph_id, proposed_text in proposed_rewrites.items():
         original_text = _decode(original_paragraphs.get(paragraph_id))
+
+        # 构建 edit_points 列表（如果数据可用）
+        edit_points: list[EditPointReview] = []
+        if paragraph_edit_points and credibility_judgments:
+            edit_points = _build_edit_point_reviews(
+                paragraph_id,
+                paragraph_edit_points.get(paragraph_id, []),
+                credibility_judgments.get(paragraph_id),
+                ai_search_bundles,
+            )
+
         paragraphs.append(
             ParagraphRewriteReview(
                 paragraph_id=paragraph_id,
                 original_text=original_text,
                 proposed_text=proposed_text,
+                edit_points=edit_points,
             )
         )
     return Hitl2Review(paragraphs=paragraphs, has_pending=bool(paragraphs))
+
+
+def _build_edit_point_reviews(
+    paragraph_id: str,
+    edit_points: list[dict[str, object]],
+    judgment: dict[str, object] | None,
+    ai_search_bundles: dict[str, object] | None,
+) -> list[EditPointReview]:
+    """构建单个段落的 EditPointReview 列表（issue #27）。"""
+    if not judgment:
+        return []
+
+    edit_point_judgments = judgment.get("edit_point_judgments", [])
+    if not isinstance(edit_point_judgments, list):
+        return []
+
+    reviews: list[EditPointReview] = []
+    for ep_judgment in edit_point_judgments:
+        if not isinstance(ep_judgment, dict):
+            continue
+
+        ep_index = ep_judgment.get("edit_point_index")
+        if not isinstance(ep_index, int) or ep_index >= len(edit_points):
+            continue
+
+        edit_point = edit_points[ep_index]
+        if not isinstance(edit_point, dict):
+            continue
+
+        # 提取 citations（如果有）
+        citations: list[CitationReference] = []
+        if ai_search_bundles and edit_point.get("edit_class") == "RETRIEVAL_AUGMENTED":
+            citations = _extract_citations_for_edit_point(
+                paragraph_id, edit_point, ai_search_bundles
+            )
+
+        reviews.append(
+            EditPointReview(
+                edit_point_index=ep_index,
+                edit_class=str(edit_point.get("edit_class", "KEEP")),
+                original_anchor=str(edit_point.get("original_anchor")) if edit_point.get("original_anchor") is not None else None,
+                scope_description=str(edit_point.get("scope_description", "")),
+                rewrite_instruction=str(edit_point.get("rewrite_instruction")) if edit_point.get("rewrite_instruction") is not None else None,
+                advantages=str(edit_point.get("advantages")) if edit_point.get("advantages") is not None else None,
+                disadvantages=str(edit_point.get("disadvantages")) if edit_point.get("disadvantages") is not None else None,
+                rewrite_direction=str(edit_point.get("rewrite_direction")) if edit_point.get("rewrite_direction") is not None else None,
+                retrieval_direction=str(edit_point.get("retrieval_direction")) if edit_point.get("retrieval_direction") is not None else None,
+                citation_quality=ep_judgment.get("citation_quality"),
+                rewrite_signal=str(ep_judgment.get("rewrite_signal", "KEEP")),
+                rewrite_reason=str(ep_judgment.get("rewrite_reason", "")),
+                refined_rewrite_instruction=str(ep_judgment.get("refined_rewrite_instruction")) if ep_judgment.get("refined_rewrite_instruction") is not None else None,
+                before_text=str(edit_point.get("original_anchor")) if edit_point.get("original_anchor") is not None else None,
+                after_text=None,  # TODO: 从 proposed_text 中提取改写后文本
+                citations=citations,
+            )
+        )
+
+    return reviews
+
+
+def _extract_citations_for_edit_point(
+    paragraph_id: str,
+    edit_point: dict[str, object],
+    ai_search_bundles: dict[str, object],
+) -> list[CitationReference]:
+    """从 ai_search_bundles 提取与 edit_point 相关的 citations。"""
+    citations: list[CitationReference] = []
+
+    # 简化实现：提取该段落的所有 citations
+    # TODO: 根据 edit_point 的 retrieval_query 过滤相关 citations
+    for _bundle_id, bundle in ai_search_bundles.items():
+        if not isinstance(bundle, dict):
+            continue
+        if bundle.get("paragraph_id") != paragraph_id:
+            continue
+
+        sources = bundle.get("sources", [])
+        if not isinstance(sources, list):
+            continue
+
+        for source in sources[:3]:  # 最多展示3个引用
+            if not isinstance(source, dict):
+                continue
+            citations.append(
+                CitationReference(
+                    citation_id=str(source.get("source_id", "")),
+                    source_title=str(source.get("title", "未知标题")),
+                    snippet=str(source.get("snippet", "")),
+                    url=str(source.get("url", "")),
+                )
+            )
+
+    return citations
 
 
 def resolve_rewrites(
@@ -155,6 +268,9 @@ def confirm(
     original_paragraphs: OriginalParagraphs,
     proposed_rewrites: dict[str, str],
     gate: Hitl2Gate,
+    paragraph_edit_points: dict[str, list[dict[str, object]]] | None = None,
+    credibility_judgments: dict[str, dict[str, object]] | None = None,
+    ai_search_bundles: dict[str, object] | None = None,
 ) -> Hitl2Confirmation:
     """应用 HITL-2 决策，返回终稿 bytes + resolved_rewrites。
 
@@ -166,9 +282,18 @@ def confirm(
     4. ``DECIDE``：``resolve_rewrites`` 应用段级三态 ops（每步校验合法性；非法步即抛、
        调用方 ``proposed_rewrites`` 不动）。
     5. ``assemble_final_document`` 拼接 ``final_document``。
+
+    Issue #27 扩展：当提供 paragraph_edit_points 和 credibility_judgments 时，
+    传递给 build_review 以支持细粒度 edit_point 级展示。
     """
 
-    review = build_review(original_paragraphs, proposed_rewrites)
+    review = build_review(
+        original_paragraphs,
+        proposed_rewrites,
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
+        ai_search_bundles=ai_search_bundles,
+    )
     decision = gate.review(review)
 
     if decision.action is Hitl2Action.PASS:

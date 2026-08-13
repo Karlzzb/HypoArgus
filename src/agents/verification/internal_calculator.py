@@ -5,13 +5,19 @@ from __future__ import annotations
 import math
 import re
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from planner_model import ArithmeticClaim
 
 __all__ = [
     "InternalCalculationResult",
     "InternalCalculationStatus",
+    "adjudicate_suspected_claim",
     "calculate_internal_claim",
+    "format_corrected_value",
 ]
 
 
@@ -34,6 +40,14 @@ class InternalCalculationResult(BaseModel):
 
 _NUMBER = r"(\d+(?:\.\d+)?)"
 _COUNT_UNITS = {"个", "家", "项", "门"}
+
+# 合计裁决容差（绝对值）：分项加总与声称合计在此差值内视为一致。
+# 容忍 LLM 摘取分项时的四舍五入噪声（如 2.5 学分写成 3），远小于任何真实错误量级。
+_TOTAL_ABS_TOL = 0.05
+# 占比裁决容差（百分点）：重算占比与声称占比在此差值内视为一致。
+# 占比由除法重算、与文内取整表述间存在固有舍入间隙；取值小于取整噪声量级，
+# 仅吸收浮点/摘取噪声，任何实质偏差都判不一致。
+_SHARE_ABS_TOL = 0.15
 
 
 def _table_last_column_values(text: str) -> list[float]:
@@ -241,3 +255,113 @@ def calculate_internal_claim(
         status=InternalCalculationStatus.UNCOMPUTABLE,
         reason="当前段落缺少可唯一确定的分项、合计或计算口径",
     )
+
+
+def _first_number(text: str) -> float | None:
+    """片段中的第一个数字；无数字返回 None。"""
+
+    match = re.search(_NUMBER, text or "")
+    return float(match.group(1)) if match else None
+
+
+def _unit_after_number(text: str) -> str:
+    """数字后紧跟的单位（学分/学时/% 等）；无则空串。"""
+
+    match = re.search(
+        rf"{_NUMBER}\s*(学分|学时|周|个月|个|家|项|门|%)", text or ""
+    )
+    return match.group(2) if match else ""
+
+
+def adjudicate_suspected_claim(claim: ArithmeticClaim) -> InternalCalculationResult:
+    """裁决 planner 上报的疑似算术声明（issue #34 根因三：算术权责倒置）。
+
+    LLM 负责发现（分项数值、声称的合计/占比、出处片段），本函数负责裁决：
+    解析数字、重算、与声称比对，判 CONSISTENT / INCONSISTENT。
+    数字无法解析时 UNCOMPUTABLE（不产生错误条目）。
+    """
+
+    paragraph_id = claim.get("paragraph_id", "")
+    excerpt = claim.get("source_excerpt", "")
+    numbers = [
+        value
+        for value in (_first_number(item) for item in claim.get("items", []))
+        if value is not None
+    ]
+    claimed_total = claim.get("claimed_total")
+    claimed_share = claim.get("claimed_share")
+    share_basis = claim.get("share_basis")
+
+    if claimed_total:
+        observed = _first_number(claimed_total)
+        if observed is not None and len(numbers) >= 2:
+            expected = sum(numbers)
+            consistent = math.isclose(expected, observed, abs_tol=_TOTAL_ABS_TOL)
+            unit = _unit_after_number(claimed_total)
+            return InternalCalculationResult(
+                paragraph_id=paragraph_id,
+                claim_text=excerpt,
+                status=(
+                    InternalCalculationStatus.CONSISTENT
+                    if consistent
+                    else InternalCalculationStatus.INCONSISTENT
+                ),
+                expression=" + ".join(f"{value:g}" for value in numbers),
+                expected_value=expected,
+                observed_value=observed,
+                unit=unit,
+                reason=(
+                    f"文内分项加总与列示合计{observed:g}{unit}一致"
+                    if consistent
+                    else f"文内分项加总为{expected:g}{unit}，与列示合计"
+                    f"{observed:g}{unit}不一致"
+                ),
+            )
+
+    if claimed_share and share_basis:
+        stated = _first_number(claimed_share)
+        basis = _first_number(share_basis)
+        if numbers and basis and stated is not None:
+            part = sum(numbers)
+            expected = part / basis * 100
+            consistent = math.isclose(expected, stated, abs_tol=_SHARE_ABS_TOL)
+            return InternalCalculationResult(
+                paragraph_id=paragraph_id,
+                claim_text=excerpt,
+                status=(
+                    InternalCalculationStatus.CONSISTENT
+                    if consistent
+                    else InternalCalculationStatus.INCONSISTENT
+                ),
+                expression=f"{part:g} / {basis:g} * 100",
+                expected_value=expected,
+                observed_value=stated,
+                unit="%",
+                reason="文内占比一致" if consistent else "文内占比不一致",
+            )
+
+    return InternalCalculationResult(
+        paragraph_id=paragraph_id,
+        claim_text=excerpt,
+        status=InternalCalculationStatus.UNCOMPUTABLE,
+        reason="疑似算术声明缺少可解析的分项、合计或分母数字，无法裁决",
+    )
+
+
+def format_corrected_value(result: InternalCalculationResult) -> str:
+    """Format the deterministically recomputed correct value for a map entry's ``delta_fact``.
+
+    Returns an empty string when the result is not INCONSISTENT or has no
+    ``expected_value`` (UNCOMPUTABLE path).  The caller should only call this
+    for INCONSISTENT results; the guard is a safety belt.
+    """
+
+    if result.status is not InternalCalculationStatus.INCONSISTENT:
+        return ""
+    expected = result.expected_value
+    if expected is None:
+        return ""
+    unit = result.unit or ""
+    if unit:
+        return f"{expected:g}{unit}"
+    return f"{expected:g}"

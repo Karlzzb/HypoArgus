@@ -1,67 +1,76 @@
-"""Prompt for turning an approved Rewrite plan into a complete paragraph."""
+"""The write-call prompt for the Rewrite plan→write split (issue #16).
+
+The write call is mechanical: it substitutes each approved ``RewriteMapEntry``'s
+``original_span`` with its ``new_phrasing`` inside the original paragraph and
+preserves every other sentence byte-for-byte (invariant ①). thinking is always
+off on this call (ADR-0006 cost escape hatch). The writer obeys ONLY the
+approved map — the judgment-side soft-hint fields are not passed here.
+"""
 
 from __future__ import annotations
 
 import json
+from typing import Any
 
-from domain import ParagraphJudgmentDecision, ParagraphRecord, SessionContext
+from agents.rewrite_loop.contract import RewriteMap, RewriteMapEntry
+from domain import ParagraphRecord
 from infra.retrieval import Source
 
-from agents.rewrite_loop.contract import RewritePlanEnvelope
-from agents.rewrite.plan_prompt import RewritePrompt
+
+def _entry_view(entry: RewriteMapEntry) -> dict[str, Any]:
+    view: dict[str, Any] = {
+        "original_span": entry.original_span,
+        "new_phrasing": entry.new_phrasing,
+        "evidence_kind": entry.evidence_kind.value,
+    }
+    # issue #35：无绑定证据时不序列化该 key——避免 writer 看到 null 后
+    # 编造 [[null]] 标记；非法状态在序列化层不可表示。
+    if entry.bound_evidence_id is not None:
+        view["bound_evidence_id"] = entry.bound_evidence_id
+    return view
 
 
 def build_write_prompt(
     *,
     paragraph: ParagraphRecord,
-    decision: ParagraphJudgmentDecision,
-    rewrite_plan: RewritePlanEnvelope,
+    approved_map: RewriteMap,
     sources: list[Source],
-    session_context: SessionContext,
-) -> RewritePrompt:
-    payload = {
+) -> str:
+    """Emit the write-call prompt producing one complete revised paragraph.
+
+    The writer returns strict JSON ``{proposed_text, applied_change_summary}``;
+    inline ``[[id]]`` citation markers in ``new_phrasing`` are load-bearing and
+    must be kept verbatim.
+    """
+
+    payload: dict[str, Any] = {
         "paragraph_id": paragraph.paragraph_id,
         "original_paragraph": paragraph.original_content,
-        "rewrite_type": decision.rewrite_type.value if decision.rewrite_type else "",
-        "approved_plan": rewrite_plan.model_dump(mode="json"),
-        "document_context": {
-            "program": (
-                session_context.program_context.model_dump(mode="json", exclude_none=True)
-                if session_context.program_context is not None
-                else {}
-            )
-        },
-        "source_context": [
+        "approved_rewrite_map": [_entry_view(entry) for entry in approved_map.entries],
+        "evidence_sources": [
             {
                 "source_id": source.source_id,
                 "title": source.title or "",
-                "content": (source.snippet or "")[:1400],
+                "snippet": source.snippet or "",
                 "url": source.locator or "",
             }
             for source in sources
         ],
-        "structured_evidence": list(
-            decision.metadata.get("structured_evidence") or []
-        ),
     }
-    system = """你是人才培养方案的专业 Rewrite Writer（重写写作者）。根据 approved_plan 生成一份可直接替换原文的完整段落。
+    return _WRITE_INSTRUCTIONS + "\n\n" + json.dumps(payload, ensure_ascii=False)
 
-写作要求：
-1. 输出完整、连贯、正式的中文正文，不输出分析、检索过程、问题清单、引用编号、URL、内部 ID 或 Markdown 代码块。
-2. 完成规划中的全部实质性修改。外部证据要被自然吸收为专业内容或有边界的参考扩展；不能只换标点、连接词或增加空泛套话。
-3. 保留未要求改变的原文事实、数值、课程名、规范强度和上下文逻辑。可以重组句子以提升表达质量，但不得把正文缩成片段。
-4. 保留原文的标题、列表、表格与 Markdown/HTML 形态；如果原文包含标题行，修订后仍保留该标题行。
-5. 不要反问用户，不要在正文写“缺少证据”“未检索到”“资料尚不充分”“建议进一步调研/研究”“根据结构化查询结果”“数据显示”等后台过程，也不要添加括号注释说明证据来源。只把获授权的事实自然写入正文；这些过程内容只能出现在 Diagnosis（诊断），不能出现在 proposed_text（修订正文）。没有外部 Claim 的内部问题可直接修正。
-6. applied_action_ids 只填写确实完成的规划 Action；applied_claim_ids/source_ids/applied_structured_result_ids 只填写确实被正文吸收的证据。change_summary 只描述最终文本中真实发生的变化。
-7. 不要增加“基于当前政策文件解读”“实际操作可能存在差异”“具体请参考最新文件”等免责声明；证据不适用时不应进入写作阶段。
-8. 其他地区、院校、专业或教育层次的来源只能写成可迁移的参考做法，不能声称 API 提供的当前目标地区、当前专业或当前院校已经采用；不得把来源对象的规定、配置或成绩误归为当前方案的既有事实。
-9. 不要为显示专业性而新增 Action 之外的政策历史、宏观背景和宣传性评价；不要删除或概括原文列出的具体课程名、数值或既有内容，除非 approved_plan 明确要求删除。
-10. Evidence Claim（证据主张）是语义依据，不是必须逐字复制的句子模板。应修正来源摘要中的 OCR、残句和生硬语法，在不改变主体、数值、范围与规范强度的前提下改写成自然、专业的正文，例如不得照抄“建立有……”这类病句。
-11. 若新增信息与原文已有表达语义相邻或部分重合，应融合到最近的原句中，避免在段尾机械追加同义句；融合后仍需明确体现 Claim 提供的有效新增内容。
-12. 输出前对照 approved_plan 逐项检查：正文实际变化必须与 change_summary 一致；每条新增事实必须能在所申报 Claim 或 Structured Result（结构化结果）中找到同主体、同范围、同强度的依据；发现不适用内容时不要用免责声明包装，应直接不写该内容。
 
-返回严格结构化结果。"""
-    return RewritePrompt(
-        system_prompt=system,
-        user_prompt=json.dumps(payload, ensure_ascii=False, indent=2),
-    )
+_WRITE_INSTRUCTIONS = """你是 Rewrite 的 WRITE（写作）节点。机械地执行已批准的 rewrite_map。产出一个完整的修订后 Markdown 段落，而不是片段、评论、引用说明或分析。
+
+规则：
+1. 对 approved_rewrite_map 中的每条 entry，将其 original_span 原位替换为 new_phrasing，保持位置与顺序不变。
+2. 不变式 1：未被任何 entry 的 original_span 覆盖的每一句原文必须逐字出现在输出中。不要改写、删除、拆分、合并或重排它们。
+3. 精确保留原文的 Markdown 标题（其 # 标记、编号、文字与换行），除非某条 entry 的片段覆盖了该标题。
+4. 保留列表、表格与章节结构，除非某条 entry 明确要求改动。
+5. new_phrasing 内的 [[id]] 标记是承载引用的关键标签。在输出中逐字保留；不要剥离、转义、重编号或改写它们。
+6. 不要输出原始的或空的引用占位符，例如 [引用:1]、【引用2】、[Source: ]、（来源： ）或 来源：。
+7. 不得编造已批准 map 之外的事实；不要添加评论或将来时态的计划。
+
+在形成完整的 proposed_text 之后，用简体中文写一段简短的 applied_change_summary（80-180 字），只描述 proposed_text 中可见的改动。不要暴露内部 id、场景名称或 validator/fallback 标签。
+
+返回一个严格的 JSON 对象：{"proposed_text": "...", "applied_change_summary": "..."}。不要使用 Markdown 代码块。"""

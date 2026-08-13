@@ -17,7 +17,6 @@ from typing import Any
 
 from pydantic import BaseModel, Field, SecretStr
 
-
 STRUCTURED_RESULT_TTL_SECONDS = 5_184_000
 
 

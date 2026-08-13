@@ -7,6 +7,7 @@
 - 引用标记核验（[[...]] marker vs 检索 bundle source_ids，标记幻觉 ID）
 - 批准 RewriteMap 回放面（issue #37：逐 entry 离线复核 span 命中/绑定一致）
 - 可疑内容标记清单（供 agent 做内容层幻觉复核，脚本本身不做语义判断）
+  · 含引用字面命中诊断（issue #41：数字/书名/机构 vs 绑定来源文本）
 - 全部改写点逐条明细附录表
 
 用法：
@@ -23,6 +24,7 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,22 @@ _ORG_NAME_RE = re.compile(r"[一-鿿]{2,}(?:大学|学院|学校|职业技术学
 # 无空白严格形态）宽——幻觉分析要连畸形标记（含空白/异常内容）一并捞出，
 # 严格形态是「合法标记」定义，宽松形态是「可疑标记」渔网，二者分工不同。
 CITATION_MARKER_RE = re.compile(r"\[\[([^\]]+)\]\]")
+
+# issue #41：引用字面命中离线诊断的抽取口径，对齐
+# src/agents/rewrite_loop/quality.py 的 _NUMBER_RE / _DOC_TITLE_RE / _ORG_RE
+# （该模块在新 edit-point 管线中不被调用，此处仅借其抽取口径做离线诊断，
+# 不改管线任何行为）。
+_LIT_NUMBER_RE = re.compile(
+    r"(?<![\d.])(?:\d{4}年|\d+(?:\.\d+)?(?:%|％|学分|学时|周|个月|门|项|人|元)?)"
+)
+_LIT_DOC_TITLE_RE = re.compile(r"《([^》]{2,80})》")
+_LIT_ORG_RE = re.compile(
+    r"(?:教育部|国家[一-鿿]{0,12}(?:委员会|部门|中心)|"
+    r"[一-鿿A-Za-z0-9·（）()]{2,36}(?:大学|学院|研究院|公司|集团|"
+    r"协会|委员会|学会|学校|实验室)|华为|腾讯|阿里|AWS|Microsoft|Google)"
+)
+# 句边界：检查范围限定为携带标记的断言所在句，避免无关句子的数字造成噪声。
+_SENTENCE_RE = re.compile(r"[^。！？!?；;\n]+[。！？!?；;\n]*")
 
 # 判别联合契约（issue #34）：KEEP 无任何载荷/推理字段（豁免填写率统计）；
 # EDITORIAL / RETRIEVAL_AUGMENTED 各有必填字段集，填写率按类别分母统计。
@@ -127,6 +145,110 @@ def _extract_org(text: str) -> str | None:
     name = m.group(0)
     # 剥掉机构名前的动词前缀（「可以提到山西…」→「山西…」）
     return re.sub(r"^(?:可以|可|建议|提到|参考|如|是|向|对)+", "", name)
+
+
+def _iter_assertion_items(sentence: str) -> list[tuple[int, int, str, str]]:
+    """从句中抽取待核验项，返回 (start, end, 类别, 项文本)。
+
+    书名 > 机构 > 数字优先级去重叠（如《2023年报告》内的数字不重复成项）。
+    """
+    candidates: list[tuple[int, int, int, str, str]] = []
+    for pri, pattern, category, group in (
+        (0, _LIT_DOC_TITLE_RE, "书名", 1),
+        (1, _LIT_ORG_RE, "机构", 0),
+        (2, _LIT_NUMBER_RE, "数字", 0),
+    ):
+        for m in pattern.finditer(sentence):
+            candidates.append((pri, m.start(group), m.end(group), category, m.group(group)))
+    accepted: list[tuple[int, int, str, str]] = []
+    spans: list[tuple[int, int]] = []
+    for _pri, s, e, category, item in sorted(candidates):
+        if any(s < pe and ps < e for ps, pe in spans):
+            continue
+        spans.append((s, e))
+        accepted.append((s, e, category, item))
+    return accepted
+
+
+def _nearest_marker(markers: list[tuple[int, int, str]], start: int, end: int) -> str | None:
+    """项的就近归属：优先归入项后最近的标记（引用标记支撑其前断言），
+    项后无标记时归入项前最近的标记。"""
+    following = [(ms, mid) for ms, _me, mid in markers if ms >= end]
+    if following:
+        return min(following)[1]
+    preceding = [(me, mid) for _ms, me, mid in markers if me <= start]
+    if preceding:
+        return max(preceding)[1]
+    return None
+
+
+def literal_citation_misses(trace: dict[str, Any]) -> list[dict[str, str]]:
+    """issue #41：终稿引用标记的字面命中离线诊断。
+
+    对 proposed_rewrites 中每个 [[id]] 标记，取其所在句内抽取的
+    数字/《书名》/机构项，按就近归属绑定到具体标记，再在绑定来源的文本
+    （title + summary + snippet，NFKC 归一化）中做子串查找；查不到的项
+    即疑似错挂/无支撑，列入待复核清单。
+    幻觉标记（不在本段 bundle 白名单）由「引用标记核验」章节负责，此处跳过。
+    """
+    avail = bundle_source_ids(trace)
+    src_text: dict[str, tuple[str, str]] = {}
+    for bundle in (trace.get("ai_search_bundles") or {}).values():
+        if not isinstance(bundle, dict):
+            continue
+        for s in bundle.get("sources") or []:
+            if not isinstance(s, dict) or not s.get("source_id"):
+                continue
+            sid = str(s["source_id"])
+            if sid in src_text:
+                continue
+            title = str(s.get("title") or "")
+            body = unicodedata.normalize(
+                "NFKC",
+                title + " " + str(s.get("summary") or "") + " " + str(s.get("snippet") or ""),
+            )
+            src_text[sid] = (title, body)
+
+    misses: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for pid, rewritten in (trace.get("proposed_rewrites") or {}).items():
+        text = unicodedata.normalize("NFKC", str(rewritten))
+        for sent in _SENTENCE_RE.finditer(text):
+            sentence = sent.group(0)
+            markers = [
+                (m.start(), m.end(), m.group(1))
+                for m in CITATION_MARKER_RE.finditer(sentence)
+            ]
+            if not markers:
+                continue
+            marker_spans = [(ms, me) for ms, me, _ in markers]
+            for start, end, category, item in _iter_assertion_items(sentence):
+                # marker id 是 hex 串，内部数字不应被抽成待核验项。
+                if any(start < me and ms < end for ms, me in marker_spans):
+                    continue
+                marker_id = _nearest_marker(markers, start, end)
+                if marker_id is None or marker_id not in avail.get(str(pid), set()):
+                    continue
+                record = src_text.get(marker_id)
+                if record is None:
+                    continue
+                title, body = record
+                if item in body:
+                    continue
+                key = (str(pid), marker_id, category, item)
+                if key in seen:
+                    continue
+                seen.add(key)
+                misses.append(
+                    {
+                        "pid": str(pid),
+                        "marker": marker_id,
+                        "item": f"《{item}》" if category == "书名" else item,
+                        "category": category,
+                        "source_title": title,
+                    }
+                )
+    return misses
 
 
 def analyze(trace: dict[str, Any]) -> dict[str, Any]:
@@ -300,6 +422,7 @@ def analyze(trace: dict[str, Any]) -> dict[str, Any]:
         "suspicious": suspicious,
         "approved_map_rows": approved_map_rows,
         "approved_map_count": len(approved_maps),
+        "literal_misses": literal_citation_misses(trace),
         "pmap": pmap,
         "avail": avail,
     }
@@ -433,6 +556,21 @@ def render(trace_path: Path, trace: dict[str, Any], a: dict[str, Any]) -> str:
             add(f"| {s['kind']} | {s['pid']} | {_short(s['detail'], 150)} |")
     else:
         add("无可疑项。")
+    add("")
+    add("### 引用字面命中检查（issue #41：数字/书名/机构 vs 绑定来源文本）")
+    add("")
+    add("终稿每个 `[[id]]` 标记所在句中的阿拉伯数字、《书名》、机构名（就近归属到具体标记），"
+        "须在绑定来源文本（title + summary/snippet，NFKC 归一化）中逐字查得到；查不到即列入。")
+    add("已知边界：原文原有数字混入同句会造成噪声、来源中巧合子串会造成漏报、中文数字不识别。")
+    add("")
+    if a["literal_misses"]:
+        add("| 段落 | 标记 | 未命中项 | 类别 | 绑定来源标题 |")
+        add("|---|---|---|---|---|")
+        for miss in a["literal_misses"]:
+            add(f"| {miss['pid']} | `[[{miss['marker']}]]` | {_short(miss['item'], 60)} "
+                f"| {miss['category']} | {_short(miss['source_title'], 40)} |")
+    else:
+        add("全部命中（或终稿无携带标记的断言）。")
     add("")
 
     add("## 六、内容层复核结论（agent 补写区）")

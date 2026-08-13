@@ -23,6 +23,7 @@ from ..metrics import RequestMetricsCollector, TaskMetricsCollector
 from ..numeric_relation import NumericRelationVerifier
 from ..observation_pool import ObservationPool, ObservationStatus
 from ..pair_consistency import check_pair_consistency
+from ..providers.bocha_web import AI_SEARCH_ALLOWED_INCLUDE
 from ..providers.web_content_fetcher import FetchResult
 from ..query_normalization import extract_numeric_expressions, normalize_query_preserving_numbers
 from ..react_planner import PlannerDecision, PlannerToolCall, ReActPlanner
@@ -408,8 +409,8 @@ def _atomic_claim_verdicts(task: RetrievalTask, evidence: list[EvidenceItem]) ->
     return output
 
 
-def validate_web_query(query: str, *, source_text: str = "", max_length: int = 120) -> bool:
-    """Validate a bounded Web query without destroying factual expressions.
+def validate_web_query(query: str, *, source_text: str = "", max_length: int = 500) -> bool:
+    """Validate a provider-sized AI Search (AI检索) query without destroying factual expressions.
 
     Rejects: empty/overlong strings, concatenated years (20252024), concatenated
     percentages (508%74%), repeated paragraph-sized text, and truncated years.
@@ -447,11 +448,49 @@ def validate_web_query(query: str, *, source_text: str = "", max_length: int = 1
     return True
 
 
+def bound_provider_query(value: str, *, max_length: int = 500) -> tuple[str, bool]:
+    """Apply only the provider's explicit hard limit at a safe boundary.
+
+    The complete Hypothesis query remains in ``RetrievalTask.retrieval_query``.
+    This function is used only immediately before a provider request and its
+    result is recorded on ``QueryItem`` together with the original query,
+    limit, and truncation reason.  It never selects new keywords or rewrites
+    the semantic intent.
+    """
+
+    compact = " ".join(str(value or "").split())
+    if len(compact) <= max_length:
+        return compact, False
+    prefix = compact[:max_length]
+    boundaries = [
+        match.end()
+        for match in re.finditer(r"[\s。！？；;，,]", prefix)
+        if match.end() >= max(2, max_length // 2)
+    ]
+    shortened = prefix[: boundaries[-1]].rstrip() if boundaries else prefix.rstrip()
+    # Never leave a partial ASCII word, year, decimal, or labelled value at
+    # the boundary. Chinese text without punctuation has no token boundary the
+    # provider can expose, so the hard cap itself remains the deterministic
+    # last resort.
+    if shortened == prefix.rstrip() and max_length < len(compact):
+        next_char = compact[max_length]
+        if re.match(r"[A-Za-z0-9.]", shortened[-1:]) and re.match(
+            r"[A-Za-z0-9.]", next_char
+        ):
+            ascii_boundary = re.search(r"\s+\S*$", shortened)
+            if ascii_boundary is not None and ascii_boundary.start() >= max_length // 2:
+                shortened = shortened[: ascii_boundary.start()].rstrip()
+    shortened = re.sub(r"(?:19|20)\d{0,2}$", "", shortened).rstrip()
+    shortened = re.sub(r"\d+\.$", "", shortened).rstrip()
+    return (shortened or prefix.rstrip()), True
+
+
 def build_web_query_variants(
     task: RetrievalTask,
     primary: QueryItem | None = None,
     *,
     max_variants: int = 4,
+    max_query_length: int = 500,
 ) -> list[QueryItem]:
     """Build bounded Web query variants from structured claim fields.
 
@@ -485,18 +524,6 @@ def build_web_query_variants(
                     seen.add(key)
                     tokens.append(token)
         return " ".join(tokens).strip()
-
-    def bounded_query(value: str, max_length: int = 120) -> str:
-        """Bound a query before validation while retaining its leading intent."""
-
-        compact = " ".join(str(value or "").split())
-        if len(compact) <= max_length:
-            return compact
-        shortened = compact[:max_length].rstrip()
-        # Avoid leaving a truncated year or decimal at the boundary.
-        shortened = re.sub(r"(?:19|20)\d{0,2}$", "", shortened).rstrip()
-        shortened = re.sub(r"\d+\.$", "", shortened).rstrip()
-        return shortened
 
     # Variant 1: time + subject + metric (neutral fact)
     v1 = join_unique(times, subject, metrics)
@@ -539,6 +566,33 @@ def build_web_query_variants(
         and any(marker in authority_source for marker in education_markers)
         else ""
     )
+    occupation_task = any(
+        marker in authority_source
+        for marker in (
+            "职业编码",
+            "职业代码",
+            "职业名称",
+            "职业分类",
+            "职业面向",
+            "国标职业",
+            "ESCO",
+        )
+    )
+    # OSTA is an optional authority variant for an occupation-verification
+    # objective.  It supplements the untouched Hypothesis query and never
+    # replaces it.  This is driven by the semantic task wording, not by a
+    # hard-coded occupation-code shape or a sample profession.
+    osta_query = (
+        join_unique(
+            "site:osta.mohrss.gov.cn",
+            subject,
+            numbers,
+            "职业名称",
+            "职业编码",
+        )
+        if occupation_task
+        else ""
+    )
     authority_query = join_unique(
         authority_site,
         subject,
@@ -554,10 +608,14 @@ def build_web_query_variants(
     # previous implementation ignored ``primary`` and silently replaced the
     # Planner output with a deterministic task query, which made the Planner's
     # authority/source choice ineffective.
+    # Hypothesis-generated verification_query is the first-class handoff.  A
+    # Planner (规划器) may add a provider-specific variant, but must not
+    # replace the semantic verification target with paragraph text.
     raw = [
-        (planner_query, "planner selected"),
+        (retrieval_query, "hypothesis verification query"),
+        (osta_query, "OSTA supplemental authority"),
         (authority_query, "authoritative source"),
-        (retrieval_query, "retrieval seed"),
+        (planner_query, "planner supplemental variant"),
         (v1, "neutral fact"),
         (v2, "numeric fact"),
         (v3, "authoritative report"),
@@ -570,7 +628,11 @@ def build_web_query_variants(
         value = normalize_query_preserving_numbers(value)
         value = re.sub(r"(?<=\d)(?=[A-Za-z\u3400-\u9fff])", " ", value)
         value = re.sub(r"(?<=[A-Za-z\u3400-\u9fff])(?=\d)", " ", value)
-        value = bounded_query(value)
+        original_query = value
+        value, truncated = bound_provider_query(
+            value,
+            max_length=max_query_length,
+        )
         validation_source = (
             planner_query
             if planner_query and value == normalize_query_preserving_numbers(planner_query)
@@ -590,19 +652,37 @@ def build_web_query_variants(
                 query_id=query_id,
                 query=value,
                 purpose=purpose,
+            ).with_provider_audit(
+                original_query=(original_query if truncated else ""),
+                provider_limit=(max_query_length if truncated else None),
+                truncation_applied=truncated,
+                truncation_reason=("PROVIDER_QUERY_MAX_LENGTH" if truncated else ""),
             )
         )
         if len(output) >= max(1, max_variants):
             break
     if not output:
         # Fallback: use a short structured query, never the full target_text
-        fallback_query = (
+        original_fallback = (
             retrieval_query
             or join_unique(times, subject, metrics)
             or task.target_text[:80]
         )
+        fallback_query, truncated = bound_provider_query(
+            original_fallback,
+            max_length=max_query_length,
+        )
         output = [
-            QueryItem(query_id=f"{task.task_id}:web:1", query=fallback_query, purpose="fallback")
+            QueryItem(
+                query_id=f"{task.task_id}:web:1",
+                query=fallback_query,
+                purpose="fallback",
+            ).with_provider_audit(
+                original_query=(original_fallback if truncated else ""),
+                provider_limit=(max_query_length if truncated else None),
+                truncation_applied=truncated,
+                truncation_reason=("PROVIDER_QUERY_MAX_LENGTH" if truncated else ""),
+            )
         ]
     return output
 
@@ -1456,19 +1536,79 @@ def _parallel_query_details(task: RetrievalTask) -> tuple[QueryItem, list[str]]:
                 seen.add(key)
                 tokens.append(token)
     text = " ".join(tokens).strip() or task.target_text
+    # This is an internal/planner query seed, not yet a provider request.  Do
+    # not impose an undocumented 500-character cap here: the Web boundary in
+    # build_web_query_variants/_execution_web_query owns its explicit limit and
+    # records any derivation in the Query Handoff ledger.
     return QueryItem(
         query_id=(
             f"{task.task_id}:recovery:parallel:1"
             if task.rewrite_evidence_recovery
             else f"{task.task_id}:parallel:1"
         ),
-        query=text[:500],
+        query=text,
         purpose="parallel source verification",
     ), tokens
 
 
 def build_parallel_query(task: RetrievalTask) -> QueryItem:
     return _parallel_query_details(task)[0]
+
+
+def _execution_web_query(
+    task: RetrievalTask,
+    planner_query: str | None,
+    *,
+    ai_search_direct: bool,
+    max_query_length: int = 500,
+) -> tuple[QueryItem, list[str]]:
+    """Select the real provider query without losing Hypothesis intent.
+
+    In HypoArgus direct mode ``retrieval_query`` is already the contracted
+    External Hypothesis verification question.  The ReAct planner still owns
+    tool-family selection, but its optional Web wording must not replace that
+    first-class query with paragraph text.
+    """
+
+    retrieval_query = re.sub(r"\s+", " ", str(task.retrieval_query or "")).strip()
+    if ai_search_direct and retrieval_query:
+        provider_query, truncated = bound_provider_query(
+            retrieval_query,
+            max_length=max_query_length,
+        )
+        return (
+            QueryItem(
+                query_id=f"{task.task_id}:web:1",
+                query=provider_query,
+                purpose="External Hypothesis verification query",
+            ).with_provider_audit(
+                original_query=(retrieval_query if truncated else ""),
+                provider_limit=(max_query_length if truncated else None),
+                truncation_applied=truncated,
+                truncation_reason=("PROVIDER_QUERY_MAX_LENGTH" if truncated else ""),
+            ),
+            retrieval_query.split(),
+        )
+    planner_value = re.sub(r"\s+", " ", str(planner_query or "")).strip()
+    if planner_value:
+        provider_query, truncated = bound_provider_query(
+            planner_value,
+            max_length=max_query_length,
+        )
+        return (
+            QueryItem(
+                query_id=f"{task.task_id}:planner:1",
+                query=provider_query,
+                purpose="Planner LLM selected Web query",
+            ).with_provider_audit(
+                original_query=(planner_value if truncated else ""),
+                provider_limit=(max_query_length if truncated else None),
+                truncation_applied=truncated,
+                truncation_reason=("PROVIDER_QUERY_MAX_LENGTH" if truncated else ""),
+            ),
+            planner_value.split(),
+        )
+    return _parallel_query_details(task)
 
 
 def _metrics() -> dict[str, Any]:
@@ -1645,6 +1785,52 @@ def _metrics() -> dict[str, Any]:
     }
 
 
+def _structured_provisional_snapshot(
+    result: dict[str, Any],
+    *,
+    paragraph_id: str,
+    provider_row_limit: int | None = None,
+    preview_row_limit: int = 5,
+) -> dict[str, Any]:
+    """Build the internal Structured snapshot without dropping canonical rows.
+
+    ``provisional_results`` is the hand-off used by Judgment selection and the
+    Redis materializer.  It therefore must contain the complete result returned
+    by the provider.  Trace/UI previews are separate fields and may be bounded;
+    a preview must never replace the canonical rows used for persistence.
+    """
+
+    rows = [dict(row) if isinstance(row, dict) else row for row in (result.get("rows") or [])]
+    columns = [str(value) for value in (result.get("columns") or [])]
+    row_count = int(result.get("row_count") or len(rows))
+    # A provider/database limit is an explicit retrieval boundary, not an
+    # implicit projection.  Record it so audit consumers can distinguish a
+    # complete provider response from a result capped by configuration.
+    configured_limit = int(provider_row_limit or 0)
+    limit_reached = bool(configured_limit and len(rows) >= configured_limit)
+    preview_rows = rows[: max(0, int(preview_row_limit))]
+    result_summary = json.dumps(preview_rows, ensure_ascii=False, default=str)[:2000]
+    return {
+        **result,
+        "paragraph_id": paragraph_id,
+        # Canonical payload: consumed by structured selection/Redis.  Do not
+        # replace this with preview_rows or a character-bounded summary.
+        "rows": rows,
+        "columns": columns,
+        "row_count": row_count,
+        "canonical_row_count": len(rows),
+        "canonical_column_count": len(columns),
+        # Bounded observability projection: explicitly named and auditable.
+        "preview_rows": preview_rows,
+        "preview_row_count": len(preview_rows),
+        "preview_truncated": len(rows) > len(preview_rows),
+        "result_summary": result_summary,
+        "provider_row_limit": configured_limit or None,
+        "provider_limit_reached": limit_reached,
+        "provider_limit_reason": "STRUCTURED_MAX_ROWS" if limit_reached else None,
+    }
+
+
 class ParallelSourcesFlow:
     def __init__(
         self,
@@ -1801,9 +1987,13 @@ class ParallelSourcesFlow:
                     "snippet": str(raw.get("snippet") or ""),
                     "summary": str(raw.get("summary") or raw.get("snippet") or ""),
                     "site_name": str(raw.get("site_name") or ""),
+                    "display_url": str(raw.get("display_url") or ""),
+                    "site_icon": str(raw.get("site_icon") or ""),
                     "published_at": raw.get("published_at"),
+                    "crawled_at": raw.get("crawled_at"),
                     "metadata": {
                         "crawled_at": raw.get("crawled_at"),
+                        "provider_source_id": raw.get("provider_source_id"),
                         "provider": "bocha_ai",
                     },
                 }
@@ -1822,9 +2012,13 @@ class ParallelSourcesFlow:
                     "snippet": str(row.metadata.get("provider_snippet") or row.content),
                     "summary": str(row.metadata.get("provider_summary") or row.content),
                     "site_name": str(row.metadata.get("site_name") or ""),
+                    "display_url": str(row.metadata.get("display_url") or ""),
+                    "site_icon": str(row.metadata.get("site_icon") or ""),
                     "published_at": row.metadata.get("published_at"),
+                    "crawled_at": row.metadata.get("crawled_at"),
                     "metadata": {
                         "crawled_at": row.metadata.get("crawled_at"),
+                        "provider_source_id": row.metadata.get("provider_source_id"),
                         "provider": "bocha_ai",
                     },
                 }
@@ -1866,6 +2060,13 @@ class ParallelSourcesFlow:
                 "recognized_result_path": diagnostic.get("recognized_result_path"),
                 "direct_decision_source": "BOCHA_AI_SEARCH_UNIFIED_JUDGMENT",
                 "provider_http_status": diagnostic.get("http_status"),
+                # Raw, distinct provider URLs and deterministic normalization
+                # exclusions remain outside ``sources`` (so rejected URLs never
+                # reach Judgment) but travel with the internal bundle for the
+                # Candidate Ledger.
+                "provider_candidate_rows": list(
+                    diagnostic.get("provider_candidate_rows") or []
+                ),
             },
         }
 
@@ -1891,7 +2092,11 @@ class ParallelSourcesFlow:
                 "content": (row.content or "")[:1600],
                 "source_name": row.source_name,
             }
-            for row in candidates[: self.config.structured_max_candidates_per_task]
+            # Structured execution is already bounded by the selected tool's
+            # declared result contract. A second per-task projection here was
+            # invisible to Unified Judgment and recreated the old "first N"
+            # evidence funnel defect.
+            for row in candidates
         ]
         for bundle in bundles:
             metadata = dict(bundle.get("metadata") or {})
@@ -2066,15 +2271,22 @@ class ParallelSourcesFlow:
                 row = result.model_dump(mode="json") if hasattr(result, "model_dump") else dict(result)
                 if row.get("status") != "SUCCESS" or not row.get("structured_result_id"):
                     continue
-                rows = list(row.get("rows") or [])
-                result_summary = json.dumps(rows[:5], ensure_ascii=False, default=str)[:2000]
+                # Keep the complete provider result for Judgment selection and
+                # Redis materialization. Only the explicitly named preview is
+                # bounded for trace readability; it never replaces canonical
+                # persistence data.
+                snapshot = _structured_provisional_snapshot(
+                    row,
+                    paragraph_id=paragraph_id,
+                    provider_row_limit=int(
+                        getattr(self.config, "structured_max_rows", 0) or 0
+                    ),
+                )
                 metrics["provisional_results"].append(
                     {
-                        **row,
-                        "paragraph_id": paragraph_id,
+                        **snapshot,
                         "task_ids": list(row.get("target_task_ids") or []),
                         "redis_key": None,
-                        "result_summary": result_summary,
                     }
                 )
             paragraph_metrics = dict(value.get("metrics", {}))
@@ -2441,24 +2653,27 @@ class ParallelSourcesFlow:
     def _external_search_provider_parts(
         provider: Any,
     ) -> tuple[Any | None, Any | None, Any | None]:
-        """Return ``(bocha_ai, bocha_web, secondary_fallback)`` by capability.
+        """Return the sole external provider in the legacy tuple shape.
 
-        The production graph may expose Bocha directly, through
-        ``BochaHybridSearchClient``, or through ``FallbackWebSearchClient``.
-        The direct route must call the real AI provider rather than wrapping the
-        whole provider stack in a misleading ``bocha.ai_search`` span.
+        The tuple shape is retained for narrow internal compatibility; the
+        second and third entries are always ``None`` because conventional
+        Bocha Web Search and Volcano are no longer runtime routes.
         """
 
         primary = getattr(provider, "primary", None) or provider
-        secondary = getattr(provider, "fallback", None)
-        ai = getattr(primary, "ai", None)
-        web = getattr(primary, "web", None)
-        primary_name = str(getattr(primary, "provider_name", "")).casefold()
-        if ai is None and "bocha_ai" in primary_name:
-            ai = primary
-        if web is None and "bocha_web" in primary_name:
-            web = primary
-        return ai, web, secondary
+        ai = getattr(primary, "ai", None) or primary
+        primary_name = str(getattr(ai, "provider_name", "")).casefold()
+        # Production exposes ``bocha_ai_search`` after unwrapping the hybrid
+        # provider.  Injected provider seams used by offline replay may expose
+        # the hybrid endpoint directly (without a private ``.ai`` attribute).
+        # Reject unrelated Web fallbacks, but do not turn a configured Bocha AI
+        # seam into a fabricated "unavailable" result without calling it.
+        is_bocha_ai_route = "bocha_ai" in primary_name or (
+            "bocha" in primary_name and "hybrid" in primary_name
+        )
+        if not is_bocha_ai_route:
+            return None, None, None
+        return ai, None, None
 
     @staticmethod
     def _error_diagnostic(error: Exception | None) -> dict[str, Any]:
@@ -2495,6 +2710,14 @@ class ParallelSourcesFlow:
             "request_id": task.request_id,
             "task_id": task.task_id,
             "query_id": query.query_id,
+            "query": query.query,
+            "include": list(AI_SEARCH_ALLOWED_INCLUDE)
+            if route == "AI_SEARCH_DIRECT"
+            else [],
+            "answer": bool(self.config.bocha_ai_search_answer)
+            if route == "AI_SEARCH_DIRECT"
+            else None,
+            "stream": False if route == "AI_SEARCH_DIRECT" else None,
             "provider_name": getattr(
                 provider, "provider_name", type(provider).__name__
             ),
@@ -2538,6 +2761,44 @@ class ParallelSourcesFlow:
                     **diagnostic,
                     **self._error_diagnostic(error),
                 }
+            provider_sources = list(
+                diagnostic.get("ai_source_rows")
+                or diagnostic.get("ai_search_sources")
+                or []
+            )
+            if not provider_sources:
+                provider_sources = [
+                    {
+                        "source_id": row.candidate_id,
+                        "title": row.title,
+                        "url": row.source_ref.url,
+                        "summary": str(row.metadata.get("provider_summary") or row.content),
+                        "snippet": str(row.metadata.get("provider_snippet") or row.content),
+                        "site_name": row.metadata.get("site_name", ""),
+                        "published_at": row.metadata.get("published_at"),
+                    }
+                    for row in rows
+                ]
+            observable_sources: list[dict[str, Any]] = []
+            for raw_source in provider_sources[:10]:
+                source = dict(raw_source) if isinstance(raw_source, dict) else {}
+                site_name = source.get("siteName") or source.get("site_name") or ""
+                published_at = (
+                    source.get("datePublished")
+                    or source.get("published_at")
+                    or source.get("publishedAt")
+                )
+                observable_sources.append(
+                    {
+                        "source_id": source.get("source_id") or source.get("id"),
+                        "title": source.get("title"),
+                        "url": source.get("url"),
+                        "summary": source.get("summary"),
+                        "snippet": source.get("snippet") or source.get("content"),
+                        "siteName": site_name,
+                        "datePublished": published_at,
+                    }
+                )
             span["output"] = {
                 "result_count": len(rows),
                 "success": error is None,
@@ -2547,16 +2808,16 @@ class ParallelSourcesFlow:
                 "provider_message": diagnostic.get("provider_message"),
                 "provider_log_id": diagnostic.get("provider_log_id"),
                 "ai_search_success": bool(diagnostic.get("ai_search_success")),
-                "answer_available": bool(
+                "elapsed_ms": diagnostic.get("elapsed_ms"),
+                "answer": str(
                     diagnostic.get("ai_answer")
                     or diagnostic.get("ai_search_answer")
+                    or ""
                 ),
-                "source_count": len(
-                    diagnostic.get("ai_source_rows")
-                    or diagnostic.get("ai_search_sources")
-                    or []
-                ),
+                "source_count": len(provider_sources),
+                "sources": observable_sources,
                 "error_code": diagnostic.get("error_code"),
+                "error_message": diagnostic.get("error_message"),
             }
         return rows, diagnostic, error
 
@@ -2567,177 +2828,66 @@ class ParallelSourcesFlow:
         task: RetrievalTask,
         query: QueryItem,
     ) -> tuple[list[EvidenceCandidate], dict[str, Any]]:
-        """Execute AI Search first and stop the legacy route on real success.
+        """Call Bocha AI Search once; propagate any unusable provider result."""
 
-        A non-empty AI answer *or* source list is a successful Direct result.
-        Conventional Web Search and Volcano are strict fallbacks.  This method
-        also produces provider-specific spans and metrics so a successful
-        fallback can never masquerade as a successful Bocha AI call.
-        """
-
-        provider = self.deps.web_search
-        ai, bocha_web, secondary = self._external_search_provider_parts(provider)
-        direct_enabled = bool(
-            self.config.ai_search_direct_rewrite_enabled
-            and self.config.bocha_ai_search_enabled
-            and ai is not None
+        ai, _bocha_web, _secondary = self._external_search_provider_parts(
+            self.deps.web_search
         )
-        ai_rows: list[EvidenceCandidate] = []
-        ai_diag: dict[str, Any] = {}
-        ai_error: RetrievalError | None = None
-        web_diag: dict[str, Any] = {}
-        web_error: RetrievalError | None = None
-        secondary_diag: dict[str, Any] = {}
-        secondary_error: RetrievalError | None = None
-        web_call_count = 0
-
-        if direct_enabled:
-            ai_rows, ai_diag, ai_error = await self._call_search_provider(
-                span_name="bocha.ai_search",
-                metric_name="ai_search",
-                provider=ai,
-                provider_task_id=provider_task_id,
-                task=task,
-                query=query,
-                route="AI_SEARCH_DIRECT",
+        if (
+            ai is None
+            or not self.config.ai_search_direct_rewrite_enabled
+            or not self.config.bocha_ai_search_enabled
+        ):
+            raise RetrievalError(
+                ErrorCode.WEB_PROVIDER_ERROR,
+                "Bocha AI Search is the only external provider and is unavailable",
+                "bocha_ai_search",
+                "bocha_ai_search",
+                retryable=False,
+                details={"provider_route": "AI_SEARCH_ONLY_UNAVAILABLE"},
             )
-            ai_sources = list(
-                ai_diag.get("ai_source_rows")
-                or ai_diag.get("ai_search_sources")
-                or []
+        rows, diagnostic, error = await self._call_search_provider(
+            span_name="bocha.ai_search",
+            metric_name="ai_search",
+            provider=ai,
+            provider_task_id=provider_task_id,
+            task=task,
+            query=query,
+            route="AI_SEARCH_DIRECT",
+        )
+        if error is not None:
+            raise error
+        sources = list(
+            diagnostic.get("ai_source_rows")
+            or diagnostic.get("ai_search_sources")
+            or []
+        )
+        answer = str(
+            diagnostic.get("ai_answer")
+            or diagnostic.get("ai_search_answer")
+            or ""
+        ).strip()
+        if not (rows or sources or answer or diagnostic.get("ai_search_success")):
+            raise RetrievalError(
+                ErrorCode.WEB_RESPONSE_PARSE_ERROR,
+                "Bocha AI Search returned no usable answer or source",
+                "bocha_ai_search",
+                "bocha_ai_search",
+                retryable=False,
+                details={**diagnostic, "provider_route": "AI_SEARCH_EMPTY"},
             )
-            ai_answer = str(
-                ai_diag.get("ai_answer")
-                or ai_diag.get("ai_search_answer")
-                or ""
-            ).strip()
-            ai_success = bool(
-                ai_rows
-                or ai_answer
-                or ai_sources
-                or ai_diag.get("ai_search_success")
-            )
-            if ai_success:
-                return ai_rows, {
-                    **ai_diag,
-                    "provider": "bocha_ai",
-                    "provider_route": "AI_SEARCH_DIRECT",
-                    "ai_search_attempted": True,
-                    "ai_search_success": True,
-                    "ai_search_failure": False,
-                    "ai_search_fallback_web": False,
-                    "fallback_used": False,
-                    "web_search_attempted": False,
-                    "web_search_call_count": 0,
-                    "ai_search_error": {},
-                }
-
-        if bocha_web is not None:
-            web_call_count += 1
-            rows, web_diag, web_error = await self._call_search_provider(
-                span_name="bocha.web_search.fallback",
-                metric_name="web_search",
-                provider=bocha_web,
-                provider_task_id=provider_task_id,
-                task=task,
-                query=query,
-                route="BOCHA_WEB_FALLBACK",
-            )
-            if rows:
-                return rows, {
-                    **web_diag,
-                    "provider": "bocha_web",
-                    "provider_route": "BOCHA_WEB_FALLBACK",
-                    "ai_search_attempted": direct_enabled,
-                    "ai_search_success": False,
-                    "ai_search_failure": direct_enabled,
-                    "ai_search_fallback_web": direct_enabled,
-                    "fallback_used": True,
-                    "web_search_attempted": True,
-                    "web_search_call_count": web_call_count,
-                    "ai_search_diagnostic": ai_diag,
-                    "ai_search_error": self._error_diagnostic(ai_error),
-                }
-
-        if secondary is not None:
-            web_call_count += 1
-            rows, secondary_diag, secondary_error = await self._call_search_provider(
-                span_name="volcano.web_search.fallback",
-                metric_name="web_search",
-                provider=secondary,
-                provider_task_id=provider_task_id,
-                task=task,
-                query=query,
-                route="VOLCANO_WEB_FALLBACK",
-            )
-            if rows or secondary_error is None:
-                for row in rows:
-                    row.metadata["provider_fallback_used"] = True
-                return rows, {
-                    **secondary_diag,
-                    "provider": "volcano",
-                    "provider_route": "VOLCANO_WEB_FALLBACK",
-                    "ai_search_attempted": direct_enabled,
-                    "ai_search_success": False,
-                    "ai_search_failure": direct_enabled,
-                    "ai_search_fallback_web": direct_enabled,
-                    "fallback_used": True,
-                    "web_search_attempted": True,
-                    "web_search_call_count": web_call_count,
-                    "ai_search_diagnostic": ai_diag,
-                    "bocha_web_diagnostic": web_diag,
-                    "ai_search_error": self._error_diagnostic(ai_error),
-                    "bocha_web_error": self._error_diagnostic(web_error),
-                }
-
-        if not direct_enabled and ai is None and bocha_web is None:
-            rows, diagnostic, error = await self._call_search_provider(
-                span_name="external.search.dispatch",
-                metric_name="web_search",
-                provider=provider,
-                provider_task_id=provider_task_id,
-                task=task,
-                query=query,
-                route="GENERIC_WEB_SEARCH",
-            )
-            if error is not None:
-                raise error
-            return rows, {
-                **diagnostic,
-                "provider_route": "GENERIC_WEB_SEARCH",
-                "web_search_attempted": True,
-                "web_search_call_count": 1,
-            }
-
-        errors = [
-            error
-            for error in (ai_error, web_error, secondary_error)
-            if error is not None
-        ]
-        aggregate = {
-            "provider": "external_search_dispatch",
-            "provider_route": "ALL_PROVIDERS_FAILED",
-            "ai_search_attempted": direct_enabled,
-            "ai_search_success": False,
-            "ai_search_failure": direct_enabled,
-            "ai_search_fallback_web": direct_enabled,
-            "fallback_used": bool(bocha_web is not None or secondary is not None),
-            "web_search_attempted": bool(web_call_count),
-            "web_search_call_count": web_call_count,
-            "ai_search_diagnostic": ai_diag,
-            "bocha_web_diagnostic": web_diag,
-            "secondary_diagnostic": secondary_diag,
-            "ai_search_error": self._error_diagnostic(ai_error),
-            "bocha_web_error": self._error_diagnostic(web_error),
-            "secondary_error": self._error_diagnostic(secondary_error),
+        return rows, {
+            **diagnostic,
+            "provider": "bocha_ai",
+            "provider_route": "AI_SEARCH_DIRECT",
+            "ai_search_attempted": True,
+            "ai_search_success": True,
+            "ai_search_failure": False,
+            "ai_search_fallback_web": False,
+            "fallback_used": False,
+            "web_search_attempted": False,
+            "web_search_call_count": 0,
         }
-        first = errors[0] if errors else None
-        if first is not None:
-            details = dict(first.details or {})
-            details.update(aggregate)
-            first.details = details
-            raise first
-        return [], aggregate
 
     async def _cached_search(
         self, task: RetrievalTask, query: QueryItem
@@ -2945,6 +3095,7 @@ class ParallelSourcesFlow:
                 task,
                 query,
                 max_variants=self.config.initial_query_count,
+                max_query_length=self.config.web_query_max_length,
             )
         )
         metadata = {
@@ -2952,7 +3103,8 @@ class ParallelSourcesFlow:
             "task_id": task.task_id,
             "item_id": task.item_id,
             "line_type": task.line_type.value,
-            "query_preview": (query.query or "")[:120],
+            "query": query.query or "",
+            "query_length": len(query.query or ""),
             "target_preview": (task.target_text or "")[:120],
         }
         try:
@@ -2978,11 +3130,12 @@ class ParallelSourcesFlow:
                 found: list[EvidenceCandidate] = []
                 try:
                     async with self.trace.span(
-                        "web.search",
+                        "search.dispatch",
                         {
                             **metadata,
                             "query_id": variant.query_id,
-                            "query_preview": variant.query[:120],
+                            "query": variant.query,
+                            "query_length": len(variant.query),
                         },
                     ) as span:
                         found, search_diagnostic = await self._cached_search(task, variant)
@@ -3134,7 +3287,18 @@ class ParallelSourcesFlow:
                     diagnostics_by_variant.get(variant.query_id, {}),
                     found,
                 ) is not None:
-                    break
+                    # For occupation verification, execute the OSTA authority
+                    # supplement even when the primary Hypothesis query already
+                    # returned a bundle.  Other tasks retain the one-success
+                    # short circuit.
+                    has_pending_osta = any(
+                        row.purpose == "OSTA supplemental authority"
+                        and row.query_id not in diagnostics_by_variant
+                        and row.query_id not in query_errors
+                        for row in queries
+                    )
+                    if not has_pending_osta:
+                        break
                 if len(query_rows) >= len(queries):
                     break
             self.metrics["stage_timings_ms"]["web_search"] += int(
@@ -3143,7 +3307,7 @@ class ParallelSourcesFlow:
             round_metrics = {
                 "query_variant_count": len(diagnostics_by_variant) + len(query_errors),
                 "query_variant_list": [
-                    item.model_dump(mode="json")
+                    item.provider_audit_record()
                     for item in queries
                     if item.query_id in diagnostics_by_variant
                     or item.query_id in query_errors
@@ -3191,10 +3355,10 @@ class ParallelSourcesFlow:
                 )
                 if bundle is not None:
                     ai_search_bundles.append(bundle)
-                    # One successful answer/source bundle is sufficient for a
-                    # task-level Unified Judgment.  Do not create duplicate
-                    # decisions from authority variants.
-                    break
+                    # Bundles share the same item_id and are merged before the
+                    # sole Unified Judgment.  Retaining the OSTA supplement
+                    # enriches candidate provenance without creating another
+                    # decision or overriding the original query.
             ai_success_variants = [
                 variant.query_id
                 for variant in queries
@@ -3260,6 +3424,47 @@ class ParallelSourcesFlow:
                         ),
                     },
                 ) as span:
+                    observable_bundles = [
+                        {
+                            "bundle_id": bundle.get("bundle_id")
+                            or bundle.get("item_id"),
+                            "item_id": bundle.get("item_id"),
+                            "task_id": bundle.get("task_id"),
+                            "query_id": bundle.get("query_id"),
+                            "answer": bundle.get("answer"),
+                            "source_ids": list(bundle.get("source_ids") or []),
+                            "sources": [
+                                {
+                                    "source_id": source.get("source_id"),
+                                    "title": source.get("title"),
+                                    "url": source.get("url"),
+                                    "summary": source.get("summary"),
+                                    "snippet": source.get("snippet"),
+                                    "siteName": source.get("siteName")
+                                    or source.get("site_name"),
+                                    "datePublished": source.get("datePublished")
+                                    or source.get("published_at"),
+                                }
+                                for source in list(bundle.get("sources") or [])[:10]
+                                if isinstance(source, dict)
+                            ],
+                            "target_claims": [
+                                claim.model_dump(mode="json")
+                                for claim in task.atomic_claims
+                            ],
+                            "verified_claims": list(
+                                bundle.get("verified_claims") or []
+                            ),
+                            "claim_admission": list(
+                                bundle.get("claim_admission") or []
+                            ),
+                            "claim_source_links": list(
+                                bundle.get("claim_source_links") or []
+                            ),
+                            "evidence_type": bundle.get("evidence_type"),
+                        }
+                        for bundle in ai_search_bundles
+                    ]
                     span["output"] = {
                         "item_id": task.item_id,
                         "bundle_count": len(ai_search_bundles),
@@ -3267,6 +3472,7 @@ class ParallelSourcesFlow:
                             len(bundle.get("sources") or [])
                             for bundle in ai_search_bundles
                         ),
+                        "bundles": observable_bundles,
                     }
                 return [], [
                     error
@@ -3728,7 +3934,11 @@ class ParallelSourcesFlow:
                 {
                     "query_id": f"{task.task_id}:gap-kb:{stable_json_hash(query_override)[:12]}",
                     "variant": "gap",
-                    "query": query_override[:500],
+                    # Bisheng's adapter declares no provider query-length
+                    # ceiling. Preserve the complete slot-specific query; any
+                    # future provider cap must carry original/limit/reason
+                    # metadata instead of silently slicing here.
+                    "query": " ".join(query_override.split()),
                 }
             ]
         self.metrics["kb_query_variants"]["count"] += len(query_variants)
@@ -4079,15 +4289,12 @@ class ParallelSourcesFlow:
                     }
             query_started = time.monotonic()
             planner_query = self.planner_queries_by_task.get(task.task_id, {}).get("WEB")
-            if planner_query:
-                query = QueryItem(
-                    query_id=f"{task.task_id}:planner:{len(self.planner_observations)}",
-                    query=planner_query,
-                    purpose="Planner LLM selected Web query",
-                )
-                query_terms = planner_query.split()
-            else:
-                query, query_terms = _parallel_query_details(task)
+            query, query_terms = _execution_web_query(
+                task,
+                planner_query,
+                ai_search_direct=self.config.ai_search_direct_rewrite_enabled,
+                max_query_length=self.config.web_query_max_length,
+            )
             task_metrics.stage("query_build", query_started)
             self.metrics.setdefault("query_observations", []).append(
                 {
@@ -5770,10 +5977,23 @@ class ParallelSourcesFlow:
             async def execute_gap_call(call):
                 query_text = str(call.arguments.get("query") or (plan.queries[0] if plan.queries else task.target_text))
                 if call.tool_family == "WEB":
+                    provider_query, truncated = bound_provider_query(
+                        query_text,
+                        max_length=self.config.web_query_max_length,
+                    )
                     query_item = QueryItem(
                         query_id=f"{task.task_id}:gap:{call.tool_call_id}",
-                        query=query_text,
+                        query=provider_query,
                         purpose=f"incremental evidence gap: {result.evidence_gap}",
+                    ).with_provider_audit(
+                        original_query=(query_text if truncated else ""),
+                        provider_limit=(
+                            self.config.web_query_max_length if truncated else None
+                        ),
+                        truncation_applied=truncated,
+                        truncation_reason=(
+                            "PROVIDER_QUERY_MAX_LENGTH" if truncated else ""
+                        ),
                     )
                     rows, errors = await self._web(task, query_item)
                     return call, rows, errors
@@ -6576,12 +6796,11 @@ class ParallelSourcesFlow:
                 int(self.metrics.get("ai_search_success_count", 0))
                 + int(self.metrics.get("ai_search_failure_count", 0)),
             )
-            if self.config.ai_search_direct_rewrite_enabled:
-                self.metrics["call_counts"]["web_search"] = max(
-                    int(self.metrics.get("ai_search_fallback_web_count", 0)),
-                    int(self.metrics["call_counts"].get("web_search", 0))
-                    - int(self.metrics["call_counts"].get("ai_search", 0)),
-                )
+            # Compatibility metric remains truthful: AI Search calls never
+            # count as conventional Web Search calls.
+            self.metrics["call_counts"]["web_search"] = int(
+                self.metrics["call_counts"].get("web_search", 0)
+            )
             ai_provider, _bocha_web_provider, _secondary_provider = (
                 self._external_search_provider_parts(self.deps.web_search)
             )

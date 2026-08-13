@@ -31,6 +31,7 @@ _SCENARIO_FILES = {
     "scenario_16": "query_intern_report_submission_rate.yaml",
     "scenario_17": "query_enterprise_type_intern_distribution.yaml",
     "scenario_18": "query_regional_salary_ranking.yaml",
+    "scenario_19": "query_gb_esco_occupation_mapping.yaml",
 }
 _PARAM = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
 _QUALIFIED_TABLE = re.compile(

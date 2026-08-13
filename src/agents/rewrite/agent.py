@@ -92,6 +92,18 @@ def _is_substantive_rewrite(original: str, proposal: str) -> bool:
     )
 
 
+def _plan_bound_source_ids(rewrite_map: RewriteMap) -> list[str]:
+    """Return only evidence IDs actually bound by accepted Plan entries."""
+
+    return list(
+        dict.fromkeys(
+            entry.bound_evidence_id
+            for entry in rewrite_map.entries
+            if entry.bound_evidence_id and entry.new_phrasing
+        )
+    )
+
+
 @dataclass
 class ParagraphRewriteOutcome:
     proposed_rewrites: dict[str, str] = field(default_factory=dict)
@@ -736,7 +748,11 @@ def rewrite_paragraphs(
 
     outcome = ParagraphRewriteOutcome(
         diagnostics={
+            # Compatibility aggregate: after Write removal every Rewrite LLM
+            # call is exactly one Plan call.
             "rewrite_llm_call_count": 0,
+            "rewrite_plan_call_count": 0,
+            "rewrite_write_call_count": 0,
             "rewrite_call_count": 0,
             "generated_rewrite_count": 0,
             "substantive_rewrite_count": 0,
@@ -948,6 +964,8 @@ def rewrite_paragraphs(
         def _success_metadata(
             final_text: str,
             applied_change_summary: str,
+            *,
+            rewrite_map: RewriteMap | None = None,
         ) -> RewriteMetadata:
             applied_change_summary_fallback = not bool(applied_change_summary)
             if applied_change_summary_fallback:
@@ -956,9 +974,19 @@ def rewrite_paragraphs(
                     final_text,
                     decision,
                 )
+            bound_source_ids = (
+                _plan_bound_source_ids(rewrite_map) if rewrite_map is not None else []
+            )
+            source_by_id = {source.source_id: source for source in sources}
             return RewriteMetadata(
                 paragraph_id=paragraph.paragraph_id,
-                rewrite_type=_public_rewrite_type(decision),
+                rewrite_type=(
+                    "EVIDENCE_BACKED"
+                    if bound_source_ids
+                    else "JUDGMENT_DRIVEN"
+                    if rewrite_map is not None
+                    else _public_rewrite_type(decision)
+                ),
                 diagnosis_title=decision.diagnosis_title,
                 diagnosis_content=decision.diagnosis_content,
                 revision_reason_plan=decision.revision_reason_plan or decision.reason,
@@ -966,7 +994,7 @@ def rewrite_paragraphs(
                 applied_change_summary=applied_change_summary,
                 applied_change_summary_fallback=applied_change_summary_fallback,
                 hypothesis_ids=list(dict.fromkeys([*decision.internal_claim_ids, *decision.external_task_ids])),
-                source_ids=list(decision.source_ids),
+                source_ids=(bound_source_ids if rewrite_map is not None else list(decision.source_ids)),
                 structured_result_ids=list(decision.structured_result_ids),
                 decision_reason=decision.reason,
                 rewrite_mode=mode,
@@ -976,10 +1004,19 @@ def rewrite_paragraphs(
                 rewrite_policy=policy,
                 rewrite_execution_kind=action.rewrite_execution_kind,
                 search_rewrite_type=rewrite_type.value,
-                source_urls=list(decision.source_urls),
+                source_urls=(
+                    [
+                        source_by_id[source_id].locator or ""
+                        for source_id in bound_source_ids
+                        if source_id in source_by_id
+                    ]
+                    if rewrite_map is not None
+                    else list(decision.source_urls)
+                ),
                 evidence_type=decision.evidence_type.value if decision.evidence_type else "",
                 source_confidence=decision.source_confidence.value,
                 direct_decision_source="PARAGRAPH_JUDGMENT",
+                rewrite_map=rewrite_map,
             )
 
         def _downgrade(reason: str, *, called_flag: bool) -> ParagraphRewriteResult:
@@ -1141,6 +1178,9 @@ def rewrite_paragraphs(
         if called:
             outcome.diagnostics["rewrite_llm_call_count"] = (
                 int(outcome.diagnostics["rewrite_llm_call_count"]) + 1
+            )
+            outcome.diagnostics["rewrite_plan_call_count"] = (
+                int(outcome.diagnostics["rewrite_plan_call_count"]) + 1
             )
         if error is not None:
             outcome.diagnostics["rewrite_validator_warning_count"] = int(

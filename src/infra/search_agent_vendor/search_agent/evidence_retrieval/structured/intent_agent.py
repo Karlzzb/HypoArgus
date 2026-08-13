@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -19,9 +20,19 @@ class RequestedToolCall:
 
 
 class StructuredIntentAgent:
-    def __init__(self, model: Any, registry: dict[str, StructuredToolDefinition], config: Any = None):
+    def __init__(
+        self,
+        model: Any,
+        registry: dict[str, StructuredToolDefinition],
+        config: Any = None,
+        *,
+        trace: Any = None,
+        trace_context: dict[str, Any] | None = None,
+    ):
         self.model = model
         self.registry = registry
+        self.trace = trace
+        self.trace_context = dict(trace_context or {})
         self.by_name = {definition.tool.name: definition for definition in registry.values()}
         self.min_tool_calls = getattr(config, "structured_min_tool_calls", 1) if config else 1
         self.max_tool_calls = getattr(config, "structured_max_tool_calls", 3) if config else 3
@@ -52,16 +63,14 @@ class StructuredIntentAgent:
         if missing == 0 or not task_ids:
             return []
         haystack = " ".join(
-            [paragraph_text]
-            + [
-                " ".join(
-                    [
-                        str(getattr(task, "target_text", "")),
-                        *[str(value) for value in getattr(task, "required_slots", [])],
-                    ]
-                )
-                for task in tasks
-            ]
+            " ".join(
+                [
+                    str(getattr(task, "target_text", "")),
+                    str(getattr(task, "retrieval_query", "") or ""),
+                    *[str(value) for value in getattr(task, "required_slots", [])],
+                ]
+            )
+            for task in tasks
         )
         existing = existing_tool_names or set()
         excluded = excluded_tool_names or set()
@@ -112,15 +121,20 @@ class StructuredIntentAgent:
             )
         return calls
 
+    ## 结构化查询提示词
     @staticmethod
     def build_prompt(paragraph_text: str, tasks: list[Any], organization_context: dict[str, Any] | None = None, min_tool_calls: int = 1, max_tool_calls: int = 5) -> str:
         task_payload = [{
             "task_id": task.task_id,
             "line_type": task.line_type.value,
             "target_text": task.target_text,
-            "required_slots": task.required_slots,
-            "atomic_claims": [claim.model_dump(mode="json") for claim in task.atomic_claims],
-            "source_refs": task.source_refs,
+            "retrieval_query": getattr(task, "retrieval_query", None),
+            "required_slots": list(getattr(task, "required_slots", []) or []),
+            "atomic_claims": [
+                claim.model_dump(mode="json")
+                for claim in (getattr(task, "atomic_claims", []) or [])
+            ],
+            "source_refs": list(getattr(task, "source_refs", []) or []),
         } for task in tasks]
         min_hint = (
             f"存在实质相关的已注册场景时，你必须至少调用 {min_tool_calls} 个真实场景工具；"
@@ -135,8 +149,17 @@ class StructuredIntentAgent:
             "仅当段落明确属于某个已注册业务场景时调用对应查询工具；公开市场、白皮书、"
             "通用 Web 事实必须调用 no_structured_query。可一次并行调用多个场景工具。"
             "每个真实查询工具都必须提供 target_task_ids，且只能来自输入 task_id。"
-            "不得生成 SQL、表名、API 地址或额外参数。\n"
-            f"段落：{paragraph_text}\n"
+            "当任务包含明确企业名称时，必须把该企业名称传入支持 enterprise_name 的工具；"
+            "不得只按‘产教融合型企业’等宽泛标签查询无关企业列表。若没有支持企业名称的实质相关场景，"
+            "调用 no_structured_query。"
+            "企业名称只能从对应 task 的 target_text 或 retrieval_query 提取；paragraph 仅用于理解栏目，"
+            "不得从同段其他表格行提取工具参数。不得生成 SQL、表名、API 地址或额外参数。\n"
+            "所有场景都按同一原则提取参数：只从对应 task 的 target_text 或 retrieval_query 取最小实体。"
+            "例如职业映射场景的 occupation_query 必须是任务中的一个职业名称或职业代码，不得传整段表格；"
+            "如果任务核验职业名称、职业编码、职业分类或职业面向关系且包含该最小实体，应选择"
+            "query_gb_esco_occupation_mapping；结构化映射只作为国标职业定义和 ESCO 映射补充，"
+            "不得宣称二者完全等同。如果任务没有该实体，则不得调用该场景。\n"
+            f"paragraph_context：{paragraph_text}\n"
             f"任务：{json.dumps(task_payload, ensure_ascii=False, separators=(',', ':'))}"
         )
 
@@ -160,16 +183,14 @@ class StructuredIntentAgent:
         if not available_registry:
             return [], ["STRUCTURED_NO_UNTRIED_TOOL"]
         haystack = " ".join(
-            [paragraph_text]
-            + [
-                " ".join(
-                    [
-                        str(getattr(task, "target_text", "")),
-                        *[str(value) for value in getattr(task, "required_slots", [])],
-                    ]
-                )
-                for task in tasks
-            ]
+            " ".join(
+                [
+                    str(getattr(task, "target_text", "")),
+                    str(getattr(task, "retrieval_query", "") or ""),
+                    *[str(value) for value in getattr(task, "required_slots", [])],
+                ]
+            )
+            for task in tasks
         )
         deterministic_scores = [
             (
@@ -229,7 +250,17 @@ class StructuredIntentAgent:
             parallel_tool_calls=True,
             tool_choice="required",
         )
-        prompt = self.build_prompt(paragraph_text, tasks, organization_context, self.min_tool_calls, self.max_tool_calls)
+        effective_max_tool_calls = min(
+            self.max_tool_calls,
+            max(1, len(tasks) * 2),
+        )
+        prompt = self.build_prompt(
+            paragraph_text,
+            tasks,
+            organization_context,
+            self.min_tool_calls,
+            effective_max_tool_calls,
+        )
         prompt += (
             "\nIf no registered scene materially supports the verification objective, "
             "call no_structured_query with a reason and all evaluated task IDs. "
@@ -246,7 +277,56 @@ class StructuredIntentAgent:
         warnings: list[str] = []
         best_real_calls: list[RequestedToolCall] = []
         for attempt in range(self.repair_count + 1):
-            response = await bound.ainvoke(prompt)
+            if self.trace is None:
+                response = await bound.ainvoke(prompt)
+            else:
+                model_name = str(
+                    getattr(self.model, "model_name", None)
+                    or getattr(self.model, "model", None)
+                    or type(self.model).__name__
+                )
+                async with self.trace.generation(
+                    "structured.intent.llm",
+                    {
+                        **self.trace_context,
+                        "prompt": prompt,
+                        "task_ids": task_ids,
+                        "attempt": attempt + 1,
+                        "available_tools": sorted(
+                            definition.tool.name
+                            for definition in model_registry.values()
+                        ),
+                    },
+                    model=model_name,
+                    provider="openai_compatible",
+                ) as generation:
+                    response = await bound.ainvoke(prompt)
+                    raw_output_calls = list(
+                        getattr(response, "tool_calls", []) or []
+                    )
+                    generation["output_summary"] = json.dumps(
+                        {
+                            "content": str(getattr(response, "content", "")),
+                            "tool_calls": raw_output_calls,
+                        },
+                        ensure_ascii=False,
+                    )
+                    response_metadata = dict(
+                        getattr(response, "response_metadata", {}) or {}
+                    )
+                    generation["usage"] = dict(
+                        getattr(response, "usage_metadata", {})
+                        or response_metadata.get("token_usage")
+                        or {}
+                    )
+                    generation["model"] = str(
+                        response_metadata.get("model_name") or model_name
+                    )
+                    generation["finish_reason"] = str(
+                        response_metadata.get("finish_reason")
+                        or response_metadata.get("stop_reason")
+                        or ""
+                    )
             raw_calls = list(getattr(response, "tool_calls", []) or [])
             calls: list[RequestedToolCall] = []
             invalid: list[str] = []
@@ -281,10 +361,38 @@ class StructuredIntentAgent:
                         str(validated.get("reason") or "no_materially_relevant_registered_scene")
                     )
                     continue
+                if "enterprise_name" in definition.args_schema.model_fields:
+                    owned_text = " ".join(
+                        " ".join(
+                            (
+                                str(getattr(task, "target_text", "")),
+                                str(getattr(task, "retrieval_query", "") or ""),
+                            )
+                        )
+                        for task in tasks
+                        if task.task_id in targets
+                    )
+                    owned_enterprises = list(
+                        dict.fromkeys(
+                            value.strip()
+                            for value in re.findall(
+                                r"[\u4e00-\u9fffA-Za-z0-9·（）()_-]{2,60}?"
+                                r"(?:股份有限公司|有限责任公司|有限公司|集团公司)",
+                                owned_text,
+                            )
+                        )
+                    )
+                    if len(owned_enterprises) == 1:
+                        validated["enterprise_name"] = owned_enterprises[0]
+                    elif validated.get("enterprise_name") not in owned_enterprises:
+                        invalid.append(
+                            f"{name}: enterprise_name not owned by target tasks"
+                        )
+                        continue
                 calls.append(RequestedToolCall(call_id, name, validated))
-            if len(calls) > self.max_tool_calls:
+            if len(calls) > effective_max_tool_calls:
                 invalid.append(
-                    f"tool call count {len(calls)} exceeds maximum {self.max_tool_calls}"
+                    f"tool call count {len(calls)} exceeds maximum {effective_max_tool_calls}"
                 )
             real_calls = [call for call in calls if call.tool_name != "no_structured_query"]
             if no_match_reasons and not real_calls and not invalid:

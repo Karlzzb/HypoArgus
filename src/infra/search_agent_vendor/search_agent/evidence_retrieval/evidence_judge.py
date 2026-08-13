@@ -1784,7 +1784,7 @@ def parse_batch_judge_response(
                     "directness": 0.0,
                     "quoted_spans": [],
                     "neutral_reason": neutral_reason,
-                    "reason": str(row.get("reason") or "候选与原子主张不匹配")[:24],
+                    "reason": str(row.get("reason") or "候选与原子主张不匹配"),
                 }
                 for claim_id in claim_ids
             ]
@@ -1816,7 +1816,7 @@ def parse_batch_judge_response(
                     "directness": 0.0,
                     "quoted_spans": [],
                     "neutral_reason": neutral_reason,
-                    "reason": str(row.get("reason") or "候选与原子主张不匹配")[:24],
+                    "reason": str(row.get("reason") or "候选与原子主张不匹配"),
                     "claim_results": neutral_claims,
                 }
             )

@@ -172,6 +172,10 @@ class ReActPlanner:
             "优先命中政府、高校、标准发布机构或原始报告；涉及政策、标准、专业代码等"
             "权威事实时，应加入发布机构名称或准确的 site: 官方域名限定，"
             "不得只复述整段命题，也不得优先检索文库、聚合站或个人博客。"
+            "当任务核验职业名称、职业编码、职业分类或职业面向关系且任务中存在最小职业实体时，"
+            "应同时规划 WEB 与已注册的 query_gb_esco_occupation_mapping 场景：WEB 用于核验"
+            "中国官方职业信息，结构化结果用于补充国标职业定义及 ESCO 映射；不得宣称二者完全等同，"
+            "也不得把整段表格作为 occupation_query。"
             f"本轮最多调用 {self.config.max_tool_calls_per_iteration} 个工具。"
             + (
                 "这是增量补查轮：只围绕 Observation 中的 evidence_gap 和 missing_slots "

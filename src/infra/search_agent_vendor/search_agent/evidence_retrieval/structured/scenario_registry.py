@@ -12,6 +12,8 @@ SCENARIO_REGISTRY: dict[str, dict[str, Any]] = {
         "description": "按标签类型筛选合作企业，输出企业名称、统一社会信用代码、登记状态、标签清单、成立年限及经营异常红牌标记",
         "keywords": ["企业资质", "合作企业", "资质背景", "背景审查", "社会信用代码", "红牌", "经营异常"],
         "params": {
+            "enterprise_name": {"type": "string", "required": False, "default": "", "wildcard": "like",
+                                "description": "指定企业名称，支持模糊匹配；留空表示不限企业"},
             "label_type": {"type": "string", "required": False, "default": "",
                            "description": "企业标签类型过滤，如'产教融合型企业'/'上市企业'/'高新技术企业'"}
         },
@@ -235,6 +237,29 @@ SCENARIO_REGISTRY: dict[str, dict[str, Any]] = {
                               "description": "岗位名称过滤，留空查全部岗位"}
         },
         "return_columns": ["city", "job_count", "avg_salary", "median_salary", "salary_rank"]
+    },
+
+    "scenario_19": {
+        "scenario_name": "国标职业与ESCO职业映射查询",
+        "description": "根据人才培养方案中出现的中国国标职业代码片段或职业名称，查询国标职业说明、对应ESCO职业、匹配程度、定义准确度、置信度及匹配理由",
+        "keywords": [
+            "职业编码", "职业代码", "职业分类大典", "国标职业", "职业名称",
+            "ESCO", "国际职业", "职业映射", "职业面向"
+        ],
+        "params": {
+            "occupation_query": {
+                "type": "string",
+                "required": True,
+                "wildcard": "like",
+                "description": "原文中的国标职业代码、代码片段或职业名称，例如代码片段或职业名称；不要传整段正文"
+            }
+        },
+        "return_columns": [
+            "gb_occupation_code", "gb_occupation_name", "gb_occupation_desc",
+            "esco_concept_uri", "esco_occupation_name", "esco_occupation_desc",
+            "source_direction", "definition_accuracy", "match_degree",
+            "confidence", "match_reason"
+        ]
     }
 }
 

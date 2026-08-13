@@ -314,6 +314,10 @@ class RewriteMetadata(BaseModel):
     evidence_type: str = ""
     source_confidence: str = ""
     direct_decision_source: str = ""
+    # ``paragraph_rewrite-plan`` 的结构化输出是修订事实源。它必须随
+    # metadata 持久化到 Graph State，供结果投影逐条生成公开修改动作和引用；
+    # 不能再从整段 writer 文本或候选来源集合反推。
+    rewrite_map: RewriteMap | None = None
 
 
 class RewriteLoopOutcome(BaseModel):

@@ -27,6 +27,17 @@ from ..schemas import (
 )
 
 
+AI_SEARCH_ALLOWED_INCLUDE = (
+    "gov.cn", "osta.mohrss.gov.cn", "政务", "edu.cn", "ac.cn", "org.cn", "mil.cn", "net.cn", "公益",
+    "bj.cn", "sh.cn", "tj.cn", "cq.cn", "he.cn", "sx.cn", "nm.cn", "ln.cn",
+    "jl.cn", "hl.cn", "js.cn", "zj.cn", "ah.cn", "fj.cn", "jx.cn", "sd.cn",
+    "ha.cn", "hb.cn", "hn.cn", "gd.cn", "hi.cn", "sc.cn", "gz.cn", "yn.cn",
+    "sn.cn", "gs.cn", "qh.cn", "tw.cn", "gx.cn", "xz.cn", "nx.cn", "xj.cn",
+    "hk.cn", "mo.cn",
+)
+AI_SEARCH_INCLUDE = "|".join(AI_SEARCH_ALLOWED_INCLUDE)
+
+
 class BochaWebSearchClient:
     """Use conventional Bocha Web Search only as the AI-empty/error fallback."""
 
@@ -376,21 +387,44 @@ class BochaWebSearchClient:
         out: list[EvidenceCandidate] = []
         seen: set[str] = set()
         invalid_count = 0
-        for index, row in enumerate(rows[: self.config.web_doc_count]):
+        provider_candidate_rows: list[dict[str, Any]] = []
+        for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 invalid_count += 1
                 continue
             url = str(row.get("url") or row.get("link") or "").strip()
             parts = urlsplit(url)
             host = (parts.hostname or "").casefold().rstrip(".")
-            if (
-                not url
-                or url in seen
-                or parts.scheme not in {"http", "https"}
-                or not host
-                or parts.username
-                or parts.password
-            ):
+            candidate_id = f"web-{stable_json_hash([task_id, query_id, url])[:20]}"
+
+            def record_candidate(reason: str) -> None:
+                provider_candidate_rows.append(
+                    {
+                        "candidate_id": candidate_id,
+                        "provider_source_id": str(row.get("id") or "").strip(),
+                        "url": url,
+                        "title": str(row.get("name") or row.get("title") or "").strip(),
+                        "provider_rank": index + 1,
+                        "normalization_accepted": not bool(reason),
+                        "normalization_exclusion_reason": reason,
+                    }
+                )
+
+            invalid_reason = (
+                "MISSING_SOURCE_URL"
+                if not url
+                else "DUPLICATE_URL"
+                if url in seen
+                else "INVALID_URL_SCHEME"
+                if parts.scheme not in {"http", "https"}
+                else "INVALID_URL_HOST"
+                if not host
+                else "URL_CONTAINS_CREDENTIALS"
+                if parts.username or parts.password
+                else ""
+            )
+            if invalid_reason:
+                record_candidate(invalid_reason)
                 invalid_count += 1
                 continue
             blocked = {
@@ -401,6 +435,7 @@ class BochaWebSearchClient:
                 ]
             }
             if any(host == domain or host.endswith("." + domain) for domain in blocked):
+                record_candidate(f"BLOCKED_DOMAIN:{host}")
                 invalid_count += 1
                 continue
             if self.config.web_whitelist_enabled:
@@ -412,10 +447,12 @@ class BochaWebSearchClient:
                     host == domain or host.endswith("." + domain)
                     for domain in allowed
                 ):
+                    record_candidate(f"NOT_ALLOWLISTED_DOMAIN:{host}")
                     invalid_count += 1
                     continue
 
             seen.add(url)
+            record_candidate("")
             snippet = str(row.get("snippet") or row.get("description") or "").strip()
             summary = str(row.get("summary") or "").strip()
             content = summary or snippet
@@ -429,7 +466,7 @@ class BochaWebSearchClient:
             out.append(
                 EvidenceCandidate(
                     candidate_id=(
-                        f"web-{stable_json_hash([task_id, query_id, url])[:20]}"
+                        candidate_id
                     ),
                     task_id=task_id,
                     source_type=SourceType.WEB,
@@ -441,8 +478,10 @@ class BochaWebSearchClient:
                     # search snippet, while still bounding prompt size.
                     content=content[: self.config.bocha_summary_max_chars],
                     metadata={
+                        "provider_source_id": str(row.get("id") or "").strip(),
                         "rank": rank,
                         "site_name": str(row.get("siteName") or "").strip(),
+                        "site_icon": str(row.get("siteIcon") or row.get("icon") or "").strip(),
                         "published_at": row.get("datePublished")
                         or row.get("published_at"),
                         "crawled_at": row.get("dateLastCrawled")
@@ -471,6 +510,7 @@ class BochaWebSearchClient:
             "raw_result_count": len(rows),
             "parsed_result_count": len(out),
             "parse_error_count": invalid_count + int(not bool(recognized_path)),
+            "provider_candidate_rows": provider_candidate_rows,
         }
         self.diagnostics_by_query[(task_id, query_id)] = diagnostics
         for candidate in out:
@@ -655,6 +695,7 @@ class BochaAISearchClient(BochaWebSearchClient):
             "count": self.config.bocha_ai_search_count,
             "answer": self.config.bocha_ai_search_answer,
             "stream": False,
+            "include": AI_SEARCH_INCLUDE,
         }
         base_diagnostic: dict[str, Any] = {
             "provider": "bocha_ai",
@@ -664,6 +705,8 @@ class BochaAISearchClient(BochaWebSearchClient):
             "ai_search_failure": True,
             "request_path": self.config.bocha_ai_search_path,
             "answer_requested": bool(self.config.bocha_ai_search_answer),
+            "ai_search_include_applied": True,
+            "ai_search_include_entry_count": len(AI_SEARCH_ALLOWED_INCLUDE),
         }
         response: httpx.Response | None = None
         last_error: Exception | None = None
@@ -823,6 +866,9 @@ class BochaAISearchClient(BochaWebSearchClient):
             {"data": {"webPages": {"value": rows}}},
             http_status=response.status_code,
         )
+        normalization_diagnostic = dict(
+            self.diagnostics_by_query.get(diagnostic_key, {})
+        )
         source_rows: list[dict[str, Any]] = []
         for row in normalized:
             row.source_name = self.provider_name
@@ -835,6 +881,9 @@ class BochaAISearchClient(BochaWebSearchClient):
                 "site_name": row.metadata.get("site_name", ""),
                 "published_at": row.metadata.get("published_at"),
                 "crawled_at": row.metadata.get("crawled_at"),
+                "display_url": row.metadata.get("display_url", ""),
+                "site_icon": row.metadata.get("site_icon", ""),
+                "provider_source_id": row.metadata.get("provider_source_id", ""),
             }
             source_rows.append(source_row)
             row.metadata.update(
@@ -872,6 +921,20 @@ class BochaAISearchClient(BochaWebSearchClient):
             "ai_search_answer_only": bool(answer and not normalized),
             "elapsed_ms": int((time.monotonic() - started) * 1000),
             "provider_availability": "AVAILABLE",
+            "ai_search_include_applied": True,
+            "ai_search_include_entry_count": len(AI_SEARCH_ALLOWED_INCLUDE),
+            "provider_candidate_rows": list(
+                normalization_diagnostic.get("provider_candidate_rows") or []
+            ),
+            "provider_raw_result_count": int(
+                normalization_diagnostic.get("raw_result_count", len(rows))
+            ),
+            "provider_parsed_result_count": int(
+                normalization_diagnostic.get("parsed_result_count", len(normalized))
+            ),
+            "provider_parse_error_count": int(
+                normalization_diagnostic.get("parse_error_count", 0)
+            ),
         }
         self.diagnostics_by_query[diagnostic_key] = diagnostic
         return normalized

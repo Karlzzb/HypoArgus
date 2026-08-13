@@ -9,7 +9,10 @@ from .query_normalization import extract_numeric_expressions, normalize_query_pr
 
 
 def _compact(value: str) -> str:
-    return " ".join(normalize_query_preserving_numbers(value).split())[:500]
+    # KB retrieval has no documented provider query-length limit in this
+    # adapter.  The former ``[:500]`` silently changed the verification target
+    # before the request and left no original/limit/reason audit record.
+    return " ".join(normalize_query_preserving_numbers(value).split())
 
 
 def build_kb_query_variants(task, *, max_variants: int = 4) -> list[dict[str, str]]:
@@ -23,15 +26,15 @@ def build_kb_query_variants(task, *, max_variants: int = 4) -> list[dict[str, st
         else target
     )
     numbers = " ".join(extract_numeric_expressions(target))
-    subject = " ".join(str(getattr(x, "subject", "")) for x in getattr(task, "atomic_claims", [])[:3] if getattr(x, "subject", ""))
+    subject = " ".join(str(getattr(x, "subject", "")) for x in getattr(task, "atomic_claims", []) if getattr(x, "subject", ""))
     if not subject:
         subject = target
     variants = [
         ("retrieval_query", retrieval_query),
         ("full", target),
         ("neutral", neutral),
-        ("subject_metric_year", " ".join([subject, *getattr(task, "required_slots", [])[:3]])),
-        ("numeric_gap", " ".join([subject, numbers, *getattr(task, "required_slots", [])[:2]])),
+        ("subject_metric_year", " ".join([subject, *getattr(task, "required_slots", [])])),
+        ("numeric_gap", " ".join([subject, numbers, *getattr(task, "required_slots", [])])),
     ]
     # A single atomic claim whose subject, year and numeric value are already
     # explicit in the full target does not benefit from redundant paraphrases.

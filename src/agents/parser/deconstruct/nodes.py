@@ -32,6 +32,21 @@ from .tree_repair import canonicalize_argument_tree
 # 初始参数来自 planner.INITIAL_PARAMS；后续轮次由 evaluate→next_params 自适应规划。
 
 
+def _invoke_validated_json(llm, model_type, prompt: str):
+    """Use one raw JSON call and validate locally, without response_format.
+
+    The configured OpenAI-compatible gateway accepts ``response_format`` but
+    repeatedly records ``Postprocessor error`` before returning control. The
+    parser prompts already require JSON, so a single ordinary call followed by
+    strict local Pydantic validation is both quieter and cheaper than issuing a
+    known-failing structured call first.
+    """
+
+    raw_response = llm.invoke(prompt)
+    payload = _json_payload_from_response(raw_response)
+    return model_type.model_validate(payload)
+
+
 # ---------- 文档读取（移植自 final_v04.read_file_text，不经 OCR）----------
 def read_doc_text(file_path: str) -> str:
     ext = file_path.rsplit(".", 1)[-1].lower()
@@ -181,11 +196,10 @@ def _normalize_argument_tree_payload(payload: object) -> dict:
     return {"nodes": normalized}
 
 
-def parse_tree_node(state: dict) -> dict:
-    print(f"🔍 [1] 解析论证树（LLM 建树，≤{config.PARSE_MAX_NODES} 节点）…", flush=True)
-    doc_text = read_doc_text(state["doc_path"])
-    llm = config.make_llm()
-    prompt = f"""你是论证结构解析智能体。把下面的文档解构为论证树，最多 3 层：
+def _build_parse_tree_prompt(doc_text: str) -> str:
+    """Build a domain-neutral parser prompt for the current source only."""
+
+    return f"""你是论证结构解析智能体。把下面的文档解构为论证树，最多 3 层：
 L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 限定条件(qualification)挂在论点上、不计层级；背景(background)/评价(evaluation)作为只读影子节点。
 
@@ -195,9 +209,9 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 - text_anchor：必须从原文中**连续逐字复制** 6-60 字，禁止改写、概括、拼接和补词。
   如果找不到可逐字复制的片段，就不要创建该节点；代码不会把找不到的节点回退到首段。
 - argument_weight：0-100 整数，按以下 rubric 打分：
-  - 90-100：带具体数据/统计/权威引源的论据（如"实践教学学时不低于总课时量的50%"）
-  - 60-89：有原文直接依据但无具体数据（如"采用工学结合·理实一体课程体系"）
-  - 30-59：泛泛断言、政策口号（如"增强学生实践能力"）
+  - 90-100：带可核验的具体数据、统计或权威引源；具体值和来源必须逐字来自当前原文
+  - 60-89：有原文直接事实、做法或因果依据，但没有可独立核验的量化值或引源
+  - 30-59：泛泛断言、原则性口号或缺少下位支撑的目标陈述
   - 1-29：非常模糊、无实质内容
   - 0：影子节点（background/evaluation）必填 0
 
@@ -209,9 +223,9 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 - 若某分论点在原文中找不到独立的具体论据，**宁可给 0 条 evidence，也不要用复述凑数**。
 
 【示例】（仅示形状，非本文内容）
-- node_001 [main_claim] depth=1 parent=null content="有必要构建实习质量评价指标体系" text_anchor="有必要构建本科院校实习质量评价指标体系" argument_weight=70
-- node_002 [sub_claim] depth=2 parent=node_001 content="通过递阶层次模型分层分析影响因素" text_anchor="通过建立递阶层次结构模型，分析所有影响实习质量评价的因素" argument_weight=65
-- node_003 [evidence] depth=3 parent=node_002 content="实践学时占比不低于50%" text_anchor="实践教学学时不低于总课时量的50%" argument_weight=95
+- node_001 [main_claim] depth=1 parent=null content="<主论点简短概括>" text_anchor="<当前原文中的连续片段A>" argument_weight=70
+- node_002 [sub_claim] depth=2 parent=node_001 content="<分论点简短概括>" text_anchor="<当前原文中的连续片段B>" argument_weight=65
+- node_003 [evidence] depth=3 parent=node_002 content="<具体证据简短概括>" text_anchor="<与父节点不同的连续证据片段C>" argument_weight=90
 
 规则：
 - node_id 形如 node_001、node_002…全局唯一且稳定。
@@ -248,6 +262,13 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 
 原文：
 {doc_text}"""
+
+
+def parse_tree_node(state: dict) -> dict:
+    print(f"🔍 [1] 解析论证树（LLM 建树，≤{config.PARSE_MAX_NODES} 节点）…", flush=True)
+    doc_text = read_doc_text(state["doc_path"])
+    llm = config.make_llm()
+    prompt = _build_parse_tree_prompt(doc_text)
     response = llm.invoke(prompt)
     payload = _json_payload_from_response(response)
     normalized_payload = _normalize_argument_tree_payload(payload)
@@ -311,7 +332,7 @@ JSON 字段必须为 start_time 和 end_time；日期格式为 YYYY-MM-DD（年�
 {sample}"""
     try:
         fresh_llm = config.make_llm()  # 用全新 LLM（不继承 parse_tree 的 structured output）
-        result = fresh_llm.with_structured_output(QueryTimeRange).invoke(prompt)
+        result = _invoke_validated_json(fresh_llm, QueryTimeRange, prompt)
         start = result.start_time.strip()
         end = result.end_time.strip()
         # 如果 LLM 返回空或无效 → fall_back 当前日期
@@ -454,7 +475,7 @@ def _generate_paragraph_summaries(chunks: list[dict]) -> dict[str, str]:
 {body}"""
         try:
             llm = config.make_llm()
-            result = llm.with_structured_output(ParagraphSummaries).invoke(prompt)
+            result = _invoke_validated_json(llm, ParagraphSummaries, prompt)
             for item in result.summaries:
                 if item.summary.strip():
                     summaries[item.chunk_id] = item.summary.strip()
@@ -506,13 +527,59 @@ def _clean_chunk_id(v) -> str:
     return s
 
 
+def _deterministic_anchor_alignment(
+    tree: ArgumentationTree,
+    chunks: list[dict],
+) -> dict[str, str]:
+    """Map only unique exact/normalized anchors when both LLM channels fail."""
+
+    def compact(value: str) -> str:
+        return re.sub(r"\s+", "", value or "")
+
+    mapping: dict[str, str] = {}
+    for node in tree.nodes:
+        anchors = [
+            value.strip()
+            for value in (node.text_anchor, node.content)
+            if value and value.strip()
+        ]
+        matches: list[str] = []
+        for chunk in chunks:
+            chunk_id = str(chunk.get("chunk_id", ""))
+            text = str(chunk.get("text", ""))
+            if not chunk_id or not text:
+                continue
+            if any(anchor in text for anchor in anchors):
+                matches.append(chunk_id)
+        unique_matches = list(dict.fromkeys(matches))
+        if len(unique_matches) == 1:
+            mapping[node.node_id] = unique_matches[0]
+            continue
+        if unique_matches:
+            continue
+        normalized_matches = [
+            str(chunk.get("chunk_id", ""))
+            for chunk in chunks
+            if str(chunk.get("chunk_id", ""))
+            and any(
+                compact(anchor) in compact(str(chunk.get("text", "")))
+                for anchor in anchors
+                if len(compact(anchor)) >= 4
+            )
+        ]
+        normalized_matches = list(dict.fromkeys(normalized_matches))
+        if len(normalized_matches) == 1:
+            mapping[node.node_id] = normalized_matches[0]
+    return mapping
+
+
 def align_node(state: dict) -> dict:
     print("🔗 [3] 对齐 节点→chunk（LLM，一次性）…", flush=True)
     tree: ArgumentationTree = state["argument_tree"]
     # ① 防御：喂给对齐 LLM 前剔除空/纯空白 chunk（_local_split 已滤，此处兜底，
     #    防 chunks 来自别处时空段混入，导致 LLM 把节点分到空 chunk、下游定位失败）
     chunks = [c for c in state["chunks"] if c.get("text", "").strip()]
-    llm = config.make_llm().with_structured_output(AlignmentResult)
+    llm = config.make_llm()
     nodes_desc = "\n".join(
         f"- {n.node_id}：anchor=「{n.text_anchor[:config.SUMMARY_MAX_CHARS]}」"
         for n in tree.nodes
@@ -538,8 +605,20 @@ def align_node(state: dict) -> dict:
 
 chunk 清单（chunk_id + 文本前 500 字）：
 {chunks_desc}"""
-    response = llm.invoke(prompt)
-    mapping = response.mapping if isinstance(response, AlignmentResult) else AlignmentResult.model_validate(response).mapping
+    try:
+        response = _invoke_validated_json(llm, AlignmentResult, prompt)
+        mapping = (
+            response.mapping
+            if isinstance(response, AlignmentResult)
+            else AlignmentResult.model_validate(response).mapping
+        )
+    except Exception as error:  # noqa: BLE001
+        mapping = _deterministic_anchor_alignment(tree, chunks)
+        print(
+            "     ⚠️ align 的结构化与文本 JSON 通道均失败"
+            f"（{type(error).__name__}），使用唯一 anchor 本地对齐 {len(mapping)}/{len(tree.nodes)}",
+            flush=True,
+        )
     # 防御性清理：LLM 偶尔返回 {"chunk_id": 0} 这种对象串，提取出真 chunk_id
     mapping = {k: _clean_chunk_id(v) for k, v in mapping.items()}
     # 回填 paragraph_id 到每个节点（下游一步查原文）
@@ -588,7 +667,7 @@ depth 数组按段序（第 i 个 = 第 i 段分数，共 {len(valid)} 个）；
 段落：
 {body}"""
     try:
-        result = llm.with_structured_output(ChunkScores).invoke(prompt)
+        result = _invoke_validated_json(llm, ChunkScores, prompt)
         return result.depth, result.overlap
     except Exception as e:
         print(f"     ⚠️ 评分调用失败: {e}", flush=True)

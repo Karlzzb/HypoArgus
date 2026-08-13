@@ -32,6 +32,7 @@ _TOOL_NAMES = {
     "scenario_16": "query_intern_report_submission_rate",
     "scenario_17": "query_enterprise_type_intern_distribution",
     "scenario_18": "query_regional_salary_ranking",
+    "scenario_19": "query_gb_esco_occupation_mapping",
 }
 
 

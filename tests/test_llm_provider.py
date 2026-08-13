@@ -147,6 +147,7 @@ def test_build_node_chat_model_falls_back_to_dashscope(
     chat = build_node_chat_model("HYPOTHESIS")
     assert isinstance(chat, BaseChatModel)
     assert chat.model_name == "qwen-max"
+    assert chat.request_timeout == 300.0
 
 
 def test_build_node_chat_model_node_override_wins(

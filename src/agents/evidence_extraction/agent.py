@@ -20,6 +20,7 @@ import logging
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 
 from agents.parser.deconstruct.anchor_repair import (
     _LCS_MIN,
@@ -35,31 +36,18 @@ __all__ = ["extract_paragraph_evidence", "extract_evidence_batch", "dedup_eviden
 logger = logging.getLogger(__name__)
 
 
-_EVIDENCE_EXTRACTION_PROMPT = """你是论据提取智能体。提取下面这**一个段落**里**支撑论点的真实论据**（0..N 条）。
+_EVIDENCE_EXTRACTION_SYSTEM_PROMPT = """你是人才培养方案的 Evidence Extraction Agent（论据提取智能体）。
+只从给定段落提取能够支持或反驳明确主张的原文事实，不得使用模型常识、固定示例或段落之外的信息。
+有效论据可以是原文中的具体数值、统计、文件或标准引用、具体事实案例，以及支撑上层主张的下位表述。
+前言、过渡句、口号、目录、表头残片和没有论点作用的名称清单不是论据。
+课程、岗位、证书和学时表应按结构理解；只有明确的汇总或关系能够支撑主张时才提取，不逐行制造论据。
+每条结果必须能够在原文中定位；无法定位的内容必须丢弃。没有有效论据时返回空 items。"""
 
-【核心原则——什么是论据】
-论据 = **支撑某个论点/主张的具象材料**（数据/引源/事实/下位表述），不是文档里的任意具体项。
-判断标准：这条材料能用来**佐证或反驳一个观点**吗？能→论据；不能（只是描述/罗列）→不是。
+_EVIDENCE_EXTRACTION_USER_PROMPT = """请分析下面这一段人才培养方案原文，提取全部可定位的真实论据。
+返回结构化 items；每项包含 content（不超过50字的一句主张）和 text_anchor（原文片段，不超过60字）。
+不要反问、不要解释、不要生成段落之外的年份、比例、机构或案例。
 
-【算真实论据】（满足任一，且能支撑某论点）
-- 具体数据/统计/百分比/指标值（如"实践教学学时占比38.00%""县域实习率18.18%"）——支撑"重视实践""下沉成效"等论点
-- 权威引源/文件依据/标准条款（如"依据《职业教育专业目录（2021年）》""对照《职业分类大典》"）——支撑"合规""有据"等论点
-- 具体事实/事例/案例（如"普渡机器人贝拉在日本餐厅场景畅销"）——支撑某成效/现状论点
-- 原文中更下位、更具体的表述——支撑其上层论点（非该论点本身的复述）
-
-【不算真实论据】（不要提取）
-- 叙述性/前言/过渡句（如"本专业立足…培养…"）
-- 泛泛断言/政策口号（如"增强学生实践能力"）
-- 纯页码/目录项/表格表头残片
-- **岗位/课程/证书/技能/课程学时等列表或表格行的罗列**：一段若是此类列表或表格（职业面向的岗位清单、课程设置的课程名清单、证书清单、教学进程的课程学时表——每行"课程+学时/学分"），**不逐行/逐项提取**。每个岗位名、课程名、证书名、"XX课程64学时"单独不成论据（**即便带数字**，表格里每行的学时/学分是罗列项、不是支撑论点的材料）。最多提该段的**一个汇总事实**（如"对接5个职业岗位""专业基础课共X门、总学时Y"），不把每行/每项当一条论据。
-
-【输出】
-- items：该段所有真实论据，每条一个 {{content, text_anchor}}。
-- content：论据主张，一句、≤50 字。
-- text_anchor：该论据在本段原文里的出处片段，≤60 字、尽量照抄原文（代码会再修成逐字，不必逐字苛求）。
-- 若该段无任何真实论据，items 留空列表。
-
-只输出 JSON（结构遵循 schema）。段落原文：
+段落原文：
 {paragraph_text}"""
 
 
@@ -111,7 +99,12 @@ async def extract_paragraph_evidence(
         chat_model = build_qwen_chat_model()
     llm = chat_model.with_structured_output(ParagraphEvidenceResult)
     result: ParagraphEvidenceResult = await llm.ainvoke(
-        _EVIDENCE_EXTRACTION_PROMPT.format(paragraph_text=text),
+        [
+            SystemMessage(content=_EVIDENCE_EXTRACTION_SYSTEM_PROMPT),
+            HumanMessage(
+                content=_EVIDENCE_EXTRACTION_USER_PROMPT.format(paragraph_text=text)
+            ),
+        ],
         config=config or {},
     )
     items: list[EvidenceItem] = []

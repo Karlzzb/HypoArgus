@@ -156,6 +156,22 @@ class DiagnosisItem(BaseModel):
     revision_id: str | None = None
 
 
+class RevisionChange(BaseModel):
+    """One user-visible change copied from ``paragraph_rewrite-plan``.
+
+    ``source_ids`` contains only the evidence explicitly bound by this Plan
+    entry.  Candidate sources that were merely retrieved are not revisions.
+    """
+
+    original_span: str
+    proposed_span: str
+    defect: str = ""
+    action: str = ""
+    evidence_kind: str = ""
+    delta_fact: str = ""
+    source_ids: list[str] = Field(default_factory=list)
+
+
 class RevisionSuggestion(BaseModel):
     revision_id: str
     section_id: str | None = None
@@ -171,6 +187,7 @@ class RevisionSuggestion(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     related_source_ids: list[str] = Field(default_factory=list)
     structured_result_ids: list[str] = Field(default_factory=list)
+    changes: list[RevisionChange] = Field(default_factory=list)
 
 
 class EvidenceSource(BaseModel):
@@ -211,7 +228,9 @@ class ResultWarning(BaseModel):
     message: str
     stage: BusinessStageCode = BusinessStageCode.FULL_DIAGNOSIS
     paragraph_ids: list[str] = Field(default_factory=list)
-    details: dict[str, int | str | list[str]] = Field(default_factory=dict)
+    # Semantic closure failures are grouped by paragraph/action and therefore
+    # legitimately contain nested JSON objects, not only flat scalar values.
+    details: dict[str, object] = Field(default_factory=dict)
 
 
 class ResultSummary(BaseModel):
@@ -227,6 +246,9 @@ class ResultSummary(BaseModel):
     generic_revision_basis_fallback_count: int = 0
     internal_claim_count: int = 0
     external_search_task_count: int = 0
+    ai_search_call_count: int = 0
+    ai_search_success_count: int = 0
+    ai_search_failure_count: int = 0
     web_search_call_count: int = 0
     web_search_success_count: int = 0
     structured_scene_llm_call_count: int = 0
@@ -244,6 +266,7 @@ class ResultSummary(BaseModel):
     judgment_decision_count: int = 0
     judgment_keep_count: int = 0
     judgment_rewrite_count: int = 0
+    judgment_contract_rejected_count: int = 0
     actionable_internal_item_count: int = 0
     actionable_external_item_count: int = 0
     actionable_item_to_rewrite_paragraph_count: int = 0
@@ -318,6 +341,11 @@ class ResultSummary(BaseModel):
     primary_hypothesis_count: int = 0
     safe_rewrite_attempt_count: int = 0
     rewrite_llm_call_count: int = 0
+    rewrite_plan_call_count: int = 0
+    rewrite_write_call_count: int = 0
+    rewrite_review_call_count: int = 0
+    rewrite_review_change_count: int = 0
+    rewrite_review_failure_count: int = 0
     action_executor_call_count: int = 0
     unified_rewrite_candidate_count: int = 0
     unified_rewrite_first_pass_success_count: int = 0
@@ -331,6 +359,52 @@ class ResultSummary(BaseModel):
     web_citation_grounded_hypothesis_count: int = 0
     web_citation_grounded_rewrite_count: int = 0
     web_citation_to_rewrite_rate: float = 0.0
+    planned_revision_count: int = 0
+    accepted_revision_count: int = 0
+    failed_revision_count: int = 0
+    rewrite_result_drop_count: int = 0
+    rewrite_zero_drop_invariant_violation_count: int = 0
+    external_task_planned_count: int = 0
+    external_task_grounded_count: int = 0
+    external_task_resolved_count: int = 0
+    external_task_drop_count: int = 0
+    diagnosis_contract_count: int = 0
+    diagnosis_satisfied_count: int = 0
+    unplanned_diff_count: int = 0
+    citation_obligation_count: int = 0
+    citation_materialized_count: int = 0
+    claim_materialization_required_count: int = 0
+    claim_materialization_success_count: int = 0
+    claim_materialization_failure_count: int = 0
+    citation_materialization_required_count: int = 0
+    citation_materialization_success_count: int = 0
+    citation_materialization_failure_count: int = 0
+    external_factual_revision_missing_url_after_final: int = 0
+    rewrite_v1_call_count: int = 0
+    rewrite_v1_accept_count: int = 0
+    rewrite_repair_call_count: int = 0
+    rewrite_repair_success_count: int = 0
+    rewrite_repair_failure_count: int = 0
+    validator_pass_count: int = 0
+    validator_accept_with_warning_count: int = 0
+    validator_hard_failure_count: int = 0
+    validator_soft_defect_count: int = 0
+    span_overlap_detected_count: int = 0
+    span_overlap_merged_count: int = 0
+    span_overlap_unresolved_count: int = 0
+    required_effect_missing_after_final: int = 0
+    hard_protected_fact_violation_after_final: int = 0
+    hard_unplanned_fact_diff_after_final: int = 0
+    external_claim_required_but_not_materialized_after_final: int = 0
+    reason_final_diff_mismatch_count: int = 0
+    basis_unused_source_count: int = 0
+    exact_fix_revision_count: int = 0
+    minor_editorial_revision_count: int = 0
+    substantive_internal_revision_count: int = 0
+    substantive_evidence_revision_count: int = 0
+    substantive_structure_revision_count: int = 0
+    preservation_contract_count: int = 0
+    preservation_contract_satisfied_count: int = 0
     document_constrained_rewrite_count: int = 0
     internal_calculation_rewrite_count: int = 0
     safe_rewrite_limit_reached: bool = False
@@ -367,6 +441,7 @@ __all__ = [
     "ResultSummary",
     "ResultWarning",
     "RevisionAction",
+    "RevisionChange",
     "RevisionJobResult",
     "RevisionJobStatus",
     "RevisionJobStatusResponse",

@@ -30,6 +30,7 @@ from api_layer.talent_models import (
     ResultSummary,
     ResultWarning,
     RevisionAction,
+    RevisionChange,
     RevisionJobResult,
     RevisionJobStatus,
     RevisionSuggestion,
@@ -178,6 +179,21 @@ def _sanitize_public_rewrite_text(
         return " "
 
     cleaned = text or ""
+    # Some historical Plan outputs used the internal citation marker as a
+    # grammatical noun ("[[id]]中提到的" / "如[[id]]所述").  Removing only
+    # the marker leaves broken public prose such as "建议拥有 中提到的".
+    # Citation ownership is exposed structurally via changes[].source_ids, so
+    # remove the whole scaffolding phrase before stripping remaining markers.
+    marker = (
+        r"\[\[\s*(?:webbody|web|bocha(?:-ai)?|source(?:_id)?|candidate(?:_id)?)"
+        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}\s*(?:\]\])?"
+    )
+    cleaned = re.sub(
+        rf"(?:如\s*)?{marker}\s*(?:中\s*)?(?:提到|所述)\s*的?",
+        "",
+        cleaned,
+        flags=re.I,
+    )
     previous = None
     while cleaned != previous:
         previous = cleaned
@@ -1773,6 +1789,31 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
             raise ResultProjectionError(
                 f"修订 {revision.revision_id} 引用了不存在的 Related Source"
             )
+        if revision.changes:
+            change_source_ids = list(
+                dict.fromkeys(
+                    source_id
+                    for change in revision.changes
+                    for source_id in change.source_ids
+                )
+            )
+            if revision.source_ids != change_source_ids:
+                raise ResultProjectionError(
+                    f"修订 {revision.revision_id} 的来源未与 Plan 修改条目对齐"
+                )
+            for change in revision.changes:
+                if not change.original_span or not change.proposed_span:
+                    raise ResultProjectionError(
+                        f"修订 {revision.revision_id} 存在空 Plan 修改条目"
+                    )
+                if change.original_span not in revision.original_text:
+                    raise ResultProjectionError(
+                        f"修订 {revision.revision_id} 的 Plan 原文片段无法定位"
+                    )
+                if change.proposed_span not in revision.proposed_text:
+                    raise ResultProjectionError(
+                        f"修订 {revision.revision_id} 的 Plan 新表述未落入最终文本"
+                    )
 
     affected = [
         row for row in result.paragraphs if row.status in {DiagnosisStatus.OPTIMIZE, DiagnosisStatus.FIX}
@@ -2141,6 +2182,38 @@ class DiagnosisResultProjector:
             source_ids = [
                 source_id for source_id in source_ids if source_id in allowed_source_ids
             ]
+            changes: list[RevisionChange] = []
+            if metadata is not None and metadata.rewrite_map is not None:
+                # The Plan map, not the paragraph-wide retrieval pool, is the
+                # authoritative record of what changed and which evidence was
+                # actually used.  Recompute both the public per-change mapping
+                # and revision-level source union from it.
+                changes = [
+                    RevisionChange(
+                        original_span=entry.original_span,
+                        proposed_span=_sanitize_public_rewrite_text(
+                            entry.new_phrasing
+                        ),
+                        defect=entry.defect,
+                        action=entry.action,
+                        evidence_kind=entry.evidence_kind.value,
+                        delta_fact=entry.delta_fact,
+                        source_ids=(
+                            [entry.bound_evidence_id]
+                            if entry.bound_evidence_id in allowed_source_ids
+                            else []
+                        ),
+                    )
+                    for entry in metadata.rewrite_map.entries
+                    if entry.new_phrasing
+                ]
+                source_ids = list(
+                    dict.fromkeys(
+                        source_id
+                        for change in changes
+                        for source_id in change.source_ids
+                    )
+                )
             related_source_ids = list(
                 dict.fromkeys(
                     metadata.related_source_ids
@@ -2265,6 +2338,7 @@ class DiagnosisResultProjector:
                     source_ids=source_ids,
                     related_source_ids=related_source_ids,
                     structured_result_ids=structured_result_ids,
+                    changes=changes,
                 )
             )
 
@@ -2868,6 +2942,16 @@ class DiagnosisResultProjector:
                 primary_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("primary_hypothesis_count", 0)),
                 safe_rewrite_attempt_count=int(dict(state.get("rewrite_diagnostics") or {}).get("safe_rewrite_attempt_count", 0)),
                 rewrite_llm_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_llm_call_count", 0)),
+                rewrite_plan_call_count=int(
+                    dict(state.get("rewrite_diagnostics") or {}).get(
+                        "rewrite_plan_call_count", 0
+                    )
+                ),
+                rewrite_write_call_count=int(
+                    dict(state.get("rewrite_diagnostics") or {}).get(
+                        "rewrite_write_call_count", 0
+                    )
+                ),
                 action_executor_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("action_executor_call_count", 0)),
                 unified_rewrite_candidate_count=int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_candidate_count", 0)),
                 unified_rewrite_first_pass_success_count=int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_first_pass_success_count", 0)),

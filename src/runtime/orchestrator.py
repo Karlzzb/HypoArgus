@@ -117,6 +117,15 @@ def _merge_dict(
     return {**(left or {}), **(right or {})}
 
 
+def _replace_dict(
+    _left: dict[str, _T] | None,
+    right: dict[str, _T] | None,
+) -> dict[str, _T]:
+    """Replace one node's complete snapshot, including deliberate removals."""
+
+    return dict(right or {})
+
+
 def merge_paragraph_list(
     left: list[ParagraphRecord] | None,
     right: list[ParagraphRecord] | None,
@@ -174,6 +183,7 @@ class PipelineState(TypedDict, total=False):
     prefetch_diagnostics: Annotated[dict[str, Any], _merge_dict]
     judgment_decisions: Annotated[dict[str, ParagraphJudgmentDecision], _merge_dict]
     hypothesis_generation_diagnostics: Annotated[dict[str, Any], _merge_dict]
+    parse_diagnostics: Annotated[dict[str, Any], _merge_dict]
     retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]
     timings_ms: Annotated[dict[str, Any], _merge_dict]
     rewrite_eligibilities: list[RewriteEligibility]
@@ -187,8 +197,19 @@ class PipelineState(TypedDict, total=False):
     recovery_accepted_citation_count: int
     recovery_supported_decision_count: int
     rewrite_diagnostics: Annotated[dict[str, Any], _merge_dict]
-    proposed_rewrites: Annotated[dict[str, str], _merge_dict]
-    rewrite_metadata: Annotated[dict[str, Any], _merge_dict]
+    # Rewrite may execute again after bounded Evidence Repair.  Its output is
+    # a complete snapshot; merging would retain a first-pass proposal whose
+    # latest semantic contract is HARD_ERROR and make Result Projection fail.
+    proposed_rewrites: Annotated[dict[str, str], _replace_dict]
+    rewrite_metadata: Annotated[dict[str, Any], _replace_dict]
+    semantic_revision_contracts: Annotated[dict[str, Any], _replace_dict]
+    rewrite_route: Annotated[dict[str, str], _replace_dict]
+    validation_route: Annotated[dict[str, str], _replace_dict]
+    repair_reason_codes: Annotated[dict[str, list[str]], _replace_dict]
+    repair_action_ids: Annotated[dict[str, list[str]], _replace_dict]
+    repair_origin_task_ids: Annotated[dict[str, list[str]], _replace_dict]
+    rewrite_repair_attempt_count: int
+    evidence_repair_attempt_count: int
     # Issue #37: 批准的 RewriteMap 全文（段落 → map JSON），落 state channel
     # 供 trace 回放（校验拒绝记录随 rewrite_diagnostics 落 trace）。
     approved_rewrite_maps: Annotated[dict[str, Any], _merge_dict]

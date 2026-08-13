@@ -510,7 +510,7 @@ def content_paragraph(text: str) -> bool:
 
 
 def editorial_opportunity_score(text: str) -> float:
-    """Rank content for the bounded 50%-80% document rewrite window."""
+    """Rank evidence-free editorial opportunities without imposing a quota."""
 
     stripped = (text or "").strip()
     score = min(len(stripped), 1200) / 80.0
@@ -2520,9 +2520,6 @@ def _formal_grammar_normalize(line: str) -> str:
         ("能够积极、主动学习", "能够积极主动地学习"),
         ("进行合理分析", "开展合理分析"),
         ("国家/省级", "国家或省级"),
-        ("专业课双师比例80%", "专业课双师比例为80%"),
-        ("生均教学设备价值2.48万元", "生均教学设备价值为2.48万元"),
-        ("专业资源库总量12000条", "专业资源库总量为12000条"),
         ("分析学情、教学数据持续优化", "分析学情和教学数据，持续优化"),
         ("收集岗位能力需求反向调整", "收集岗位能力需求，并据此反向调整"),
         ("并且", "并"),

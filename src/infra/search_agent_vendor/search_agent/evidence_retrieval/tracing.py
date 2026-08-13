@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
+from langchain_core.messages import HumanMessage
+
 from .config import EvidenceRetrievalConfig
 
 
@@ -93,6 +95,26 @@ class SafeTraceEmitter:
         # ContextVar or from a callback run id.
         self.root_observation_id: uuid.UUID | None = None
         self.task_observation_ids: dict[str, uuid.UUID] = {}
+        # Request-scoped tracing-only business parents. They reorganize
+        # observations without introducing another retrieval execution path.
+        self._business_parent_ids: dict[tuple[str, str], uuid.UUID] = {}
+
+    def register_business_parent(
+        self, request_id: str, business_area: str, run_id: uuid.UUID
+    ) -> None:
+        self._business_parent_ids[(request_id, business_area)] = run_id
+
+    def unregister_business_parent(self, request_id: str, business_area: str) -> None:
+        self._business_parent_ids.pop((request_id, business_area), None)
+
+    def _business_parent_for(
+        self, name: str, request_id: str
+    ) -> uuid.UUID | None:
+        if name.startswith("structured."):
+            return self._business_parent_ids.get((request_id, "structured"))
+        if name.startswith("task."):
+            return self._business_parent_ids.get((request_id, "search"))
+        return None
 
     def bind_parent(self, request_id: str, trace_context: dict[str, Any] | None) -> uuid.UUID:
         run_id = self._run_ids.setdefault(request_id, uuid.uuid4())
@@ -245,7 +267,11 @@ class SafeTraceEmitter:
         root_run_id = self.run_id_for(request_id)
         current = _CURRENT_SPAN.get()
         if parent_run_id is None:
-            parent_run_id = current[1] if current and current[0] == request_id else root_run_id
+            parent_run_id = (
+                current[1]
+                if current and current[0] == request_id
+                else self._business_parent_for(name, request_id) or root_run_id
+            )
         child_id = uuid.uuid4()
         observation_metadata = _build_metadata(safe, self.config, self.sanitizer)
         data: dict[str, Any] = {
@@ -341,7 +367,12 @@ class SafeTraceEmitter:
         run_id = self.run_id_for(request_id)
         current = _CURRENT_SPAN.get()
         if parent_run_id is None:
-            parent_run_id = current[1] if current and current[0] == request_id else self.run_id_for(request_id)
+            parent_run_id = (
+                current[1]
+                if current and current[0] == request_id
+                else self._business_parent_for(name, request_id)
+                or self.run_id_for(request_id)
+            )
         started_at = time.monotonic()
         child_id = uuid.uuid4()
         span_data: dict[str, Any] = {"_child_id": child_id, "_started": started_at}
@@ -418,19 +449,19 @@ class SafeTraceEmitter:
         run_id = self.run_id_for(request_id)
         current = _CURRENT_SPAN.get()
         if parent_run_id is None:
-            parent_run_id = current[1] if current and current[0] == request_id else self.run_id_for(request_id)
+            parent_run_id = (
+                current[1]
+                if current and current[0] == request_id
+                else self._business_parent_for(name, request_id)
+                or self.run_id_for(request_id)
+            )
         started_at = time.monotonic()
         child_id = uuid.uuid4()
         span_data: dict[str, Any] = {"_child_id": child_id, "_started": started_at}
         observation_metadata = _build_metadata(safe, self.config, self.sanitizer)
-        # Prune inputs: never persist the full prompt or candidate content.
-        inputs: dict[str, Any] = {
-            "request_id": safe.get("request_id"),
-            "task_id": safe.get("task_id"),
-            "item_id": safe.get("item_id"),
-            "line_type": safe.get("line_type"),
-            "chunk_size": safe.get("chunk_size"),
-        }
+        # ``safe`` is already secret-scrubbed and length-bounded. Preserve the
+        # actual prompt for debuggability instead of emitting an empty message.
+        prompt_text = str(safe.get("prompt") or "")
 
         for callback in self.callbacks:
             try:
@@ -451,7 +482,9 @@ class SafeTraceEmitter:
                         "provider": provider or "openai_compatible",
                     }
                     cb_started = callback.on_chat_model_start(
-                        serialized, [[]], run_id=child_id,
+                        serialized,
+                        [[HumanMessage(content=prompt_text)]],
+                        run_id=child_id,
                         parent_run_id=parent_run_id, name=name,
                         tags=["evidence_retrieval", "sanitized", "generation"],
                         metadata=observation_metadata,
@@ -467,7 +500,9 @@ class SafeTraceEmitter:
                     self._ensure_root(callback, request_id, run_id)
                     serialized = {"name": name, "id": [name], "model": model or {}}
                     cb_started = callback.on_llm_start(
-                        serialized, [], run_id=child_id,
+                        serialized,
+                        [prompt_text],
+                        run_id=child_id,
                         parent_run_id=parent_run_id, name=name,
                         tags=["evidence_retrieval", "sanitized", "generation"],
                         metadata=observation_metadata,

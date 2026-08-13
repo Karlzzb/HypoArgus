@@ -40,7 +40,14 @@ from api_layer.talent_models import (
 )
 from api_layer.trace_store import EventType, TraceEvent, TraceEventStoreBase
 from domain import ProgramContext, SessionContext
+from infra.doc_parse import (
+    DocumentProfile,
+    MarkdownProfile,
+    profile_pdf_document,
+    validate_parsed_markdown,
+)
 from runtime.orchestrator import Orchestrator
+from runtime.parse_cache import ParseCache
 
 MAX_PDF_BYTES = 50 * 1024 * 1024
 MAX_USER_PROMPT_CHARS = 4000
@@ -546,8 +553,18 @@ class TalentProgramJobService:
         if not user_id.strip():
             raise ApiError(ErrorCode.FORBIDDEN, "缺少 X-User-Id")
         # 路由层负责用户输入校验；服务层仍保持严格二选一，防止其他调用方绕过契约。
-        if bool(file_bytes) == bool(markdown.strip()):
-            raise ApiError(ErrorCode.PARAM_ERROR, "file 与 text 必须且只能传一个")
+        has_file = bool(file_bytes)
+        has_text = bool(markdown.strip())
+        if has_file and has_text:
+            raise ApiError(
+                ErrorCode.PARAM_ERROR,
+                "file 与 text 不能同时传；请只保留一种输入方式",
+            )
+        if not has_file and not has_text:
+            raise ApiError(
+                ErrorCode.PARAM_ERROR,
+                "未收到 file 或 text；文件模式请确认 multipart/form-data 中已发送有效文件内容",
+            )
         if markdown and looks_like_binary_document_text(markdown):
             raise ApiError(
                 ErrorCode.UNSUPPORTED_FILE_TYPE,
@@ -1544,23 +1561,86 @@ class TalentProgramJobService:
                 file_bytes = record.file_bytes
                 file_kind = record.file_kind or "pdf"
                 record.file_bytes = b""
+                document_profile: DocumentProfile | None = (
+                    profile_pdf_document(file_bytes) if file_kind == "pdf" else None
+                )
+                markdown_profile: MarkdownProfile
+                if document_profile is not None:
+                    await self._emit(
+                        record,
+                        EventType.LOG,
+                        {
+                            "stage_code": BusinessStageCode.DOCUMENT_PARSE.value,
+                            "level": "INFO",
+                            "code": "DOCUMENT_PROFILED",
+                            "message": "PDF 文本层画像已完成。",
+                            "metrics": {
+                                **document_profile.as_dict(),
+                                "local_preflight_capability": "TEXT_LAYER_AND_IMAGE_RESOURCES",
+                                "ocr_orientation_crop_boundary": "REMOTE_PARSE_SERVICE",
+                            },
+                        },
+                    )
                 try:
-                    parse_result = await asyncio.to_thread(
-                        self._file_parser,
+                    parse_cache = ParseCache()
+                    cached = await asyncio.to_thread(
+                        parse_cache.load,
                         file_bytes,
                         filename=record.filename,
+                        document_profile=document_profile,
                     )
-                    # ``ParseResult`` 是当前正式契约；str 分支仅兼容升级前的注入式 parser。
-                    markdown = (
-                        parse_result
-                        if isinstance(parse_result, str)
-                        else parse_result.markdown
-                    )
-                    mineru_task_id = (
-                        None
-                        if isinstance(parse_result, str)
-                        else parse_result.task_id
-                    )
+                    cache_hit = cached is not None
+                    if cached is not None:
+                        markdown = str(cached["markdown"])
+                        mineru_task_id = cached.get("parser_task_id")
+                        # Cache.load 已执行同一门禁；这里再次形成结构化 Trace 画像。
+                        markdown_profile = validate_parsed_markdown(
+                            markdown,
+                            document_profile=document_profile,
+                            source="parse-cache-hit",
+                        )
+                    else:
+                        parse_result = await asyncio.to_thread(
+                            self._file_parser,
+                            file_bytes,
+                            filename=record.filename,
+                        )
+                        # ``ParseResult`` 是当前正式契约；str 分支仅兼容升级前的注入式 parser。
+                        markdown = (
+                            parse_result
+                            if isinstance(parse_result, str)
+                            else parse_result.markdown
+                        )
+                        mineru_task_id = (
+                            None
+                            if isinstance(parse_result, str)
+                            else parse_result.task_id
+                        )
+                        returned_document_profile = (
+                            None
+                            if isinstance(parse_result, str)
+                            else getattr(parse_result, "document_profile", None)
+                        )
+                        if document_profile is None and isinstance(
+                            returned_document_profile, DocumentProfile
+                        ):
+                            document_profile = returned_document_profile
+                        # 不信任注入式 parser 或远程服务的自报状态：在缓存写入前以
+                        # 原始 PDF 画像独立验证，图片壳/低 OCR 正文不会污染缓存。
+                        markdown_profile = validate_parsed_markdown(
+                            markdown,
+                            document_profile=document_profile,
+                            source="file-parse-result",
+                        )
+                        await asyncio.to_thread(
+                            parse_cache.store,
+                            file_bytes,
+                            filename=record.filename,
+                            markdown=markdown,
+                            parser_task_id=mineru_task_id,
+                            document_profile=document_profile,
+                            markdown_profile=markdown_profile,
+                        )
                     record.program_context = record.program_context.model_copy(
                         update={"task_id": mineru_task_id}
                     )
@@ -1576,7 +1656,47 @@ class TalentProgramJobService:
                     7,
                     code="FILE_PARSED",
                     message=f"{file_kind} 文件解析完成。",
-                    metrics={"character_count": len(markdown)},
+                    metrics={
+                        "character_count": len(markdown),
+                        "effective_text_character_count": (
+                            markdown_profile.effective_text_character_count
+                        ),
+                        "image_reference_count": markdown_profile.image_reference_count,
+                        "document_text_profile": (
+                            document_profile.text_mode.value
+                            if document_profile is not None
+                            else "NOT_APPLICABLE"
+                        ),
+                        "ocr_required": (
+                            document_profile.ocr_required
+                            if document_profile is not None
+                            else False
+                        ),
+                        "profile_page_count": (
+                            document_profile.page_count
+                            if document_profile is not None
+                            else 0
+                        ),
+                        "profile_text_page_count": (
+                            document_profile.text_page_count
+                            if document_profile is not None
+                            else 0
+                        ),
+                        "profile_scanned_page_count": (
+                            document_profile.scanned_page_count
+                            if document_profile is not None
+                            else 0
+                        ),
+                        "profile_analysis_failed": (
+                            document_profile.analysis_failed
+                            if document_profile is not None
+                            else False
+                        ),
+                        "parse_cache_hit": cache_hit,
+                        "parse_cache_key": parse_cache.key(
+                            file_bytes, filename=record.filename
+                        ),
+                    },
                 )
                 await self._emit(
                     record,
@@ -1584,7 +1704,7 @@ class TalentProgramJobService:
                     {
                         "stage_code": BusinessStageCode.DOCUMENT_PARSE.value,
                         "level": "INFO",
-                        "code": "FILE_PARSE_COMPLETED",
+                        "code": "FILE_PARSE_CACHE_HIT" if cache_hit else "FILE_PARSE_COMPLETED",
                         "message": f"{file_kind} 已转换为 Markdown。",
                     },
                 )

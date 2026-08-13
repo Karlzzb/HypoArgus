@@ -1864,6 +1864,8 @@ def _rewrite_node(agents: Agents) -> NodeFn:
             outcome = ParagraphRewriteOutcome(
                 diagnostics={
                     "rewrite_llm_call_count": 0,
+                    "rewrite_plan_call_count": 0,
+                    "rewrite_write_call_count": 0,
                     "rewrite_call_count": 0,
                     "rewrite_success_count": 0,
                     "rewrite_validation_rejection_count": 0,

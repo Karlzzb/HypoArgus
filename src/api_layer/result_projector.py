@@ -2060,14 +2060,18 @@ class DiagnosisResultProjector:
             stripped_marker_samples.extend(stripped_markers)
             if not proposed_text:
                 continue
-            # Persisted jobs may contain proposals created before the current
-            # quality gate. Never expose unchanged or punctuation-only text as
-            # a user-visible revision, and never count it as successful.
-            if _normalized_rewrite_text(
+            metadata = rewrite_metadata.get(paragraph_id)
+            # 标点级跳过是给质量门上线前的旧持久化数据准备的防御:无变化或
+            # 仅标点差异的文本不得作为用户可见 revision 暴露。新管线的合法
+            # EDITORIAL 改写(如拆句)可能只动标点与换行,其实质性由上游质量门
+            # 裁决,因此仅当 RewriteMetadata 缺失或质量门未放行时才应用该防御,
+            # 否则 projector 用更粗的归一化尺子二次裁决,会把整条 job 打挂。
+            if (
+                metadata is None or metadata.quality_status != "PASSED"
+            ) and _normalized_rewrite_text(
                 paragraph.original_content
             ) == _normalized_rewrite_text(proposed_text):
                 continue
-            metadata = rewrite_metadata.get(paragraph_id)
             is_direct_rewrite = bool(
                 metadata is not None
                 and (

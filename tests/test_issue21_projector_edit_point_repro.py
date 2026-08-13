@@ -23,7 +23,12 @@ rewrite 生产者,但它产出的 ``RewriteMetadata`` 违反了 projector 契约
 
 from __future__ import annotations
 
-from api_layer.result_projector import DiagnosisResultProjector
+import pytest
+
+from api_layer.result_projector import (
+    DiagnosisResultProjector,
+    ResultProjectionError,
+)
 from api_layer.talent_models import RewriteType
 from domain import ProgramContext
 
@@ -147,3 +152,73 @@ def test_projector_projects_new_model_job_with_public_vocabulary():
     assert revision.rewrite_type is RewriteType.EVIDENCE_BACKED
     assert revision.hypothesis_id is None
     assert revision.source_ids == [_SOURCE_ID]
+
+
+_EDITORIAL_ORIGINAL = (
+    "思政品格与理想信念素养实践、职场礼仪与行业规范素养实践、"
+    "工匠精神与职业规划素养实践。共6学分。"
+)
+_EDITORIAL_REWRITTEN = (
+    "思政品格与理想信念素养实践。\n"
+    "职场礼仪与行业规范素养实践。\n"
+    "工匠精神与职业规划素养实践。共6学分。"
+)
+
+
+def _editorial_punctuation_only_state(
+    metadata_quality_status: str | None,
+) -> dict:
+    """构造「拆句式 EDITORIAL 改写」的最小投影输入。
+
+    改写只动标点与换行(顿号枚举拆为独立短句),NFKC+剥标点归一化后
+    与原文逐字相等 —— 即 job_c7bd1615 段落 4.1.2 的故障形态。
+    ``metadata_quality_status=None`` 表示无 RewriteMetadata 的 legacy 数据。
+    """
+    state = _new_model_state("JUDGMENT_DRIVEN")
+    state["paragraph_list"][0]["original_content"] = _EDITORIAL_ORIGINAL
+    state["proposed_rewrites"] = {"0": _EDITORIAL_REWRITTEN}
+    state["judgment_decisions"]["0"]["source_ids"] = []
+    state["ai_search_bundles"] = {}
+    if metadata_quality_status is None:
+        state["rewrite_metadata"] = {}
+    else:
+        state["rewrite_metadata"]["0"].update(
+            {
+                "rewrite_type": "JUDGMENT_DRIVEN",
+                "source_ids": [],
+                "quality_status": metadata_quality_status,
+                "quality_grade": "SUBSTANTIVE",
+            }
+        )
+    return state
+
+
+def test_projector_projects_editorial_punctuation_only_rewrite():
+    """新管线质量门放行的拆句式改写,归一化相等也必须生成 revision。
+
+    projector 的标点级跳过是给质量门上线前的旧持久化数据准备的防御,
+    不得二次裁决新管线(质量门 PASSED)的合法 EDITORIAL 产出,
+    否则零丢失检查必然把整条 job 打挂。
+    """
+    result = _project(_editorial_punctuation_only_state("PASSED"))
+
+    assert len(result.revisions) == 1, (
+        f"质量门放行的拆句式改写必须生成 revision,实际 revisions="
+        f"{[r.paragraph_id for r in result.revisions]}"
+    )
+    revision = result.revisions[0]
+    assert revision.paragraph_id == "0"
+    assert revision.proposed_text == _EDITORIAL_REWRITTEN
+    assert revision.rewrite_type is RewriteType.JUDGMENT_DRIVEN
+
+
+def test_projector_still_rejects_legacy_punctuation_only_proposal():
+    """无 metadata 的旧持久化标点级 proposal 仍被跳过,由零丢失检查显式失败。"""
+    with pytest.raises(ResultProjectionError, match="零丢失"):
+        _project(_editorial_punctuation_only_state(None))
+
+
+def test_projector_still_rejects_quality_gate_failed_punctuation_only_proposal():
+    """质量门未放行(quality_status 非 PASSED)的标点级 proposal 同样不得暴露。"""
+    with pytest.raises(ResultProjectionError, match="零丢失"):
+        _project(_editorial_punctuation_only_state("FAILED"))

@@ -9,7 +9,10 @@ from .query_normalization import extract_numeric_expressions, normalize_query_pr
 
 
 def _compact(value: str) -> str:
-    return " ".join(normalize_query_preserving_numbers(value).split())[:500]
+    # KB retrieval has no documented provider query-length limit in this
+    # adapter.  The former ``[:500]`` silently changed the verification target
+    # before the request and left no original/limit/reason audit record.
+    return " ".join(normalize_query_preserving_numbers(value).split())
 
 
 def build_kb_query_variants(task, *, max_variants: int = 4) -> list[dict[str, str]]:

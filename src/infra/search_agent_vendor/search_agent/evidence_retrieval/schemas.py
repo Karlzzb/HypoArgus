@@ -10,7 +10,14 @@ from enum import Enum
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 from .claim_logic import AtomicClaim, ClaimLogicOperator, atomize_claim, normalize_reverse_hypothesis
 
@@ -255,10 +262,64 @@ class QueryItem(StrictModel):
     query_id: str
     query: str = Field(min_length=1)
     purpose: str = "fact verification"
-    original_query: str = ""
-    provider_limit: int | None = Field(default=None, ge=1)
-    truncation_applied: bool = False
-    truncation_reason: str = ""
+
+    # Provider-boundary audit data is deliberately private. ``QueryItem`` is
+    # passed through provider seams and has historically serialized to exactly
+    # query_id/query/purpose; adding public Pydantic fields here silently
+    # changed that contract.  The flow reads these properties into its internal
+    # Query Handoff ledger, while model_dump()/JSON remain unchanged.
+    _original_query: str = PrivateAttr(default="")
+    _provider_limit: int | None = PrivateAttr(default=None)
+    _truncation_applied: bool = PrivateAttr(default=False)
+    _truncation_reason: str = PrivateAttr(default="")
+
+    @property
+    def original_query(self) -> str:
+        return self._original_query
+
+    @property
+    def provider_limit(self) -> int | None:
+        return self._provider_limit
+
+    @property
+    def truncation_applied(self) -> bool:
+        return self._truncation_applied
+
+    @property
+    def truncation_reason(self) -> str:
+        return self._truncation_reason
+
+    def with_provider_audit(
+        self,
+        *,
+        original_query: str,
+        provider_limit: int | None,
+        truncation_applied: bool,
+        truncation_reason: str,
+    ) -> "QueryItem":
+        if truncation_applied:
+            if not original_query.strip():
+                raise ValueError("truncated provider query requires original_query")
+            if provider_limit is None or provider_limit < 1:
+                raise ValueError("truncated provider query requires a positive limit")
+            if not truncation_reason.strip():
+                raise ValueError("truncated provider query requires a reason")
+        self._original_query = str(original_query or "").strip()
+        self._provider_limit = provider_limit
+        self._truncation_applied = bool(truncation_applied)
+        self._truncation_reason = str(truncation_reason or "").strip()
+        return self
+
+    def provider_audit_record(self) -> dict[str, Any]:
+        return {
+            "query_id": self.query_id,
+            "query": self.query,
+            "purpose": self.purpose,
+            "original_query": self.original_query,
+            "provider_limit": self.provider_limit,
+            "truncation_applied": self.truncation_applied,
+            "truncation_reason": self.truncation_reason,
+        }
 
 
 class EvidenceCandidate(StrictModel):

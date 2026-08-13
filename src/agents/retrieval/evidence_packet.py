@@ -97,13 +97,33 @@ def _claim_scope_metadata(value: str) -> dict[str, str]:
     }
 
 
-def _sentences(value: str, *, limit: int = 8) -> list[str]:
+def _sentences(
+    value: str,
+    *,
+    limit: int | None = None,
+    max_chars: int | None = None,
+) -> list[str]:
+    """Split evidence into Claims without an implicit funnel cap.
+
+    Provider adapters already own any documented payload bounds.  Applying a
+    second, unreported eight-sentence/500-character projection here silently
+    removed later source Claims before Unified Judgment.  Optional limits are
+    retained only for callers that can explicitly audit such a boundary.
+    """
+
     rows = [
         row.strip(" \t\r\n-•")
         for row in _SENTENCE_SPLIT_RE.split(value or "")
         if row.strip(" \t\r\n-•")
     ]
-    return list(dict.fromkeys(row[:500] for row in rows if len(_normalized(row)) >= 8))[:limit]
+    unique = list(
+        dict.fromkeys(
+            (row[:max_chars] if max_chars is not None else row)
+            for row in rows
+            if len(_normalized(row)) >= 8
+        )
+    )
+    return unique[:limit] if limit is not None else unique
 
 
 def _is_query_restatement(claim: str, bundle: AISearchEvidenceBundle) -> bool:

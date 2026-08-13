@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import hashlib
 import os
 import re
 import threading
@@ -428,6 +429,27 @@ def _merge_ai_search_bundles(rows: list[dict[str, Any]]) -> dict[str, AISearchEv
             sources.setdefault(row.source_id, row)
         answer = current.answer or bundle.answer
         metadata = {**current.metadata, **bundle.metadata}
+        provider_candidate_rows = [
+            row
+            for row in [
+                *list(current.metadata.get("provider_candidate_rows") or []),
+                *list(bundle.metadata.get("provider_candidate_rows") or []),
+            ]
+            if isinstance(row, dict)
+        ]
+        if provider_candidate_rows:
+            unique_provider_rows: list[dict[str, Any]] = []
+            seen_provider_rows: set[tuple[str, str]] = set()
+            for row in provider_candidate_rows:
+                key = (
+                    str(row.get("url") or "").strip(),
+                    str(row.get("candidate_id") or "").strip(),
+                )
+                if key in seen_provider_rows:
+                    continue
+                seen_provider_rows.add(key)
+                unique_provider_rows.append(dict(row))
+            metadata["provider_candidate_rows"] = unique_provider_rows
         evidence_type = (
             AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
             if source_urls
@@ -608,9 +630,70 @@ def _candidate_url_ledger(
             for source in (admitted.sources if admitted else [])
             if str(source.url or "").strip()
         }
+        bundle_source_by_id = {
+            str(source.source_id or ""): source for source in bundle.sources
+        }
+        bundle_source_by_url = {
+            str(source.url or "").strip(): source
+            for source in bundle.sources
+            if str(source.url or "").strip()
+        }
+        for raw in list(bundle.metadata.get("provider_candidate_rows") or []):
+            if not isinstance(raw, dict):
+                continue
+            url = str(raw.get("url") or "").strip()
+            if not url:
+                continue
+            source_id = str(
+                raw.get("candidate_id") or raw.get("provider_source_id") or ""
+            )
+            key = (task_id, url, source_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            normalization_accepted = bool(raw.get("normalization_accepted"))
+            source = bundle_source_by_id.get(source_id) or bundle_source_by_url.get(url)
+            blacklist_reason = web_source_blacklist_reason(source) if source else None
+            loaded = bool(
+                normalization_accepted
+                and source is not None
+                and blacklist_reason is None
+                and (source_id in admitted_ids or url in admitted_urls)
+            )
+            rows.append(
+                {
+                    "task_id": task_id,
+                    "item_id": task_id,
+                    "paragraph_id": bundle.paragraph_id,
+                    "query_id": bundle.query_id,
+                    "query": bundle.query,
+                    "candidate_id": source_id,
+                    "candidate_kind": "WEB_URL",
+                    "source_id": source_id,
+                    "url": url,
+                    "title": str(raw.get("title") or (source.title if source else "")),
+                    "provider": str(bundle.metadata.get("provider") or "web"),
+                    "provider_rank": raw.get("provider_rank"),
+                    "loaded_to_judgment": loaded,
+                    "not_loaded_reason": (
+                        ""
+                        if loaded
+                        else str(raw.get("normalization_exclusion_reason") or "")
+                        or blacklist_reason
+                        or (
+                            "SOURCE_DETAILS_MISSING"
+                            if source is None
+                            else "DETERMINISTIC_SOURCE_FILTER"
+                        )
+                    ),
+                }
+            )
+        source_row_urls: set[str] = set()
         for source in bundle.sources:
             source_id = str(source.source_id or "")
             url = str(source.url or "").strip()
+            if url:
+                source_row_urls.add(url)
             key = (task_id, url, source_id)
             if key in seen:
                 continue
@@ -644,6 +727,44 @@ def _candidate_url_ledger(
                         if loaded
                         else blacklist_reason
                         or ("MISSING_SOURCE_URL" if not url else "DETERMINISTIC_SOURCE_FILTER")
+                    ),
+                }
+            )
+
+        # Some provider/runtime envelopes expose a complete source_urls array
+        # while omitting a corresponding rich source row.  Those URLs are still
+        # provider-returned candidates and must remain reconstructable in the
+        # ledger instead of disappearing during bundle validation/projection.
+        for index, raw_url in enumerate(bundle.source_urls):
+            url = str(raw_url or "").strip()
+            if not url or url in source_row_urls:
+                continue
+            source_id = (
+                str(bundle.source_ids[index])
+                if index < len(bundle.source_ids) and bundle.source_ids[index]
+                else f"url-only-{hashlib.sha256(url.encode('utf-8')).hexdigest()[:20]}"
+            )
+            key = (task_id, url, source_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            loaded = url in admitted_urls
+            rows.append(
+                {
+                    "task_id": task_id,
+                    "item_id": task_id,
+                    "paragraph_id": bundle.paragraph_id,
+                    "query_id": bundle.query_id,
+                    "query": bundle.query,
+                    "candidate_id": source_id,
+                    "candidate_kind": "WEB_URL",
+                    "source_id": source_id,
+                    "url": url,
+                    "title": "",
+                    "provider": str(bundle.metadata.get("provider") or "web"),
+                    "loaded_to_judgment": loaded,
+                    "not_loaded_reason": (
+                        "" if loaded else "SOURCE_DETAILS_MISSING"
                     ),
                 }
             )
@@ -724,25 +845,35 @@ def _external_task_retrieval_outcomes(
     ]
     known_item_ids = {task.hypothesis_id for task in external_tasks}
     errors_by_item: dict[str, list[str]] = {}
+    unattributed_errors: list[str] = []
 
-    def add_error(raw_task_id: object, message: str) -> None:
+    def add_error(raw_task_id: object, message: str) -> bool:
         execution_id = str(raw_task_id or "").strip()
         item_id = execution_to_item.get(execution_id, execution_id)
         if item_id not in known_item_ids or not message.strip():
-            return
+            return False
         errors_by_item.setdefault(item_id, []).append(message.strip())
+        return True
 
     for raw in raw_errors:
         if isinstance(raw, dict):
-            add_error(
+            message = str(raw.get("reason") or raw.get("code") or raw).strip()
+            if message and not add_error(
                 raw.get("task_id") or raw.get("item_id"),
-                str(raw.get("reason") or raw.get("code") or raw),
-            )
+                message,
+            ):
+                unattributed_errors.append(message)
             continue
         message = str(raw).strip()
+        matched = False
         for execution_id, item_id in execution_to_item.items():
             if execution_id and execution_id in message:
-                add_error(item_id, message)
+                matched = add_error(item_id, message) or matched
+        for item_id in known_item_ids:
+            if item_id and item_id in message:
+                matched = add_error(item_id, message) or matched
+        if message and not matched:
+            unattributed_errors.append(message)
 
     web_task = dict(flow_metrics.get("web_task") or {})
     for execution_id, raw_metrics in web_task.items():
@@ -750,7 +881,10 @@ def _external_task_retrieval_outcomes(
             continue
         search_errors = dict(raw_metrics.get("search_errors_by_query") or {})
         for query_id, code in search_errors.items():
-            add_error(execution_id, f"{query_id}:{code}")
+            message = f"{query_id}:{code}"
+            if not add_error(execution_id, message):
+                unattributed_errors.append(message)
+    unattributed_errors = list(dict.fromkeys(unattributed_errors))
     outcomes: list[dict[str, Any]] = []
     for task in external_tasks:
         task_id = task.hypothesis_id
@@ -767,6 +901,17 @@ def _external_task_retrieval_outcomes(
         )
         answer_present = bool(bundle and str(bundle.answer or "").strip())
         task_errors = list(dict.fromkeys(errors_by_item.get(task_id, [])))
+        # A zero-candidate terminal outcome is valid only after a demonstrably
+        # complete provider execution.  If the runtime reports a global or
+        # unmapped error, we cannot safely assign it to one task, but neither
+        # may every candidate-less task be reported as a successful
+        # NO_CANDIDATE. Fail closed for those unresolved tasks while preserving
+        # positive source/answer/structured outcomes from unaffected tasks.
+        if candidate_url_count == 0 and unattributed_errors:
+            task_errors.extend(
+                f"UNATTRIBUTED_PROVIDER_ERROR:{message}"
+                for message in unattributed_errors
+            )
         handoff = handoff_by_id.get(task_id, {})
         if handoff and not bool(handoff.get("query_preserved")):
             task_errors.append("QUERY_HANDOFF_NOT_PRESERVED")
@@ -1014,6 +1159,18 @@ def real_retrieval(
         diagnostic=diagnostic,
         execution_task_to_item_id=_execution_task_to_item_id(outputs),
     )
+    provider_error_task_ids = {
+        str(row.get("task_id") or "")
+        for row in retrieval_outcomes
+        if str(row.get("status") or "") == "PROVIDER_ERROR"
+    }
+    for row in candidate_url_ledger:
+        if (
+            str(row.get("task_id") or "") in provider_error_task_ids
+            and row.get("candidate_kind") == "NO_CANDIDATE"
+        ):
+            row["candidate_kind"] = "PROVIDER_ERROR"
+            row["not_loaded_reason"] = "PROVIDER_EXECUTION_FAILED"
     diagnostics.external_search_task_count = len(external_task_rows)
     diagnostics.external_search_dispatched_count = len(query_handoff_ledger)
     diagnostics.external_task_retrieval_outcome_count = len(retrieval_outcomes)

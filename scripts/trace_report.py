@@ -33,6 +33,14 @@ from planner_model import EditorialPoint, RetrievalPoint
 _HEADING_ONLY_MAX_CHARS = 40
 # marker 前后紧贴这些字 → 疑似 marker 被当作句子成分
 _MARKER_AS_CONTENT_RE = re.compile(r"(如|并|为|是|：)\[\[[^\]]+\]\]|，并\[\[[^\]]+\]\]。?")
+# marker 单独构成整个分句/句子（「当前，[[id]]。」这类空句：前是逗号/顿号/句末标点
+# 或行首，标记后紧跟句末标点）→ 旧规则只认 如/并/为/是/： 前缀会漏检此形态，
+# 而分句内容仅由引用标记构成同样是 marker 被当作句子成分。
+# 与上一条互补而非重叠：本条要求标记紧贴前置标点（中间不能有「并」等实字），
+# 且要求句末标点收尾，故不会误伤「如《书名》[[id]]所示」这类限定用法。
+_MARKER_ONLY_CLAUSE_RE = re.compile(
+    r"(?:^|[\n，,、。！？!?])\s*\[\[[^\]]+\]\]\s*[。！？!?]"
+)
 # refined instruction 中出现机构名 → 提示跨主体污染复核
 _ORG_NAME_RE = re.compile(r"[一-鿿]{2,}(?:大学|学院|学校|职业技术学院|专科学校)")
 
@@ -208,10 +216,11 @@ def analyze(trace: dict[str, Any]) -> dict[str, Any]:
                 suspicious.append(
                     {"kind": "幻觉引用标记", "pid": pid, "detail": f"[[{c}]] {verdict}"}
                 )
-        for m in _MARKER_AS_CONTENT_RE.finditer(rewritten):
-            suspicious.append(
-                {"kind": "引用标记疑似充当句子成分", "pid": pid, "detail": _short(m.group(0), 60)}
-            )
+        for pattern in (_MARKER_AS_CONTENT_RE, _MARKER_ONLY_CLAUSE_RE):
+            for m in pattern.finditer(rewritten):
+                suspicious.append(
+                    {"kind": "引用标记疑似充当句子成分", "pid": pid, "detail": _short(m.group(0), 60)}
+                )
         orig = pmap.get(pid, "")
         if len(orig.strip()) <= _HEADING_ONLY_MAX_CHARS and len(rewritten) > len(orig.strip()) * 2 + 60:
             suspicious.append(

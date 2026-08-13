@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Collection, Iterator
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, NamedTuple
 
 from agents.judgment.paragraph import (
     _pass_explanation as _judgment_pass_explanation,
@@ -37,6 +38,7 @@ from api_layer.talent_models import (
 )
 from domain import (
     AISearchEvidenceBundle,
+    AISearchSource,
     Argument,
     EvidenceDecision,
     EvidenceVerdict,
@@ -64,32 +66,123 @@ class ResultProjectionError(RuntimeError):
     """Pipeline state cannot be projected into a truthful business result."""
 
 
-_PUBLIC_INTERNAL_MARKER_PATTERNS = (
-    re.compile(
-        r"\[\[\s*(?:webbody|web|bocha(?:-ai)?|source(?:_id)?|candidate(?:_id)?)"
-        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}\s*(?:]\])?",
-        re.I,
-    ),
-    re.compile(
-        r"\[(?:webbody|web|bocha(?:-ai)?|source(?:_id)?|candidate(?:_id)?)"
-        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}(?:]\]?|])?",
-        re.I,
-    ),
-    re.compile(
-        r"(?<![A-Za-z0-9])(?:webbody|bocha-ai|web|source_id|candidate_id)"
-        r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}(?![A-Za-z0-9])",
-        re.I,
-    ),
+# 终稿引用标记最后防线(issue #38):严格合法形态是 ``[[id]]``(无空白、
+# 双方括号,与 contract.CITATION_MARKER_RE 一致);渔网故意放宽到单括号、
+# 空白变体与未闭合形态——凡形似标记但形态非法或 id ∉ 本段准入集合的一并
+# 剥离,否则畸形形态会从最后防线的网眼里漏出去(issue #38 评论,
+# trace issue37-replay 段 9 的单括号真实逃逸案例;未闭合 ``[[web-xxx ` 同样
+# 不得出仓)。
+_CITATION_MARKER_NET_RE = re.compile(
+    r"(?P<open>\[\[?)\s*"
+    r"(?P<marker_id>(?:webbody|web|bocha(?:-ai)?|source(?:_id)?|candidate(?:_id)?)"
+    r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,})"
+    r"\s*(?P<close>\]{0,2})",
+    re.I,
+)
+# 无括号的裸 id 形态(web-xxxx 直接写进正文):同样不得出仓,但它不是「标记」,
+# 剥离即可,不计入标记样本。前后边界排除 ``[``/``]``——括号内形态由上方
+# 标记渔网按准入集合裁决,裸 id 规则不得截断合法标记的身体。
+_BARE_INTERNAL_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9\[])(?:webbody|bocha-ai|web|source_id|candidate_id)"
+    r"(?:-|:)\s*[A-Za-z0-9_.:-]{4,}(?![A-Za-z0-9\]])",
+    re.I,
 )
 
 
-def _sanitize_public_rewrite_text(text: str) -> str:
+class _StrippedMarker(NamedTuple):
+    """最后防线剥离样本(issue #38 diagnostics 记账单元)。
+
+    reason: ``id_not_admitted``(严格形态但 id ∉ 本段准入集合)或
+    ``illegal_shape``(单括号/空白变体/未闭合等畸形形态)。
+    """
+
+    paragraph_id: str
+    marker: str
+    source_id: str
+    reason: str
+
+
+def _iter_projectable_bundle_sources(
+    state: dict[str, Any],
+) -> Iterator[tuple[AISearchEvidenceBundle, AISearchSource]]:
+    """逐条产出 ``(bundle, source_row)``:bundle 合法性校验 + 安全黑名单
+    过滤的唯一出处。
+
+    credibility_judge 白名单(``_render_citations`` 渲染集)与投影准入集都从
+    ``ai_search_bundles`` 就地推导(issue #35 决策 2:citation id 单一命名
+    空间);投影侧在此之上叠加黑名单过滤——黑名单来源从不进入公开 DTO,
+    引用它的标记会成为悬空引用,同样不得出仓(issue #38,对「同源」的显式
+    偏离点,记录于此)。
+    """
+
+    for raw in dict(state.get("ai_search_bundles") or {}).values():
+        try:
+            bundle = (
+                raw
+                if isinstance(raw, AISearchEvidenceBundle)
+                else AISearchEvidenceBundle.model_validate(raw)
+            )
+        except Exception:
+            continue
+        for row in bundle.sources:
+            if (row.source_id or "").strip() and web_source_blacklist_reason(row) is None:
+                yield bundle, row
+
+
+def _admitted_marker_ids_by_paragraph(state: dict[str, Any]) -> dict[str, set[str]]:
+    """就地推导各段引用标记准入集合(推导口径见 ``_iter_projectable_bundle_sources``)。
+
+    无段落归属(``bundle.paragraph_id`` 为空)的来源不属于任何段的准入集合。
+    """
+
+    admitted: dict[str, set[str]] = {}
+    for bundle, row in _iter_projectable_bundle_sources(state):
+        paragraph_id = (bundle.paragraph_id or "").strip()
+        if paragraph_id:
+            admitted.setdefault(paragraph_id, set()).add(row.source_id.strip())
+    return admitted
+
+
+def _sanitize_public_rewrite_text(
+    text: str,
+    admitted_ids: Collection[str] = (),
+    paragraph_id: str = "",
+) -> tuple[str, list[_StrippedMarker]]:
+    """清洗终稿文本的内部标记,返回 ``(清洗后文本, 剥离样本)``。
+
+    合法引用标记 = 严格形态 ``[[id]]`` 且 id ∈ ``admitted_ids``(本段准入源
+    集合,见 ``_admitted_marker_ids_by_paragraph``),逐字保留;其余形似标记
+    (编造/他段 id、单括号、空白变体、未闭合)一律在出仓前剥离,样本(原始
+    形态 + 原因)由调用方计入 diagnostics,trace 可查(issue #38)。
+    """
+
+    admitted = set(admitted_ids)
+    stripped: list[_StrippedMarker] = []
+
+    def _replace_marker(match: re.Match[str]) -> str:
+        marker = match.group(0)
+        marker_id = re.sub(r"\s+", "", match.group("marker_id"))
+        if marker == f"[[{marker_id}]]" and marker_id in admitted:
+            return marker
+        reason = (
+            "id_not_admitted" if marker == f"[[{marker_id}]]" else "illegal_shape"
+        )
+        stripped.append(
+            _StrippedMarker(
+                paragraph_id=paragraph_id,
+                marker=marker,
+                source_id=marker_id,
+                reason=reason,
+            )
+        )
+        return " "
+
     cleaned = text or ""
     previous = None
     while cleaned != previous:
         previous = cleaned
-        for pattern in _PUBLIC_INTERNAL_MARKER_PATTERNS:
-            cleaned = pattern.sub(" ", cleaned)
+        cleaned = _CITATION_MARKER_NET_RE.sub(_replace_marker, cleaned)
+        cleaned = _BARE_INTERNAL_ID_RE.sub(" ", cleaned)
     cleaned = re.sub(
         r"(?:(?<=\s)|^)\]+(?=(?:\s|[，。；：！？、,.!?;:]|$))",
         "",
@@ -97,7 +190,7 @@ def _sanitize_public_rewrite_text(text: str) -> str:
     )
     cleaned = re.sub(r"[ \t]+([，。；：！？、,.!?;:])", r"\1", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-    return cleaned.strip()
+    return cleaned.strip(), stripped
 
 
 def _normalize_final_structured_snapshots(rows: list[object]) -> list[dict[str, Any]]:
@@ -1408,39 +1501,24 @@ def _direct_ai_search_sources(state: dict[str, Any]) -> dict[str, Source]:
     "accepted by the Direct route", not "passed the legacy Citation Gate".
     """
 
-    raw_bundles = dict(state.get("ai_search_bundles") or {})
     sources: dict[str, Source] = {}
-    for raw in raw_bundles.values():
-        try:
-            bundle = (
-                raw
-                if isinstance(raw, AISearchEvidenceBundle)
-                else AISearchEvidenceBundle.model_validate(raw)
-            )
-        except Exception:
-            # Projection must remain truthful.  Invalid bundle rows are simply
-            # unavailable as public sources; the caller can still expose an
-            # answer-only Judgment-driven revision.
-            continue
-        for row in bundle.sources:
-            source_id = (row.source_id or "").strip()
-            if not source_id or web_source_blacklist_reason(row) is not None:
-                continue
-            snippet = (
-                row.summary
-                or row.snippet
-                or bundle.answer
-                or "Bocha AI Search returned this source for Unified Judgment."
-            ).strip()
-            sources[source_id] = Source(
-                source_id=source_id,
-                kind=RetrievalKind.NETWORK,
-                origin="bocha_ai_search_direct",
-                title=row.title or None,
-                snippet=snippet,
-                locator=row.url,
-                admission_status="ACCEPTED",
-            )
+    for bundle, row in _iter_projectable_bundle_sources(state):
+        source_id = row.source_id.strip()
+        snippet = (
+            row.summary
+            or row.snippet
+            or bundle.answer
+            or "Bocha AI Search returned this source for Unified Judgment."
+        ).strip()
+        sources[source_id] = Source(
+            source_id=source_id,
+            kind=RetrievalKind.NETWORK,
+            origin="bocha_ai_search_direct",
+            title=row.title or None,
+            snippet=snippet,
+            locator=row.url,
+            admission_status="ACCEPTED",
+        )
     return sources
 
 
@@ -1970,11 +2048,16 @@ class DiagnosisResultProjector:
         revision_by_paragraph: dict[str, str] = {}
         revision_text_by_paragraph: dict[str, str] = {}
         legacy_revision_paragraph_ids: set[str] = set()
+        admitted_marker_ids = _admitted_marker_ids_by_paragraph(state)
+        stripped_marker_samples: list[_StrippedMarker] = []
         for paragraph in paragraphs:
             paragraph_id = paragraph.paragraph_id
-            proposed_text = _sanitize_public_rewrite_text(
-                proposed.get(paragraph_id) or ""
+            proposed_text, stripped_markers = _sanitize_public_rewrite_text(
+                proposed.get(paragraph_id) or "",
+                admitted_marker_ids.get(paragraph_id, frozenset()),
+                paragraph_id,
             )
+            stripped_marker_samples.extend(stripped_markers)
             if not proposed_text:
                 continue
             # Persisted jobs may contain proposals created before the current
@@ -2560,6 +2643,28 @@ class DiagnosisResultProjector:
             if source_id in referenced_source_ids
         ]
         warnings = _warnings_from_state(state)
+        if stripped_marker_samples:
+            # issue #38 最后防线记账:非法/畸形引用标记的剥离结果必须可观测
+            # (数量 + 样本),trace 可查;样本封顶 20 条,总量以 count 为准。
+            warnings.append(
+                ResultWarning(
+                    code="ILLEGAL_CITATION_MARKER_STRIPPED",
+                    message=(
+                        f"{len(stripped_marker_samples)}处终稿引用标记未通过准入校验"
+                        "(id 不在本段准入源集合或形态非法),已在出仓前剥离。"
+                    ),
+                    paragraph_ids=sorted(
+                        {sample.paragraph_id for sample in stripped_marker_samples}
+                    ),
+                    details={
+                        "stripped_count": len(stripped_marker_samples),
+                        "stripped_samples": [
+                            f"{sample.paragraph_id}: {sample.marker} ({sample.reason})"
+                            for sample in stripped_marker_samples[:20]
+                        ],
+                    },
+                )
+            )
         raw_retrieval_diagnostics = state.get("retrieval_diagnostics") or {}
         if hasattr(raw_retrieval_diagnostics, "model_dump"):
             raw_retrieval_diagnostics = raw_retrieval_diagnostics.model_dump(mode="json")

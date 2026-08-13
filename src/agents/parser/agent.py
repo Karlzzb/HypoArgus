@@ -176,7 +176,16 @@ def _classify_paragraph_role(text: str) -> ParagraphRole:
         if not residual_lines:
             return ParagraphRole.TABLE
         stripped = "\n".join(residual_lines)
-    if re.match(r"^#?\s*软件工程技术专业", stripped) or any(
+    # Cover-page titles are metadata regardless of the school or major.  Keep
+    # this structural: a previous implementation named one sample major here,
+    # which made role classification depend on the regression document.
+    cover_title = bool(
+        re.fullmatch(
+            r".{2,80}(?:人才培养方案|专业培养方案)(?:\s*[（(][^\n]{0,30}[）)])?",
+            re.sub(r"^#?\s*", "", stripped),
+        )
+    )
+    if cover_title or any(
         label in stripped[:160]
         for label in ("专业负责人：", "审 核：", "审核：", "专业代码：", "适用年级")
     ):

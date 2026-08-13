@@ -68,6 +68,7 @@ from domain import (
     AISearchSourceConfidence,
     Argument,
     ArgumentType,
+    ClaimType,
     EvidenceClaim,
     EvidenceClaimAdmission,
     EvidenceOutcome,
@@ -949,6 +950,16 @@ def _normalize_hypothesis_proposal_payload(raw: Any) -> Any:
                 HypothesisProblemAtom.POSSIBLE_SCOPE_MISMATCH.value
             ),
         }
+        # Qwen occasionally emits the already-classified ClaimType in the
+        # ``problem_atoms`` slot.  This is a transport-position alias, not a
+        # new semantic routing rule: only an explicitly External proposal may
+        # normalize the external quantified ClaimType to the existing generic
+        # external-assertion problem atom.  The same malformed value on an
+        # Internal/No-action proposal remains invalid and therefore visible.
+        if route == HypothesisVerificationRoute.EXTERNAL_VERIFICATION.value:
+            legacy_atom_aliases[ClaimType.EXTERNAL_QUANTIFIED_CLAIM.value] = (
+                HypothesisProblemAtom.UNSUPPORTED_EXTERNAL_ASSERTION.value
+            )
         normalized["problem_atoms"] = [
             legacy_atom_aliases.get(str(atom), atom) for atom in atoms
         ]
@@ -5127,8 +5138,19 @@ def _bounded_structured_projection(
     *,
     structured_ref: str,
 ) -> dict[str, Any]:
-    raw_rows = row.get("preview_rows") or row.get("rows") or []
-    preview_rows = list(raw_rows)[:5] if isinstance(raw_rows, list) else []
+    # ``rows`` is the canonical provider payload.  ``preview_rows`` is only a
+    # bounded observability aid and must never shadow the canonical rows when a
+    # Structured result is handed to Judgment.
+    raw_canonical_rows = row.get("rows") or row.get("canonical_rows") or []
+    canonical_rows = (
+        list(raw_canonical_rows) if isinstance(raw_canonical_rows, list) else []
+    )
+    raw_preview_rows = row.get("preview_rows")
+    preview_rows = (
+        list(raw_preview_rows)[:5]
+        if isinstance(raw_preview_rows, list)
+        else canonical_rows[:5]
+    )
     bounded_rows: list[Any] = []
     for value in preview_rows:
         if isinstance(value, dict):
@@ -5138,23 +5160,42 @@ def _bounded_structured_projection(
         else:
             bounded_rows.append(_bounded_text(value, 600))
     raw_columns = row.get("columns") or []
-    columns = list(raw_columns)[:20] if isinstance(raw_columns, list) else []
-    row_count = row.get("row_count")
+    columns = list(raw_columns) if isinstance(raw_columns, list) else []
+    row_count = row.get("row_count") or len(canonical_rows)
+    provider_limit_reached = bool(row.get("provider_limit_reached"))
+    preview_truncated = bool(
+        row.get("preview_truncated")
+        or len(canonical_rows) > len(preview_rows)
+    )
     projection = _populated(
         {
             "ref": structured_ref,
             "scenario": row.get("scenario_key") or row.get("scenario"),
             "query_arguments": row.get("query_arguments") or row.get("arguments"),
             "status": row.get("status"),
+            "data_type": row.get("structured_data_type") or row.get("data_type"),
             "row_count": row_count,
             "column_count": row.get("column_count")
             or row.get("structured_column_count"),
+            "page_size": row.get("structured_page_size") or row.get("page_size"),
+            "page_count": row.get("structured_page_count") or row.get("page_count"),
             "columns": columns,
+            # Full canonical rows are visible to Judgment.  The preview below
+            # remains bounded for quick inspection and backward compatibility.
+            "rows": canonical_rows,
+            "canonical_row_count": len(canonical_rows),
+            "canonical_column_count": len(columns),
             "preview_rows": bounded_rows,
             "truncated": bool(
                 row.get("truncated")
-                or (isinstance(row_count, int) and row_count > len(bounded_rows))
+                or provider_limit_reached
+                or preview_truncated
+                or (isinstance(row_count, int) and row_count > len(canonical_rows))
             ),
+            "preview_truncated": preview_truncated,
+            "provider_row_limit": row.get("provider_row_limit"),
+            "provider_limit_reached": provider_limit_reached,
+            "provider_limit_reason": row.get("provider_limit_reason"),
             "summary": _bounded_text(
                 row.get("result_summary") or row.get("query_summary"), 800
             ),

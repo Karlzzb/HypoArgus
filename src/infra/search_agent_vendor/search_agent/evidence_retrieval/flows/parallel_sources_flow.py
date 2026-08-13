@@ -652,6 +652,7 @@ def build_web_query_variants(
                 query_id=query_id,
                 query=value,
                 purpose=purpose,
+            ).with_provider_audit(
                 original_query=(original_query if truncated else ""),
                 provider_limit=(max_query_length if truncated else None),
                 truncation_applied=truncated,
@@ -676,6 +677,7 @@ def build_web_query_variants(
                 query_id=f"{task.task_id}:web:1",
                 query=fallback_query,
                 purpose="fallback",
+            ).with_provider_audit(
                 original_query=(original_fallback if truncated else ""),
                 provider_limit=(max_query_length if truncated else None),
                 truncation_applied=truncated,
@@ -1534,13 +1536,17 @@ def _parallel_query_details(task: RetrievalTask) -> tuple[QueryItem, list[str]]:
                 seen.add(key)
                 tokens.append(token)
     text = " ".join(tokens).strip() or task.target_text
+    # This is an internal/planner query seed, not yet a provider request.  Do
+    # not impose an undocumented 500-character cap here: the Web boundary in
+    # build_web_query_variants/_execution_web_query owns its explicit limit and
+    # records any derivation in the Query Handoff ledger.
     return QueryItem(
         query_id=(
             f"{task.task_id}:recovery:parallel:1"
             if task.rewrite_evidence_recovery
             else f"{task.task_id}:parallel:1"
         ),
-        query=text[:500],
+        query=text,
         purpose="parallel source verification",
     ), tokens
 
@@ -1575,6 +1581,7 @@ def _execution_web_query(
                 query_id=f"{task.task_id}:web:1",
                 query=provider_query,
                 purpose="External Hypothesis verification query",
+            ).with_provider_audit(
                 original_query=(retrieval_query if truncated else ""),
                 provider_limit=(max_query_length if truncated else None),
                 truncation_applied=truncated,
@@ -1593,6 +1600,7 @@ def _execution_web_query(
                 query_id=f"{task.task_id}:planner:1",
                 query=provider_query,
                 purpose="Planner LLM selected Web query",
+            ).with_provider_audit(
                 original_query=(planner_value if truncated else ""),
                 provider_limit=(max_query_length if truncated else None),
                 truncation_applied=truncated,
@@ -1774,6 +1782,52 @@ def _metrics() -> dict[str, Any]:
         # can reference shared_batch_judge_ms without re-attributing the cost.
         "shared_batch_judge_ms": 0,
         "judge_timing_scope": "request_shared",
+    }
+
+
+def _structured_provisional_snapshot(
+    result: dict[str, Any],
+    *,
+    paragraph_id: str,
+    provider_row_limit: int | None = None,
+    preview_row_limit: int = 5,
+) -> dict[str, Any]:
+    """Build the internal Structured snapshot without dropping canonical rows.
+
+    ``provisional_results`` is the hand-off used by Judgment selection and the
+    Redis materializer.  It therefore must contain the complete result returned
+    by the provider.  Trace/UI previews are separate fields and may be bounded;
+    a preview must never replace the canonical rows used for persistence.
+    """
+
+    rows = [dict(row) if isinstance(row, dict) else row for row in (result.get("rows") or [])]
+    columns = [str(value) for value in (result.get("columns") or [])]
+    row_count = int(result.get("row_count") or len(rows))
+    # A provider/database limit is an explicit retrieval boundary, not an
+    # implicit projection.  Record it so audit consumers can distinguish a
+    # complete provider response from a result capped by configuration.
+    configured_limit = int(provider_row_limit or 0)
+    limit_reached = bool(configured_limit and len(rows) >= configured_limit)
+    preview_rows = rows[: max(0, int(preview_row_limit))]
+    result_summary = json.dumps(preview_rows, ensure_ascii=False, default=str)[:2000]
+    return {
+        **result,
+        "paragraph_id": paragraph_id,
+        # Canonical payload: consumed by structured selection/Redis.  Do not
+        # replace this with preview_rows or a character-bounded summary.
+        "rows": rows,
+        "columns": columns,
+        "row_count": row_count,
+        "canonical_row_count": len(rows),
+        "canonical_column_count": len(columns),
+        # Bounded observability projection: explicitly named and auditable.
+        "preview_rows": preview_rows,
+        "preview_row_count": len(preview_rows),
+        "preview_truncated": len(rows) > len(preview_rows),
+        "result_summary": result_summary,
+        "provider_row_limit": configured_limit or None,
+        "provider_limit_reached": limit_reached,
+        "provider_limit_reason": "STRUCTURED_MAX_ROWS" if limit_reached else None,
     }
 
 
@@ -2006,6 +2060,13 @@ class ParallelSourcesFlow:
                 "recognized_result_path": diagnostic.get("recognized_result_path"),
                 "direct_decision_source": "BOCHA_AI_SEARCH_UNIFIED_JUDGMENT",
                 "provider_http_status": diagnostic.get("http_status"),
+                # Raw, distinct provider URLs and deterministic normalization
+                # exclusions remain outside ``sources`` (so rejected URLs never
+                # reach Judgment) but travel with the internal bundle for the
+                # Candidate Ledger.
+                "provider_candidate_rows": list(
+                    diagnostic.get("provider_candidate_rows") or []
+                ),
             },
         }
 
@@ -2031,7 +2092,11 @@ class ParallelSourcesFlow:
                 "content": (row.content or "")[:1600],
                 "source_name": row.source_name,
             }
-            for row in candidates[: self.config.structured_max_candidates_per_task]
+            # Structured execution is already bounded by the selected tool's
+            # declared result contract. A second per-task projection here was
+            # invisible to Unified Judgment and recreated the old "first N"
+            # evidence funnel defect.
+            for row in candidates
         ]
         for bundle in bundles:
             metadata = dict(bundle.get("metadata") or {})
@@ -2206,15 +2271,22 @@ class ParallelSourcesFlow:
                 row = result.model_dump(mode="json") if hasattr(result, "model_dump") else dict(result)
                 if row.get("status") != "SUCCESS" or not row.get("structured_result_id"):
                     continue
-                rows = list(row.get("rows") or [])
-                result_summary = json.dumps(rows[:5], ensure_ascii=False, default=str)[:2000]
+                # Keep the complete provider result for Judgment selection and
+                # Redis materialization. Only the explicitly named preview is
+                # bounded for trace readability; it never replaces canonical
+                # persistence data.
+                snapshot = _structured_provisional_snapshot(
+                    row,
+                    paragraph_id=paragraph_id,
+                    provider_row_limit=int(
+                        getattr(self.config, "structured_max_rows", 0) or 0
+                    ),
+                )
                 metrics["provisional_results"].append(
                     {
-                        **row,
-                        "paragraph_id": paragraph_id,
+                        **snapshot,
                         "task_ids": list(row.get("target_task_ids") or []),
                         "redis_key": None,
-                        "result_summary": result_summary,
                     }
                 )
             paragraph_metrics = dict(value.get("metrics", {}))
@@ -2591,7 +2663,15 @@ class ParallelSourcesFlow:
         primary = getattr(provider, "primary", None) or provider
         ai = getattr(primary, "ai", None) or primary
         primary_name = str(getattr(ai, "provider_name", "")).casefold()
-        if "bocha_ai" not in primary_name:
+        # Production exposes ``bocha_ai_search`` after unwrapping the hybrid
+        # provider.  Injected provider seams used by offline replay may expose
+        # the hybrid endpoint directly (without a private ``.ai`` attribute).
+        # Reject unrelated Web fallbacks, but do not turn a configured Bocha AI
+        # seam into a fabricated "unavailable" result without calling it.
+        is_bocha_ai_route = "bocha_ai" in primary_name or (
+            "bocha" in primary_name and "hybrid" in primary_name
+        )
+        if not is_bocha_ai_route:
             return None, None, None
         return ai, None, None
 
@@ -3227,7 +3307,7 @@ class ParallelSourcesFlow:
             round_metrics = {
                 "query_variant_count": len(diagnostics_by_variant) + len(query_errors),
                 "query_variant_list": [
-                    item.model_dump(mode="json")
+                    item.provider_audit_record()
                     for item in queries
                     if item.query_id in diagnostics_by_variant
                     or item.query_id in query_errors
@@ -3854,7 +3934,11 @@ class ParallelSourcesFlow:
                 {
                     "query_id": f"{task.task_id}:gap-kb:{stable_json_hash(query_override)[:12]}",
                     "variant": "gap",
-                    "query": query_override[:500],
+                    # Bisheng's adapter declares no provider query-length
+                    # ceiling. Preserve the complete slot-specific query; any
+                    # future provider cap must carry original/limit/reason
+                    # metadata instead of silently slicing here.
+                    "query": " ".join(query_override.split()),
                 }
             ]
         self.metrics["kb_query_variants"]["count"] += len(query_variants)
@@ -5893,10 +5977,23 @@ class ParallelSourcesFlow:
             async def execute_gap_call(call):
                 query_text = str(call.arguments.get("query") or (plan.queries[0] if plan.queries else task.target_text))
                 if call.tool_family == "WEB":
+                    provider_query, truncated = bound_provider_query(
+                        query_text,
+                        max_length=self.config.web_query_max_length,
+                    )
                     query_item = QueryItem(
                         query_id=f"{task.task_id}:gap:{call.tool_call_id}",
-                        query=query_text,
+                        query=provider_query,
                         purpose=f"incremental evidence gap: {result.evidence_gap}",
+                    ).with_provider_audit(
+                        original_query=(query_text if truncated else ""),
+                        provider_limit=(
+                            self.config.web_query_max_length if truncated else None
+                        ),
+                        truncation_applied=truncated,
+                        truncation_reason=(
+                            "PROVIDER_QUERY_MAX_LENGTH" if truncated else ""
+                        ),
                     )
                     rows, errors = await self._web(task, query_item)
                     return call, rows, errors

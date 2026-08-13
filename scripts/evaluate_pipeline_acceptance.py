@@ -353,12 +353,51 @@ def evaluate_pipeline_state(state: Mapping[str, Any]) -> AcceptanceReport:
     # A retrieval attempt can legitimately return no source. Candidate/dispatch
     # ledger rows therefore also prove dispatch without pretending success.
     candidate_rows = _candidate_ledger(state)
+    ledger_urls_by_task: dict[str, set[str]] = {}
     for row in candidate_rows:
         candidate_task = str(
             row.get("task_id") or row.get("origin_task_id") or row.get("item_id") or ""
         )
         if candidate_task:
             dispatched_ids.add(candidate_task)
+            candidate_url = str(row.get("url") or "").strip()
+            if candidate_url:
+                ledger_urls_by_task.setdefault(candidate_task, set()).add(candidate_url)
+    for bundle in bundle_rows:
+        if not isinstance(bundle, Mapping):
+            continue
+        task_id = _task_id(bundle)
+        if not task_id:
+            continue
+        provider_urls = {
+            str(value).strip()
+            for value in list(bundle.get("source_urls") or [])
+            if str(value).strip()
+        }
+        provider_urls.update(
+            str(source.get("url") or "").strip()
+            for source in list(bundle.get("sources") or [])
+            if isinstance(source, Mapping) and str(source.get("url") or "").strip()
+        )
+        metadata = bundle.get("metadata") or {}
+        if isinstance(metadata, Mapping):
+            provider_urls.update(
+                str(source.get("url") or "").strip()
+                for source in list(metadata.get("provider_candidate_rows") or [])
+                if isinstance(source, Mapping)
+                and str(source.get("url") or "").strip()
+            )
+        missing_provider_urls = sorted(
+            provider_urls - ledger_urls_by_task.get(task_id, set())
+        )
+        if missing_provider_urls:
+            add(
+                "PROVIDER_CANDIDATE_URL_UNTRACKED",
+                "provider-returned URLs are missing from Candidate Ledger: "
+                f"{missing_provider_urls}",
+                paragraph_id=str(bundle.get("paragraph_id") or ""),
+                item_id=task_id,
+            )
     query_handoff_rows = _diagnostic_rows(
         state,
         retrieval_diagnostics,

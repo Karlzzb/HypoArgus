@@ -1874,8 +1874,8 @@ def _typed_evidence_claims(contract: dict[str, object]) -> list[EvidenceClaim]:
             except ValueError:
                 continue
 
-        def first(name: str) -> str:
-            value = raw.get(name)
+        def first(raw_row: dict[str, object], name: str) -> str:
+            value = raw_row.get(name)
             if isinstance(value, list):
                 return str(value[0]) if value else ""
             return str(value or "")
@@ -1902,12 +1902,12 @@ def _typed_evidence_claims(contract: dict[str, object]) -> list[EvidenceClaim]:
                 value=str(raw.get("value") or atomic["value"]),
                 unit=str(raw.get("unit") or atomic["unit"]),
                 authority_type=str(raw.get("authority_type") or "OTHER"),
-                education_level=first("education_level"),
-                region=first("region"),
-                institution_type=first("institution_type"),
-                entity_scope=str(raw.get("entity_scope") or first("institution_type")),
+                education_level=first(raw, "education_level"),
+                region=first(raw, "region"),
+                institution_type=first(raw, "institution_type"),
+                entity_scope=str(raw.get("entity_scope") or first(raw, "institution_type")),
                 professional_scope=str(raw.get("professional_field") or ""),
-                time_scope=first("time_scope") or "UNKNOWN",
+                time_scope=first(raw, "time_scope") or "UNKNOWN",
                 normative_strength=(
                     "MUST"
                     if any(x in str(raw.get("claim") or "") for x in ("必须", "应当", "不得"))
@@ -2006,6 +2006,95 @@ def _most_relevant_claims(
         scored.append((claim, score))
     best = max((score for _, score in scored), default=0)
     return [claim for claim, score in scored if best > 0 and score == best]
+
+
+def _select_action_claims(
+    target: str,
+    claims: list[EvidenceClaim],
+    *,
+    evidence_requirement: str = "",
+    target_fact_atoms: list[str] | tuple[str, ...] = (),
+) -> tuple[list[EvidenceClaim], dict[str, object]]:
+    """Select every evidence Claim needed by one executable Action.
+
+    ``_most_relevant_claims`` intentionally returns only the highest-scoring
+    Claims because it is also used to classify the task-level evidence
+    outcome.  Action authorization has a different obligation: a compound
+    target must retain one (or more) Claims for *each* covered fact atom.  The
+    old ``direct_*[:1]`` projection silently discarded the other atoms.  This
+    helper therefore performs a small, deterministic coverage pass over the
+    original admission-filtered candidates and emits an audit record.
+    """
+
+    available = list(dict.fromkeys(claim.claim_id for claim in claims if claim.claim_id))
+    atoms = list(
+        dict.fromkeys(
+            str(value).strip()
+            for value in target_fact_atoms
+            if str(value).strip()
+        )
+    )
+    units = atoms or [target.strip()]
+    selected_ids: list[str] = []
+    covered: list[str] = []
+    uncovered: list[str] = []
+
+    if atoms:
+        strategy = "FACT_ATOM_COVERAGE"
+        for unit in units:
+            scored = [
+                (claim, _claim_target_relevance(unit, claim))
+                for claim in claims
+            ]
+            best = max((score for _, score in scored), default=0)
+            winners = [claim for claim, score in scored if best > 0 and score == best]
+            if winners:
+                covered.append(unit)
+                for claim in winners:
+                    if claim.claim_id and claim.claim_id not in selected_ids:
+                        selected_ids.append(claim.claim_id)
+            else:
+                uncovered.append(unit)
+        # If atom extraction produced no usable match, do not authorize an
+        # unrelated lower-quality Claim merely because it exists.  This is a
+        # fail-closed path and is explicitly visible in the audit below.
+    else:
+        strategy = "TARGET_TOP_SCORE_ALL_TIES"
+        winners = _most_relevant_claims(
+            target,
+            claims,
+            evidence_requirement=evidence_requirement,
+        )
+        for claim in winners:
+            if claim.claim_id and claim.claim_id not in selected_ids:
+                selected_ids.append(claim.claim_id)
+        if winners:
+            covered.append(target.strip())
+        else:
+            uncovered.append(target.strip())
+
+    selected = [claim for claim in claims if claim.claim_id in set(selected_ids)]
+    omitted = [claim_id for claim_id in available if claim_id not in set(selected_ids)]
+    omission_reasons = {
+        claim_id: (
+            "NO_TARGET_COVERAGE"
+            if uncovered and not selected_ids
+            else "LOWER_RELEVANCE_OR_NOT_REQUIRED"
+        )
+        for claim_id in omitted
+    }
+    audit: dict[str, object] = {
+        "available_claim_ids": available,
+        "selected_claim_ids": [claim.claim_id for claim in selected],
+        "omitted_claim_ids": omitted,
+        "omission_reasons": omission_reasons,
+        "target_fact_atoms": atoms,
+        "covered_target_fact_atoms": covered,
+        "uncovered_target_fact_atoms": uncovered,
+        "selection_strategy": strategy,
+        "fail_closed": bool(uncovered and not selected_ids),
+    }
+    return selected, audit
 
 
 def _task_evidence_outcome(
@@ -2356,6 +2445,8 @@ def _judgment_actions(
     external_tasks: list[Hypothesis],
     evidence_claims_by_task: dict[str, list[EvidenceClaim]],
     outcomes: dict[str, EvidenceOutcome],
+    *,
+    selection_audits: dict[str, dict[str, object]] | None = None,
 ) -> list[RewriteActionContract]:
     actions = _internal_actions(paragraph, internal_claims)
     for task in external_tasks:
@@ -2378,16 +2469,18 @@ def _judgment_actions(
             if claim.admission
             in {EvidenceClaimAdmission.WRITABLE, EvidenceClaimAdmission.SUPPORT_ONLY}
         ]
-        direct_writable = _most_relevant_claims(
-            target,
-            writable,
-            evidence_requirement=task.evidence_requirement,
+        target_fact_atoms = list(
+            dict.fromkeys(
+                str(value).strip()
+                for value in (
+                    list(getattr(task.contract, "target_fact_atoms", []))
+                    if task.contract is not None
+                    else []
+                )
+                if str(value).strip()
+            )
         )
-        direct_usable = _most_relevant_claims(
-            target,
-            usable,
-            evidence_requirement=task.evidence_requirement,
-        )
+        selected_audit: dict[str, object] = {}
         forced_document_patch: bool | None = None
         diagnosis_valid = bool(
             task.contract is not None
@@ -2402,26 +2495,56 @@ def _judgment_actions(
                 else RewriteActionType.STRENGTHEN_WITH_EVIDENCE
             )
             expected = "依据准入的原子证据修正目标事实，不复制来源页文或新增未证实细节"
-            selected = [claim.claim_id for claim in direct_writable[:1]]
+            selected_claims, selected_audit = _select_action_claims(
+                target,
+                writable,
+                evidence_requirement=task.evidence_requirement,
+                target_fact_atoms=target_fact_atoms,
+            )
+            selected = [claim.claim_id for claim in selected_claims]
         elif outcome is EvidenceOutcome.REFUTES_HYPOTHESIS:
             action_type = RewriteActionType.PRESERVE_ORIGINAL_AGAINST_HYPOTHESIS
             expected = "撤回该修订假设，保留原文事实并删除与反证冲突的外部归因"
-            selected = [claim.claim_id for claim in direct_usable[:1]]
+            selected_claims, selected_audit = _select_action_claims(
+                target,
+                usable,
+                evidence_requirement=task.evidence_requirement,
+                target_fact_atoms=target_fact_atoms,
+            )
+            selected = [claim.claim_id for claim in selected_claims]
         elif outcome is EvidenceOutcome.SUPPORTS_ORIGINAL:
             action_type = RewriteActionType.STRENGTHEN_WITH_EVIDENCE
             expected = "保持原文结论，只补充与目标直接相关且可归因的简洁证据语境"
-            selected = [claim.claim_id for claim in direct_usable[:1]]
+            selected_claims, selected_audit = _select_action_claims(
+                target,
+                usable,
+                evidence_requirement=task.evidence_requirement,
+                target_fact_atoms=target_fact_atoms,
+            )
+            selected = [claim.claim_id for claim in selected_claims]
         elif outcome is EvidenceOutcome.ORIGINAL_ALREADY_STRICTER:
             action_type = RewriteActionType.PRESERVE_VALUE_WITH_EVIDENCE_CONTEXT
             expected = "保留原文更严格的数值要求；仅说明外部材料是较低基线，不得下调原值"
-            selected = [claim.claim_id for claim in direct_usable[:1]]
+            selected_claims, selected_audit = _select_action_claims(
+                target,
+                usable,
+                evidence_requirement=task.evidence_requirement,
+                target_fact_atoms=target_fact_atoms,
+            )
+            selected = [claim.claim_id for claim in selected_claims]
         elif outcome is EvidenceOutcome.PARTIALLY_SUPPORTS:
             action_type = RewriteActionType.NARROW_CLAIM
             expected = "将目标表述收窄到证据实际支持的主体、范围和条件，并保留未决边界"
             # A partial outcome authorises only the target-relevant writable
             # atom. Reference-only/rejected claims may explain the boundary,
             # but must never become the source of a正文 mutation.
-            selected = [claim.claim_id for claim in direct_writable[:1]]
+            selected_claims, selected_audit = _select_action_claims(
+                target,
+                writable,
+                evidence_requirement=task.evidence_requirement,
+                target_fact_atoms=target_fact_atoms,
+            )
+            selected = [claim.claim_id for claim in selected_claims]
         elif outcome is EvidenceOutcome.SCOPE_MISMATCH:
             problem_atoms = {
                 str(getattr(atom, "value", atom)).upper()
@@ -2469,7 +2592,13 @@ def _judgment_actions(
                 "仅用原文事实重述目标句，去除没有原文依据的绝对化或外部归因；"
                 "正文不得提及检索、证据不足、来源或待核验"
             )
-            selected = [claim.claim_id for claim in direct_usable[:1]]
+            selected_claims, selected_audit = _select_action_claims(
+                target,
+                usable,
+                evidence_requirement=task.evidence_requirement,
+                target_fact_atoms=target_fact_atoms,
+            )
+            selected = [claim.claim_id for claim in selected_claims]
         else:
             action_type = RewriteActionType.QUALIFY_UNSUPPORTED_ASSERTION
             expected = (
@@ -2480,6 +2609,8 @@ def _judgment_actions(
         selected_claims = [
             claim for claim in task_claims if claim.claim_id in set(selected)
         ]
+        if selection_audits is not None and selected_audit:
+            selection_audits[task_id] = selected_audit
         # Evidence sufficiency selects the direction and authorises external
         # atoms; it does not erase an independently admitted document defect.
         # When evidence is inconclusive/mismatched, execute only the bounded
@@ -3801,12 +3932,14 @@ def _legacy_judge_paragraphs_non_authoritative(
             if tasks
             else EvidenceOutcome.NO_ADMISSIBLE_DIRECT_CLAIM
         )
+        external_claim_selection_audit: dict[str, dict[str, object]] = {}
         actions = _judgment_actions(
             paragraph,
             claims,
             tasks,
             evidence_claims_by_task,
             task_outcomes,
+            selection_audits=external_claim_selection_audit,
         )
         writable_claim_ids = {
             claim.claim_id
@@ -3976,9 +4109,6 @@ def _legacy_judge_paragraphs_non_authoritative(
                 f"{action.action_type.value}: 对“{action.target_text}”执行“{action.expected_change}”"
                 for action in mutating_actions
             )
-            action_summary = "、".join(
-                dict.fromkeys(action.action_type.value for action in mutating_actions)
-            )
             (
                 diagnosis_title,
                 diagnosis_content,
@@ -4011,6 +4141,9 @@ def _legacy_judge_paragraphs_non_authoritative(
             task_id: outcome.value for task_id, outcome in task_outcomes.items()
         }
         decision_metadata["external_task_scope_contracts"] = task_scope_contracts
+        decision_metadata["external_claim_selection_audit"] = (
+            external_claim_selection_audit
+        )
         decision_metadata["external_task_outcome_count"] = len(task_outcomes)
         decision_metadata["external_task_action_count"] = len(all_external_actions)
         decision_metadata["external_task_applied_or_planned_count"] = len(

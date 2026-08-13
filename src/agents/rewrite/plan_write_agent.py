@@ -36,11 +36,10 @@ from domain import (
     RewriteActionOrigin,
     RewriteActionType,
     RewriteExecutionKind,
-    SemanticAcceptancePredicate,
-    SemanticMateriality,
     RewriteMode,
     RewritePolicy,
     SemanticPredicateType,
+    SemanticRevisionContract,
     SemanticRevisionExecution,
     SemanticRevisionVerification,
     SemanticVerificationStatus,
@@ -1028,8 +1027,20 @@ def _failed_metadata(
     reasons: list[str],
     hypothesis_ids: list[str],
     *,
-    semantic_contract: object | None = None,
+    semantic_contract: SemanticRevisionContract | None = None,
 ) -> RewriteMetadata:
+    contract = semantic_contract or decision.semantic_contract
+    execution = contract.execution if contract is not None else SemanticRevisionExecution()
+    verification = (
+        contract.verification if contract is not None else SemanticRevisionVerification()
+    )
+    applied_action_ids = list(
+        dict.fromkeys(
+            str(row.get("action_id") or "")
+            for row in execution.action_materializations
+            if row.get("action_id")
+        )
+    )
     return RewriteMetadata(
         paragraph_id=paragraph.paragraph_id,
         rewrite_type=(
@@ -1041,6 +1052,14 @@ def _failed_metadata(
         diagnosis_content=decision.diagnosis_content,
         revision_reason_plan=decision.revision_reason_plan,
         revision_basis=decision.revision_basis,
+        applied_action_ids=applied_action_ids,
+        uncompleted_action_ids=[
+            action_id
+            for action_id, passed in verification.verified_action_results.items()
+            if not passed
+        ],
+        action_materializations=list(execution.action_materializations),
+        claim_materializations=list(execution.claim_materializations),
         validation_route=ValidationRoute.HARD_ERROR,
         initial_validation_route=ValidationRoute.HARD_ERROR,
         repair_reason_codes=list(reasons),
@@ -1054,193 +1073,60 @@ def _failed_metadata(
         rewrite_policy=_policy(decision.rewrite_type),
         rewrite_execution_kind=RewriteExecutionKind.PRESERVE_EXACT,
         direct_decision_source="PLAN_WRITE_REWRITE",
-        semantic_contract=semantic_contract or decision.semantic_contract,
+        semantic_contract=contract,
+        actual_diff_atoms=list(execution.actual_diff_atoms),
+        citation_materializations=list(execution.citation_materializations),
     )
 
 
-def _predicate_satisfied(
-    predicate: SemanticAcceptancePredicate,
-    *,
-    original: str,
-    final_text: str,
-    execution: SemanticRevisionExecution,
+def _failure_contract(
+    paragraph: ParagraphRecord,
     decision: ParagraphJudgmentDecision,
-    unplanned_diff_atoms: list[dict[str, object]],
-) -> bool:
-    """Evaluate one canonical predicate from the applied Plan/Write execution.
+    reasons: list[str],
+    *,
+    plan: RewritePlanEnvelope | None = None,
+    written: RewriteWriteEnvelope | None = None,
+    sources: list[Source] | None = None,
+) -> SemanticRevisionContract | None:
+    """Persist execution and an explicit failed Verification for every rejection."""
 
-    The Plan+Write path emits a full paragraph instead of semantic span patches,
-    so it cannot reuse the patch executor's declarations as proof.  These checks
-    deliberately inspect only the immutable original, the actual final text and
-    Python-derived materialization records.
-    """
-
-    kind = predicate.predicate_type
-    if kind is SemanticPredicateType.EXACT_REPLACEMENT:
-        return bool(
-            predicate.old_text
-            and predicate.new_text
-            and predicate.old_text in original
-            and predicate.old_text not in final_text
-            and predicate.new_text in final_text
-            and any(
-                predicate.action_id in set(row.get("action_ids") or [])
-                and predicate.old_text in str(row.get("before_text") or "")
-                and predicate.new_text in str(row.get("after_text") or "")
-                for row in execution.actual_diff_atoms
-            )
-        )
-    if kind is SemanticPredicateType.OLD_TEXT_ABSENT:
-        return bool(predicate.old_text and predicate.old_text not in final_text)
-    if kind is SemanticPredicateType.NEW_TEXT_PRESENT:
-        return bool(predicate.new_text and predicate.new_text in final_text)
-    if kind is SemanticPredicateType.COUNT_EQUALS:
-        return bool(
-            predicate.old_text
-            and predicate.expected_count is not None
-            and final_text.count(predicate.old_text) == predicate.expected_count
-        )
-    if kind is SemanticPredicateType.NUMERIC_SUM_EQUALS:
-        try:
-            expected = float(predicate.expected_value)
-            components = [float(value) for value in predicate.component_values]
-        except (TypeError, ValueError):
-            return False
-        if not predicate.unit or not components or abs(sum(components) - expected) > 1e-9:
-            return False
-        final_values = [
-            match.group(1)
-            for match in re.finditer(
-                rf"(\d+(?:\.\d+)?)\s*{re.escape(predicate.unit)}",
-                final_text,
-                re.I,
-            )
-        ]
-        return bool(
-            predicate.expected_value in final_values
-            and all(
-                final_values.count(value) >= predicate.component_values.count(value)
-                for value in set(predicate.component_values)
-            )
-        )
-    if kind is SemanticPredicateType.FACT_ATOM_PRESERVED:
-        atom = predicate.old_text or predicate.expected_value
-        return bool(atom and atom in final_text)
-    if kind is SemanticPredicateType.FACT_ATOM_ADDED_WITH_CLAIM:
-        atom = predicate.new_text or predicate.expected_value
-        return bool(
-            atom
-            and atom not in original
-            and atom in final_text
-            and predicate.claim_id
-            and any(
-                row.get("claim_id") == predicate.claim_id
-                for row in execution.claim_materializations
-            )
-        )
-    if kind is SemanticPredicateType.FACT_ATOM_REMOVED_WITH_AUTHORIZATION:
-        atom = predicate.old_text or predicate.expected_value
-        return bool(
-            atom
-            and atom in original
-            and atom not in final_text
-            and predicate.action_id
-            and any(
-                predicate.action_id in set(row.get("action_ids") or [])
-                for row in execution.actual_diff_atoms
-            )
-        )
-    if kind is SemanticPredicateType.CLAIM_MATERIALIZED:
-        if predicate.claim_id:
-            return any(
-                row.get("claim_id") == predicate.claim_id
-                and bool(str(row.get("materialized_text") or "").strip())
-                for row in execution.claim_materializations
-            )
-        action = next(
-            (
-                item
-                for item in (
-                    decision.semantic_contract.plan.ordered_actions
-                    if decision.semantic_contract is not None
-                    else []
-                )
-                if item.action_id == predicate.action_id
-            ),
-            None,
-        )
-        selected = set(action.selected_claim_ids if action is not None else [])
-        return bool(
-            selected
-            and any(
-                row.get("claim_id") in selected
-                and bool(str(row.get("materialized_text") or "").strip())
-                for row in execution.claim_materializations
-            )
-        )
-    if kind is SemanticPredicateType.MINIMUM_MATERIALITY:
-        return any(
-            predicate.action_id in set(row.get("action_ids") or [])
-            and (
-                _canonical_text(str(row.get("before_text") or ""))
-                != _canonical_text(str(row.get("after_text") or ""))
-            )
-            for row in execution.actual_diff_atoms
-        )
-    if kind is SemanticPredicateType.EXISTING_RELATION_LINKED:
-        return bool(
-            predicate.required_atoms
-            and any(
-                predicate.action_id in set(row.get("action_ids") or [])
-                and all(
-                    atom in str(row.get("after_text") or "")
-                    for atom in predicate.required_atoms
-                )
-                and not all(
-                    atom in str(row.get("before_text") or "")
-                    for atom in predicate.required_atoms
-                )
-                for row in execution.actual_diff_atoms
-            )
-        )
-    if kind is SemanticPredicateType.NO_UNPLANNED_DIFF:
-        return not unplanned_diff_atoms
-    if kind is SemanticPredicateType.STRUCTURE_PRESERVED:
-        return _structure_preserved(original, final_text)
-    if kind is SemanticPredicateType.NORMATIVE_STRENGTH_PRESERVED:
-        return _normative_strength_preserved(original, final_text)
-    return False
-
-
-_NORMATIVE_STRENGTH_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
-    (5, re.compile(r"(?:方可|必须|务必|严禁|不得|禁止|须|must|shall|required)", re.I)),
-    (4, re.compile(r"(?:应当|应予)", re.I)),
-    (3, re.compile(r"(?<!一般)(?<!原则上)应(?:当)?|should", re.I)),
-    (2, re.compile(r"(?:一般应|原则上应|通常应)", re.I)),
-    (1, re.compile(r"(?:可以|可予|可申请|may|can)", re.I)),
-    (0, re.compile(r"(?:建议|鼓励|宜|recommended|encouraged)", re.I)),
-)
-
-
-def _normative_strength_preserved(original: str, proposal: str) -> bool:
-    original_strengths = [
-        rank for rank, pattern in _NORMATIVE_STRENGTH_PATTERNS if pattern.search(original)
-    ]
-    proposal_strengths = [
-        rank for rank, pattern in _NORMATIVE_STRENGTH_PATTERNS if pattern.search(proposal)
-    ]
-    return not original_strengths or bool(
-        proposal_strengths and max(proposal_strengths) >= max(original_strengths)
+    contract = decision.semantic_contract
+    if contract is None:
+        return None
+    execution = SemanticRevisionExecution()
+    verification = SemanticRevisionVerification(
+        final_status=SemanticVerificationStatus.HARD_ERROR,
+        failure_reasons=list(dict.fromkeys(reasons)),
     )
-
-
-def _structure_preserved(original: str, proposal: str) -> bool:
-    original_heading = _heading_line(original)
-    if original_heading and original_heading not in proposal:
-        return False
-    if "<table" in original.casefold():
-        return _html_structure_signature(original) == _html_structure_signature(proposal)
-    return True
+    if plan is not None and written is not None:
+        materialization = _materialize_execution(
+            paragraph,
+            decision,
+            plan,
+            written,
+            list(sources or []),
+        )
+        execution = materialization[0]
+        derived = materialization[1]
+        verification = derived.model_copy(
+            update={
+                "final_status": (
+                    derived.final_status
+                    if derived.final_status
+                    not in {
+                        SemanticVerificationStatus.ACCEPT,
+                        SemanticVerificationStatus.ACCEPT_WITH_WARNING,
+                    }
+                    else SemanticVerificationStatus.REPAIR_REWRITE
+                ),
+                "failure_reasons": list(
+                    dict.fromkeys([*derived.failure_reasons, *reasons])
+                ),
+            }
+        )
+    return contract.model_copy(
+        update={"execution": execution, "verification": verification}
+    )
 
 
 def _verify_execution(
@@ -1248,153 +1134,16 @@ def _verify_execution(
     decision: ParagraphJudgmentDecision,
     execution: SemanticRevisionExecution,
 ) -> SemanticRevisionVerification:
-    """Derive the canonical Verification without trusting model self-reports."""
+    """Run the same canonical Contract verifier used by semantic-patch Rewrite."""
 
-    contract = decision.semantic_contract
-    if contract is None:
-        return SemanticRevisionVerification(
-            final_status=SemanticVerificationStatus.HARD_ERROR,
-            failure_reasons=["SEMANTIC_CONTRACT_REQUIRED"],
-        )
-    plan = contract.plan
-    original = paragraph.original_content
-    final_text = execution.actual_final_text
-    action_by_id = {action.action_id: action for action in plan.ordered_actions}
-    diff_action_ids = {
-        str(action_id)
-        for row in execution.actual_diff_atoms
-        for action_id in row.get("action_ids") or []
-        if action_id
-    }
-    unplanned_diff_atoms = [
-        dict(row)
-        for row in execution.actual_diff_atoms
-        if not row.get("action_ids")
-        or set(str(value) for value in row.get("action_ids") or []) - set(action_by_id)
-    ]
+    # Local import avoids a module cycle: ``agents.rewrite.agent`` selects this
+    # Plan+Write executor dynamically at runtime.
+    from agents.rewrite.agent import _verify_semantic_contract
 
-    action_results: dict[str, bool] = {}
-    failures: list[str] = []
-    for action in plan.ordered_actions:
-        predicates = plan.action_acceptance_predicates.get(action.action_id, [])
-        passed = bool(predicates) and all(
-            _predicate_satisfied(
-                predicate,
-                original=original,
-                final_text=final_text,
-                execution=execution,
-                decision=decision,
-                unplanned_diff_atoms=unplanned_diff_atoms,
-            )
-            for predicate in predicates
-        )
-        if action.document_patch_required and action.action_id not in diff_action_ids:
-            passed = False
-        action_results[action.action_id] = passed
-        if not passed:
-            failures.append(f"ACTION_PREDICATE_FAILED:{action.action_id}")
-
-    required_results = [
-        _predicate_satisfied(
-            predicate,
-            original=original,
-            final_text=final_text,
-            execution=execution,
-            decision=decision,
-            unplanned_diff_atoms=unplanned_diff_atoms,
-        )
-        for predicate in plan.required_effects
-    ]
-    all_required = bool(required_results) and all(required_results)
-    if not all_required:
-        failures.append("REQUIRED_EFFECT_MISSING")
-
-    forbidden_absent = all(
-        not value.strip()
-        or value not in final_text
-        or value in original
-        for value in plan.forbidden_effects
-    )
-    if not forbidden_absent:
-        failures.append("FORBIDDEN_EFFECT_PRESENT")
-    preserved = all(atom in final_text for atom in plan.preserved_fact_atoms)
-    if not preserved:
-        failures.append("PRESERVED_FACT_ATOM_CHANGED")
-    structure_preserved = _structure_preserved(original, final_text)
-    if not structure_preserved:
-        failures.append("STRUCTURE_NOT_PRESERVED")
-    if unplanned_diff_atoms:
-        failures.append("UNPLANNED_DIFF")
-
-    actual_diff_exists = bool(
-        original != final_text
-        and any(
-            _canonical_text(str(row.get("before_text") or ""))
-            != _canonical_text(str(row.get("after_text") or ""))
-            for row in execution.actual_diff_atoms
-        )
-    )
-    if plan.materiality_requirement is SemanticMateriality.PRESERVATION_ONLY:
-        materiality = not actual_diff_exists and all(action_results.values())
-    else:
-        materiality = actual_diff_exists and all(action_results.values())
-    if not materiality:
-        failures.append("MATERIALITY_NOT_SATISFIED")
-
-    citation_keys = {
-        (
-            str(row.get("claim_id") or ""),
-            str(row.get("source_id") or ""),
-            str(row.get("span_id") or ""),
-        )
-        for row in execution.citation_materializations
-    }
-    obligations_by_action: dict[str, list[tuple[str, str, str]]] = {}
-    for obligation in plan.citation_obligations:
-        obligations_by_action.setdefault(obligation.action_id, []).append(
-            (obligation.claim_id, obligation.source_id, obligation.span_id)
-        )
-    citation_grounded = all(
-        any(candidate in citation_keys for candidate in candidates)
-        for candidates in obligations_by_action.values()
-    )
-    if plan.citation_obligations and not citation_grounded:
-        failures.append("CITATION_OBLIGATION_NOT_MATERIALIZED")
-
-    diagnosis_results = {
-        diagnosis_id: all(
-            action_results.get(action.action_id, False)
-            for index, action in enumerate(plan.ordered_actions)
-            if action.origin_type is not RewriteActionOrigin.PROTECTION
-            and (
-                action.origin_task_id == diagnosis_id
-                or (
-                    not action.origin_task_id
-                    and f"diagnosis-{plan.paragraph_id}-{index}" == diagnosis_id
-                )
-            )
-        )
-        for diagnosis_id in plan.diagnosis_ids
-    }
-    if diagnosis_results and not all(diagnosis_results.values()):
-        failures.append("DIAGNOSIS_NOT_SATISFIED")
-    failures = list(dict.fromkeys(failures))
-    return SemanticRevisionVerification(
-        verified_action_results=action_results,
-        diagnosis_satisfied_by_id=diagnosis_results,
-        all_required_effects_present=all_required,
-        all_forbidden_effects_absent=forbidden_absent,
-        all_preserved_atoms_preserved=preserved,
-        materiality_satisfied=materiality,
-        citation_grounded=citation_grounded,
-        unplanned_diff_atoms=unplanned_diff_atoms,
-        structure_preserved=structure_preserved,
-        final_status=(
-            SemanticVerificationStatus.ACCEPT
-            if not failures
-            else SemanticVerificationStatus.REPAIR_REWRITE
-        ),
-        failure_reasons=failures,
+    return _verify_semantic_contract(
+        paragraph.original_content,
+        decision,
+        execution,
     )
 
 
@@ -1452,12 +1201,35 @@ def _materialize_execution(
     action_materializations = []
     for action_id in action_ids:
         owned = [row for row in diff_atoms if action_id in row.get("action_ids", [])]
+        exact = next(
+            (
+                predicate
+                for predicate in decision.semantic_contract.plan.action_acceptance_predicates.get(
+                    action_id, []
+                )
+                if predicate.predicate_type is SemanticPredicateType.EXACT_REPLACEMENT
+                and predicate.old_text
+                and predicate.new_text
+                and predicate.old_text in paragraph.original_content
+                and predicate.old_text not in written.proposed_text
+                and predicate.new_text in written.proposed_text
+            ),
+            None,
+        )
         action_materializations.append(
             {
                 "action_id": action_id,
                 "materialization_kind": "APPLIED",
-                "before_text": "".join(str(row["before_text"]) for row in owned),
-                "after_text": "".join(str(row["after_text"]) for row in owned),
+                "before_text": (
+                    exact.old_text
+                    if exact is not None
+                    else "".join(str(row["before_text"]) for row in owned)
+                ),
+                "after_text": (
+                    exact.new_text
+                    if exact is not None
+                    else "".join(str(row["after_text"]) for row in owned)
+                ),
             }
         )
     claim_materializations = []
@@ -1943,8 +1715,26 @@ def rewrite_paragraphs_plan_write(
                 diagnostics["plan_gate_failure_count"] = int(diagnostics["plan_gate_failure_count"]) + 1
             else:
                 diagnostics["write_gate_failure_count"] = int(diagnostics["write_gate_failure_count"]) + 1
+            failed_contract = _failure_contract(
+                paragraph,
+                decision,
+                reasons,
+                plan=(
+                    plan_value
+                    if isinstance(plan_value, RewritePlanEnvelope)
+                    else None
+                ),
+                written=(
+                    written if isinstance(written, RewriteWriteEnvelope) else None
+                ),
+                sources=sources,
+            )
             outcome.rewrite_metadata[paragraph_id] = _failed_metadata(
-                paragraph, decision, reasons, hypotheses
+                paragraph,
+                decision,
+                reasons,
+                hypotheses,
+                semantic_contract=failed_contract,
             )
             outcome.rewrite_route[paragraph_id] = ValidationRoute.HARD_ERROR.value
             outcome.validation_route[paragraph_id] = ValidationRoute.HARD_ERROR.value
@@ -1959,8 +1749,74 @@ def rewrite_paragraphs_plan_write(
         written = result["written"]
         assert isinstance(plan, RewritePlanEnvelope)
         assert isinstance(written, RewriteWriteEnvelope)
+        materialization = _materialize_execution(
+            paragraph, decision, plan, written, sources
+        )
+        execution, verification = materialization[:2]
+        if verification.final_status not in {
+            SemanticVerificationStatus.ACCEPT,
+            SemanticVerificationStatus.ACCEPT_WITH_WARNING,
+        }:
+            reasons = list(verification.failure_reasons) or [
+                "SEMANTIC_VERIFICATION_FAILED"
+            ]
+            failed_contract = decision.semantic_contract.model_copy(
+                update={"execution": execution, "verification": verification}
+            )
+            diagnostics["failed_revision_count"] = int(
+                diagnostics["failed_revision_count"]
+            ) + 1
+            diagnostics["rewrite_validation_rejection_count"] = int(
+                diagnostics["rewrite_validation_rejection_count"]
+            ) + 1
+            diagnostics["final_hard_error_count"] = int(
+                diagnostics["final_hard_error_count"]
+            ) + 1
+            diagnostics["write_gate_failure_count"] = int(
+                diagnostics["write_gate_failure_count"]
+            ) + 1
+            samples = list(diagnostics.get("semantic_verification_failure_samples") or [])
+            samples.append(
+                {
+                    "paragraph_id": paragraph_id,
+                    "final_status": verification.final_status.value,
+                    "failure_reasons": reasons,
+                    "verified_action_results": dict(
+                        verification.verified_action_results
+                    ),
+                }
+            )
+            diagnostics["semantic_verification_failure_samples"] = samples[:10]
+            outcome.rewrite_metadata[paragraph_id] = _failed_metadata(
+                paragraph,
+                decision,
+                reasons,
+                hypotheses,
+                semantic_contract=failed_contract,
+            )
+            outcome.rewrite_route[paragraph_id] = ValidationRoute.HARD_ERROR.value
+            outcome.validation_route[paragraph_id] = ValidationRoute.HARD_ERROR.value
+            outcome.repair_reason_codes[paragraph_id] = reasons
+            outcome.repair_action_ids[paragraph_id] = [
+                action.action_id
+                for action in decision.actions
+                if action.document_patch_required
+            ]
+            outcome.repair_origin_task_ids[paragraph_id] = list(
+                decision.external_task_ids
+            )
+            outcome.errors.append(
+                f"[plan_write] {paragraph_id}: {','.join(reasons)}"
+            )
+            continue
         metadata = _success_metadata(
-            paragraph, decision, plan, written, sources, hypotheses
+            paragraph,
+            decision,
+            plan,
+            written,
+            sources,
+            hypotheses,
+            materialization=materialization,
         )
         outcome.proposed_rewrites[paragraph_id] = written.proposed_text.strip()
         outcome.rewrite_metadata[paragraph_id] = metadata

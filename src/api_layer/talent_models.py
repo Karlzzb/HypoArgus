@@ -156,6 +156,22 @@ class DiagnosisItem(BaseModel):
     revision_id: str | None = None
 
 
+class RevisionChange(BaseModel):
+    """One user-visible change copied from ``paragraph_rewrite-plan``.
+
+    ``source_ids`` contains only the evidence explicitly bound by this Plan
+    entry.  Candidate sources that were merely retrieved are not revisions.
+    """
+
+    original_span: str
+    proposed_span: str
+    defect: str = ""
+    action: str = ""
+    evidence_kind: str = ""
+    delta_fact: str = ""
+    source_ids: list[str] = Field(default_factory=list)
+
+
 class RevisionSuggestion(BaseModel):
     revision_id: str
     section_id: str | None = None
@@ -171,6 +187,7 @@ class RevisionSuggestion(BaseModel):
     source_ids: list[str] = Field(default_factory=list)
     related_source_ids: list[str] = Field(default_factory=list)
     structured_result_ids: list[str] = Field(default_factory=list)
+    changes: list[RevisionChange] = Field(default_factory=list)
 
 
 class EvidenceSource(BaseModel):
@@ -424,6 +441,7 @@ __all__ = [
     "ResultSummary",
     "ResultWarning",
     "RevisionAction",
+    "RevisionChange",
     "RevisionJobResult",
     "RevisionJobStatus",
     "RevisionJobStatusResponse",

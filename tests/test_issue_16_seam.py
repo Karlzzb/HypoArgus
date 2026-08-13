@@ -107,41 +107,22 @@ def test_no_deterministic_safe_fallback():
     assert not hasattr(agent, "_build_deterministic_fallback")
 
 
-def test_validate_rewrite_map_function_exists():
-    """Verify the consolidated map validator exists."""
-    from agents.rewrite.agent import _validate_rewrite_map
+def test_issue35_plan_write_gates_removed():
+    """issue #35：plan/write 质量门与防幻觉 helper 已删除，不再存在于 rewrite agent。
 
-    assert callable(_validate_rewrite_map)
+    门后移到 prompt 契约层（空 allowed set 用 NO_EVIDENCE 指令变体、
+    ``bound_evidence_id=None`` 不序列化），legacy 循环只剩 provider 失败 /
+    空输出重试；以下符号必须保持不存在。
+    """
+    from agents.rewrite import agent
 
-
-def test_entry_is_trivial_helper_exists():
-    """Verify trivial-entry detector exists."""
-    from agents.rewrite.agent import _entry_is_trivial
-
-    assert callable(_entry_is_trivial)
-
-    # Test trivial detection
-    trivial = RewriteMapEntry(
-        original_span="unchanged",
-        defect="none",
-        action="keep",
-        evidence_kind=RewriteMapEvidenceKind.EXTERNAL_CITATION,
-        bound_evidence_id="id_1",
-        delta_fact="",
-        new_phrasing="unchanged",
-    )
-    assert _entry_is_trivial(trivial)
-
-    # Test non-trivial
-    nontrivial = RewriteMapEntry(
-        original_span="old",
-        defect="defect",
-        action="fix",
-        evidence_kind=RewriteMapEvidenceKind.EXTERNAL_CITATION,
-        bound_evidence_id="id_1",
-        delta_fact="new fact",
-        new_phrasing="new phrasing",
-    )
-    assert not _entry_is_trivial(nontrivial)
+    for name in (
+        "_validate_rewrite_map",
+        "_validate_rewrite_text",
+        "_GateResult",
+        "_markdown_structure_issue",
+        "_entry_is_trivial",
+    ):
+        assert not hasattr(agent, name)
 
 

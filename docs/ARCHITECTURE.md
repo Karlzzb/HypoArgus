@@ -69,12 +69,13 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 │ ⑨ 并行检索 (parallel_retrieval)                              │
 │    只对 RETRIEVAL_AUGMENTED 类 EditPoint 执行检索             │
 │    真实后端：vendored SearchAgent V12                        │
-│    输出：ai_search_bundles + valid_citation_ids 白名单        │
+│    输出：ai_search_bundles（citation 白名单由下游就地推导）   │
 └─────────────────────────────────────────────────────────────┘
     ↓
 ┌─────────────────────────────────────────────────────────────┐
 │ ⑩ 可信度判断 (credibility_judge)                             │
-│    每段一次 LLM 调用，逐 EditPoint 判 KEEP / REWRITE 信号     │
+│    按 edit_class 分流：KEEP / EDITORIAL 透传，仅              │
+│    RETRIEVAL_AUGMENTED 进 LLM 判 KEEP / REWRITE 信号          │
 │    并评估检索证据质量（sufficient / insufficient / irrelevant）│
 └─────────────────────────────────────────────────────────────┘
     ↓
@@ -87,7 +88,7 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 ┌─────────────────────────────────────────────────────────────┐
 │ ⑫ 重写 (rewrite)                                             │
 │    整段一次改写，只动 original_anchor 锚定范围                │
-│    每段两次 LLM 调用：plan-gate（RewriteMap）→ write-gate     │
+│    每段两次 LLM 调用：plan（RewriteMap）→ write，无输出校验门 │
 └─────────────────────────────────────────────────────────────┘
     ↓
 ┌─────────────────────────────────────────────────────────────┐
@@ -113,7 +114,7 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 - **人工把关**：两个人工确认关卡确保质量（hitl1 确认切分、hitl2 确认终稿）。
 - **字节忠实**：未被修改的段落逐字节保留原文，不做任何改动。
 - **Prompt 中文化**：planner 链路所有 LLM prompt 使用中文（枚举标签 / 占位符除外），且不包含 issue 编号、ADR 引用、commit hash 等执行任务临时信息。
-- **ID 白名单防幻觉**：`valid_prefetch_ids` / `valid_citation_ids` 白名单注入 prompt，下游校验过滤 LLM 幻觉 ID（记 warning、不阻塞）。
+- **ID 白名单防幻觉**：`valid_prefetch_ids` / citation id 白名单注入 prompt 作构造式约束（citation 白名单由 credibility_judge 渲染 bundle 时就地推导，渲染集 ≡ 白名单，原 `valid_citation_ids` channel 已随 issue #35 删除）；下游 warn-only 幻觉 ID 过滤器已随 issue #35 全部删除，无替代告警。
 
 ## 2. 各环节详细说明
 
@@ -288,7 +289,7 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 - EditPoint 是 `edit_class` 上的判别联合：KEEP（整段保持，仅 `paragraph_id` / `edit_class` / `scope_description` 三字段，类型层不携带锚点与推理字段）/ EDITORIAL（纯编辑性改写，无需检索；必填 `original_anchor` / `rewrite_instruction` / `advantages` / `disadvantages` / `rewrite_direction`）/ RETRIEVAL_AUGMENTED（需检索增强；必填 `original_anchor` / `retrieval_query` / `advantages` / `disadvantages` / `retrieval_direction`）
 - 结构性段落（分段器据文档结构判定的纯标题/目录/空段）豁免：不产改写点、不进 judge/rewrite 链
 - 附带发现义务：段落中出现分项数值与合计/占比声称且疑似不一致时，上报疑似算术声明（`ArithmeticClaim`：分项、声称合计/占比、出处原文片段）；只发现不裁决，裁决归 internal_arithmetic_check
-- 输出校验：引用预取数据的 ID 经 `valid_prefetch_ids` 白名单过滤；`original_anchor` 做原文包含检查、失配记 warning
+- 输出校验：`original_anchor` 做原文包含检查、失配记 warning；预取数据 ID 白名单仅注入 prompt 作构造式约束（原 scenario-ID warn-only 过滤器已随 issue #35 删除）
 
 **输入**：
 - `paragraph_list`、`argument_tree`、`document_summary`
@@ -332,7 +333,7 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 **职责**：
 - 只对 `edit_class=RETRIEVAL_AUGMENTED` 的 EditPoint 派生检索请求（`paragraph_edit_points` 为空时回退 legacy hypotheses 路径）
 - 经 vendored SearchAgent V12 执行 WEB + Structured 检索，返回统一证据包
-- 产出按段落的 citation ID 白名单 `valid_citation_ids`
+- web 来源仅经确定性安全黑名单过滤后直通发布（无 AI 打分 / 策展，issue #35，见 ADR-0029 附记），丢弃理由落盘 bundle `metadata["web_source_filter"]["dropped_sources"]`
 
 **输入**：
 - `paragraph_edit_points`（新架构主输入）
@@ -340,9 +341,9 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 - `query_time_range`、`session_context`、`paragraph_list`、`argument_tree`
 
 **输出**：
-- `ai_search_bundles`: 检索证据包
-- `valid_citation_ids`: `{paragraph_id → citation ID 白名单}`
-- `citations` / `evidence_decisions`: 兼容报表 channel（图内无读者）
+- `ai_search_bundles`: 检索证据包（citation 事实源，canonical id = `AISearchSource.source_id`）
+- `valid_citation_ids`（已删除，issue #35）: 原按段 citation ID 白名单 channel；现由 credibility_judge 渲染 bundle 时就地推导（渲染集 ≡ 白名单）
+- `evidence_decisions`: 兼容报表 channel（图内无读者；原并列的 `citations` channel 已随 issue #35 删除）
 - `structured_snapshots`: 运行期快照覆盖写（覆盖 structured_prefetch 的预取快照）
 - `retrieval_diagnostics` / `timings_ms`
 
@@ -361,18 +362,17 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 ### 2.11 可信度判断 (credibility_judge)
 
 **职责**：
-- 质量闸门：每段一次 LLM 调用，对该段所有 EditPoint 逐点判 `rewrite_signal`（KEEP / REWRITE）
-- 对 RETRIEVAL_AUGMENTED 类评估检索证据质量（`citation_quality`: sufficient / insufficient / irrelevant）
-- 对 EDITORIAL 类反思 planner 的判断是否成立
-- KEEP 点被改判 REWRITE 时按整段改写处理（KEEP 不携带局部定位依据）
+- 质量闸门：每段至多一次 LLM 调用（仅当存在 RETRIEVAL_AUGMENTED 点且有可引用来源），对该段所有 EditPoint 逐点判 `rewrite_signal`（KEEP / REWRITE）
+- 按 edit_class 分流：KEEP→KEEP、EDITORIAL→REWRITE 直接透传（judge 只裁决检索增强点），仅 RETRIEVAL_AUGMENTED 子集进 LLM（子集下标 remap 回原始 EditPoint 列表，issue #35）
+- 对 RETRIEVAL_AUGMENTED 类评估检索证据质量（`citation_quality`: sufficient / insufficient / irrelevant）；段落级零可引用来源时强制 insufficient → KEEP、不调 LLM（issue #35）
 - 算术核验结果（`arithmetic_errors`）为程序确定性重算结论，判定时视为确凿错误
 - 可给出 `refined_rewrite_instruction`（精炼改写指令）
 - 段落整体可信度评级（credible / doubtful / error）
-- 引用 citation 仅许 `valid_citation_ids` 白名单内 ID，幻觉 ID 过滤 + warning
+- 引用 citation 仅许白名单内 ID（白名单由 `_render_citations` 渲染 bundle 时就地推导，渲染集 ≡ 白名单，issue #35）；prompt 构造式约束，无独立幻觉 ID 过滤器（原 warn-only 过滤器已随 issue #35 删除）
 
 **输入**：
 - `paragraph_list`、`paragraph_edit_points`、`ai_search_bundles`
-- `valid_citation_ids`、`document_summary`、`arithmetic_errors`
+- `document_summary`、`arithmetic_errors`（citation id 白名单不再经 channel，由渲染 bundle 就地推导）
 
 **输出**：
 - `credibility_judgments`: `{paragraph_id → ParagraphCredibilityJudgment}`
@@ -420,8 +420,10 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 
 **职责**：
 - 对含至少一个 REWRITE 信号 EditPoint 的段落，一次性改写整个段落（而非逐 EditPoint 多次生成）
-- 只处理 REWRITE 信号的 EditPoint；改写只动 `original_anchor` 锚定范围，其余原文严格保持；KEEP 点被 judge 翻转判 REWRITE 时无锚点，按整段改写处理
-- 每段两次 LLM 调用：plan-gate（产结构化改写计划 `RewriteMap`）→ write-gate（吃 plan + 原文产终稿文本）
+- 只处理 REWRITE 信号的 EditPoint；改写只动 `original_anchor` 锚定范围，其余原文严格保持
+- 每段两次 LLM 调用：plan 阶段（产结构化改写计划 `RewriteMap`）→ write 阶段（吃 plan + 原文产终稿文本）
+- 无任何输出边界校验门：plan-gate / write-gate 的结构校验（`_validate_rewrite_map` / `_validate_rewrite_text`）与 markdown 结构 lint 已随 issue #35 删除，约束全部前移为 plan prompt 的构造式指令
+- plan prompt 按 `has_external_evidence` 构造：空 allowed set 时不产生任何「必须含 `[[source_id]]`」指令；write prompt 的 `_entry_view` 在 `bound_evidence_id` 为 None 时不序列化该 key（issue #35）
 - plan 步骤接收真实 EditPoint 中文改写指令与锚点（经 `decision.metadata["edit_point_instructions"]` 注入 `build_plan_prompt`）
 - 段落命中算术错误时，`decision.metadata["arithmetic_errors"]` 注入 plan prompt：涉及该处数值必须采用确定性重算后的正确值，`delta_fact` 必须等于该正确值
 - 未改写段省略，hitl2 时逐字节复制原文
@@ -452,7 +454,7 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 - `new_phrasing`: 替换该句的新措辞（external_citation 时含 `[[source_id]]` 标记）
 
 **失败降级**：
-- plan 产出空（honest_empty）/ plan-gate 或 write-gate 重试穷尽 → 该段降级 KEEP（保留原文）
+- plan 产出空（honest_empty）/ provider 失败或空输出重试穷尽（plan / write 各有独立重试预算）→ 该段降级 KEEP（保留原文）
 - 单段 LLM 异常 → 该段省略 + 记 `errors`，不杀全图
 - rewrite 不写 `argument_tree`
 
@@ -499,7 +501,7 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 - 旧五合一 judgment（`src/agents/judgment/agent.py` `judge_and_adjudicate`：LLM 裁决 + merge → impact → consistency 纯函数串联、整树写回 `argument_tree`）
 - 旧 rewrite_loop（`src/agents/rewrite_loop/`）
 - merge / impact / consistency 纯函数（`src/agents/merge.py` / `impact.py` / `consistency.py`）
-- 遗留落图闭包 `_decision_apply_node` / `_retrieval_node` / `_rewrite_loop_node`（`src/agents/assembly.py`，未接入 MANIFEST）
+- 旧 `retrieval` 节点及其遗留落图闭包 `_retrieval_node` / `_decision_apply_node` / `_rewrite_loop_node` 已随 issue #35 整体删除（MANIFEST 仅余 `parallel_retrieval`，其 stub 由 `_stub_retrieval` 担任）
 
 旧 hypothesis-driven 架构的 `hypothesis_propose` 节点及其 LLM seam 已随重构整体移除；`Hypothesis` 数据结构保留为检索任务载体与遗留路径的域类型（见 `docs/STATE.md` §2.1）。
 
@@ -516,9 +518,10 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 - credibility_judge 对该段至少一个 EditPoint 判 `rewrite_signal=REWRITE`
 - 对 RETRIEVAL_AUGMENTED 类，REWRITE 信号伴随 `citation_quality` 评估（sufficient / insufficient / irrelevant）
 
-**条件 3：rewrite 的 plan/write 双门禁通过**
-- plan-gate 产出非空 RewriteMap（非 honest_empty）
-- write-gate 的漂移校验通过（未映射原文不得改动、锚点标记不漂移等）
+**条件 3：rewrite 的 plan / write 两阶段产出有效**
+- plan 阶段产出非空 RewriteMap（非 honest_empty）
+- write 阶段产出非空文本（provider 失败 / 空输出重试未穷尽）
+- 注：plan-gate / write-gate 的输出结构校验（漂移校验、markdown 结构 lint 等）已随 issue #35 删除，rewrite 无任何输出边界校验门，约束全部位于 plan prompt 的构造式指令层
 
 ### 3.2 修改类型分类
 
@@ -561,9 +564,9 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 **情况 3：检索无结果**
 - parallel_retrieval 未找到相关证据（此时 RETRIEVAL_AUGMENTED 类在 credibility_judge 处通常被判 KEEP）
 
-**情况 4：rewrite 产出空或门禁不通过**
+**情况 4：rewrite 产出空或重试穷尽**
 - plan 阶段返回 honest_empty（诚实空操作）
-- plan-gate / write-gate 重试穷尽后降级 KEEP
+- provider 失败 / 空输出重试穷尽后降级 KEEP
 - 单段 LLM 异常省略该段
 
 **情况 5：hitl2 驳回**
@@ -594,9 +597,9 @@ credibility_judge（逐 EditPoint 质量闸门）
 judgment（确定性段级裁决：FACT_CORRECTION / EVIDENCE_ENHANCEMENT / EDITORIAL_REWRITE）
     │
     ↓
-rewrite（整段一次改写，plan-gate → write-gate）
+rewrite（整段一次改写，plan → write 两阶段）
     │
-    ├─→ honest_empty / 门禁重试穷尽？ ──YES──→ 保留原文
+    ├─→ honest_empty / 重试穷尽？ ──YES──→ 保留原文
     │         │
     │        NO
     ↓
@@ -617,7 +620,7 @@ hitl2 人工确认（edit_point 级展示）
 - **段落原子性**：一个论证节点不可跨段落（ADR-0001）
 - **原文不可变**：`original_paragraphs` 只读，永不被 LLM 改写（ADR-0005）
 - **字节忠实性**：未改写段落逐字节等于原文（端到端核心承诺）
-- **锚点定位**：改写只动 `original_anchor` 锚定范围；planner 对锚点做原文包含检查（失配记 warning），rewrite 经 LLM 语义定位以容忍轻微复制差异，write-gate 校验未映射原文不得改动
+- **锚点定位**：改写只动 `original_anchor` 锚定范围；planner 对锚点做原文包含检查（失配记 warning），rewrite 经 LLM 语义定位以容忍轻微复制差异（原 write-gate「未映射原文不得改动」校验已随 issue #35 删除，锚点约束现仅存于 prompt 指令层）
 
 ### 4.2 流程约束
 
@@ -628,9 +631,9 @@ hitl2 人工确认（edit_point 级展示）
 ### 4.3 质量约束
 
 - **可操作性**：每个 EditPoint 必须带 `original_anchor` / `scope_description` 与改写或检索指令
-- **证据绑定**：每条 RewriteMap 的 `delta_fact` 必须来自 `bound_evidence_id` 的 snippet
-- **引用一致**：新措辞中的 `[[source_id]]` 必须等于该条的 `bound_evidence_id`
-- **ID 防幻觉**：planner / credibility_judge 引用的 prefetch / citation ID 必须在对应白名单内，幻觉 ID 过滤 + warning、不阻塞
+- **证据绑定（prompt 指令层）**：每条 RewriteMap 的 `delta_fact` 必须来自 `bound_evidence_id` 的 snippet——构造式约束，无代码校验（原 plan-gate 校验已随 issue #35 删除）
+- **引用一致（prompt 指令层）**：新措辞中的 `[[source_id]]` 必须等于该条的 `bound_evidence_id`——同上，构造式约束
+- **ID 防幻觉**：prefetch / citation ID 白名单注入 prompt 作构造式约束（citation 白名单 = credibility_judge 渲染 bundle 就地推导的渲染集，渲染集 ≡ 白名单，issue #35）；下游 warn-only 幻觉 ID 过滤器已随 issue #35 全部删除（`id_validation.py` / credibility_judge 过滤器 / paragraph_planner scenario-ID 过滤器 / plan-gate / write-gate），无替代告警
 - **Prompt 中文化**：所有 LLM prompt 使用中文（枚举标签 / 占位符除外），不包含 issue 编号、ADR 引用、commit hash 等执行任务临时信息
 - **输入压缩**：各 LLM seam 只把「原文文本 + 检索 snippet + 运行背景」喂给 LLM，不回喂内部状态字段（见 `docs/STATE.md` §4）
 

@@ -1,6 +1,6 @@
 """paragraph_planner Agent 实现(issue #24 / #34)。
 
-并发逐段处理,每段输出 1-5 个 EditPoint(判别联合),包含 ID 防幻觉过滤;
+并发逐段处理,每段输出 1-5 个 EditPoint(判别联合);
 LLM 同时上报疑似算术声明,交由确定性代码裁决(issue #34 算术权责倒置)。
 结构性段落(标题/目录/前言等)不是事实载体,不产改写点(issue #34)。
 """
@@ -12,7 +12,6 @@ import logging
 from contextvars import copy_context
 from typing import TYPE_CHECKING
 
-from id_validation import filter_hallucinated_ids
 from planner_model import (
     ArithmeticClaim,
     EditPoint,
@@ -217,7 +216,7 @@ def _plan_single_paragraph(
     """为单个段落生成改写计划。
 
     Returns:
-        (EditPoint 列表(1-5 个,已过滤幻觉 ID), 疑似算术声明列表)
+        (EditPoint 列表(1-5 个), 疑似算术声明列表)
     """
     paragraph_id = record.paragraph_id
     paragraph_text = record.original_content
@@ -253,54 +252,10 @@ def _plan_single_paragraph(
         )
         raw_edit_points = raw_edit_points[:MAX_EDIT_POINTS_PER_PARAGRAPH]
 
-    # ID 防幻觉过滤
-    filtered_edit_points = _filter_hallucinated_scenario_ids(
-        raw_edit_points, valid_prefetch_ids, paragraph_id
-    )
-
     # 验证 original_anchor 是否在原文中存在
-    _validate_original_anchors(filtered_edit_points, paragraph_text, paragraph_id)
+    _validate_original_anchors(raw_edit_points, paragraph_text, paragraph_id)
 
-    return filtered_edit_points, claims
-
-
-def _filter_hallucinated_scenario_ids(
-    edit_points: list[EditPoint],
-    valid_prefetch_ids: frozenset[str],
-    paragraph_id: str,
-) -> list[EditPoint]:
-    """过滤 retrieval_query 中引用的幻觉 scenario ID。
-
-    如果 retrieval_query 中提到不在 valid_prefetch_ids 中的 ID,
-    记录 warning 并从 retrieval_query 中移除该 ID。
-    """
-    import re
-
-    for point in edit_points:
-        # 只处理 RETRIEVAL_AUGMENTED 类的 edit_point(判别联合收窄)
-        if point["edit_class"] != "RETRIEVAL_AUGMENTED":
-            continue
-        query = point["retrieval_query"]
-        if not query:
-            continue
-        # 提取所有 scenario ID 或 structured_result_id(sr_ 或 scenario_ 开头)
-        claimed_ids = re.findall(r"\b(sr_[\w\-]+|scenario_\d+)\b", query)
-
-        if claimed_ids:
-            # 过滤幻觉 ID
-            valid_ids = filter_hallucinated_ids(
-                claimed_ids, valid_prefetch_ids, f"paragraph_planner/{paragraph_id}"
-            )
-
-            # 如果有幻觉 ID 被过滤,更新 retrieval_query(移除幻觉 ID)
-            if len(valid_ids) < len(claimed_ids):
-                hallucinated = set(claimed_ids) - set(valid_ids)
-                # 简单处理:保留 query 文本,但记录 warning(LLM 会自主处理缺失 ID)
-                logger.warning(
-                    f"paragraph_planner/{paragraph_id}: retrieval_query 引用了幻觉 ID {hallucinated}"
-                )
-
-    return edit_points
+    return raw_edit_points, claims
 
 
 def _validate_original_anchors(

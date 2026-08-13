@@ -13,16 +13,9 @@ from agents.rewrite_loop.contract import (
     RewriteActionUnit,
     RewriteLlmClient,
     RewriteMap,
-    RewriteMapEntry,
-    RewriteMapEvidenceKind,
     RewriteMetadata,
 )
 from agents.verification.internal_arithmetic_check import render_arithmetic_error
-from agents.verification.internal_calculator import (
-    InternalCalculationResult,
-    InternalCalculationStatus,
-    calculate_internal_claim,
-)
 from domain import (
     AISearchEvidenceBundle,
     Argument,
@@ -42,20 +35,11 @@ from domain import (
 from infra.retrieval import RetrievalKind, Source
 
 _VALIDATION_REJECTION_COUNTERS = {
-    # plan-gate (①②③⑤⑥)
-    "FORBIDDEN_EVIDENCE_ID": "forbidden_evidence_id_rejection_count",
-    "MARKER_MISMATCH": "marker_mismatch_rejection_count",
-    "DELTA_NOT_IN_SNIPPET": "delta_not_in_snippet_rejection_count",
-    "MAP_INSUBSTANTIVE": "map_insubstantial_rejection_count",
+    # provider-failure retries (issue #35: plan/write gate 已删除,仅保留
+    # provider 失败与空输出两类可重试原因)
     "PLAN_CALL_FAILED": "plan_call_failed_count",
-    # write-gate (④② + D-lint)
     "EMPTY_WRITE": "empty_write_rejection_count",
-    "UNMAPPED_ORIGINAL_CHANGED": "unmapped_original_changed_rejection_count",
-    "MARKER_DRIFT": "marker_drift_rejection_count",
-    "WRITE_DRIFT": "write_drift_rejection_count",
     "WRITE_CALL_FAILED": "write_call_failed_count",
-    "MALFORMED_STRUCTURE": "malformed_structure_rejection_count",
-    "EXCESSIVE_DELETION": "excessive_deletion_rejection_count",
     # legacy single-call fallback
     "EMPTY_REWRITE_CANDIDATE": "empty_rewrite_candidate_rejection_count",
     "REWRITE_LLM_NOT_CONFIGURED": "rewrite_llm_not_configured_count",
@@ -221,7 +205,8 @@ def _sources_for_edit_points(
         if bundle.paragraph_id != paragraph_id:
             continue
         for source in bundle.sources:
-            content = source.summary or source.snippet or bundle.answer or ""
+            # 答案文本不是证据(issue #35):snippet/summary 为空即丢弃,不回落 bundle.answer。
+            content = source.summary or source.snippet or ""
             if not content.strip():
                 continue
             rows.append(
@@ -278,12 +263,10 @@ def _rewrite_one_from_edit_points(
 
     def _diag(
         *,
-        subrule: str = "",
         reason: str = "",
         fallback_applied: bool = False,
     ) -> dict[str, object]:
         return {
-            "validator_subrule": subrule,
             "route": "edit_point",
             "validation_reason": reason,
             "provider_error": provider_error,
@@ -291,7 +274,7 @@ def _rewrite_one_from_edit_points(
             "approved_edit_point_count": len(approved_edit_points),
         }
 
-    def _downgrade(reason: str, *, called_flag: bool, subrule: str = "") -> tuple[
+    def _downgrade(reason: str, *, called_flag: bool) -> tuple[
         str, str | None, RewriteMetadata | None, str | None, bool, dict[str, object]
     ]:
         return (
@@ -300,7 +283,7 @@ def _rewrite_one_from_edit_points(
             None,
             reason,
             called_flag,
-            _diag(subrule=subrule, reason=reason, fallback_applied=True),
+            _diag(reason=reason, fallback_applied=True),
         )
 
     if not approved_edit_points:
@@ -497,7 +480,7 @@ def _decision_from_edit_points(
         source_confidence=AISearchSourceConfidence.UNKNOWN,
         diagnosis_title="edit_point改写",
         diagnosis_content=rewrite_instruction,
-        metadata={"edit_point_instructions": anchor_instructions},
+        metadata=metadata,
     )
 
 
@@ -537,7 +520,8 @@ def _sources(
         for source in bundle.sources:
             if wanted and source.source_id not in wanted:
                 continue
-            content = source.summary or source.snippet or bundle.answer or ""
+            # 答案文本不是证据(issue #35):snippet/summary 为空即丢弃,不回落 bundle.answer。
+            content = source.summary or source.snippet or ""
             if not content.strip():
                 continue
             rows.append(
@@ -561,371 +545,6 @@ def _strip_raw_citation_markers(value: str) -> str:
     """Remove unresolved inline citation placeholders, not source metadata."""
 
     return _RAW_CITATION_MARKER_RE.sub("", value or "").strip()
-
-
-_ORDERED_LIST_RE = re.compile(r"^\s*(?P<marker>\d+[.)、])\s*(?P<body>.*)$")
-_BULLET_LIST_RE = re.compile(r"^\s*[-*+]\s+(?P<body>.*)$")
-_BOLD_FIELD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
-
-
-def _markdown_structure_issue(original: str, proposal: str) -> str | None:
-    """Return a precise reason when a rewrite damages Markdown structure.
-
-    The full-document contract requires headings, list items, labeled fields,
-    and table shape to survive a rewrite.  Semantic token overlap alone cannot
-    detect cases such as an empty ``1.`` item or a dropped eligibility bullet.
-    """
-
-    original_lines = [line.rstrip("\r") for line in (original or "").splitlines()]
-    proposal_lines = [line.rstrip("\r") for line in (proposal or "").splitlines()]
-
-    original_headings = [
-        line.strip()
-        for line in original_lines
-        if line.strip().startswith("#")
-    ]
-    proposal_text = proposal or ""
-    if any(heading not in proposal_text for heading in original_headings):
-        return "HEADING_REMOVED"
-
-    original_ordered = [
-        match
-        for line in original_lines
-        if (match := _ORDERED_LIST_RE.match(line)) is not None
-    ]
-    proposal_ordered = [
-        match
-        for line in proposal_lines
-        if (match := _ORDERED_LIST_RE.match(line)) is not None
-    ]
-    if len(original_ordered) != len(proposal_ordered):
-        return "ORDERED_LIST_ITEM_COUNT_CHANGED"
-    if original_ordered:
-        original_markers = [match.group("marker") for match in original_ordered]
-        proposal_markers = [match.group("marker") for match in proposal_ordered]
-        if original_markers != proposal_markers:
-            return "ORDERED_LIST_MARKER_CHANGED"
-        if any(not match.group("body").strip() for match in proposal_ordered):
-            return "EMPTY_ORDERED_LIST_ITEM"
-
-    original_bullets = [
-        match
-        for line in original_lines
-        if (match := _BULLET_LIST_RE.match(line)) is not None
-    ]
-    proposal_bullets = [
-        match
-        for line in proposal_lines
-        if (match := _BULLET_LIST_RE.match(line)) is not None
-    ]
-    if len(original_bullets) != len(proposal_bullets):
-        return "BULLET_LIST_ITEM_COUNT_CHANGED"
-    if any(not match.group("body").strip() for match in proposal_bullets):
-        return "EMPTY_BULLET_LIST_ITEM"
-
-    # Labeled list fields such as ``1. **教材选用规范**`` are semantic anchors.
-    # A rewrite may edit their body, but it must not silently remove the label.
-    required_labels = list(
-        dict.fromkeys(
-            label.strip()
-            for line in original_lines
-            if _ORDERED_LIST_RE.match(line) or _BULLET_LIST_RE.match(line)
-            for label in _BOLD_FIELD_RE.findall(line)
-            if label.strip()
-        )
-    )
-    proposal_labels = {
-        label.strip() for label in _BOLD_FIELD_RE.findall(proposal_text)
-    }
-    if any(label not in proposal_labels for label in required_labels):
-        return "LABELED_FIELD_REMOVED"
-
-    original_table = [line for line in original_lines if line.strip().startswith("|")]
-    proposal_table = [line for line in proposal_lines if line.strip().startswith("|")]
-    if len(original_table) != len(proposal_table):
-        return "TABLE_ROW_COUNT_CHANGED"
-    if original_table and any(
-        original_row.count("|") != proposal_row.count("|")
-        for original_row, proposal_row in zip(original_table, proposal_table, strict=True)
-    ):
-        return "TABLE_COLUMN_COUNT_CHANGED"
-    return None
-
-
-# --------------------------------------------------------------------------- #
-# Map-based validator (issue #16) — replaces the A/B/C/semantic rule table.
-#
-# Two gates, both照 declared ``rewrite_map`` forward-check rather than
-# reverse-engineering the finished prose:
-#   * ``_validate_rewrite_map``  — plan-gate (pre-write): ①②③⑤⑥⑦ over map fields.
-#   * ``_validate_rewrite_text`` — write-gate (post-write): ④ invariant ① +
-#     ② marker drift + D-class lint (markdown structure / malformed / excessive
-#     deletion). A/B/C/semantic rules are deleted; the eligibility boundary
-#     (``evidence_scope_contract``) remains the sole writable-boundary authority.
-# --------------------------------------------------------------------------- #
-
-
-_CITATION_MARKER_RE = re.compile(r"\[\[([^\]]+)\]\]")
-
-
-@dataclass(frozen=True)
-class _GateResult:
-    """Outcome of one plan-gate or write-gate pass. ``reason is None`` = pass."""
-
-    reason: str | None = None
-    subrule: str = ""
-    bound_evidence_id: str = ""
-    delta_fact: str = ""
-
-
-def _normalize_ws(value: str) -> str:
-    return re.sub(r"\s+", "", value or "")
-
-
-def _allowed_citation_ids(decision: ParagraphJudgmentDecision) -> set[str]:
-    """The writable-citation boundary (eligibility authority, issue #16).
-
-    ``allowed_citation_ids`` = the judgment-selected source ids ∪ the
-    ``source_id``s of writable ``admitted_claims`` in the evidence scope
-    contract. A map entry's ``bound_evidence_id`` must land in this set.
-    """
-
-    contract = _scope_contract(decision)
-    ids = set(decision.source_ids)
-    for row in contract.get("admitted_claims", []) or []:
-        if not isinstance(row, dict):
-            continue
-        if not row.get("writable", True):
-            continue
-        source_id = str(row.get("source_id") or "")
-        if source_id:
-            ids.add(source_id)
-    return ids
-
-
-def _snippet_by_id(sources: list[Source]) -> dict[str, str]:
-    return {source.source_id: source.snippet or "" for source in sources}
-
-
-def _markers(text: str) -> set[str]:
-    return {match.group(1) for match in _CITATION_MARKER_RE.finditer(text or "")}
-
-
-def _arithmetic_delta_matches(
-    delta_fact: str,
-    calc_result: InternalCalculationResult,
-) -> bool:
-    """Return True when ``delta_fact`` encodes the same numeric value as the
-    calculator's ``expected_value``.
-
-    Uses numeric comparison (abs_tol=0.05) rather than substring search to
-    avoid false positives such as "9学分" ⊆ "99学分".
-    Returns True (conservative pass) when either value cannot be extracted.
-    """
-
-    import math as _math
-
-    expected = calc_result.expected_value
-    if expected is None:
-        return True
-    number_match = re.search(r"(\d+(?:\.\d+)?)", delta_fact)
-    if number_match is None:
-        return True
-    try:
-        stated = float(number_match.group(1))
-    except ValueError:
-        return True
-    return _math.isclose(expected, stated, abs_tol=0.05)
-
-
-def _entry_is_trivial(entry: RewriteMapEntry) -> bool:
-    """A trivial entry changes nothing (no delta and no real rephrasing)."""
-
-    if entry.delta_fact.strip():
-        return False
-    if not entry.new_phrasing.strip():
-        return True
-    return _normalize_ws(entry.new_phrasing) == _normalize_ws(entry.original_span)
-
-
-def _validate_rewrite_map(
-    rewrite_map: RewriteMap,
-    *,
-    decision: ParagraphJudgmentDecision,
-    sources: list[Source],
-    paragraph_text: str = "",
-) -> _GateResult:
-    """Plan-gate: forward-check the declared map against the eligibility boundary.
-
-    Branches ①②③⑤⑥⑦. Empty / honest-empty maps are NOT a rejection — the
-    caller degrades them to KEEP (⑦) before calling this gate. This gate only
-    runs on a map with at least one entry.
-    """
-
-    allowed = _allowed_citation_ids(decision)
-    snippets = _snippet_by_id(sources)
-    for entry in rewrite_map.entries:
-        # ⑤ evidence_kind branch.
-        if entry.evidence_kind is RewriteMapEvidenceKind.EXTERNAL_CITATION:
-            # ① bound_evidence_id ∈ allowed_citation_ids.
-            if not entry.bound_evidence_id:
-                return _GateResult("MARKER_MISMATCH", "MISSING_BOUND_EVIDENCE_ID")
-            if entry.bound_evidence_id not in allowed:
-                return _GateResult(
-                    "FORBIDDEN_EVIDENCE_ID",
-                    "FORBIDDEN_EVIDENCE_ID",
-                    bound_evidence_id=entry.bound_evidence_id,
-                )
-            # ② [[id]] marker in new_phrasing == bound_evidence_id.
-            entry_markers = _markers(entry.new_phrasing)
-            if entry_markers != {entry.bound_evidence_id}:
-                return _GateResult("MARKER_MISMATCH", "MARKER_MISMATCH")
-            # ③ delta_fact ⊆ snippet (external).
-            snippet = snippets.get(entry.bound_evidence_id, "")
-            if entry.delta_fact.strip() and not _contains_substring(
-                snippet, entry.delta_fact
-            ):
-                return _GateResult(
-                    "DELTA_NOT_IN_SNIPPET",
-                    "DELTA_NOT_IN_SNIPPET",
-                    bound_evidence_id=entry.bound_evidence_id,
-                    delta_fact=entry.delta_fact,
-                )
-        else:  # INTERNAL_ARITHMETIC (issue #17): rerun calculator to verify delta_fact.
-            # internal entries must carry no citation marker.
-            if _markers(entry.new_phrasing):
-                return _GateResult("MARKER_MISMATCH", "INTERNAL_HAS_MARKER")
-            # Rerun the deterministic calculator to verify map声称值 == 重算值.
-            # Skip when delta_fact is empty (UNCOMPUTABLE path accepted as-is).
-            if entry.delta_fact.strip() and paragraph_text:
-                calc = calculate_internal_claim(
-                    rewrite_map.paragraph_id,
-                    entry.original_span,
-                    paragraph_text,
-                )
-                if calc.status is InternalCalculationStatus.INCONSISTENT:
-                    # Compare numerically: extract the leading float from both strings
-                    # so that "9学分" ≠ "99学分" (substring check is unreliable here).
-                    if not _arithmetic_delta_matches(entry.delta_fact, calc):
-                        return _GateResult(
-                            "DELTA_NOT_IN_SNIPPET",
-                            "ARITHMETIC_DELTA_MISMATCH",
-                            delta_fact=entry.delta_fact,
-                        )
-                elif calc.status is InternalCalculationStatus.CONSISTENT:
-                    # Map claims an arithmetic fix but calculator says it's consistent
-                    # — the entry is fabricated; reject it.
-                    return _GateResult(
-                        "DELTA_NOT_IN_SNIPPET",
-                        "ARITHMETIC_CONSISTENT_NO_FIX_NEEDED",
-                        delta_fact=entry.delta_fact,
-                    )
-    # ⑥ at least one non-trivial entry.
-    if not any(not _entry_is_trivial(entry) for entry in rewrite_map.entries):
-        return _GateResult("MAP_INSUBSTANTIVE", "MAP_INSUBSTANTIVE")
-    return _GateResult()
-
-
-def _contains_substring(haystack: str, needle: str) -> bool:
-    """Whitespace-insensitive substring containment for ``delta_fact ⊆ snippet``."""
-
-    return _normalize_ws(needle) in _normalize_ws(haystack)
-
-
-def _original_sentences(original: str) -> list[str]:
-    """Split the original paragraph into sentence-sized units (≥10 norm chars)."""
-
-    return [
-        unit
-        for unit in re.split(r"[。！？；;.!?\n]+", original or "")
-        if len(re.sub(r"\s+", "", unit)) >= 10
-    ]
-
-
-def _validate_rewrite_text(
-    original: str,
-    proposal: str,
-    rewrite_map: RewriteMap | None,
-    *,
-    decision: ParagraphJudgmentDecision,
-    sources: list[Source],
-) -> _GateResult:
-    """Write-gate: forward-check the prose against the approved map.
-
-    Branches ④ (invariant ①: unmapped original sentences preserved verbatim)
-    and ② (marker drift), plus the D-class lint that survives the A/B/C/semantic
-    deletion (markdown structure, malformed punctuation, excessive deletion).
-    A ``None`` map (legacy single-call fallback) skips the map-aware checks and
-    runs only the D-class lint + marker-in-pool check.
-    """
-
-    proposal = proposal or ""
-    original = original or ""
-    if not proposal.strip():
-        return _GateResult("EMPTY_WRITE", "EMPTY_WRITE")
-    # D-class: markdown / structural lint (the only structural authority kept).
-    structure_issue = _markdown_structure_issue(original, proposal)
-    if structure_issue is not None:
-        return _GateResult("MALFORMED_STRUCTURE", structure_issue)
-    original_compact = _normalize_ws(original)
-    proposal_compact = _normalize_ws(proposal)
-    if len(original_compact) >= 40 and len(proposal_compact) < int(
-        len(original_compact) * 0.6
-    ):
-        return _GateResult("EXCESSIVE_DELETION", "EXCESSIVE_DELETION")
-    if re.search(r"(?:[，。；：、！？]){3,}|[（\[【][^）\]】]*$", proposal):
-        return _GateResult("MALFORMED_STRUCTURE", "MALFORMED_STRUCTURE")
-
-    allowed = _allowed_citation_ids(decision)
-    proposal_markers = _markers(proposal)
-    # ② marker drift / forbidden-id (runs for both map and legacy paths).
-    out_of_pool = proposal_markers - allowed
-    if out_of_pool:
-        return _GateResult(
-            "FORBIDDEN_EVIDENCE_ID",
-            "MARKER_OUT_OF_POOL",
-            bound_evidence_id=",".join(sorted(out_of_pool)),
-        )
-
-    if rewrite_map is None:
-        # Legacy single-call fallback: no map-aware checks beyond D-lint + pool.
-        return _GateResult()
-
-    # ④ invariant ①: every original sentence not touched by a map entry must
-    # survive verbatim in the proposal.
-    mapped_spans = [
-        entry.original_span for entry in rewrite_map.entries if entry.original_span
-    ]
-    for sentence in _original_sentences(original):
-        touched = any(
-            _normalize_ws(span) and _normalize_ws(span) in _normalize_ws(sentence)
-            for span in mapped_spans
-        )
-        if touched:
-            continue
-        if _normalize_ws(sentence) not in proposal_compact:
-            return _GateResult("UNMAPPED_ORIGINAL_CHANGED", "UNMAPPED_ORIGINAL_CHANGED")
-
-    # ② the proposal's marker set must equal the map's bound external ids.
-    expected_markers = {
-        entry.bound_evidence_id
-        for entry in rewrite_map.entries
-        if entry.evidence_kind is RewriteMapEvidenceKind.EXTERNAL_CITATION
-        and entry.bound_evidence_id
-    }
-    if proposal_markers != expected_markers:
-        return _GateResult("MARKER_DRIFT", "MARKER_DRIFT")
-
-    # Write drift: a mapped span's new_phrasing never landed and the original
-    # span is still untouched — the writer ignored the entry.
-    for entry in rewrite_map.entries:
-        if _entry_is_trivial(entry) or not entry.original_span:
-            continue
-        if entry.new_phrasing.strip() and _normalize_ws(entry.new_phrasing) in proposal_compact:
-            continue
-        if _normalize_ws(entry.original_span) in proposal_compact:
-            return _GateResult("WRITE_DRIFT", "WRITE_DRIFT")
-    return _GateResult()
 
 
 def _scope_contract(decision: ParagraphJudgmentDecision) -> dict[str, object]:
@@ -989,20 +608,10 @@ def rewrite_paragraphs(
             "generated_rewrite_count": 0,
             "substantive_rewrite_count": 0,
             "rewrite_validation_rejection_count": 0,
-            # plan-gate branches (①②③⑤⑥)
-            "forbidden_evidence_id_rejection_count": 0,
-            "marker_mismatch_rejection_count": 0,
-            "delta_not_in_snippet_rejection_count": 0,
-            "map_insubstantial_rejection_count": 0,
+            # provider-failure / empty-output counters (issue #35: gate 计数器已删)
             "plan_call_failed_count": 0,
-            # write-gate branches (④② + D-lint)
             "empty_write_rejection_count": 0,
-            "unmapped_original_changed_rejection_count": 0,
-            "marker_drift_rejection_count": 0,
-            "write_drift_rejection_count": 0,
             "write_call_failed_count": 0,
-            "excessive_deletion_rejection_count": 0,
-            "malformed_structure_rejection_count": 0,
             # legacy single-call fallback
             "empty_rewrite_candidate_rejection_count": 0,
             "rewrite_llm_not_configured_count": 0,
@@ -1184,12 +793,10 @@ def rewrite_paragraphs(
 
         def _diag(
             *,
-            subrule: str = "",
             reason: str = "",
             fallback_applied: bool = False,
         ) -> dict[str, object]:
             return {
-                "validator_subrule": subrule,
                 "lexical_only_atoms_ignored": [],
                 "fact_closed": bool(scope_contract.get("fact_closed")),
                 "has_safe_allowed_claim": bool(
@@ -1243,7 +850,7 @@ def rewrite_paragraphs(
                 direct_decision_source="PARAGRAPH_JUDGMENT",
             )
 
-        def _downgrade(reason: str, *, called_flag: bool, subrule: str = "") -> tuple[
+        def _downgrade(reason: str, *, called_flag: bool) -> tuple[
             str, str | None, RewriteMetadata | None, str | None, bool, dict[str, object]
         ]:
             return (
@@ -1252,7 +859,7 @@ def rewrite_paragraphs(
                 None,
                 reason,
                 called_flag,
-                _diag(subrule=subrule, reason=reason, fallback_applied=True),
+                _diag(reason=reason, fallback_applied=True),
             )
 
         if llm is None:
@@ -1286,17 +893,10 @@ def rewrite_paragraphs(
                 # ⑦ honest-empty → KEEP, no secret fallback.
                 if rewrite_map.honest_empty or not rewrite_map.entries:
                     return _downgrade("HONEST_EMPTY_KEEP", called_flag=True)
-                gate = _validate_rewrite_map(
-                    rewrite_map,
-                    decision=decision,
-                    sources=sources,
-                    paragraph_text=paragraph.original_content,
-                )
-                if gate.reason is None:
-                    approved_map = rewrite_map
-                    break
-                plan_reason = gate.reason
-                provider_error = ""
+                # issue #35: plan-gate 已删除;map 由 plan prompt 的构造式指令
+                # 约束(空 allowed set 时不得产生 [[id]] 指令),此处直接批准。
+                approved_map = rewrite_map
+                break
             else:
                 # plan-gate exhausted → KEEP.
                 return _downgrade(
@@ -1323,38 +923,28 @@ def rewrite_paragraphs(
                 if not proposal_text:
                     last_write_reason = "EMPTY_WRITE"
                     continue
-                gate = _validate_rewrite_text(
-                    paragraph.original_content,
+                # issue #35: write-gate 已删除,writer 输出直接接受。
+                applied_change_summary = str(
+                    getattr(proposal_obj, "applied_change_summary", "") or ""
+                ).strip()
+                metadata = _success_metadata(proposal_text, applied_change_summary)
+                return (
+                    paragraph.paragraph_id,
                     proposal_text,
-                    approved_map,
-                    decision=decision,
-                    sources=sources,
+                    metadata,
+                    None,
+                    called,
+                    _diag(),
                 )
-                if gate.reason is None:
-                    applied_change_summary = str(
-                        getattr(proposal_obj, "applied_change_summary", "") or ""
-                    ).strip()
-                    metadata = _success_metadata(proposal_text, applied_change_summary)
-                    return (
-                        paragraph.paragraph_id,
-                        proposal_text,
-                        metadata,
-                        None,
-                        called,
-                        _diag(reason=""),
-                    )
-                last_write_reason = gate.reason
-                provider_error = ""
             # write-gate exhausted → KEEP (no secret fallback, no in-place correction).
             return _downgrade(
                 last_write_reason or "WRITE_RETRY_EXHAUSTED_KEEP", called_flag=True
             )
 
         # ---- legacy single-call fallback (propose_rewrite / rewrite_paragraph) ----
-        # For adapters that have not migrated to the plan/write seam. Validated by
-        # the write-gate with ``map=None`` (D-class lint + citation-marker pool
-        # only); empty / lint-failing output degrades to KEEP with no secret
-        # fallback (issue #14 invariant preserved).
+        # For adapters that have not migrated to the plan/write seam. Empty output
+        # degrades to KEEP with no secret fallback (issue #14 invariant preserved);
+        # issue #35 removed the write-gate, non-empty output is accepted directly.
         called = True
         proposal_obj = ""
         try:
@@ -1386,16 +976,6 @@ def rewrite_paragraphs(
             return _downgrade(
                 provider_error or "EMPTY_REWRITE_CANDIDATE", called_flag=True
             )
-        gate = _validate_rewrite_text(
-            paragraph.original_content,
-            proposal_text,
-            None,
-            decision=decision,
-            sources=sources,
-        )
-        warning = provider_error or gate.reason or ""
-        if warning:
-            return _downgrade(warning, called_flag=True, subrule=gate.subrule)
         applied_change_summary = str(
             getattr(proposal_obj, "applied_change_summary", "") or ""
         ).strip()
@@ -1406,7 +986,7 @@ def rewrite_paragraphs(
             metadata,
             None,
             called,
-            _diag(reason=""),
+            _diag(),
         )
 
     if len(work) <= 1 or _max_workers() == 1:

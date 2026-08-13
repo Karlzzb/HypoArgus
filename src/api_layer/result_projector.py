@@ -1793,7 +1793,12 @@ class DiagnosisResultProjector:
             if str(decision.metadata.get("verification_route") or "")
             != "DOCUMENT_INTERNAL"
         )
-        citations: dict[str, list[Source]] = dict(state.get("citations") or {})
+        # issue #35：``citations`` state channel 已删除（citation id 单一命名空间
+        # 收敛到 bundle ``source_id``）；公开投影的来源事实源 =
+        # ``_direct_ai_search_sources``（从 ai_search_bundles 推导；安全黑名单
+        # 已在 retrieval 产出处过滤，此处无需二次过滤）。
+        direct_source_by_id = _direct_ai_search_sources(state)
+        source_by_id = dict(direct_source_by_id)
         proposed: dict[str, str] = dict(state.get("proposed_rewrites") or {})
         rewrite_metadata = {
             str(paragraph_id): (
@@ -1853,18 +1858,7 @@ class DiagnosisResultProjector:
                     f"expected={expected_paragraph_id!r}, actual={decision.paragraph_id!r}"
                 )
 
-        source_by_id = {
-            source.source_id: source
-            for rows in citations.values()
-            for source in rows
-            if source.kind is not RetrievalKind.NETWORK
-            or web_source_blacklist_reason(source) is None
-        }
-        # Direct AI Search sources are intentionally not written to the legacy
-        # CitationRecord channel.  Merge them only for public projection and
-        # integrity validation; this does not reactivate Citation Gate.
-        direct_source_by_id = _direct_ai_search_sources(state)
-        source_by_id.update(direct_source_by_id)
+        source_by_id = _direct_ai_search_sources(state)
         renderable_source_by_id = {
             source_id: source
             for source_id, source in source_by_id.items()

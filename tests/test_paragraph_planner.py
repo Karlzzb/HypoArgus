@@ -430,40 +430,6 @@ def test_original_anchor_not_exists_logs_warning(caplog: pytest.LogCaptureFixtur
 
 
 # --------------------------------------------------------------------------- #
-# ID 防幻觉测试
-# --------------------------------------------------------------------------- #
-
-
-def test_hallucinated_scenario_id_filtered_with_warning(caplog: pytest.LogCaptureFixture) -> None:
-    """测试幻觉 scenario ID 被过滤并记录 warning。"""
-    edit_points_map: dict[str, list[EditPoint]] = {
-        "p1": [
-            _retrieval_point(
-                "p1",
-                original_anchor="薪资数据",
-                retrieval_query="参考 sr_valid_001 和 sr_hallucinated_999 的数据",
-            )
-        ]
-    }
-
-    valid_prefetch_ids = frozenset(["sr_valid_001", "sr_valid_002"])
-    llm_client = StubParagraphPlannerLlmClient(edit_points_map)
-
-    plan_paragraphs(
-        paragraph_records=[_make_paragraph_record("p1", "薪资数据。")],
-        argument_tree=[],
-        document_summary="文档摘要",
-        structured_snapshots=[],
-        valid_prefetch_ids=valid_prefetch_ids,
-        llm_client=llm_client,
-        max_workers=1,
-    )
-
-    # 应该记录 ID 防幻觉 warning
-    assert "幻觉 ID" in caplog.text or "hallucinated" in caplog.text.lower()
-
-
-# --------------------------------------------------------------------------- #
 # 多 edit_point 测试
 # --------------------------------------------------------------------------- #
 

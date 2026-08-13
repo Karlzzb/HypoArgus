@@ -137,10 +137,25 @@ def build_plan_prompt(
     arithmetic_errors = dict(decision.metadata or {}).get("arithmetic_errors")
     if isinstance(arithmetic_errors, str) and arithmetic_errors.strip():
         payload["arithmetic_errors"] = arithmetic_errors.strip()
-    return _PLAN_INSTRUCTIONS + "\n\n" + json.dumps(payload, ensure_ascii=False)
+    # issue #35：指令随证据可用性构造。空 allowed set 时绝不产生"必须含
+    # [[id]]"类指令（否则 LLM 会编造 [[null]] 标记），只留 honest_empty 指引。
+    instructions = _plan_instructions(has_external_evidence=bool(allowed_ids))
+    return instructions + "\n\n" + json.dumps(payload, ensure_ascii=False)
 
 
-_PLAN_INSTRUCTIONS = """你是 Rewrite 的 PLAN（规划）节点。请为本段落产出结构化的 rewrite_map。不要输出正文散文；正文由 writer 节点生成。
+def _plan_instructions(*, has_external_evidence: bool) -> str:
+    """按证据可用性构造 PLAN 节点指令（issue #35）。
+
+    无可用外部证据时，指令中不出现任何"必须携带 [[id]] 标记"的要求——非法
+    状态（空 allowed set 下的 external_citation entry）在指令层即不可表示。
+    """
+
+    if has_external_evidence:
+        return _PLAN_INSTRUCTIONS_WITH_EVIDENCE
+    return _PLAN_INSTRUCTIONS_NO_EVIDENCE
+
+
+_PLAN_INSTRUCTIONS_WITH_EVIDENCE = """你是 Rewrite 的 PLAN（规划）节点。请为本段落产出结构化的 rewrite_map。不要输出正文散文；正文由 writer 节点生成。
 
 针对每一处需要改动的原文片段，输出一条 RewriteMapEntry。每条 entry 恰好包含以下字段：
 - original_span：你要改动的原文段落中的逐字子串。
@@ -160,6 +175,28 @@ _PLAN_INSTRUCTIONS = """你是 Rewrite 的 PLAN（规划）节点。请为本段
 6. fact_closed=true 表示不允许任何外部新增内容；此时应输出 honest_empty，而不是编造。
 7. 如果不存在安全的、有证据支持的改动，输出空的 entries 列表并令 honest_empty=true（诚实的空操作逃生阀）。绝不编造，绝不做没有增量的同义替换。
 8. 若 payload 含 arithmetic_errors，那是程序确定性重算的结论：涉及该处数值时必须采用重算后的正确值，delta_fact 必须等于该正确值。
+
+返回一个严格的 JSON 对象：{"map": {"paragraph_id": "...", "entries": [...], "honest_empty": false}, "plan_reasoning": "..."}。不要使用 Markdown 代码块。"""
+
+
+_PLAN_INSTRUCTIONS_NO_EVIDENCE = """你是 Rewrite 的 PLAN（规划）节点。请为本段落产出结构化的 rewrite_map。不要输出正文散文；正文由 writer 节点生成。
+
+本段落没有任何可用的外部证据来源（eligibility_boundary.allowed_citation_ids 为空）。
+
+针对每一处需要改动的原文片段，输出一条 RewriteMapEntry。每条 entry 恰好包含以下字段：
+- original_span：你要改动的原文段落中的逐字子串。
+- defect：对该原文片段缺陷的陈述（不是问题修复的行动描述），例如 "未给出来源"、"把规范要求写成已达成"、"长句嵌套三层"。
+- action：你对该片段的改写意图。
+- evidence_kind：仅可为 "internal_arithmetic"。
+- bound_evidence_id：字面字符串 "none" 或 null。
+- delta_fact：相对原文片段的新增内容，必须等于确定性重算得到的值。
+- new_phrasing：该片段的替换文本，不携带任何 [[id]] 标记。
+
+硬性规则：
+1. 不得输出 external_citation 类型的 entry；没有可绑定的来源，任何 [[id]] 标记都是编造的。
+2. 不变式 1：entries 只覆盖你改动的片段。其余每一句原文都由 writer 逐字保留；不要列出未改动的句子。
+3. 如果不存在安全的改动，输出空的 entries 列表并令 honest_empty=true（诚实的空操作逃生阀）。绝不编造，绝不做没有增量的同义替换。
+4. 若 payload 含 arithmetic_errors，那是程序确定性重算的结论：涉及该处数值时必须采用重算后的正确值，delta_fact 必须等于该正确值。
 
 返回一个严格的 JSON 对象：{"map": {"paragraph_id": "...", "entries": [...], "honest_empty": false}, "plan_reasoning": "..."}。不要使用 Markdown 代码块。"""
 

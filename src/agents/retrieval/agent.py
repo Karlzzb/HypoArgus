@@ -23,12 +23,8 @@ from __future__ import annotations
 import asyncio
 import atexit
 import os
-import re
 import threading
-from functools import partial
-from time import perf_counter
 from typing import TYPE_CHECKING, Any, cast
-from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     # 仅类型注解；assembly 对 agents.retrieval 为 lazy import，此处反向 TYPE_CHECKING
@@ -43,8 +39,6 @@ from agents.retrieval.contract import (
     RetrievalOutcome,
     RetrievalRuntime,
     build_search_agent_payload,
-    map_citations,
-    map_decisions,
     map_retrieval_diagnostics,
 )
 from agents.retrieval.source_quality import SourceFilterMetrics, filter_web_bundle_sources
@@ -59,17 +53,13 @@ from domain import (
     TimeRange,
     VerificationRoute,
 )
-from infra.retrieval import Source
 
 __all__ = [
     "real_retrieval",
     "build_real_retrieval",
-    "real_rewrite_recovery",
-    "build_real_rewrite_recovery",
     "lazy_search_agent_runtime",
     "RetrievalRuntime",
     "FakeSearchAgentRuntime",
-    "map_citations",
     "build_search_agent_payload",
 ]
 
@@ -158,9 +148,6 @@ class _LazySearchAgentRuntime:
     再执行 Merge / Impact / Consistency，不重复调用事实 Judgment LLM。四个
     httpx client 与共享 LLM client 都在 worker loop 上构造并跨请求复用。本 proxy 的
     ``ainvoke`` 经 :func:`run_coroutine_threadsafe` 在同一 loop 上执行，无 loop-bind 炸点。
-
-    ``TaskDecision`` 与 ``CitationRecord`` 分别经 ``map_decisions`` / ``map_citations``
-    保持稳定 id 绑定后进入主图。
     """
 
     def __init__(self) -> None:
@@ -401,7 +388,7 @@ async def _ainvoke_batch_compatible(
 
     async def invoke(payload: Any) -> dict[str, Any]:
         async with semaphore:
-            return cast(dict[str, Any], await runtime.ainvoke(payload))
+            return await runtime.ainvoke(payload)
 
     outputs = await asyncio.gather(*(invoke(payload) for payload in payloads))
     return {
@@ -418,7 +405,7 @@ def _invoke_batch_sync(
 ) -> dict[str, Any]:
     loop = _get_worker_loop()
     future = asyncio.run_coroutine_threadsafe(_ainvoke_batch_compatible(runtime, payloads), loop)
-    return cast(dict[str, Any], future.result())
+    return future.result()
 
 
 def _merge_ai_search_bundles(rows: list[dict[str, Any]]) -> dict[str, AISearchEvidenceBundle]:
@@ -472,250 +459,6 @@ def _merge_ai_search_bundles(rows: list[dict[str, Any]]) -> dict[str, AISearchEv
     return merged
 
 
-
-_LOW_QUALITY_SOURCE_PATTERNS = (
-    "彩票", "博彩", "下载", "八字", "算命", "网赚", "破解", "资源下载",
-    "培训广告", "招生广告", "营销软文", "娱乐资讯",
-)
-_LOW_QUALITY_HOST_PARTS = (
-    "bazi", "lottery", "caipiao", "download", "down.", "xz.", "wenku",
-    "docin", "360doc", "baijiahao",
-)
-_TRUSTED_TECHNICAL_HOSTS = (
-    "docs.oracle.com", "openjdk.org", "spring.io", "docs.spring.io",
-    "developer.android.com", "developer.huawei.com", "harmonyos.com",
-    "vuejs.org", "mysql.com", "dev.mysql.com", "docker.com",
-    "docs.docker.com", "kubernetes.io", "python.org", "docs.python.org",
-    "w3.org", "ietf.org", "iso.org", "github.com",
-)
-_OFFICIAL_SOURCE_MARKERS = (
-    "教育部", "教育厅", "教育局", "人民政府", "政府网", "国家职业教育",
-    "职业教育专业教学标准", "职业教育专业目录", "行业标准", "国家标准",
-)
-_EDUCATION_LEVEL_MARKERS = (
-    "高等职业", "高职", "职业教育", "专科", "职业技术学院", "职业学院",
-)
-
-
-def _source_text(source: Any) -> str:
-    return " ".join(
-        str(value or "")
-        for value in (
-            getattr(source, "title", ""),
-            getattr(source, "site_name", ""),
-            getattr(source, "summary", ""),
-            getattr(source, "snippet", ""),
-            getattr(source, "url", ""),
-        )
-    )
-
-
-def _source_quality_score(
-    source: Any,
-    *,
-    bundle: AISearchEvidenceBundle,
-    paragraph: ParagraphRecord,
-    session_context: SessionContext,
-) -> tuple[float, list[str], bool]:
-    """Score source authority and business relevance before Unified Judgment.
-
-    This is intentionally conservative.  Keyword overlap alone is insufficient:
-    a lottery/download page or another major's curriculum must not drive a
-    factual rewrite merely because it contains a shared term such as “实训”.
-    """
-
-    text = _source_text(source)
-    host = (urlparse(str(getattr(source, "url", "") or "")).hostname or "").casefold()
-    reasons: list[str] = []
-    blocked = False
-    score = 0.0
-
-    if any(pattern in text for pattern in _LOW_QUALITY_SOURCE_PATTERNS) or any(
-        part in host for part in _LOW_QUALITY_HOST_PARTS
-    ):
-        blocked = True
-        reasons.append("LOW_QUALITY_OR_UNSAFE_SOURCE")
-        score -= 20.0
-
-    if host.endswith(".gov.cn") or host == "gov.cn":
-        score += 8.0
-        reasons.append("GOVERNMENT_DOMAIN")
-    elif host.endswith(".edu.cn") or host == "edu.cn":
-        score += 6.0
-        reasons.append("EDUCATION_DOMAIN")
-    elif any(marker in text for marker in _OFFICIAL_SOURCE_MARKERS):
-        score += 3.0
-        reasons.append("OFFICIAL_MARKER")
-    if any(host == trusted or host.endswith(f".{trusted}") for trusted in _TRUSTED_TECHNICAL_HOSTS):
-        score += 5.0
-        reasons.append("TRUSTED_TECHNICAL_DOMAIN")
-
-    program = session_context.program_context
-    major_name = (program.major_name if program is not None else "").strip()
-    region = (program.employment_region if program is not None else "").strip()
-    if major_name and major_name in text:
-        score += 5.0
-        reasons.append("SAME_MAJOR")
-    if region and region not in {"unknown", "未知"} and region in text:
-        score += 1.5
-        reasons.append("SAME_REGION")
-    regional_marker = re.search(
-        r"(?:北京市|天津市|上海市|重庆市|[\u4e00-\u9fff]{2,10}(?:省|市|自治区))",
-        str(getattr(source, "title", "") or ""),
-    )
-    is_national_source = any(
-        marker in text for marker in ("教育部", "国务院", "国家标准", "全国")
-    )
-    if (
-        regional_marker
-        and region
-        and region not in {"unknown", "未知"}
-        and region not in text
-        and not is_national_source
-    ):
-        score -= 10.0
-        reasons.append("CROSS_REGION_POLICY")
-        if re.search(r"(?:政策|办法|通知|规定|标准|方案|招生|考试)", text):
-            blocked = True
-    paragraph_text = paragraph.original_content or ""
-    if (
-        any(marker in paragraph_text for marker in ("高等职业", "高职", "专科"))
-        and any(marker in text for marker in ("普通本科", "本科人才培养", "学士学位"))
-        and not any(marker in text for marker in _EDUCATION_LEVEL_MARKERS)
-    ):
-        score -= 8.0
-        reasons.append("EDUCATION_LEVEL_MISMATCH")
-        if re.search(r"(?:培养方案|教学标准|招生|毕业|课程设置|学位)", text):
-            blocked = True
-    if any(marker in text for marker in _EDUCATION_LEVEL_MARKERS):
-        score += 2.0
-        reasons.append("MATCHED_EDUCATION_LEVEL")
-
-    target = " ".join(
-        value
-        for value in (bundle.query, bundle.target_text, paragraph.summary)
-        if value
-    )
-    significant_terms = {
-        token
-        for token in re.findall(r"[\u4e00-\u9fffA-Za-z0-9+#.]{2,16}", target)
-        if token not in {"原文", "专业", "课程", "要求", "进行", "相关", "是否"}
-    }
-    overlap = [term for term in significant_terms if term in text]
-    score += min(3.0, 0.45 * len(overlap))
-    if overlap:
-        reasons.append("QUERY_TARGET_OVERLAP")
-
-    # Another major's curriculum is background at best, not direct evidence for
-    # the current major.  Apply a strong penalty unless the source is an official
-    # cross-major policy/standard.
-    title = str(getattr(source, "title", "") or "")
-    curriculum_match = re.search(
-        r"([\u4e00-\u9fffA-Za-z0-9+.#（）()·-]{2,24})专业.{0,12}(?:人才培养方案|教学标准)",
-        title,
-    )
-    if curriculum_match and major_name and major_name not in title:
-        # Another major's curriculum is never direct evidence for the current
-        # major.  Only a national government catalogue/standard may compare
-        # multiple majors without being rejected.
-        if not (
-            host.endswith(".gov.cn")
-            and any(marker in text for marker in ("教育部", "国家", "全国"))
-        ):
-            score -= 12.0
-            reasons.append("CROSS_MAJOR_CURRICULUM")
-            blocked = True
-
-    # Generic pages that do not match the target, major, level, or an official
-    # authority should not be promoted merely because Bocha returned them.
-    if not overlap and not any(
-        reason in reasons
-        for reason in (
-            "GOVERNMENT_DOMAIN", "EDUCATION_DOMAIN", "OFFICIAL_MARKER",
-            "SAME_MAJOR", "TRUSTED_TECHNICAL_DOMAIN"
-        )
-    ):
-        score -= 3.0
-        reasons.append("WEAK_BUSINESS_RELEVANCE")
-
-    return score, reasons, blocked
-
-
-def _curate_ai_search_bundle(
-    bundle: AISearchEvidenceBundle,
-    *,
-    paragraph: ParagraphRecord,
-    session_context: SessionContext,
-    max_sources: int = 3,
-) -> AISearchEvidenceBundle:
-    ranked: list[tuple[float, int, Any, list[str]]] = []
-    for index, source in enumerate(bundle.sources):
-        score, reasons, blocked = _source_quality_score(
-            source,
-            bundle=bundle,
-            paragraph=paragraph,
-            session_context=session_context,
-        )
-        if blocked:
-            continue
-        ranked.append((score, -index, source, reasons))
-    ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
-
-    # Require positive authority/relevance.  If no source qualifies, preserve
-    # the AI answer as answer-only evidence; do not force weak URLs into an
-    # EVIDENCE_BACKED rewrite.
-    # A generic page can gain at most three overlap points.  Requiring four
-    # points prevents keyword-only matches from becoming evidence while still
-    # admitting government/education pages, same-major official material and
-    # first-party technical documentation.
-    selected_rows = [row for row in ranked if row[0] >= 4.0][:max_sources]
-    selected_sources = [row[2] for row in selected_rows]
-    source_ids = [row.source_id for row in selected_sources]
-    source_urls = [str(row.url) for row in selected_sources if row.url]
-    answer = (bundle.answer or "").strip() or None
-    evidence_type = (
-        AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
-        if selected_sources
-        else AISearchEvidenceType.AI_SYNTHESIS_ANSWER_ONLY
-        if answer
-        else bundle.evidence_type
-    )
-    source_confidence = (
-        AISearchSourceConfidence.MULTI_SOURCE
-        if selected_sources
-        else AISearchSourceConfidence.ANSWER_ONLY
-        if answer
-        else AISearchSourceConfidence.UNKNOWN
-    )
-    metadata = {
-        **bundle.metadata,
-        "source_curation": {
-            "original_source_count": len(bundle.sources),
-            "selected_source_count": len(selected_sources),
-            "dropped_source_count": max(0, len(bundle.sources) - len(selected_sources)),
-            "selected": [
-                {
-                    "source_id": source.source_id,
-                    "score": score,
-                    "reasons": reasons,
-                }
-                for score, _, source, reasons in selected_rows
-            ],
-        },
-    }
-    return bundle.model_copy(
-        update={
-            "answer": answer,
-            "sources": selected_sources,
-            "source_ids": list(dict.fromkeys(source_ids)),
-            "source_urls": list(dict.fromkeys(source_urls)),
-            "evidence_type": evidence_type,
-            "source_confidence": source_confidence,
-            "metadata": metadata,
-        }
-    )
-
-
 # --------------------------------------------------------------------------- #
 # 真实 RetrievalFn 适配器（实现 agents.assembly.RetrievalFn 5 输入 Protocol）
 # --------------------------------------------------------------------------- #
@@ -734,9 +477,12 @@ def real_retrieval(
     """真实检索 ``RetrievalFn``（5 输入、实现 :class:`agents.assembly.RetrievalFn`）。
 
     流程：per-段构造 ``SearchAgentInputState``（``build_search_agent_payload``、含脱敏 + id 映射）
-    → 经 worker loop 同步桥接 ``runtime.ainvoke`` → ``map_citations`` 汇总为
-    ``dict[str, list[Source]]``（key=item_id=argument_id/hypothesis_id）。``query_time_range``
-    被 V12 自有 scope_guard 承载（语义 scope、非域名白名单），本适配器不另传。
+    → 经 worker loop 同步桥接 ``runtime.ainvoke`` → 逐 bundle 过安全黑名单
+    （``filter_web_bundle_sources``，丢弃理由落盘到 bundle metadata）。
+
+    ADR-0029（issue #35 回归）：检索层只收集素材、不做任何相关性/适用性裁决——
+    下游 credibility_judge 是证据质量的唯一裁决者。本层唯一的确定性过滤是安全
+    黑名单（低质源模式 + host 黑名单），且丢弃理由必须落盘可取证。
 
     异常由 :func:`agents.assembly._guarded` 兜底为空 citations + 日志向前（retrieval 节点 build
     闭包）；真实后端未配置 / 未触达任何段时无 citations → tracer-bullet 字节级承诺继续成立。
@@ -782,20 +528,10 @@ def real_retrieval(
     outputs = [
         SearchAgentOutputState.model_validate(raw) for raw in batch_output.get("outputs", [])
     ]
-    citation_projection_started = perf_counter()
-    citations: dict[str, list[Source]] = {}
-    decisions = {}
-    for output in outputs:
-        for item_id, sources in map_citations(output).items():
-            citations.setdefault(item_id, []).extend(sources)
-        decisions.update(map_decisions(output))
     diagnostics = map_retrieval_diagnostics(
         diagnostic,
         outputs,
         active_paragraph_count=len(payloads),
-    )
-    diagnostics.stage_timings_ms["citation_projection"] = int(
-        (perf_counter() - citation_projection_started) * 1000
     )
     web_task_metrics = dict(diagnostic.get("flow_metrics") or {}).get("web_task") or {}
     ai_search_bundles = _merge_ai_search_bundles(
@@ -806,45 +542,20 @@ def real_retrieval(
             for bundle in list(task_metrics.get("ai_search_bundles") or [])
         ]
     )
-    paragraph_by_id = {paragraph.paragraph_id: paragraph for paragraph in paragraph_list}
+    # ADR-0029：候选直通。逐 bundle 过安全黑名单（唯一保留的上游确定性过滤），
+    # 黑名单丢弃理由随 bundle metadata 落盘（web_source_filter.dropped_sources）。
     source_filter_metrics = SourceFilterMetrics()
-    curated_bundles: dict[str, AISearchEvidenceBundle] = {}
+    filtered_bundles: dict[str, AISearchEvidenceBundle] = {}
     for item_id, bundle in ai_search_bundles.items():
-        filtered, bundle_metrics = filter_web_bundle_sources(
-            bundle,
-            paragraph=paragraph_by_id.get(bundle.paragraph_id),
-            session_context=session_context,
-        )
+        filtered, bundle_metrics = filter_web_bundle_sources(bundle)
         source_filter_metrics.add(bundle_metrics)
-        paragraph = paragraph_by_id.get(filtered.paragraph_id)
-        curated_bundles[item_id] = (
-            _curate_ai_search_bundle(
-                filtered,
-                paragraph=paragraph,
-                session_context=session_context,
-            )
-            if paragraph is not None
-            else filtered
-        )
-    ai_search_bundles = curated_bundles
+        filtered_bundles[item_id] = filtered
     ai_search_bundles = {
         item_id: bundle
-        for item_id, bundle in ai_search_bundles.items()
+        for item_id, bundle in filtered_bundles.items()
         if (bundle.answer or "").strip() or bundle.sources
     }
-    # The full-document graph consumes raw WEB bundles and Structured snapshots
-    # in its sole paragraph-level Judgment stage.  No retrieval-internal model
-    # judgment is permitted on this path.
-    citations = {}
-    decisions = {}
     diagnostics.search_rewrite_bundle_count = len(ai_search_bundles)
-    diagnostics.retrieval_internal_judgment_call_count = 0
-    diagnostics.search_rewrite_judgment_attempt_count = 0
-    diagnostics.search_rewrite_decision_missing_count = 0
-    diagnostics.search_rewrite_judgment_failure_count = 0
-    diagnostics.search_rewrite_keep_count = 0
-    diagnostics.search_rewrite_required_count = 0
-    diagnostics.search_rewrite_decision_count = 0
     diagnostics.web_source_count_before_blacklist = (
         source_filter_metrics.web_source_count_before_blacklist
     )
@@ -860,27 +571,10 @@ def real_retrieval(
     diagnostics.blacklisted_source_rejection_count = (
         source_filter_metrics.web_source_blacklist_rejection_count
     )
-    diagnostics.source_applicability_rejection_count = (
-        source_filter_metrics.source_applicability_rejection_count
-    )
-    diagnostics.source_applicability_rejection_by_reason = (
-        source_filter_metrics.source_applicability_rejection_by_reason
-    )
-
-    # Issue #25: 生成 valid_citation_ids（按段落分组的 citation ID 白名单）
-    valid_citation_ids: dict[str, frozenset[str]] = {}
-    for output in outputs:
-        paragraph_id = output.paragraph_id
-        citation_ids = {citation.citation_id for citation in output.citations}
-        if citation_ids:
-            valid_citation_ids[paragraph_id] = frozenset(citation_ids)
 
     return RetrievalOutcome(
-        citations=citations,
-        decisions=decisions,
         ai_search_bundles=ai_search_bundles,
         diagnostics=diagnostics,
-        valid_citation_ids=valid_citation_ids,
     )
 
 
@@ -916,95 +610,6 @@ def build_real_retrieval(
         )
 
     return bound
-
-
-def real_rewrite_recovery(
-    argument_tree: list[Argument],
-    hypotheses: dict[str, list[Hypothesis]],
-    query_time_range: TimeRange,
-    session_context: SessionContext,
-    paragraph_list: list[ParagraphRecord],
-    hypothesis_ids: list[str],
-    *,
-    runtime: RetrievalRuntime,
-) -> RetrievalOutcome:
-    """Run one targeted SearchAgent pass containing selected reverse items only.
-
-    The first retrieval pass already covered every forward and reverse item.
-    Recovery therefore removes forward items and unselected hypotheses before
-    invoking the same real Web/KB/Structured + Evidence Judge graph.  Verdicts
-    and citations still come exclusively from SearchAgent; no gate is lowered
-    and no decision is synthesized here.
-    """
-
-    selected = set(hypothesis_ids)
-    if not selected:
-        return RetrievalOutcome()
-    # Recovery is a distinct SearchAgent request.  Reusing the first pass
-    # request_id made task IDs collide in traces and could make provider/cache
-    # diagnostics indistinguishable even though the recovery query is narrower.
-    recovery_context = session_context.model_copy(
-        update={"session_id": f"{session_context.session_id or 'anonymous'}:rewrite-recovery"}
-    )
-    payloads = build_search_agent_payload(
-        argument_tree,
-        hypotheses,
-        recovery_context,
-        paragraph_list,
-        query_time_range,
-    )
-    targeted = []
-    for payload in payloads:
-        reverse_items = [
-            item for item in payload.paragraph.reverse_items if item.item_id in selected
-        ]
-        if not reverse_items:
-            continue
-        targeted.append(
-            payload.model_copy(
-                update={
-                    "paragraph": payload.paragraph.model_copy(
-                        update={"forward_items": [], "reverse_items": reverse_items}
-                    ),
-                    "retrieval_policy": {
-                        **dict(payload.retrieval_policy or {}),
-                        "rewrite_evidence_recovery": True,
-                        "recovery_hypothesis_ids": [item.item_id for item in reverse_items],
-                    },
-                }
-            )
-        )
-    if not targeted:
-        return RetrievalOutcome()
-
-    batch_output = _invoke_batch_sync(runtime, targeted)
-    outputs = [
-        SearchAgentOutputState.model_validate(raw) for raw in batch_output.get("outputs", [])
-    ]
-    citation_projection_started = perf_counter()
-    citations: dict[str, list[Source]] = {}
-    decisions: dict[str, Any] = {}
-    for output in outputs:
-        for item_id, sources in map_citations(output).items():
-            citations.setdefault(item_id, []).extend(sources)
-        decisions.update(map_decisions(output))
-    diagnostics = map_retrieval_diagnostics(
-        dict(batch_output.get("diagnostic_output") or {}),
-        outputs,
-        active_paragraph_count=len(targeted),
-    )
-    diagnostics.stage_timings_ms["citation_projection"] = int(
-        (perf_counter() - citation_projection_started) * 1000
-    )
-    return RetrievalOutcome(
-        citations=citations,
-        decisions=decisions,
-        diagnostics=diagnostics,
-    )
-
-
-def build_real_rewrite_recovery(runtime: RetrievalRuntime) -> Any:
-    return partial(real_rewrite_recovery, runtime=runtime)
 
 
 # --------------------------------------------------------------------------- #

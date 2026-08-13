@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from domain import (
     Argument,
@@ -153,6 +153,20 @@ class RewriteMapEntry(BaseModel):
     bound_evidence_id: str | None = None
     delta_fact: str = ""
     new_phrasing: str = ""
+
+    @field_validator("bound_evidence_id", mode="before")
+    @classmethod
+    def _normalize_empty_evidence_id(cls, value: object) -> object:
+        """归一 LLM 输出的空值哨兵，使「无绑定证据」只有一种表示（issue #35）。
+
+        prompt 允许 LLM 在无证据场景填 ``null`` 或字面 ``"none"``；在契约
+        边界把 ``"none"`` / ``"null"`` / 空白串全部折叠为 ``None``，下游
+        （write prompt 序列化、展示）不必也不应再区分哨兵写法。
+        """
+
+        if isinstance(value, str) and value.strip().lower() in {"", "none", "null"}:
+            return None
+        return value
 
 
 class RewriteMap(BaseModel):

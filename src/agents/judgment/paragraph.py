@@ -17,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Any, Protocol
 
-from agents.retrieval.source_quality import filter_web_bundle_sources
 from domain import (
     AISearchEvidenceBundle,
     AISearchEvidenceType,
@@ -1826,14 +1825,9 @@ def judge_paragraphs(
         paragraph_id = paragraph.paragraph_id
         claims = internal_by_paragraph.get(paragraph_id, [])
         tasks = external_by_paragraph.get(paragraph_id, [])
-        bundles = [
-            filter_web_bundle_sources(
-                bundle,
-                paragraph=paragraph,
-                session_context=session_context,
-            )[0]
-            for bundle in bundles_by_paragraph.get(paragraph_id, [])
-        ]
+        # issue #35：安全黑名单在 retrieval 产出处已逐 bundle 过滤并落盘
+        # （ai_search_bundles 的唯一生产者），此处直接使用，不二次过滤。
+        bundles = list(bundles_by_paragraph.get(paragraph_id, []))
         snapshots = snapshots_by_paragraph.get(paragraph_id, [])
         credibility = (credibility_judgments or {}).get(paragraph_id)
         if credibility_judgments and isinstance(credibility, dict):

@@ -269,11 +269,19 @@ def render(trace_path: Path, trace: dict[str, Any], a: dict[str, Any]) -> str:
     add("- judge 信号分布：" + " / ".join(f"{k} {v}" for k, v in a["signal_dist"].most_common()) +
         "；citation_quality：" + (" / ".join(f"{k} {v}" for k, v in a["quality_dist"].most_common()) or "无") + "。")
     add(f"- 最终改写段落数：{len(pr)}。")
-    vci = trace.get("valid_citation_ids")
-    citations = trace.get("citations")
+    # issue #35：citations / valid_citation_ids channel 已删除，citation 事实源 =
+    # ai_search_bundles 就地推导（白名单 = 渲染进 prompt 的 bundle source_id 集合）。
+    bundles = trace.get("ai_search_bundles") or {}
+    n_answer_only = sum(
+        1
+        for b in bundles.values()
+        if isinstance(b, dict) and not (b.get("sources") or b.get("source_ids"))
+    )
+    whitelist_ids = {sid for ids in a["avail"].values() for sid in ids}
     add(f"- `valid_prefetch_ids`：{len(trace.get('valid_prefetch_ids') or [])} 个；"
-        f"`valid_citation_ids`：{len(vci) if vci else 0} 个；`citations`：{len(citations) if citations else 0} 条"
-        + (" —— ⚠️ 引用白名单为空，幻觉 citation 过滤防线无效。" if not vci else "。"))
+        f"ai_search_bundles：{len(bundles)} 个（有来源 {len(bundles) - n_answer_only} / "
+        f"ANSWER_ONLY {n_answer_only}）；bundle source_id 去重共 {len(whitelist_ids)} 个"
+        f"（judge 引用白名单，结构性恒等于渲染进 prompt 的 source_id 集合）。")
     add(f"- `hitl1_route`：{trace.get('hitl1_route')}；`errors`：{_short(trace.get('errors'), 100)}。")
     pd = trace.get("prefetch_diagnostics") or {}
     if pd:

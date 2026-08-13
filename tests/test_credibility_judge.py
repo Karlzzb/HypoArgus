@@ -1,10 +1,23 @@
-"""测试 credibility_judge agent（issue #26 / #34 新契约）。"""
+"""测试 credibility_judge agent（issue #26 / #34 / #35 新契约）。
+
+issue #35 决策 3（按 edit_class 分流）：
+- KEEP / EDITORIAL 改写点不进 LLM，planner 信号直接透传（KEEP→KEEP、EDITORIAL→REWRITE）。
+- 只有 RETRIEVAL_AUGMENTED 改写点进 LLM；LLM 只见该子集（相对下标），返回后
+  由 agent remap 回原始下标。
+- 段落级零可引用来源时不调 LLM，强制 insufficient → KEEP（``sufficient`` 以
+  存在可引用来源为前提）。
+
+issue #35 决策 2（citation id 单一命名空间）：``valid_citation_ids`` 白名单不再
+是独立入参，由 agent 从本段渲染进 prompt 的 bundle ``source_id`` 集合就地推导
+（渲染集 ≡ 白名单集），``_filter_hallucinated_citation_ids`` 已删除。
+"""
 
 from __future__ import annotations
 
 import pytest
 
 from agents.credibility_judge import judge_credibility
+from agents.credibility_judge.agent import _render_citations
 from domain import (
     AISearchEvidenceBundle,
     AISearchEvidenceType,
@@ -189,7 +202,7 @@ def _make_ai_search_bundle(
 
 
 def test_judge_credibility_basic():
-    """测试基本的可信度判断流程。"""
+    """测试基本的可信度判断流程（KEEP / EDITORIAL 全部透传，不进 LLM）。"""
     paragraph_records = [
         _make_paragraph_record("p1", "第一段内容。"),
         _make_paragraph_record("p2", "第二段内容。"),
@@ -205,7 +218,6 @@ def test_judge_credibility_basic():
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles={},
-        valid_citation_ids={},
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
@@ -217,6 +229,9 @@ def test_judge_credibility_basic():
     assert result["p1"]["paragraph_credibility"] == "credible"
     assert len(result["p1"]["edit_point_judgments"]) == 1
     assert result["p1"]["edit_point_judgments"][0]["rewrite_signal"] == "KEEP"
+    assert result["p2"]["edit_point_judgments"][0]["rewrite_signal"] == "REWRITE"
+    # KEEP / EDITORIAL 分流不透传 LLM（issue #35 决策 3）
+    assert llm_client.call_count == 0
 
 
 def test_judge_credibility_empty_edit_points():
@@ -228,7 +243,6 @@ def test_judge_credibility_empty_edit_points():
             paragraph_records=[],
             paragraph_edit_points={},
             ai_search_bundles={},
-            valid_citation_ids={},
             document_summary="文档摘要",
             llm_client=llm_client,
         )
@@ -244,77 +258,18 @@ def test_judge_credibility_empty_document_summary():
             paragraph_records=[],
             paragraph_edit_points=paragraph_edit_points,
             ai_search_bundles={},
-            valid_citation_ids={},
             document_summary="",
             llm_client=llm_client,
         )
 
 
 # --------------------------------------------------------------------------- #
-# EDITORIAL 反思校验测试（issue #26 acceptance criteria）
+# edit_class 分流测试（issue #35 决策 3）
 # --------------------------------------------------------------------------- #
 
 
-def test_editorial_misjudgment_corrected():
-    """测试 EDITORIAL 误判被纠正（实际需要检索但 planner 判断不需要）。"""
-    judgments_map = {
-        "p1": ParagraphCredibilityJudgment(
-            paragraph_id="p1",
-            paragraph_credibility="doubtful",
-            edit_point_judgments=[
-                EditPointJudgment(
-                    edit_point_index=0,
-                    citation_quality=None,  # EDITORIAL 时为 None
-                    rewrite_signal="KEEP",
-                    rewrite_reason="该论断缺乏数据支撑，实际需要检索验证，planner 误判为纯编辑",
-                    refined_rewrite_instruction=None,
-                )
-            ],
-        )
-    }
-
-    paragraph_records = [_make_paragraph_record("p1", "平均薪资较高。")]
-    paragraph_edit_points = {
-        "p1": [
-            _make_editorial_point("p1", "平均薪资较高", "补充具体数据", "添加具体薪资数字")
-        ]
-    }
-
-    llm_client = StubCredibilityJudgeLlmClient(judgments_map)
-    result = judge_credibility(
-        paragraph_records=paragraph_records,
-        paragraph_edit_points=paragraph_edit_points,
-        ai_search_bundles={},
-        valid_citation_ids={},
-        document_summary="文档摘要",
-        llm_client=llm_client,
-        max_workers=1,
-    )
-
-    # 验证反思校验结果
-    assert result["p1"]["paragraph_credibility"] == "doubtful"
-    assert result["p1"]["edit_point_judgments"][0]["rewrite_signal"] == "KEEP"
-    assert "实际需要检索" in result["p1"]["edit_point_judgments"][0]["rewrite_reason"]
-
-
-def test_editorial_correct_judgment_kept():
-    """测试 EDITORIAL 正确判断被保留。"""
-    judgments_map = {
-        "p1": ParagraphCredibilityJudgment(
-            paragraph_id="p1",
-            paragraph_credibility="credible",
-            edit_point_judgments=[
-                EditPointJudgment(
-                    edit_point_index=0,
-                    citation_quality=None,
-                    rewrite_signal="REWRITE",
-                    rewrite_reason="表述确实过于笼统，补充细节可提高可读性",
-                    refined_rewrite_instruction="扩展课程设置的具体内容，保持原有论断不变",
-                )
-            ],
-        )
-    }
-
+def test_editorial_passthrough_without_llm():
+    """EDITORIAL 改写点不进 LLM：纯文字编辑不依赖外部资料，REWRITE 信号直接透传。"""
     paragraph_records = [_make_paragraph_record("p1", "课程设置合理。")]
     paragraph_edit_points = {
         "p1": [
@@ -322,59 +277,84 @@ def test_editorial_correct_judgment_kept():
         ]
     }
 
-    llm_client = StubCredibilityJudgeLlmClient(judgments_map)
+    llm_client = StubCredibilityJudgeLlmClient()
     result = judge_credibility(
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles={},
-        valid_citation_ids={},
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
     )
 
-    # 验证正确判断被保留
-    assert result["p1"]["edit_point_judgments"][0]["rewrite_signal"] == "REWRITE"
-    assert result["p1"]["edit_point_judgments"][0]["refined_rewrite_instruction"] is not None
+    assert llm_client.call_count == 0
+    judgment = result["p1"]["edit_point_judgments"][0]
+    assert judgment["rewrite_signal"] == "REWRITE"
+    assert judgment["citation_quality"] is None
+    assert "纯文字编辑" in judgment["rewrite_reason"]
+    assert judgment["refined_rewrite_instruction"] is None
 
 
-def test_keep_point_flipped_to_rewrite_means_whole_paragraph():
-    """测试 KEEP 改写点被 judge 改判 REWRITE（语义为整段改写，无局部定位依据）。"""
-    judgments_map = {
-        "p1": ParagraphCredibilityJudgment(
-            paragraph_id="p1",
-            paragraph_credibility="error",
-            edit_point_judgments=[
-                EditPointJudgment(
-                    edit_point_index=0,
-                    citation_quality=None,
-                    rewrite_signal="REWRITE",
-                    rewrite_reason="发现遗漏的事实错误，需整段改写",
-                    refined_rewrite_instruction=None,
-                )
-            ],
-        )
-    }
-
+def test_keep_passthrough_without_llm():
+    """KEEP 改写点不进 LLM：planner 的 KEEP 信号带 scope 理由直接透传，judge 不再翻案。"""
     paragraph_records = [_make_paragraph_record("p1", "本专业共开设 19 门课程。")]
     paragraph_edit_points = {"p1": [_make_keep_point("p1", "段落质量良好")]}
 
-    llm_client = StubCredibilityJudgeLlmClient(judgments_map)
+    llm_client = StubCredibilityJudgeLlmClient()
     result = judge_credibility(
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles={},
-        valid_citation_ids={},
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
     )
 
-    # KEEP 被翻转为 REWRITE：整段改写，refined_rewrite_instruction 不携带局部定位
-    assert result["p1"]["paragraph_credibility"] == "error"
-    assert result["p1"]["edit_point_judgments"][0]["rewrite_signal"] == "REWRITE"
-    assert "整段改写" in result["p1"]["edit_point_judgments"][0]["rewrite_reason"]
-    assert result["p1"]["edit_point_judgments"][0]["refined_rewrite_instruction"] is None
+    assert llm_client.call_count == 0
+    assert result["p1"]["paragraph_credibility"] == "credible"
+    judgment = result["p1"]["edit_point_judgments"][0]
+    assert judgment["rewrite_signal"] == "KEEP"
+    assert judgment["citation_quality"] is None
+    assert "段落质量良好" in judgment["rewrite_reason"]  # scope 理由透传
+    assert judgment["refined_rewrite_instruction"] is None
+
+
+def test_retrieval_sourceless_forced_keep_without_llm():
+    """RETRIEVAL_AUGMENTED 改写点在段落零可引用来源时不调 LLM，强制 insufficient → KEEP。"""
+    paragraph_records = [_make_paragraph_record("p1", "就业率较高。")]
+    paragraph_edit_points = {
+        "p1": [
+            _make_retrieval_point("p1", "就业率较高", "更新就业率数据", "计算机专业就业率")
+        ]
+    }
+
+    # ANSWER_ONLY bundle：有回答但零可引用来源
+    ai_search_bundles = {
+        "item_p1_0": _make_ai_search_bundle(
+            paragraph_id="p1",
+            item_id="item_p1_0",
+            query="计算机专业就业率",
+            answer="就业率比较高。",
+            sources=None,
+        )
+    }
+
+    llm_client = StubCredibilityJudgeLlmClient()
+    result = judge_credibility(
+        paragraph_records=paragraph_records,
+        paragraph_edit_points=paragraph_edit_points,
+        ai_search_bundles=ai_search_bundles,
+        document_summary="文档摘要",
+        llm_client=llm_client,
+        max_workers=1,
+    )
+
+    assert llm_client.call_count == 0
+    judgment = result["p1"]["edit_point_judgments"][0]
+    assert judgment["citation_quality"] == "insufficient"
+    assert judgment["rewrite_signal"] == "KEEP"
+    assert "无可引用来源" in judgment["rewrite_reason"]
+    assert judgment["refined_rewrite_instruction"] is None
 
 
 # --------------------------------------------------------------------------- #
@@ -421,14 +401,11 @@ def test_retrieval_sufficient_quality():
         )
     }
 
-    valid_citation_ids = {"p1": frozenset(["citation_001"])}
-
     llm_client = StubCredibilityJudgeLlmClient(judgments_map)
     result = judge_credibility(
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles=ai_search_bundles,
-        valid_citation_ids=valid_citation_ids,
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
@@ -440,7 +417,7 @@ def test_retrieval_sufficient_quality():
 
 
 def test_retrieval_insufficient_quality():
-    """测试检索结果质量不足时标记为 KEEP。"""
+    """测试检索结果质量不足时标记为 KEEP（有可引用来源，LLM 裁决为不足）。"""
     judgments_map = {
         "p1": ParagraphCredibilityJudgment(
             paragraph_id="p1",
@@ -450,7 +427,7 @@ def test_retrieval_insufficient_quality():
                     edit_point_index=0,
                     citation_quality="insufficient",
                     rewrite_signal="KEEP",
-                    rewrite_reason="检索结果质量不足，来源单一且数据模糊，不适合用于改写",
+                    rewrite_reason="检索结果质量不足，来源数据模糊，不适合用于改写",
                     refined_rewrite_instruction=None,
                 )
             ],
@@ -470,7 +447,7 @@ def test_retrieval_insufficient_quality():
             item_id="item_p1_0",
             query="计算机专业就业率",
             answer="就业率比较高。",  # 模糊答案
-            sources=None,  # 无来源
+            sources=[{"source_id": "citation_001", "title": "就业调查"}],
         )
     }
 
@@ -479,13 +456,13 @@ def test_retrieval_insufficient_quality():
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles=ai_search_bundles,
-        valid_citation_ids={},
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
     )
 
     # 验证低质量检索被拒绝
+    assert llm_client.call_count == 1
     assert result["p1"]["edit_point_judgments"][0]["citation_quality"] == "insufficient"
     assert result["p1"]["edit_point_judgments"][0]["rewrite_signal"] == "KEEP"
 
@@ -525,14 +502,11 @@ def test_retrieval_irrelevant_quality():
         )
     }
 
-    valid_citation_ids = {"p1": frozenset(["citation_001"])}
-
     llm_client = StubCredibilityJudgeLlmClient(judgments_map)
     result = judge_credibility(
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles=ai_search_bundles,
-        valid_citation_ids=valid_citation_ids,
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
@@ -544,86 +518,26 @@ def test_retrieval_irrelevant_quality():
 
 
 # --------------------------------------------------------------------------- #
-# citation ID 防幻觉测试
-# --------------------------------------------------------------------------- #
-
-
-def test_hallucinated_citation_id_filtered_with_warning(caplog):
-    """测试幻觉 citation ID 被过滤并记录 warning。"""
-    judgments_map = {
-        "p1": ParagraphCredibilityJudgment(
-            paragraph_id="p1",
-            paragraph_credibility="credible",
-            edit_point_judgments=[
-                EditPointJudgment(
-                    edit_point_index=0,
-                    citation_quality="sufficient",
-                    rewrite_signal="REWRITE",
-                    rewrite_reason="检索结果充分",
-                    refined_rewrite_instruction="根据 citation_valid_001 和 citation_hallucinated_999 更新数据",
-                )
-            ],
-        )
-    }
-
-    paragraph_records = [_make_paragraph_record("p1", "测试内容。")]
-    paragraph_edit_points = {
-        "p1": [_make_retrieval_point("p1", "测试", "测试", "测试查询")]
-    }
-
-    valid_citation_ids = {"p1": frozenset(["citation_valid_001"])}
-
-    llm_client = StubCredibilityJudgeLlmClient(judgments_map)
-    result = judge_credibility(
-        paragraph_records=paragraph_records,
-        paragraph_edit_points=paragraph_edit_points,
-        ai_search_bundles={},
-        valid_citation_ids=valid_citation_ids,
-        document_summary="文档摘要",
-        llm_client=llm_client,
-        max_workers=1,
-    )
-
-    # 验证返回了结果（但有 warning）
-    assert "p1" in result
-
-    # 应该记录 ID 防幻觉 warning
-    assert "幻觉" in caplog.text or "hallucinated" in caplog.text.lower()
-    assert "citation_hallucinated_999" in caplog.text
-
-
-# --------------------------------------------------------------------------- #
-# 多 edit_point 测试
+# 多 edit_point 测试（分流 + 子集相对下标 remap）
 # --------------------------------------------------------------------------- #
 
 
 def test_multiple_edit_points_judgment():
-    """测试单个段落的多个 edit_point 判断。"""
+    """混合 edit_class：KEEP / EDITORIAL 透传，只有 RETRIEVAL_AUGMENTED 进 LLM。
+
+    LLM 只见检索增强子集（相对下标 0），返回后由 agent remap 回原始下标 1。
+    """
     judgments_map = {
         "p1": ParagraphCredibilityJudgment(
             paragraph_id="p1",
             paragraph_credibility="credible",
             edit_point_judgments=[
                 EditPointJudgment(
-                    edit_point_index=0,
-                    citation_quality=None,
-                    rewrite_signal="REWRITE",
-                    rewrite_reason="EDITORIAL 判断正确，可补充细节",
-                    refined_rewrite_instruction="补充课程设置详情",
-                ),
-                EditPointJudgment(
-                    edit_point_index=1,
+                    edit_point_index=0,  # 子集相对下标 → remap 回原始下标 1
                     citation_quality="sufficient",
                     rewrite_signal="REWRITE",
                     rewrite_reason="检索结果充分，可更新数据",
                     refined_rewrite_instruction="更新就业率为 95%",
-                ),
-                EditPointJudgment(
-                    edit_point_index=2,
-                    citation_quality=None,
-                    rewrite_signal="KEEP",
-                    rewrite_reason="原文表述准确，无需改写",
-                    refined_rewrite_instruction=None,
                 ),
             ],
         )
@@ -634,26 +548,47 @@ def test_multiple_edit_points_judgment():
         "p1": [
             _make_editorial_point("p1", "课程设置合理", "补充课程详情", "详细描述课程"),
             _make_retrieval_point("p1", "就业率高", "更新就业率", "就业率统计"),
-            _make_editorial_point("p1", "师资力量强", "检查表述", "优化表述"),
+            _make_keep_point("p1", "师资力量表述准确"),
         ]
+    }
+
+    ai_search_bundles = {
+        "item_p1_0": _make_ai_search_bundle(
+            paragraph_id="p1",
+            item_id="item_p1_0",
+            query="就业率统计",
+            answer="2025 年就业率为 95%。",
+            sources=[{"source_id": "citation_001", "title": "就业报告"}],
+        )
     }
 
     llm_client = StubCredibilityJudgeLlmClient(judgments_map)
     result = judge_credibility(
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
-        ai_search_bundles={},
-        valid_citation_ids={},
+        ai_search_bundles=ai_search_bundles,
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
     )
 
-    # 验证所有 edit_point 都被判断
-    assert len(result["p1"]["edit_point_judgments"]) == 3
-    assert result["p1"]["edit_point_judgments"][0]["rewrite_signal"] == "REWRITE"
-    assert result["p1"]["edit_point_judgments"][1]["rewrite_signal"] == "REWRITE"
-    assert result["p1"]["edit_point_judgments"][2]["rewrite_signal"] == "KEEP"
+    # LLM 只收到 RETRIEVAL_AUGMENTED 子集（1 条，相对下标 0）
+    assert llm_client.call_count == 1
+    assert len(llm_client.last_call_args["edit_points"]) == 1
+    assert llm_client.last_call_args["edit_points"][0]["edit_class"] == "RETRIEVAL_AUGMENTED"
+
+    # 验证所有 edit_point 都被判断：EDITORIAL → REWRITE 透传；检索点 remap 回下标 1；
+    # KEEP → KEEP 透传
+    judgments = result["p1"]["edit_point_judgments"]
+    assert len(judgments) == 3
+    assert judgments[0]["edit_point_index"] == 0
+    assert judgments[0]["rewrite_signal"] == "REWRITE"  # EDITORIAL 透传
+    assert judgments[1]["edit_point_index"] == 1
+    assert judgments[1]["rewrite_signal"] == "REWRITE"  # LLM 裁决 remap
+    assert judgments[1]["citation_quality"] == "sufficient"
+    assert judgments[1]["refined_rewrite_instruction"] == "更新就业率为 95%"
+    assert judgments[2]["edit_point_index"] == 2
+    assert judgments[2]["rewrite_signal"] == "KEEP"  # KEEP 透传
 
 
 # --------------------------------------------------------------------------- #
@@ -662,7 +597,7 @@ def test_multiple_edit_points_judgment():
 
 
 def test_llm_client_receives_correct_parameters():
-    """测试 LLM client 收到正确的参数。"""
+    """测试 LLM client 收到正确的参数（白名单由 bundle 就地推导，渲染集 ≡ 白名单集）。"""
     paragraph_records = [_make_paragraph_record("p1", "段落内容")]
     paragraph_edit_points = {
         "p1": [_make_retrieval_point("p1", "段落", "测试", "测试查询")]
@@ -678,7 +613,6 @@ def test_llm_client_receives_correct_parameters():
         )
     }
 
-    valid_citation_ids = {"p1": frozenset(["citation_001"])}
     document_summary = "这是一份测试文档"
 
     llm_client = StubCredibilityJudgeLlmClient()
@@ -686,7 +620,6 @@ def test_llm_client_receives_correct_parameters():
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles=ai_search_bundles,
-        valid_citation_ids=valid_citation_ids,
         document_summary=document_summary,
         llm_client=llm_client,
         max_workers=1,
@@ -699,6 +632,7 @@ def test_llm_client_receives_correct_parameters():
     assert len(args["edit_points"]) == 1
     assert "测试查询" in args["citations_text"]
     assert "测试答案" in args["citations_text"]
+    # issue #35 决策 2：白名单 = 本段渲染进 prompt 的 bundle source_id 集合
     assert args["valid_citation_ids"] == frozenset(["citation_001"])
     assert args["document_summary"] == document_summary
     # 未传 arithmetic_errors 时渲染为默认文本
@@ -712,8 +646,8 @@ def test_arithmetic_errors_passed_to_llm_client():
         _make_paragraph_record("p2", "第二段内容。"),
     ]
     paragraph_edit_points = {
-        "p1": [_make_keep_point("p1", "待核验算术声明")],
-        "p2": [_make_keep_point("p2", "无算术声明")],
+        "p1": [_make_retrieval_point("p1", "课程 19 门", "核验课程门数", "课程门数统计")],
+        "p2": [_make_retrieval_point("p2", "第二段内容", "补充数据", "第二段数据")],
     }
 
     arithmetic_errors = {
@@ -727,12 +661,22 @@ def test_arithmetic_errors_passed_to_llm_client():
         }
     }
 
+    ai_search_bundles = {
+        f"item_{pid}_0": _make_ai_search_bundle(
+            paragraph_id=pid,
+            item_id=f"item_{pid}_0",
+            query="查询",
+            answer="答案",
+            sources=[{"source_id": f"citation_{pid}"}],
+        )
+        for pid in ("p1", "p2")
+    }
+
     llm_client = RecordingStubClient()
     result = judge_credibility(
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
-        ai_search_bundles={},
-        valid_citation_ids={},
+        ai_search_bundles=ai_search_bundles,
         document_summary="文档摘要",
         llm_client=llm_client,
         arithmetic_errors=arithmetic_errors,
@@ -758,8 +702,8 @@ def test_arithmetic_errors_per_paragraph_isolation():
         _make_paragraph_record("p_ok", "正常段落。"),
     ]
     paragraph_edit_points = {
-        "p_err": [_make_keep_point("p_err", "待核验")],
-        "p_ok": [_make_keep_point("p_ok", "正常")],
+        "p_err": [_make_retrieval_point("p_err", "合计 19 门", "核验合计", "合计核验")],
+        "p_ok": [_make_retrieval_point("p_ok", "正常段落", "补充数据", "数据查询")],
     }
 
     arithmetic_errors = {
@@ -773,12 +717,22 @@ def test_arithmetic_errors_per_paragraph_isolation():
         }
     }
 
+    ai_search_bundles = {
+        f"item_{pid}_0": _make_ai_search_bundle(
+            paragraph_id=pid,
+            item_id=f"item_{pid}_0",
+            query="查询",
+            answer="答案",
+            sources=[{"source_id": f"citation_{pid}"}],
+        )
+        for pid in ("p_err", "p_ok")
+    }
+
     llm_client = RecordingStubClient()
     judge_credibility(
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
-        ai_search_bundles={},
-        valid_citation_ids={},
+        ai_search_bundles=ai_search_bundles,
         document_summary="文档摘要",
         llm_client=llm_client,
         arithmetic_errors=arithmetic_errors,
@@ -795,7 +749,7 @@ def test_arithmetic_errors_per_paragraph_isolation():
 
 
 def test_concurrent_processing():
-    """测试并发处理多个段落。"""
+    """测试并发处理多个段落（全 KEEP 点：全部透传，不进 LLM）。"""
     paragraph_records = [_make_paragraph_record(f"p{i}", f"内容{i}") for i in range(10)]
     paragraph_edit_points = {
         f"p{i}": [_make_keep_point(f"p{i}", "测试")]
@@ -807,15 +761,14 @@ def test_concurrent_processing():
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles={},
-        valid_citation_ids={},
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=4,
     )
 
-    # 验证所有段落都被处理
+    # 验证所有段落都被处理（KEEP 透传，LLM 零调用）
     assert len(result) == 10
-    assert llm_client.call_count == 10
+    assert llm_client.call_count == 0
     for i in range(10):
         assert f"p{i}" in result
 
@@ -829,14 +782,23 @@ def test_failure_returns_defensive_keep(caplog):
 
     paragraph_records = [_make_paragraph_record("p1", "内容")]
     paragraph_edit_points = {
-        "p1": [_make_editorial_point("p1", "内容", "测试", "测试")]
+        "p1": [_make_retrieval_point("p1", "内容", "测试", "测试查询")]
+    }
+
+    ai_search_bundles = {
+        "item_p1_0": _make_ai_search_bundle(
+            paragraph_id="p1",
+            item_id="item_p1_0",
+            query="测试查询",
+            answer="测试答案",
+            sources=[{"source_id": "citation_001"}],
+        )
     }
 
     result = judge_credibility(
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
-        ai_search_bundles={},
-        valid_citation_ids={},
+        ai_search_bundles=ai_search_bundles,
         document_summary="文档摘要",
         llm_client=FailingLlmClient(),
         max_workers=1,
@@ -861,7 +823,6 @@ def test_missing_paragraph_record_returns_defensive_keep(caplog):
         paragraph_records=[],  # 空列表，导致 p1 找不到 ParagraphRecord
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles={},
-        valid_citation_ids={},
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
@@ -875,12 +836,12 @@ def test_missing_paragraph_record_returns_defensive_keep(caplog):
 
 
 # --------------------------------------------------------------------------- #
-# 检索结果渲染测试
+# 检索结果渲染测试（_render_citations：返回 (文本, 可引用白名单) 二元组）
 # --------------------------------------------------------------------------- #
 
 
 def test_citations_rendering_with_sources():
-    """测试有来源的检索结果正确渲染。"""
+    """测试有来源的检索结果正确渲染，且白名单 ≡ 渲染的 source_id 集合。"""
     paragraph_records = [_make_paragraph_record("p1", "内容")]
     paragraph_edit_points = {
         "p1": [_make_retrieval_point("p1", "内容", "测试", "测试查询")]
@@ -904,7 +865,6 @@ def test_citations_rendering_with_sources():
         paragraph_records=paragraph_records,
         paragraph_edit_points=paragraph_edit_points,
         ai_search_bundles=ai_search_bundles,
-        valid_citation_ids={"p1": frozenset(["citation_001", "citation_002"])},
         document_summary="文档摘要",
         llm_client=llm_client,
         max_workers=1,
@@ -920,15 +880,12 @@ def test_citations_rendering_with_sources():
     assert "citation_002" in citations_text
     assert "来源1" in citations_text
     assert "来源2" in citations_text
+    # issue #35 决策 2：白名单与渲染集结构性恒等
+    assert args["valid_citation_ids"] == frozenset(["citation_001", "citation_002"])
 
 
 def test_citations_rendering_without_sources():
-    """测试无来源的检索结果正确渲染。"""
-    paragraph_records = [_make_paragraph_record("p1", "内容")]
-    paragraph_edit_points = {
-        "p1": [_make_retrieval_point("p1", "内容", "测试", "测试查询")]
-    }
-
+    """测试无来源的检索结果正确渲染（来源：无），白名单为空。"""
     ai_search_bundles = {
         "item_p1_0": _make_ai_search_bundle(
             paragraph_id="p1",
@@ -939,42 +896,15 @@ def test_citations_rendering_without_sources():
         )
     }
 
-    llm_client = StubCredibilityJudgeLlmClient()
-    judge_credibility(
-        paragraph_records=paragraph_records,
-        paragraph_edit_points=paragraph_edit_points,
-        ai_search_bundles=ai_search_bundles,
-        valid_citation_ids={},
-        document_summary="文档摘要",
-        llm_client=llm_client,
-        max_workers=1,
-    )
+    citations_text, citable_ids = _render_citations("p1", ai_search_bundles)
 
-    # 验证渲染的 citations_text 显示无来源
-    args = llm_client.last_call_args
-    citations_text = args["citations_text"]
     assert "来源：无" in citations_text
+    assert citable_ids == frozenset()
 
 
 def test_citations_rendering_empty_bundles():
-    """测试无检索结果时渲染为默认文本。"""
-    paragraph_records = [_make_paragraph_record("p1", "内容")]
-    paragraph_edit_points = {
-        "p1": [_make_editorial_point("p1", "内容", "测试", "测试")]
-    }
+    """测试无检索结果时渲染为默认文本，白名单为空。"""
+    citations_text, citable_ids = _render_citations("p1", {})
 
-    llm_client = StubCredibilityJudgeLlmClient()
-    judge_credibility(
-        paragraph_records=paragraph_records,
-        paragraph_edit_points=paragraph_edit_points,
-        ai_search_bundles={},  # 无检索结果
-        valid_citation_ids={},
-        document_summary="文档摘要",
-        llm_client=llm_client,
-        max_workers=1,
-    )
-
-    # 验证渲染为默认文本
-    args = llm_client.last_call_args
-    citations_text = args["citations_text"]
     assert "（无检索结果）" in citations_text
+    assert citable_ids == frozenset()

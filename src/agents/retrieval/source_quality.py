@@ -1,4 +1,9 @@
-"""Deterministic WEB source safety checks for the full-document route.
+"""Deterministic WEB source safety blacklist for the full-document route.
+
+ADR-0029：候选直通、下游 judgment 唯一裁决。检索层不做任何相关性/适用性
+打分——唯一保留的上游确定性过滤是**安全黑名单**（低质源模式 + host 黑名单），
+只移除不可能安全支撑改写的来源。黑名单的丢弃理由逐源落盘到 bundle
+metadata（``web_source_filter.dropped_sources``），保证事后可取证。
 
 The configuration and matching live here so retrieval, Judgment, and public
 projection use the same hard blacklist.  This is deliberately local and
@@ -13,7 +18,11 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from domain import AISearchEvidenceBundle, ParagraphRecord, SessionContext
+from domain import (
+    AISearchEvidenceBundle,
+    AISearchEvidenceType,
+    AISearchSourceConfidence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,34 +72,9 @@ WEB_SOURCE_BLACKLIST = {
     ),
 }
 
-_HIGHER_VOCATIONAL_MARKERS = (
-    "高等职业",
-    "高职",
-    "职业教育",
-    "专科",
-    "职业技术学院",
-    "职业学院",
-    "higher vocational",
-    "vocational education",
-)
-_LOWER_EDUCATION_MARKERS = (
-    "小升初",
-    "初中招生",
-    "中考",
-    "高中招生",
-    "义务教育",
-    "普通本科",
-    "本科人才培养",
-    "学士学位",
-    "undergraduate curriculum",
-    "undergraduate",
-    "bachelor degree",
-)
-_OFFICIAL_DOMAIN_SUFFIXES = (".gov.cn", ".edu.cn")
-
 
 def _normalized(value: object) -> str:
-    return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(value or "").casefold())
+    return re.sub(r"[^\w一-鿿]+", "", str(value or "").casefold())
 
 
 def _source_value(source: Any, *names: str) -> str:
@@ -99,13 +83,6 @@ def _source_value(source: Any, *names: str) -> str:
         if value:
             return str(value)
     return ""
-
-
-def _source_text(source: Any) -> str:
-    return " ".join(
-        _source_value(source, name)
-        for name in ("title", "site_name", "summary", "snippet", "url", "locator")
-    ).casefold()
 
 
 def _source_host(source: Any) -> str:
@@ -132,101 +109,51 @@ def web_source_blacklist_reason(source: Any) -> str | None:
     return None
 
 
-def source_applicability_reason(
-    source: Any,
-    *,
-    paragraph: ParagraphRecord | None,
-    session_context: SessionContext,
-) -> str | None:
-    """Reject only clear, high-confidence subject mismatches before Judgment."""
-
-    if paragraph is None:
-        return None
-    source_text = _source_text(source)
-    expected_text = " ".join(
-        value
-        for value in (
-            paragraph.original_content,
-            paragraph.summary,
-            session_context.program_context.major_name or ""
-            if session_context.program_context is not None
-            else "",
-        )
-        if value
-    ).casefold()
-    host = _source_host(source)
-    source_is_official = host in {"gov.cn", "edu.cn"} or host.endswith(_OFFICIAL_DOMAIN_SUFFIXES)
-    if (
-        any(marker in expected_text for marker in _HIGHER_VOCATIONAL_MARKERS)
-        and any(marker in source_text for marker in _LOWER_EDUCATION_MARKERS)
-    ):
-        return "EDUCATION_LEVEL_MISMATCH"
-    if (
-        "安全生产" in source_text
-        and any(marker in source_text for marker in ("考试", "题库", "试题"))
-        and "安全生产" not in expected_text
-    ):
-        return "POLICY_SUBJECT_MISMATCH"
-    if (
-        any(marker in expected_text for marker in ("必须", "应当", "不得", "严禁", "学分", "学时"))
-        and "新闻" in source_text
-        and not source_is_official
-    ):
-        return "NON_OFFICIAL_NEWS_FOR_NORMATIVE_REQUIREMENT"
-    major_name = (
-        (session_context.program_context.major_name or "").strip()
-        if session_context.program_context is not None
-        else ""
-    )
-    if (
-        major_name
-        and "培养方案" in source_text
-        and "专业" in source_text
-        and major_name.casefold() not in source_text
-        and not source_is_official
-    ):
-        return "PROFESSIONAL_FIELD_MISMATCH"
-    return None
-
-
 @dataclass
 class SourceFilterMetrics:
     web_source_count_before_blacklist: int = 0
     web_source_count_after_blacklist: int = 0
     web_source_blacklist_rejection_count: int = 0
     web_source_blacklist_rejection_by_reason: dict[str, int] = field(default_factory=dict)
-    source_applicability_rejection_count: int = 0
-    source_applicability_rejection_by_reason: dict[str, int] = field(default_factory=dict)
 
     def add(self, other: SourceFilterMetrics) -> None:
         self.web_source_count_before_blacklist += other.web_source_count_before_blacklist
         self.web_source_count_after_blacklist += other.web_source_count_after_blacklist
         self.web_source_blacklist_rejection_count += other.web_source_blacklist_rejection_count
-        self.source_applicability_rejection_count += other.source_applicability_rejection_count
-        for target, incoming in (
-            (self.web_source_blacklist_rejection_by_reason, other.web_source_blacklist_rejection_by_reason),
-            (self.source_applicability_rejection_by_reason, other.source_applicability_rejection_by_reason),
-        ):
-            for reason, count in incoming.items():
-                target[reason] = target.get(reason, 0) + count
+        for reason, count in other.web_source_blacklist_rejection_by_reason.items():
+            self.web_source_blacklist_rejection_by_reason[reason] = (
+                self.web_source_blacklist_rejection_by_reason.get(reason, 0) + count
+            )
 
 
 def filter_web_bundle_sources(
     bundle: AISearchEvidenceBundle,
-    *,
-    paragraph: ParagraphRecord | None,
-    session_context: SessionContext,
 ) -> tuple[AISearchEvidenceBundle, SourceFilterMetrics]:
-    """Filter a normalized WEB bundle before ranking or Judgment construction."""
+    """Apply the safety blacklist to a normalized WEB bundle (ADR-0029 直通).
+
+    只执行安全黑名单过滤，不做任何相关性/适用性裁决（那是下游 judgment 的
+    专属权责）。被丢弃来源的 ``source_id`` / ``url`` / 理由逐条落盘到
+    ``metadata["web_source_filter"]["dropped_sources"]``。过滤后重推导
+    ``evidence_type`` / ``source_confidence``，保证 bundle 自洽（零源且有
+    answer → ANSWER_ONLY）。
+    """
 
     metrics = SourceFilterMetrics(web_source_count_before_blacklist=len(bundle.sources))
     accepted = []
+    dropped_sources: list[dict[str, str]] = []
     for source in bundle.sources:
         blacklist_reason = web_source_blacklist_reason(source)
         if blacklist_reason is not None:
             metrics.web_source_blacklist_rejection_count += 1
             metrics.web_source_blacklist_rejection_by_reason[blacklist_reason] = (
                 metrics.web_source_blacklist_rejection_by_reason.get(blacklist_reason, 0) + 1
+            )
+            dropped_sources.append(
+                {
+                    "source_id": str(getattr(source, "source_id", "") or ""),
+                    "url": str(getattr(source, "url", "") or ""),
+                    "reason": blacklist_reason,
+                }
             )
             logger.info(
                 "WEB source rejected by blacklist: source_id=%s reason=%s",
@@ -235,34 +162,40 @@ def filter_web_bundle_sources(
             )
             continue
         metrics.web_source_count_after_blacklist += 1
-        applicability_reason = source_applicability_reason(
-            source,
-            paragraph=paragraph,
-            session_context=session_context,
-        )
-        if applicability_reason is not None:
-            metrics.source_applicability_rejection_count += 1
-            metrics.source_applicability_rejection_by_reason[applicability_reason] = (
-                metrics.source_applicability_rejection_by_reason.get(applicability_reason, 0)
-                + 1
-            )
-            continue
         accepted.append(source)
+    answer = (bundle.answer or "").strip() or None
+    evidence_type = (
+        AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
+        if accepted
+        else AISearchEvidenceType.AI_SYNTHESIS_ANSWER_ONLY
+        if answer
+        else bundle.evidence_type
+    )
+    source_confidence = (
+        AISearchSourceConfidence.MULTI_SOURCE
+        if accepted
+        else AISearchSourceConfidence.ANSWER_ONLY
+        if answer
+        else AISearchSourceConfidence.UNKNOWN
+    )
     metadata = {
         **bundle.metadata,
         "web_source_filter": {
             "before_blacklist": metrics.web_source_count_before_blacklist,
             "after_blacklist": metrics.web_source_count_after_blacklist,
             "blacklist_rejections": metrics.web_source_blacklist_rejection_by_reason,
-            "applicability_rejections": metrics.source_applicability_rejection_by_reason,
+            "dropped_sources": dropped_sources,
         },
     }
     return (
         bundle.model_copy(
             update={
+                "answer": answer,
                 "sources": accepted,
                 "source_ids": [source.source_id for source in accepted if source.source_id],
                 "source_urls": [source.url for source in accepted if source.url],
+                "evidence_type": evidence_type,
+                "source_confidence": source_confidence,
                 "metadata": metadata,
             }
         ),
@@ -274,6 +207,5 @@ __all__ = [
     "WEB_SOURCE_BLACKLIST",
     "SourceFilterMetrics",
     "filter_web_bundle_sources",
-    "source_applicability_reason",
     "web_source_blacklist_reason",
 ]

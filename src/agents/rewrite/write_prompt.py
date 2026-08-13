@@ -18,12 +18,16 @@ from infra.retrieval import Source
 
 
 def _entry_view(entry: RewriteMapEntry) -> dict[str, Any]:
-    return {
+    view: dict[str, Any] = {
         "original_span": entry.original_span,
         "new_phrasing": entry.new_phrasing,
-        "bound_evidence_id": entry.bound_evidence_id,
         "evidence_kind": entry.evidence_kind.value,
     }
+    # issue #35：无绑定证据时不序列化该 key——避免 writer 看到 null 后
+    # 编造 [[null]] 标记；非法状态在序列化层不可表示。
+    if entry.bound_evidence_id is not None:
+        view["bound_evidence_id"] = entry.bound_evidence_id
+    return view
 
 
 def build_write_prompt(

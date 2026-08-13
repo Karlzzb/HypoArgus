@@ -12,22 +12,26 @@ from planner_model import ParagraphCredibilityJudgment
 
 
 class CredibilityJudgeLlmClient(Protocol):
-    """credibility_judge LLM 客约。
+    """credibility_judge LLM 客约（issue #26 / #35）。
 
-    对单个段落的所有 EditPoint 进行质量判断，输出段落整体可信度评级和
-    每个 edit_point 的判断结果。
+    对单个段落的 RETRIEVAL_AUGMENTED 改写点子集进行质量判断（KEEP / EDITORIAL
+    在 agent 层直接透传、不进 LLM；issue #35 决策 3），输出段落整体可信度评级和
+    每个入列改写点的判断结果（下标为传入子集的相对下标，由 agent 层 remap 回
+    原始下标）。
 
     Args:
         paragraph_id: 段落 ID
         paragraph_text: 段落原文
-        edit_points: 该段落的所有 EditPoint 列表
-        citations_text: 检索结果的结构化呈现（对 RETRIEVAL_AUGMENTED edit_point）
-        valid_citation_ids: 合法的 citation ID 白名单
+        edit_points: 该段落待裁决的 RETRIEVAL_AUGMENTED EditPoint 子集
+        citations_text: 检索结果的结构化呈现
+        valid_citation_ids: 合法 citation ID 白名单——即渲染进 ``citations_text``
+            的来源 ``source_id`` 集合（issue #35 决策 2：单一命名空间，由 agent
+            层从 bundle 就地推导，与 prompt 展示集结构性恒等）
         document_summary: 文档整体摘要（提供上下文）
         arithmetic_errors: 算术核验结果的自然语言描述（确定性裁决，issue #34）
 
     Returns:
-        ParagraphCredibilityJudgment（包含段落评级和每个 edit_point 的判断）
+        ParagraphCredibilityJudgment（包含段落评级和每个入列 edit_point 的判断）
     """
 
     def __call__(

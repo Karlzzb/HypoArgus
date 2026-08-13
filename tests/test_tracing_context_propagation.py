@@ -13,7 +13,13 @@ import contextvars
 
 from agents.credibility_judge.agent import judge_credibility
 from agents.paragraph_planner.agent import plan_paragraphs
-from domain import ParagraphRecord
+from domain import (
+    AISearchEvidenceBundle,
+    AISearchEvidenceType,
+    AISearchSource,
+    AISearchSourceConfidence,
+    ParagraphRecord,
+)
 
 _probe: contextvars.ContextVar[str] = contextvars.ContextVar(
     "tracing_context_probe", default="<unset>"
@@ -122,19 +128,39 @@ def test_plan_paragraphs_workers_inherit_caller_context():
 def test_judge_credibility_workers_inherit_caller_context():
     """credibility_judge 的 worker 线程必须看到调用线程的 contextvar。"""
     paragraphs = _paragraphs(4)
+    # issue #35：只有 RETRIEVAL_AUGMENTED 改写点进 LLM（KEEP / EDITORIAL 透传），
+    # 且段落需有可引用来源才会真实调用——本测试用带源 bundle 保证 LLM 被触达。
     edit_points = {
         record.paragraph_id: [
             {
                 "paragraph_id": record.paragraph_id,
-                "edit_class": "EDITORIAL",
+                "edit_class": "RETRIEVAL_AUGMENTED",
                 "original_anchor": "段落",
                 "scope_description": "整段",
-                "rewrite_instruction": "补充描述",
-                "advantages": "表达更完整",
-                "disadvantages": "篇幅略增",
-                "rewrite_direction": "补充细节描述",
+                "retrieval_query": "检索查询",
+                "advantages": "数据更可靠",
+                "disadvantages": "依赖检索质量",
+                "retrieval_direction": "用检索结果更新数据",
             }
         ]
+        for record in paragraphs
+    }
+    ai_search_bundles = {
+        f"item_{record.paragraph_id}_0": AISearchEvidenceBundle(
+            paragraph_id=record.paragraph_id,
+            item_id=f"item_{record.paragraph_id}_0",
+            task_id=f"item_{record.paragraph_id}_0",
+            query_id=f"item_{record.paragraph_id}_0",
+            query="检索查询",
+            target_text="",
+            answer="检索答案",
+            sources=[AISearchSource(source_id=f"citation_{record.paragraph_id}")],
+            source_ids=[f"citation_{record.paragraph_id}"],
+            source_urls=[],
+            evidence_type=AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS,
+            source_confidence=AISearchSourceConfidence.MULTI_SOURCE,
+            metadata={},
+        )
         for record in paragraphs
     }
     llm = _ContextProbingJudgeLlm()
@@ -143,8 +169,7 @@ def test_judge_credibility_workers_inherit_caller_context():
         result = judge_credibility(
             paragraph_records=paragraphs,
             paragraph_edit_points=edit_points,
-            ai_search_bundles={},
-            valid_citation_ids={},
+            ai_search_bundles=ai_search_bundles,
             document_summary="文档摘要" * 30,
             llm_client=llm,
             max_workers=4,

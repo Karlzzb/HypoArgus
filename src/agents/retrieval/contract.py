@@ -143,8 +143,6 @@ class RetrievalDiagnostics(BaseModel):
     web_source_blacklist_rejection_count: int = 0
     web_source_blacklist_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
     blacklisted_source_rejection_count: int = 0
-    source_applicability_rejection_count: int = 0
-    source_applicability_rejection_by_reason: dict[str, int] = Field(default_factory=dict)
     judge_batch_count: int = 0
     legacy_judge_call_count: int = 0
     gap_retrieval_count: int = 0
@@ -185,15 +183,18 @@ class RetrievalDiagnostics(BaseModel):
 
 
 class RetrievalOutcome(BaseModel):
-    """Retrieval 写入主图的三条独立通道。"""
+    """Retrieval 写入主图的通道（issue #35：收敛为 bundle 单一事实源）。
 
-    citations: dict[str, list[Source]] = Field(default_factory=dict)
+    ``ai_search_bundles`` 是检索证据的唯一事实源——citation id 的单一命名空间
+    即 bundle 内 ``AISearchSource.source_id``，下游（judge / rewrite）一律从
+    bundle 推导可引用集合，不再有独立的 ``citations`` / ``valid_citation_ids``
+    通道（二者曾因双 id 命名空间失同步而成为幻觉温床，已删除）。
+    """
+
     decisions: dict[str, EvidenceDecision] = Field(default_factory=dict)
     ai_search_bundles: dict[str, AISearchEvidenceBundle] = Field(default_factory=dict)
     search_rewrite_decisions: dict[str, SearchRewriteDecision] = Field(default_factory=dict)
     diagnostics: RetrievalDiagnostics = Field(default_factory=RetrievalDiagnostics)
-    # Issue #25: citation ID 白名单（按段落分组）
-    valid_citation_ids: dict[str, frozenset[str]] = Field(default_factory=dict)
 
 
 class SearchRewriteJudgmentLlmClient(Protocol):

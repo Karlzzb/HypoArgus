@@ -90,7 +90,8 @@ _SEARCH_REWRITE_ACTIONS = {value.value for value in SearchRewriteType}
 def _sources_from_ai_search_bundle(bundle: AISearchEvidenceBundle) -> list[Source]:
     sources: list[Source] = []
     for row in bundle.sources:
-        snippet = row.summary or row.snippet or (bundle.answer or "")
+        # 答案文本不是证据(issue #35):snippet/summary 为空即丢弃,不回落 bundle.answer。
+        snippet = row.summary or row.snippet or ""
         if not snippet.strip():
             continue
         sources.append(

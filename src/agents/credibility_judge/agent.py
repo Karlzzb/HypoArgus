@@ -1,20 +1,27 @@
-"""credibility_judge Agent 实现（issue #26）。
+"""credibility_judge Agent 实现（issue #26 / #35）。
 
-并发逐段处理，对每个段落的所有 edit_point 做质量判断，输出 ParagraphCredibilityJudgment。
-包含 citation ID 防幻觉过滤。
+并发逐段处理，对每个段落的改写点按 ``edit_class`` 分流（issue #35 决策 3）：
+
+- KEEP：不进 LLM，planner 的 KEEP 信号直接透传（judge 只裁决检索增强点）。
+- EDITORIAL：不进 LLM，纯文字编辑不依赖外部资料，REWRITE 信号直接透传。
+- RETRIEVAL_AUGMENTED：由 LLM 裁决检索结果质量；段落级无可引用来源时
+  不调 LLM，直接强制 insufficient → KEEP（``sufficient`` 以存在可引用来源为
+  前提，ANSWER_ONLY 等零源情形只可能判 insufficient）。
+
+citation id 单一命名空间（issue #35 决策 2）：合法 citation ID = 本段渲染进
+prompt 的 bundle ``source_id`` 集合，白名单由渲染集合就地推导（结构性恒等，
+prompt 展示集 ≡ 白名单集），不再有独立的 ``valid_citation_ids`` 通道。
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import logging
-import re
 from contextvars import copy_context
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from agents.verification import render_arithmetic_error
-from id_validation import filter_hallucinated_ids
-from planner_model import ParagraphCredibilityJudgment
+from planner_model import EditPointJudgment, ParagraphCredibilityJudgment
 
 if TYPE_CHECKING:
     from agents.credibility_judge.contract import CredibilityJudgeLlmClient
@@ -28,7 +35,6 @@ def judge_credibility(
     paragraph_records: list[ParagraphRecord],
     paragraph_edit_points: dict[str, list[dict[str, str | None]]],
     ai_search_bundles: dict[str, AISearchEvidenceBundle],
-    valid_citation_ids: dict[str, frozenset[str]],
     document_summary: str,
     llm_client: CredibilityJudgeLlmClient,
     arithmetic_errors: dict[str, ArithmeticError] | None = None,
@@ -40,7 +46,6 @@ def judge_credibility(
         paragraph_records: 段落记录列表
         paragraph_edit_points: paragraph_id -> EditPoint 列表的映射
         ai_search_bundles: item_id -> AISearchEvidenceBundle 的映射（检索结果）
-        valid_citation_ids: paragraph_id -> 合法 citation ID 白名单的映射
         document_summary: 文档摘要（150-250 字）
         llm_client: LLM 客约
         arithmetic_errors: paragraph_id -> 算术核验结果（确定性裁决，issue #34）
@@ -76,7 +81,6 @@ def judge_credibility(
                 paragraph_by_id.get(paragraph_id),
                 edit_points,
                 ai_search_bundles,
-                valid_citation_ids.get(paragraph_id, frozenset()),
                 document_summary,
                 llm_client,
                 arithmetic_errors.get(paragraph_id),
@@ -118,8 +122,12 @@ def judge_credibility(
 def _render_citations(
     paragraph_id: str,
     ai_search_bundles: dict[str, AISearchEvidenceBundle],
-) -> str:
+) -> tuple[str, frozenset[str]]:
     """渲染该段落的检索结果为结构化字符串（供 LLM prompt 注入）。
+
+    返回 ``(citations_text, citable_ids)``：``citable_ids`` 即本段渲染进 prompt 的
+    全部来源 ``source_id`` 集合——judge 的可引用白名单与 prompt 展示集结构性恒等
+    （issue #35 决策 2：citation id 单一命名空间 = bundle ``source_id``）。
 
     格式：
     检索结果：
@@ -131,9 +139,6 @@ def _render_citations(
     - [item_id_2] 查询：xxx
       回答：yyy
       来源：无
-
-    Returns:
-        结构化的检索结果字符串，如果无检索结果则返回 "（无检索结果）"
     """
     # 筛选属于该段落的 bundle
     relevant_bundles = [
@@ -143,8 +148,9 @@ def _render_citations(
     ]
 
     if not relevant_bundles:
-        return "（无检索结果）"
+        return "（无检索结果）", frozenset()
 
+    citable_ids: set[str] = set()
     lines: list[str] = ["检索结果："]
     for item_id, bundle in relevant_bundles:
         lines.append(f"- [{item_id}] 查询：{bundle.query or '（无）'}")
@@ -152,16 +158,60 @@ def _render_citations(
 
         if bundle.sources:
             lines.append("  来源：")
-            for source in bundle.sources[:3]:  # 限制显示前 3 个来源
+            for source in bundle.sources:
                 title = getattr(source, "title", "（无标题）")
                 url = getattr(source, "url", "（无 URL）")
-                source_id = getattr(source, "source_id", "unknown")
+                source_id = getattr(source, "source_id", "")
+                if not source_id:
+                    continue
+                citable_ids.add(source_id)
                 lines.append(f"        [{source_id}] {title} - {url}")
         else:
             lines.append("  来源：无")
         lines.append("")
 
-    return "\n".join(lines)
+    return "\n".join(lines), frozenset(citable_ids)
+
+
+def _keep_passthrough(index: int, edit_point: dict[str, str | None]) -> EditPointJudgment:
+    """KEEP 改写点：不进 LLM，planner 信号直接透传（issue #35 决策 3）。"""
+
+    scope = edit_point.get("scope_description") or "整段"
+    return {
+        "edit_point_index": index,
+        "citation_quality": None,
+        "rewrite_signal": "KEEP",
+        "rewrite_reason": f"planner 判定无需改写（{scope}），直接透传",
+        "refined_rewrite_instruction": None,
+    }
+
+
+def _editorial_passthrough(index: int) -> EditPointJudgment:
+    """EDITORIAL 改写点：纯文字编辑不依赖外部资料，REWRITE 信号直接透传（issue #35 决策 3）。"""
+
+    return {
+        "edit_point_index": index,
+        "citation_quality": None,
+        "rewrite_signal": "REWRITE",
+        "rewrite_reason": "EDITORIAL 改写点为纯文字编辑，不依赖外部资料，按 planner 信号直接改写",
+        "refined_rewrite_instruction": None,
+    }
+
+
+def _sourceless_keep(index: int) -> EditPointJudgment:
+    """RETRIEVAL_AUGMENTED 改写点在段落零可引用来源时的强制判定（不调 LLM）。
+
+    ``sufficient`` 以存在可引用来源为前提（issue #35 决策 3）：ANSWER_ONLY /
+    无检索结果等零源情形只可能判 insufficient → KEEP。
+    """
+
+    return {
+        "edit_point_index": index,
+        "citation_quality": "insufficient",
+        "rewrite_signal": "KEEP",
+        "rewrite_reason": "检索结果无可引用来源，证据不足",
+        "refined_rewrite_instruction": None,
+    }
 
 
 def _judge_single_paragraph(
@@ -169,16 +219,12 @@ def _judge_single_paragraph(
     record: ParagraphRecord | None,
     edit_points: list[dict[str, str | None]],
     ai_search_bundles: dict[str, AISearchEvidenceBundle],
-    valid_citation_ids: frozenset[str],
     document_summary: str,
     llm_client: CredibilityJudgeLlmClient,
     arithmetic_error: ArithmeticError | None = None,
 ) -> ParagraphCredibilityJudgment:
-    """为单个段落生成可信度判断。
+    """为单个段落生成可信度判断（按 edit_class 分流，见模块 docstring）。"""
 
-    Returns:
-        ParagraphCredibilityJudgment，已过滤幻觉 citation ID
-    """
     if record is None:
         logger.warning(f"credibility_judge: 段落 {paragraph_id} 的 ParagraphRecord 不存在")
         # 返回防御性 KEEP
@@ -199,67 +245,70 @@ def _judge_single_paragraph(
 
     paragraph_text = record.original_content
 
-    # 渲染检索结果
-    citations_text = _render_citations(paragraph_id, ai_search_bundles)
+    # 按 edit_class 分流：KEEP / EDITORIAL 直接透传，只有 RETRIEVAL_AUGMENTED 进 LLM
+    passthrough_judgments: dict[int, EditPointJudgment] = {}
+    retrieval_points: list[tuple[int, dict[str, str | None]]] = []
+    for index, edit_point in enumerate(edit_points):
+        edit_class = (edit_point.get("edit_class") or "").strip().upper()
+        if edit_class == "KEEP":
+            passthrough_judgments[index] = _keep_passthrough(index, edit_point)
+        elif edit_class == "EDITORIAL":
+            passthrough_judgments[index] = _editorial_passthrough(index)
+        else:
+            # 未知 / RETRIEVAL_AUGMENTED 一律走 LLM 裁决（未知类别保守当检索增强处理）
+            retrieval_points.append((index, edit_point))
 
-    # 调用 LLM
-    raw_judgment = llm_client(
-        paragraph_id=paragraph_id,
-        paragraph_text=paragraph_text,
-        edit_points=edit_points,
-        citations_text=citations_text,
-        valid_citation_ids=valid_citation_ids,
-        document_summary=document_summary,
-        arithmetic_errors=render_arithmetic_error(arithmetic_error),
-    )
+    llm_judgments: dict[int, EditPointJudgment] = {}
+    paragraph_credibility: Literal["credible", "doubtful", "error"] = "credible"
+    if retrieval_points:
+        # 渲染检索结果；可引用白名单 = 渲染集合（结构性恒等）
+        citations_text, citable_ids = _render_citations(paragraph_id, ai_search_bundles)
+        if not citable_ids:
+            # 段落级零可引用来源：sufficient 无从谈起，强制 insufficient → KEEP，不调 LLM
+            llm_judgments = {
+                index: _sourceless_keep(index) for index, _ in retrieval_points
+            }
+        else:
+            # LLM 只见 RETRIEVAL_AUGMENTED 子集，下标为子集内相对下标；
+            # 返回后 remap 回原始下标。
+            raw_judgment = llm_client(
+                paragraph_id=paragraph_id,
+                paragraph_text=paragraph_text,
+                edit_points=[point for _, point in retrieval_points],
+                citations_text=citations_text,
+                valid_citation_ids=citable_ids,
+                document_summary=document_summary,
+                arithmetic_errors=render_arithmetic_error(arithmetic_error),
+            )
+            paragraph_credibility = raw_judgment["paragraph_credibility"]
+            for relative_row in raw_judgment["edit_point_judgments"]:
+                relative_index = relative_row["edit_point_index"]
+                if 0 <= relative_index < len(retrieval_points):
+                    original_index = retrieval_points[relative_index][0]
+                    remapped = relative_row.copy()
+                    remapped["edit_point_index"] = original_index
+                    llm_judgments[original_index] = remapped
 
-    # ID 防幻觉过滤
-    filtered_judgment = _filter_hallucinated_citation_ids(
-        raw_judgment, valid_citation_ids, paragraph_id
-    )
-
-    return filtered_judgment
-
-
-def _filter_hallucinated_citation_ids(
-    judgment: ParagraphCredibilityJudgment,
-    valid_citation_ids: frozenset[str],
-    paragraph_id: str,
-) -> ParagraphCredibilityJudgment:
-    """过滤 refined_rewrite_instruction 中引用的幻觉 citation ID。
-
-    如果 refined_rewrite_instruction 中提到不在 valid_citation_ids 中的 citation ID，
-    记录 warning 并从 refined_rewrite_instruction 中移除该 ID 引用。
-    """
-    filtered_judgments = []
-
-    for ep_judgment in judgment["edit_point_judgments"]:
-        refined_instruction = ep_judgment.get("refined_rewrite_instruction")
-
-        if refined_instruction:
-            # 提取所有 citation ID（格式：citation_xxx 或 [citation_xxx]）
-            claimed_ids = re.findall(r"\b(citation_[\w\-]+)\b", refined_instruction)
-
-            if claimed_ids:
-                # 过滤幻觉 ID
-                valid_ids = filter_hallucinated_ids(
-                    claimed_ids,
-                    valid_citation_ids,
-                    f"credibility_judge/{paragraph_id}/edit_point[{ep_judgment['edit_point_index']}]",
-                )
-
-                # 如果有幻觉 ID 被过滤，记录 warning（不修改 instruction，让 LLM 自主处理）
-                if len(valid_ids) < len(claimed_ids):
-                    hallucinated = set(claimed_ids) - set(valid_ids)
-                    logger.warning(
-                        f"credibility_judge/{paragraph_id}: edit_point[{ep_judgment['edit_point_index']}] "
-                        f"的 refined_rewrite_instruction 引用了幻觉 citation ID {hallucinated}"
-                    )
-
-        filtered_judgments.append(ep_judgment)
-
+    merged: list[EditPointJudgment] = []
+    for index in range(len(edit_points)):
+        judgment = passthrough_judgments.get(index) or llm_judgments.get(index)
+        if judgment is None:
+            # LLM 漏报该下标（与零源强制 KEEP 不同：此时段落有源，是 LLM 输出缺行）。
+            # 防御性 KEEP，理由如实写明，并留 warning 供事后取证（issue #35 评审发现）。
+            logger.warning(
+                f"credibility_judge: 段落 {paragraph_id} 的 edit_point[{index}] "
+                "未获 LLM 判定，防御性保持原文"
+            )
+            judgment = EditPointJudgment(
+                edit_point_index=index,
+                citation_quality=None,
+                rewrite_signal="KEEP",
+                rewrite_reason="LLM 未返回该改写点的判断，防御性保持原文",
+                refined_rewrite_instruction=None,
+            )
+        merged.append(judgment)
     return ParagraphCredibilityJudgment(
-        paragraph_id=judgment["paragraph_id"],
-        paragraph_credibility=judgment["paragraph_credibility"],
-        edit_point_judgments=filtered_judgments,
+        paragraph_id=paragraph_id,
+        paragraph_credibility=paragraph_credibility,
+        edit_point_judgments=merged,
     )

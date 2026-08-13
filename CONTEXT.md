@@ -43,7 +43,7 @@
 - **重写循环 Agent (rewrite_loop)**：judgment 之后逐段提议重写文本；对被改写段产 `proposed_rewrites`、未改写段省略（ADR-0017）。
 - **终稿确认 Agent (hitl2)**：逐段确认 / 编辑 / 驳回 `proposed_rewrites` 后拼装终稿；终稿在 hitl2 生成，无独立「修订回写 Agent」（历史见 ADR-0017）。
 - **检索子智能体 (SearchAgent)**：真实检索后端，vendored SearchAgent V12（`src/infra/search_agent_vendor/`），挂 retrieval 节点的 `real` 工厂（与 judgment 同形管理、`RealDeps.retrieval_runtime` 注入）。
-  HypoArgus 生产运行时配置 `structured_intent_llm_enabled=True, evidence_judge_llm_enabled=False, evidence_output_mode="candidate_passthrough"`（`src/agents/retrieval/agent.py:151-153`，见 ADR-0027 / ADR-0029）：SearchAgent 合并、去重、排序 Web/KB 候选后直接发布 citation，**不调用内部 Evidence Judge、不输出判定意见**；`TaskDecision.verdict` 被丢弃，judgment 节点读取 `state.citations` 后由 `QwenJudgmentLlmClient` 完成唯一事实裁决（ADR-0029）。
+  HypoArgus 生产运行时配置 `structured_intent_llm_enabled=True, evidence_judge_llm_enabled=False, evidence_output_mode="candidate_passthrough"`（`src/agents/retrieval/agent.py:151-153`，见 ADR-0027 / ADR-0029）：SearchAgent 合并、去重、排序 Web/KB 候选后直接发布 citation，**不调用内部 Evidence Judge、不输出判定意见**；`TaskDecision.verdict` 被丢弃，下游裁决节点从 `ai_search_bundles` 就地推导引用材料后完成唯一事实裁决（ADR-0029；`state.citations` channel 已随 issue #35 删除，见 ADR-0029 附记）。
   开放式全网事实验证（Volcano 全网检索 + Bisheng KB + 结构化），**domain whitelist 作废**（作为已记录的 PRD §6 偏差）；PII 脱敏（`redact_query`）+ 可溯源审计（`Source.origin`/`locator`）两道存活关注归属可替换注入点（seam）适配器（`src/agents/retrieval/`），结构化意图由 SearchAgent V12 提供（见 ADR-0027）、KB 靠 Bisheng 服务端鉴权。
   loop-affine httpx/LLM client 经适配器自持的 daemon worker event loop + 进程级单例 runtime + `run_coroutine_threadsafe` 桥接同步 `NodeFn`（零框架改动）。见 ADR-0026 / ADR-0027。
 
@@ -87,6 +87,12 @@
 - **hitl2**：**终稿文本确认人工确认关卡**：逐段确认 / 编辑 / 驳回 `proposed_rewrites`，拼成 `final_document`。
   被确认段用提议文本、被编辑段用编辑文本、被驳回段回退原文、未改写段逐字节原文。
   不可跳过、`Hitl2GateError` 原样抛出、绝不代替用户决定（ADR-0010）；无独立 `writeback` 节点，终稿在此生成。`adopted`/`corrected`/`adopted_hypothesis_id` 不被写（domain 字段保留不删）。见 ADR-0017。
+- **citation id（canonical）**：全链路唯一引用标识 = 检索证据包 `AISearchEvidenceBundle` 内 `AISearchSource.source_id`。
+  retrieval 经确定性安全黑名单过滤后直通发布（无 AI 打分 / 策展，issue #35；见 ADR-0029 附记），credibility_judge / judgment / rewrite / hitl2 展示引用同一 id 空间，无跨层翻译。
+- **judge 引用白名单**：credibility_judge 注入 prompt 的合法 citation id 集合。
+  由 agent 层 `_render_citations` 在渲染检索素材时从本地 bundle 就地推导，返回 `(text, frozenset[source_id])`，**渲染集 ≡ 白名单**（结构性恒等，消除跨通道同步）。
+- **`citations` / `valid_citation_ids` channel（已删除，issue #35）**：原为 parallel_retrieval 写的兼容报表 channel 与按段 citation id 白名单 channel。
+  删除后 citation 事实源 = 各下游从 `ai_search_bundles` 就地推导（如 result_projector 经 `_direct_ai_search_sources`）；judge 白名单来源见上条。
 
 ## 运行时身份（可视化服务·ADR-0022 / ADR-0023）
 

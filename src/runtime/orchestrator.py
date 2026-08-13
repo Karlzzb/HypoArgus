@@ -14,8 +14,8 @@ ADR-0017），其余 stage 绝不打回。
 + ``hitl2``（终稿文本确认闸门）：rewrite 对被触达段（明确证据裁决 + 可修改动作 +
 已准入 citations）产 ``proposed_rewrites``、未触达段省略；hitl2 逐段确认 / 编辑 /
 驳回 ``proposed_rewrites`` 后拼装 ``final_document``（确认→提议文本、驳回 / 未触达→
-逐字节原文）。``writeback`` 节点裁撤；未触达段逐字节忠实不变。retrieval 各自把 partial
-更新写入**专用 channel**（``citations`` / ``evidence_decisions``），由 judgment 以纯代码映射终态后
+逐字节原文）。``writeback`` 节点裁撤；未触达段逐字节忠实不变。retrieval 把 partial
+更新写入**专用 channel**（``ai_search_bundles`` / ``evidence_decisions``），由 judgment 以纯代码映射终态后
 整树写回 ``argument_tree``——避免多线路整节点 upsert 互相覆盖、丢 ``status`` 或
 ``candidate_hypotheses``（DEVELOPMENT.md §11 铁律：共享可变状态换成带 reducer 的 channel）。
 
@@ -64,7 +64,6 @@ from domain import (
     SessionContext,
     TimeRange,
 )
-from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
 from planner_model import ArithmeticClaim
 
@@ -87,7 +86,7 @@ def merge_argument_tree(
     """``argument_tree`` channel 的 reducer：按 ``argument_id`` upsert 整树写入，保持首见顺序。
 
     ``argument_tree`` 只承载**整树**写入（parse / judgment / hitl2 各返回一棵完整树）：
-    同 id 覆盖、新 id 追加。retrieval 的 partial 更新走专用 channel（``citations`` /
+    同 id 覆盖、新 id 追加。retrieval 的 partial 更新走专用 channel（``ai_search_bundles`` /
     ``evidence_decisions``），由 judgment 读之判终态、再按序调 merge/impact/consistency
     纯函数后**整树写回** ``argument_tree``（单写者，故裁撤 ``argument_credibility``
     partial channel）——避免多线路整节点 upsert 互相覆盖、丢 ``status`` 或
@@ -150,9 +149,9 @@ class PipelineState(TypedDict, total=False):
     ``original_doc`` 为原始输入；``original_paragraphs`` 为只读原文段落表（旁路贯穿全程，
     回写拷回的真相源，Agent 不整篇加载）；``argument_tree`` 为论证树（带 reducer 合并
     整树写入，单写者=judgment 整树写回故裁撤 ``argument_credibility`` partial channel）；
-    ``hypotheses`` / ``citations`` 为 partial 更新 channel（retrieval 为单写者，judgment
-    读之判终态后整树写回 ``argument_tree``）；``final_document`` 为终稿 bytes；``errors``
-    记录异常兜底日志（#11 接入）。
+    ``hypotheses`` / ``ai_search_bundles`` 为 partial 更新 channel（retrieval 为单写者，
+    judgment 读之判终态后整树写回 ``argument_tree``）；``final_document`` 为终稿 bytes；
+    ``errors`` 记录异常兜底日志（#11 接入）。
     """
 
     original_doc: bytes
@@ -168,7 +167,6 @@ class PipelineState(TypedDict, total=False):
     internal_claims: Annotated[dict[str, list[Hypothesis]], _merge_dict]
     external_search_tasks: Annotated[dict[str, list[Hypothesis]], _merge_dict]
     task_validation_errors: list[str]
-    citations: Annotated[dict[str, list[Source]], _merge_dict]
     evidence_decisions: Annotated[dict[str, EvidenceDecision], _merge_dict]
     ai_search_bundles: Annotated[dict[str, AISearchEvidenceBundle], _merge_dict]
     search_rewrite_decisions: Annotated[dict[str, SearchRewriteDecision], _merge_dict]
@@ -204,7 +202,6 @@ class PipelineState(TypedDict, total=False):
     paragraph_arithmetic_claims: Annotated[dict[str, list[ArithmeticClaim]], _merge_dict]
     credibility_judgments: Annotated[dict[str, dict[str, Any]], _merge_dict]
     valid_prefetch_ids: frozenset[str]
-    valid_citation_ids: Annotated[dict[str, frozenset[str]], _merge_dict]
 
 
 def _append_errors(left: list[str] | None, right: list[str] | None) -> list[str]:

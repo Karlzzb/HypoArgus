@@ -50,3 +50,27 @@ consistency 批注，是 argument / hypothesis 终态的唯一真相源。Search
   citation 映射、URL/KB locator，以及 Judgment prompt 实际读取这些字段。
 - `tests/test_real_llm_retrieval.py`：同一批真实检索 citations 先验证非空与可追溯，再交给
   真实 HypoArgus Judgment LLM，并要求至少产出一个 argument 或 hypothesis verdict。
+
+## 附记（2026-08-13，issue #35）：博查迁移引入的上游打分回归与移除
+
+博查迁移（commit 66e40e9，2026-07-31「使用博查Search 替代原有复杂查询」）在本 ADR 的候选
+直通架构之上叠加了上游打分 / 策展层：retrieval 对候选做 AI 打分（`_source_quality_score`）、
+策展 ai_search bundle（`_curate_ai_search_bundle`），并附带 rewrite_recovery 兜底分支。
+这与本 ADR 决策 2 / 3 冲突——上游意见先行过滤材料，下游看到的不再是完整保留的排序候选，
+构成对「候选直通、下游唯一裁决」的回归。
+
+issue #35 移除该打分 / 策展层，恢复候选直通：
+
+1. `src/agents/retrieval/source_quality.py` 收敛为纯安全黑名单
+   `filter_web_bundle_sources(bundle)`（无 `paragraph` / `session_context` 参数、无相关性或
+   适用性裁决）；被丢弃来源的 `source_id` / `url` / 理由逐条落盘
+   `metadata["web_source_filter"]["dropped_sources"]`，保证事后可取证。
+2. `real_retrieval` 对过滤后 bundle 直通发布，citation 的 canonical id 即 bundle 内
+   `AISearchSource.source_id`，全链路单一命名空间、无跨层翻译。
+3. `citations` / `valid_citation_ids` 两个 channel 一并删除：citation 事实源改由下游从
+   `ai_search_bundles` 就地推导（result_projector 经 `_direct_ai_search_sources`）；
+   credibility_judge 的白名单由 `_render_citations` 在渲染 bundle 时就地推导，渲染集 ≡
+   白名单，结构性消除跨通道同步。
+
+确定性安全黑名单保留——它只移除不可安全支撑改写的来源、不表达事实判断，与本 ADR 的
+直通语义相容；上游对材料相关性 / 适用性的任何 LLM 或启发式裁决均属本 ADR 禁止的上游过滤。

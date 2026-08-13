@@ -712,3 +712,23 @@ def test_credibility_judge_whitelist_and_index_rendered_in_prompt():
     chat_empty = _chat(_judge_envelope())
     _judge_call(QwenCredibilityJudgeLlmClient(chat_empty))
     assert "（无可用 citation ID）" in chat_empty.prompts[0]
+
+
+def test_credibility_judge_prompt_rules_issue35():
+    """issue #35：judge prompt 只裁决 RETRIEVAL_AUGMENTED 子集——
+
+    旧规则「KEEP 翻案」「EDITORIAL 反思」已删除（KEEP / EDITORIAL 在 agent 层
+    直接透传、不进 LLM）；新增「无可引用来源不得判 sufficient」规则。
+    """
+    chat = _chat(_judge_envelope())
+    client = QwenCredibilityJudgeLlmClient(chat)
+
+    _judge_call(client)
+
+    prompt = chat.prompts[0]
+    # 新规则：入列均为 RETRIEVAL_AUGMENTED；零源不得判 sufficient
+    assert "RETRIEVAL_AUGMENTED" in prompt
+    assert "sufficient 以存在可引用来源为前提" in prompt
+    # 旧规则已删除：不再有 KEEP 翻案 / EDITORIAL 反思指令
+    assert "改判" not in prompt
+    assert "反思" not in prompt

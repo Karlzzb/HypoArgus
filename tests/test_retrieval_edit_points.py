@@ -1,4 +1,4 @@
-"""Issue #25: 从 paragraph_edit_points 构造检索请求 + valid_citation_ids 生成测试。
+"""Issue #25: 从 paragraph_edit_points 构造检索请求测试（issue #35 适配版）。
 
 测试 build_search_agent_payload_from_edit_points 函数能够：
 1. 只处理 edit_class=RETRIEVAL_AUGMENTED 的 edit_point
@@ -9,7 +9,8 @@
 测试 real_retrieval 函数能够：
 1. 优先使用 paragraph_edit_points（新架构）
 2. 回退到 hypotheses（旧架构，向后兼容）
-3. 生成 valid_citation_ids 白名单
+3. 以 ai_search_bundles 为检索证据的唯一事实源（issue #35：独立的
+   ``citations`` / ``valid_citation_ids`` 通道已删除）
 """
 
 from __future__ import annotations
@@ -167,8 +168,13 @@ def test_build_payload_from_edit_points_multiple_paragraphs():
     assert paragraph_ids == {"p1", "p2"}
 
 
-def test_real_retrieval_generates_valid_citation_ids():
-    """real_retrieval 应该生成 valid_citation_ids 白名单。"""
+def test_real_retrieval_outcome_bundles_single_source_of_truth():
+    """real_retrieval 的 outcome 以 ai_search_bundles 为唯一证据通道（issue #35）。
+
+    独立的 ``citations`` / ``valid_citation_ids`` 字段已删除——citation id 的
+    单一命名空间即 bundle 内 ``AISearchSource.source_id``，下游一律从 bundle
+    就地推导可引用集合。
+    """
     # 使用默认的 FakeSearchAgentRuntime，它返回空输出
     runtime = FakeSearchAgentRuntime()
 
@@ -200,9 +206,11 @@ def test_real_retrieval_generates_valid_citation_ids():
         paragraph_edit_points=paragraph_edit_points,
     )
 
-    # 验证返回了 valid_citation_ids（即使为空也应该存在）
-    assert hasattr(outcome, "valid_citation_ids")
-    assert isinstance(outcome.valid_citation_ids, dict)
+    # bundle 单一事实源：字段存在且为 dict（Fake runtime 空输出 → 空映射）
+    assert isinstance(outcome.ai_search_bundles, dict)
+    # 旧双通道字段必须保持不存在（幻觉温床已拆除）
+    assert not hasattr(outcome, "citations")
+    assert not hasattr(outcome, "valid_citation_ids")
 
 
 def test_real_retrieval_backward_compatibility_with_hypotheses():
@@ -233,8 +241,8 @@ def test_real_retrieval_backward_compatibility_with_hypotheses():
     )
 
     # 应该返回空结果（因为 hypotheses 为空）
-    assert outcome.valid_citation_ids == {}
-    assert outcome.citations == {}
+    assert outcome.ai_search_bundles == {}
+    assert outcome.decisions == {}
 
 
 def test_real_retrieval_accepts_protocol_positional_call_shape():
@@ -264,5 +272,5 @@ def test_real_retrieval_accepts_protocol_positional_call_shape():
         None,            # paragraph_edit_points（第 6 个位置参数）
     )
 
-    assert outcome.citations == {}
-    assert outcome.valid_citation_ids == {}
+    assert outcome.ai_search_bundles == {}
+    assert outcome.decisions == {}

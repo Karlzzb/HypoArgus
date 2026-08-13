@@ -745,6 +745,10 @@ class ParagraphRecord(BaseModel):
     original_content: str = ""
     role: ParagraphRole = ParagraphRole.UNKNOWN
     argument_tree_ids: list[str] = Field(default_factory=list)
+    is_structural: bool = False
+    """是否结构性段落（issue #34）：由分段器 ``partition_sections`` 按纯 markdown
+    结构特征（ATX 标题行 / 目录点引导符行 / 全空白）判定，经 ``OriginalParagraphs``
+    透传；``True`` 表示该段不是事实载体，下游（planner 豁免过滤）据此避开 LLM 改写通道。"""
 
 
 # --------------------------------------------------------------------------- #

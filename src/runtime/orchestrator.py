@@ -66,6 +66,7 @@ from domain import (
 )
 from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
+from planner_model import ArithmeticClaim
 
 __all__ = [
     "PipelineState",
@@ -199,6 +200,8 @@ class PipelineState(TypedDict, total=False):
     # Issue #29: internal_arithmetic_check 产 paragraph_id → 算术错误详情（仅 INCONSISTENT 段）
     arithmetic_errors: Annotated[dict[str, dict[str, str]], _merge_dict]
     paragraph_edit_points: Annotated[dict[str, list[dict[str, Any]]], _merge_dict]
+    # Issue #34: paragraph_planner 上报的疑似算术声明（LLM 发现，确定性代码裁决）
+    paragraph_arithmetic_claims: Annotated[dict[str, list[ArithmeticClaim]], _merge_dict]
     credibility_judgments: Annotated[dict[str, dict[str, Any]], _merge_dict]
     valid_prefetch_ids: frozenset[str]
     valid_citation_ids: Annotated[dict[str, frozenset[str]], _merge_dict]
@@ -261,8 +264,9 @@ def default_pipeline() -> tuple[StageSpec, ...]:
     manifest 是 agent 身份（stub/real）与 stage 拓扑（deps/build）的单一数据源
     （ADR-0014）——加 Agent 只需新增子包 + ``Agents`` 字段 + manifest 条目（触点 3）。
     当前主干：parse+partition → parse_tree → repair_anchors → hitl1 →
-    （document_summarize ∥ internal_arithmetic_check）→ structured_prefetch →
-    paragraph_planner → batch_prepare → batch_validate → repair_task_anchors →
+    （document_summarize，再经 structured_prefetch）→ paragraph_planner →
+    internal_arithmetic_check（issue #34：裁决 planner 上报的疑似算术声明）→
+    batch_prepare → batch_validate → repair_task_anchors →
     parallel_retrieval → credibility_judge → judgment → rewrite → hitl2 →
     post_process → END。
     """

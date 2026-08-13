@@ -17,6 +17,7 @@ from agents.rewrite_loop.contract import (
     RewriteMapEvidenceKind,
     RewriteMetadata,
 )
+from agents.verification.internal_arithmetic_check import render_arithmetic_error
 from agents.verification.internal_calculator import (
     InternalCalculationResult,
     InternalCalculationStatus,
@@ -247,6 +248,7 @@ def _rewrite_one_from_edit_points(
     ai_search_bundles: dict[str, AISearchEvidenceBundle],
     session_context: SessionContext,
     llm: RewriteLlmClient | None,
+    arithmetic_errors: dict[str, dict[str, str]] | None = None,
 ) -> tuple[
     str,
     str | None,
@@ -328,7 +330,12 @@ def _rewrite_one_from_edit_points(
             # anchors, or they never reach the plan LLM (issue #21).
             envelope = llm.plan_rewrite(
                 paragraph=paragraph,
-                decision=_decision_from_edit_points(paragraph_id, approved_edit_points, sources),
+                decision=_decision_from_edit_points(
+                    paragraph_id,
+                    approved_edit_points,
+                    sources,
+                    arithmetic_error=(arithmetic_errors or {}).get(paragraph_id),
+                ),
                 sources=sources,
                 session_context=session_context,
             )
@@ -420,6 +427,7 @@ def _decision_from_edit_points(
     paragraph_id: str,
     approved_edit_points: list[tuple[int, dict[str, object], dict[str, object]]],
     sources: list[Source],
+    arithmetic_error: dict[str, str] | None = None,
 ) -> ParagraphJudgmentDecision:
     """Build the plan-step decision from the real approved edit_points.
 
@@ -430,33 +438,47 @@ def _decision_from_edit_points(
     ``metadata["edit_point_instructions"]`` (surfaced into the plan prompt by
     ``build_plan_prompt``). A placeholder decision starves the plan LLM and
     forces every paragraph to HONEST_EMPTY_KEEP (issue #21).
+
+    KEEP 被 judge 改判 REWRITE 时语义为「整段改写」（issue #34）：KEEP 点
+    契约上没有 anchor / rewrite_instruction，改写范围为整个段落。
+    算术核验结果（确定性裁决）经 ``metadata["arithmetic_errors"]`` 注入
+    plan prompt，改写时必须采用重算后的正确值（issue #34）。
     """
     from domain import AISearchSourceConfidence
 
     anchor_instructions: list[dict[str, object]] = []
     instruction_lines: list[str] = []
     for ep_index, edit_point, ep_judgment in approved_edit_points:
+        edit_class = str(edit_point.get("edit_class") or "")
         instruction = str(
             ep_judgment.get("refined_rewrite_instruction")
             or edit_point.get("rewrite_instruction")
             or ""
         ).strip()
         anchor = str(edit_point.get("original_anchor") or "").strip()
+        if edit_class == "KEEP":
+            # KEEP 改判 REWRITE = 整段改写：无任何局部定位依据（issue #34）。
+            anchor = ""
+            if not instruction:
+                instruction = str(ep_judgment.get("rewrite_reason") or "").strip()
         anchor_instructions.append(
             {
                 "index": ep_index,
                 "original_anchor": anchor,
                 "scope_description": str(edit_point.get("scope_description") or ""),
-                "edit_class": str(edit_point.get("edit_class") or ""),
+                "edit_class": edit_class,
                 "rewrite_instruction": instruction,
                 "rewrite_reason": str(ep_judgment.get("rewrite_reason") or ""),
             }
         )
         if instruction:
-            target = f"锚点「{anchor}」" if anchor else f"第 {ep_index} 个锚点"
+            target = f"锚点「{anchor}」" if anchor else "整段"
             instruction_lines.append(f"{len(instruction_lines) + 1}. {target}：{instruction}")
     rewrite_instruction = "\n".join(instruction_lines)
     source_ids = [s.source_id for s in sources]
+    metadata: dict[str, object] = {"edit_point_instructions": anchor_instructions}
+    if arithmetic_error:
+        metadata["arithmetic_errors"] = render_arithmetic_error(arithmetic_error)
     return ParagraphJudgmentDecision(
         paragraph_id=paragraph_id,
         rewrite_type=ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
@@ -951,6 +973,7 @@ def rewrite_paragraphs(
     llm: RewriteLlmClient | None,
     paragraph_edit_points: dict[str, list[dict[str, object]]] | None = None,
     credibility_judgments: dict[str, dict[str, object]] | None = None,
+    arithmetic_errors: dict[str, dict[str, str]] | None = None,
 ) -> ParagraphRewriteOutcome:
     """Generate at most one candidate per non-KEEP paragraph decision.
 
@@ -1080,6 +1103,7 @@ def rewrite_paragraphs(
                 ai_search_bundles,
                 session_context,
                 llm,
+                arithmetic_errors,
             )
 
         # LEGACY hypothesis-driven path

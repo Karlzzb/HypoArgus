@@ -2,10 +2,12 @@
 
 锁定四件事：
 
-1. **拓扑**：manifest 中 ``document_summarize ∥ internal_arithmetic_check`` 挂在
-   ``hitl1`` 之后，``structured_prefetch`` 依赖二者，``paragraph_planner`` 单父依赖
+1. **拓扑**：manifest 中 ``document_summarize`` 挂在 ``hitl1`` 之后，
+   ``structured_prefetch`` 依赖 ``document_summarize``，``paragraph_planner`` 单父依赖
    ``structured_prefetch``（langgraph 对不同深度的多父节点会重复执行，单父链是
-   有意的 barrier 设计）。
+   有意的 barrier 设计）；issue #34 算术权责倒置后 ``internal_arithmetic_check``
+   移到 ``paragraph_planner`` **之后**，``batch_prepare`` 依赖
+   ``internal_arithmetic_check``。
 2. **selector LLM 路径与降级**：注入 selector LLM 且 ``document_summary`` 非空时走
    :func:`build_prefetch_plans_with_llm`；LLM 异常 / 幻觉 key / 空结果降级规则式
    :func:`build_prefetch_plans`，记 diagnostics 不抛错；未注入时行为与上线前一致。
@@ -91,16 +93,15 @@ def _entry(name: str) -> Any:
 
 
 def test_manifest_topology_prefetch_after_summarize_before_planner() -> None:
-    """PRD §6：hitl1 →（summarize ∥ arithmetic）→ prefetch → planner。"""
+    """issue #34：hitl1 → summarize → prefetch → planner → arithmetic → batch_prepare。"""
 
     assert _entry("document_summarize").deps == ("hitl1",)
-    assert _entry("internal_arithmetic_check").deps == ("hitl1",)
-    assert _entry("structured_prefetch").deps == (
-        "document_summarize",
-        "internal_arithmetic_check",
-    )
-    # 单父依赖：prefetch 传递覆盖 summarize/arithmetic 的输出，planner 恰好执行一次
+    assert _entry("structured_prefetch").deps == ("document_summarize",)
+    # 单父依赖：prefetch 传递覆盖 summarize 的输出，planner 恰好执行一次
     assert _entry("paragraph_planner").deps == ("structured_prefetch",)
+    # 算术权责倒置（issue #34）：arithmetic 裁决 planner 上报的疑似声明，移到 planner 之后
+    assert _entry("internal_arithmetic_check").deps == ("paragraph_planner",)
+    assert _entry("batch_prepare").deps == ("internal_arithmetic_check",)
 
 
 # --------------------------------------------------------------------------- #

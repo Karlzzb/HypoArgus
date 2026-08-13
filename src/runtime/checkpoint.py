@@ -145,6 +145,10 @@ def _encode_original_paragraphs(obj: Any) -> Any:
             _DECODE_TAG: {
                 "order": order,
                 "entries": {pid: op_get(obj, pid) for pid in order},
+                # 结构性段落标记（issue #34）：分段器结构判定结果须随 checkpoint
+                # 持久化，否则 resume 后 planner 豁免失效。旧 checkpoint 无此键，
+                # 读回时回落 False（与标记引入前行为一致）。
+                "structural": {pid: obj.is_structural(pid) for pid in order},
             }
         }
     return obj
@@ -172,8 +176,15 @@ def _decode_original_paragraphs(obj: Any) -> Any:
         return obj
     if not order or not all(pid in entries for pid in order):
         return obj
+    structural = payload.get("structural")
     paragraphs = [
-        Paragraph(paragraph_id=pid, content=entries[pid])
+        Paragraph(
+            paragraph_id=pid,
+            content=entries[pid],
+            is_structural=bool(structural.get(pid, False))
+            if isinstance(structural, dict)
+            else False,
+        )
         for pid in order
     ]
     return OriginalParagraphs(paragraphs)

@@ -23,7 +23,7 @@ _PROBE_VALUE = "langfuse-callback-context"
 
 
 class _ContextProbingPlannerLlm:
-    """记录 worker 线程内 contextvar 可见性的 planner 假客户端。"""
+    """记录 worker 线程内 contextvar 可见性的 planner 假客户端（issue #34 契约）。"""
 
     def __init__(self) -> None:
         self.seen: list[str] = []
@@ -35,21 +35,20 @@ class _ContextProbingPlannerLlm:
         arguments_summary,
         document_summary,
         prefetch_data,
-        arithmetic_errors,
         valid_prefetch_ids,
         max_edit_points,
     ):
         self.seen.append(_probe.get())
-        return [
-            {
-                "paragraph_id": paragraph_id,
-                "edit_class": "KEEP",
-                "original_anchor": None,
-                "scope_description": "无需改写",
-                "rewrite_instruction": None,
-                "retrieval_query": None,
-            }
-        ]
+        return {
+            "edit_points": [
+                {
+                    "paragraph_id": paragraph_id,
+                    "edit_class": "KEEP",
+                    "scope_description": "无需改写",
+                }
+            ],
+            "suspected_arithmetic_claims": [],
+        }
 
 
 class _ContextProbingJudgeLlm:
@@ -66,6 +65,7 @@ class _ContextProbingJudgeLlm:
         citations_text,
         valid_citation_ids,
         document_summary,
+        arithmetic_errors,
     ):
         self.seen.append(_probe.get())
         return {
@@ -105,7 +105,6 @@ def test_plan_paragraphs_workers_inherit_caller_context():
             argument_tree=[],
             document_summary="文档摘要" * 30,
             structured_snapshots=[],
-            arithmetic_errors={},
             valid_prefetch_ids=frozenset(),
             llm_client=llm,
             max_workers=4,
@@ -113,7 +112,7 @@ def test_plan_paragraphs_workers_inherit_caller_context():
     finally:
         _probe.reset(token)
 
-    assert len(result) == 4
+    assert len(result["edit_points"]) == 4
     assert llm.seen, "LLM 客户端应被调用"
     assert all(value == _PROBE_VALUE for value in llm.seen), (
         f"worker 线程丢失了调用方 context（Langfuse span 会随之丢失）：{llm.seen}"
@@ -128,10 +127,12 @@ def test_judge_credibility_workers_inherit_caller_context():
             {
                 "paragraph_id": record.paragraph_id,
                 "edit_class": "EDITORIAL",
-                "original_anchor": None,
+                "original_anchor": "段落",
                 "scope_description": "整段",
                 "rewrite_instruction": "补充描述",
-                "retrieval_query": None,
+                "advantages": "表达更完整",
+                "disadvantages": "篇幅略增",
+                "rewrite_direction": "补充细节描述",
             }
         ]
         for record in paragraphs

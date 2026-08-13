@@ -12,11 +12,13 @@ import re
 from contextvars import copy_context
 from typing import TYPE_CHECKING
 
+from agents.verification import render_arithmetic_error
 from id_validation import filter_hallucinated_ids
 from planner_model import ParagraphCredibilityJudgment
 
 if TYPE_CHECKING:
     from agents.credibility_judge.contract import CredibilityJudgeLlmClient
+    from agents.verification import ArithmeticError
     from domain import AISearchEvidenceBundle, ParagraphRecord
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,7 @@ def judge_credibility(
     valid_citation_ids: dict[str, frozenset[str]],
     document_summary: str,
     llm_client: CredibilityJudgeLlmClient,
+    arithmetic_errors: dict[str, ArithmeticError] | None = None,
     max_workers: int = 8,
 ) -> dict[str, ParagraphCredibilityJudgment]:
     """对所有段落并发生成可信度判断。
@@ -40,6 +43,7 @@ def judge_credibility(
         valid_citation_ids: paragraph_id -> 合法 citation ID 白名单的映射
         document_summary: 文档摘要（150-250 字）
         llm_client: LLM 客约
+        arithmetic_errors: paragraph_id -> 算术核验结果（确定性裁决，issue #34）
         max_workers: 最大并发数
 
     Returns:
@@ -56,6 +60,7 @@ def judge_credibility(
 
     # 构建 paragraph_id -> ParagraphRecord 的索引
     paragraph_by_id = {record.paragraph_id: record for record in paragraph_records}
+    arithmetic_errors = arithmetic_errors or {}
 
     # 并发处理每个段落
     credibility_judgments: dict[str, ParagraphCredibilityJudgment] = {}
@@ -74,6 +79,7 @@ def judge_credibility(
                 valid_citation_ids.get(paragraph_id, frozenset()),
                 document_summary,
                 llm_client,
+                arithmetic_errors.get(paragraph_id),
             ): paragraph_id
             for paragraph_id, edit_points in paragraph_edit_points.items()
             if edit_points  # 跳过空 edit_points 列表
@@ -166,6 +172,7 @@ def _judge_single_paragraph(
     valid_citation_ids: frozenset[str],
     document_summary: str,
     llm_client: CredibilityJudgeLlmClient,
+    arithmetic_error: ArithmeticError | None = None,
 ) -> ParagraphCredibilityJudgment:
     """为单个段落生成可信度判断。
 
@@ -203,6 +210,7 @@ def _judge_single_paragraph(
         citations_text=citations_text,
         valid_citation_ids=valid_citation_ids,
         document_summary=document_summary,
+        arithmetic_errors=render_arithmetic_error(arithmetic_error),
     )
 
     # ID 防幻觉过滤

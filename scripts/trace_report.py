@@ -26,6 +26,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from planner_model import EditorialPoint, RetrievalPoint
+
 # 原文短于此字数且改写后显著变长 → 疑似「纯标题段落整段搬运」
 _HEADING_ONLY_MAX_CHARS = 40
 # marker 前后紧贴这些字 → 疑似 marker 被当作句子成分
@@ -34,6 +36,29 @@ _MARKER_AS_CONTENT_RE = re.compile(r"(如|并|为|是|：)\[\[[^\]]+\]\]|，并\
 _ORG_NAME_RE = re.compile(r"[一-鿿]{2,}(?:大学|学院|学校|职业技术学院|专科学校)")
 
 CITATION_MARKER_RE = re.compile(r"\[\[([^\]]+)\]\]")
+
+# 判别联合契约（issue #34）：KEEP 无任何载荷/推理字段（豁免填写率统计）；
+# EDITORIAL / RETRIEVAL_AUGMENTED 各有必填字段集，填写率按类别分母统计。
+# 字段集单一出处 = planner_model 的 TypedDict 注解（与运行时归一化共用同一来源，
+# 契约演进时两侧自动跟随）。
+_COMMON_FIELDS = frozenset({"paragraph_id", "edit_class", "scope_description"})
+_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "EDITORIAL": tuple(
+        f for f in EditorialPoint.__annotations__ if f not in _COMMON_FIELDS
+    ),
+    "RETRIEVAL_AUGMENTED": tuple(
+        f for f in RetrievalPoint.__annotations__ if f not in _COMMON_FIELDS
+    ),
+}
+# KEEP 契约外字段：出现即违规（运行时已在类型层杜绝，离线检查兜底）。
+_KEEP_FORBIDDEN: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        f
+        for cls in (EditorialPoint, RetrievalPoint)
+        for f in cls.__annotations__
+        if f not in _COMMON_FIELDS
+    )
+)
 
 
 def _short(s: Any, n: int = 90) -> str:
@@ -101,7 +126,9 @@ def analyze(trace: dict[str, Any]) -> dict[str, Any]:
     marker_hits = collect_marker_occurrences(trace)
 
     class_dist: Counter[str] = Counter()
-    fill: Counter[str] = Counter()
+    # 填写率按类别分母统计：fill[(class, field)] = 非空数；class_total[class] = 该类别点数。
+    fill: Counter[tuple[str, str]] = Counter()
+    class_total: Counter[str] = Counter()
     anchor_violations: list[dict[str, Any]] = []
     missing_required: list[dict[str, Any]] = []
     signal_dist: Counter[str] = Counter()
@@ -116,34 +143,38 @@ def analyze(trace: dict[str, Any]) -> dict[str, Any]:
             total += 1
             cls = ep.get("edit_class") or "?"
             class_dist[cls] += 1
-            for k in (
-                "rewrite_instruction",
-                "retrieval_query",
-                "advantages",
-                "disadvantages",
-                "rewrite_direction",
-                "retrieval_direction",
-            ):
-                if ep.get(k):
-                    fill[k] += 1
+            class_total[cls] += 1
+            # KEEP 豁免填写率；其他类别按各自必填字段集统计。
+            for field in _REQUIRED_FIELDS.get(cls, ()):  # type: ignore[arg-type]
+                if ep.get(field):
+                    fill[(cls, field)] += 1
             anchor = ep.get("original_anchor")
             if anchor is not None:
-                if not anchor.strip():
+                if not str(anchor).strip():
                     anchor_violations.append(
                         {"pid": pid, "idx": i, "kind": "空白锚点", "anchor": repr(anchor)}
                     )
                 elif anchor not in text:
                     anchor_violations.append(
-                        {"pid": pid, "idx": i, "kind": "非原文精确子串", "anchor": anchor[:80]}
+                        {"pid": pid, "idx": i, "kind": "非原文精确子串", "anchor": str(anchor)[:80]}
                     )
-            if cls == "KEEP" and anchor is not None:
-                anchor_violations.append(
-                    {"pid": pid, "idx": i, "kind": "KEEP 携带非空锚点", "anchor": anchor[:80]}
-                )
-            if cls == "RETRIEVAL_AUGMENTED" and not ep.get("retrieval_query"):
-                missing_required.append({"pid": pid, "idx": i, "kind": "RETRIEVAL_AUGMENTED 缺 retrieval_query"})
-            if cls == "EDITORIAL" and not ep.get("rewrite_instruction"):
-                missing_required.append({"pid": pid, "idx": i, "kind": "EDITORIAL 缺 rewrite_instruction"})
+            if cls == "KEEP":
+                # KEEP 契约外字段兜底检查（运行时类型层已杜绝，离线侧仍报）。
+                for field in _KEEP_FORBIDDEN:
+                    if ep.get(field) is not None:
+                        anchor_violations.append(
+                            {
+                                "pid": pid,
+                                "idx": i,
+                                "kind": f"KEEP 携带契约外字段 {field}",
+                                "anchor": _short(ep.get(field), 80),
+                            }
+                        )
+            for field in _REQUIRED_FIELDS.get(cls, ()):  # type: ignore[arg-type]
+                if not ep.get(field):
+                    missing_required.append(
+                        {"pid": pid, "idx": i, "kind": f"{cls} 缺必填字段 {field}"}
+                    )
 
     for pid, jud in cj.items():
         for e in jud.get("edit_point_judgments") or []:
@@ -191,6 +222,7 @@ def analyze(trace: dict[str, Any]) -> dict[str, Any]:
         "total_edit_points": total,
         "class_dist": class_dist,
         "fill": fill,
+        "class_total": class_total,
         "signal_dist": signal_dist,
         "quality_dist": quality_dist,
         "anchor_violations": anchor_violations,
@@ -220,9 +252,20 @@ def render(trace_path: Path, trace: dict[str, Any], a: dict[str, Any]) -> str:
     add("")
     add(f"- 段落数：{len(pe)}；改写点总数：{total}（" +
         " / ".join(f"{k} {v}" for k, v in a["class_dist"].most_common()) + "）。")
-    add("- 字段填写率：" + "；".join(f"`{k}` {a['fill'].get(k, 0)}/{total}" for k in (
-        "rewrite_instruction", "retrieval_query", "advantages", "disadvantages",
-        "rewrite_direction", "retrieval_direction")) + "。")
+    # 填写率按类别展示（KEEP 无载荷字段，豁免统计）。
+    fill_parts: list[str] = []
+    for cls in ("EDITORIAL", "RETRIEVAL_AUGMENTED"):
+        denom = a["class_total"].get(cls, 0)
+        if not denom:
+            continue
+        fields_desc = "；".join(
+            f"`{f}` {a['fill'].get((cls, f), 0)}/{denom}" for f in _REQUIRED_FIELDS[cls]
+        )
+        fill_parts.append(f"{cls}（{fields_desc}）")
+    keep_n = a["class_total"].get("KEEP", 0)
+    if keep_n:
+        fill_parts.append(f"KEEP {keep_n} 点（契约豁免，无载荷字段）")
+    add("- 字段填写率（按类别分母）：" + ("；".join(fill_parts) or "无改写点") + "。")
     add("- judge 信号分布：" + " / ".join(f"{k} {v}" for k, v in a["signal_dist"].most_common()) +
         "；citation_quality：" + (" / ".join(f"{k} {v}" for k, v in a["quality_dist"].most_common()) or "无") + "。")
     add(f"- 最终改写段落数：{len(pr)}。")
@@ -238,6 +281,10 @@ def render(trace_path: Path, trace: dict[str, Any], a: dict[str, Any]) -> str:
             f"succeeded {pd.get('succeeded_count')} / degraded {pd.get('degraded')}。")
     ae = trace.get("arithmetic_errors")
     add(f"- `arithmetic_errors`：{'空（internal_arithmetic_check 无产出）' if not ae else _short(ae, 120)}。")
+    pac = trace.get("paragraph_arithmetic_claims") or {}
+    pac_n = sum(len(v) for v in pac.values())
+    add(f"- `paragraph_arithmetic_claims`：{pac_n} 条疑似算术声明（"
+        + (f"{len(pac)} 段）。" if pac_n else "planner 未上报）。"))
     add("")
 
     add("## 二、prompt 契约检查")
@@ -256,7 +303,8 @@ def render(trace_path: Path, trace: dict[str, Any], a: dict[str, Any]) -> str:
         for v in a["missing_required"]:
             add(f"- 段落 {v['pid']}[{v['idx']}]：{v['kind']}")
     else:
-        add("- 必填字段（EDITORIAL→rewrite_instruction / RETRIEVAL_AUGMENTED→retrieval_query）无缺失。")
+        add("- 必填字段无缺失（EDITORIAL：anchor/rewrite_instruction/advantages/disadvantages/rewrite_direction；"
+            "RETRIEVAL_AUGMENTED：anchor/retrieval_query/advantages/disadvantages/retrieval_direction；KEEP 豁免）。")
     add("")
 
     add("## 三、引用标记核验")

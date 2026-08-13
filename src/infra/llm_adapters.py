@@ -53,6 +53,7 @@ from agents.rewrite_loop.loop import (
 )
 from agents.rewrite_loop.quality import normalize_for_comparison
 from agents.rewrite_loop.style_linter import STYLE_GUIDE_PATH, Violation
+from agents.verification.internal_arithmetic_check import NO_ARITHMETIC_ERROR_TEXT
 from domain import (
     DOCUMENT_SUMMARY_LENGTH_MAX,
     DOCUMENT_SUMMARY_LENGTH_MIN,
@@ -74,7 +75,16 @@ from domain import (
     TimeRange,
 )
 from infra.retrieval import Source
-from planner_model import EditPoint, EditPointJudgment, ParagraphCredibilityJudgment
+from planner_model import (
+    ArithmeticClaim,
+    EditorialPoint,
+    EditPoint,
+    EditPointJudgment,
+    KeepPoint,
+    ParagraphCredibilityJudgment,
+    ParagraphPlanResult,
+    RetrievalPoint,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3186,7 +3196,16 @@ class QwenDocumentSummarizeLlmClient:
 
 
 class _PlannerEditPointRow(BaseModel):
-    """paragraph_planner 单个改写点的宽松 schema（adapter 内再逐条归一化）。"""
+    """paragraph_planner 单个改写点的宽松 wire schema（adapter 内再逐条归一化）。
+
+    issue #34：线格式保持单 schema（Qwen function calling 对 oneOf/anyOf 判别联合
+    的支持不可靠，采用 issue 既定的降级方案）。既定降级的字面形态是「单 schema +
+    model_validator 交叉校验」，实现时把交叉校验放在归一化层
+    （:func:`_normalize_edit_point_row`）而非 pydantic model_validator——
+    model_validator 只能整批拒绝（一次 structured output 全灭），归一化层可以
+    逐行丢弃违例行并保留合法行，语义更强；交叉校验的契约内容不变。
+    领域层 EditPoint 是判别联合，非法状态下游不可表示。
+    """
 
     model_config = ConfigDict(extra="ignore")
 
@@ -3201,17 +3220,194 @@ class _PlannerEditPointRow(BaseModel):
     retrieval_direction: str | None = None
 
 
+class _PlannerArithmeticClaimRow(BaseModel):
+    """paragraph_planner 上报的疑似算术声明的宽松 wire schema（issue #34 根因三）。
+
+    LLM 只负责发现：分项数值、声称的合计/占比、出处原文片段。
+    裁决（解析数字、重算）由确定性代码完成，不在本层。
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    items: list[str] = Field(default_factory=list)
+    claimed_total: str | None = None
+    claimed_share: str | None = None
+    share_basis: str | None = None
+    source_excerpt: str = ""
+
+
 class _ParagraphPlanEnvelope(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     edit_points: list[_PlannerEditPointRow] = Field(default_factory=list)
+    suspected_arithmetic_claims: list[_PlannerArithmeticClaimRow] = Field(
+        default_factory=list
+    )
 
 
 _PLANNER_EDIT_CLASSES = frozenset({"KEEP", "EDITORIAL", "RETRIEVAL_AUGMENTED"})
 
+# 判别联合各类别的载荷/推理字段集——单一出处是 planner_model 的 TypedDict 注解，
+# 契约演进（增删字段）时本层与离线检查（scripts/trace_report.py）自动跟随。
+_POINT_COMMON_FIELDS = frozenset({"paragraph_id", "edit_class", "scope_description"})
+_EDITORIAL_PAYLOAD_FIELDS = tuple(
+    name for name in EditorialPoint.__annotations__ if name not in _POINT_COMMON_FIELDS
+)
+_RETRIEVAL_PAYLOAD_FIELDS = tuple(
+    name for name in RetrievalPoint.__annotations__ if name not in _POINT_COMMON_FIELDS
+)
+# KEEP 契约外字段（issue #34）= 两个载荷类别的字段并集：KEEP 点不得携带。
+_KEEP_FORBIDDEN_FIELDS = tuple(
+    dict.fromkeys(_EDITORIAL_PAYLOAD_FIELDS + _RETRIEVAL_PAYLOAD_FIELDS)
+)
+
+
+def _nonempty(value: str | None) -> str | None:
+    """去空白后的非空字符串；空白/None 归一为 None。"""
+
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _required_payload(
+    row: _PlannerEditPointRow, fields: tuple[str, ...]
+) -> tuple[dict[str, str], list[str]]:
+    """按字段集提取去空白后的必填值；(已填映射, 缺失字段名列表)。"""
+
+    values: dict[str, str] = {}
+    missing: list[str] = []
+    for name in fields:
+        value = _nonempty(getattr(row, name))
+        if value is None:
+            missing.append(name)
+        else:
+            values[name] = value
+    return values, missing
+
+
+def _normalize_edit_point_row(
+    row: _PlannerEditPointRow,
+    edit_class: str,
+    paragraph_id: str,
+) -> EditPoint | None:
+    """把宽松 wire 行归一化为判别联合成员；违反类别契约的行返回 None（丢弃）。
+
+    - KEEP：剥离全部契约外字段（LLM 违规填写时记录 warning），只保留三字段；
+    - EDITORIAL / RETRIEVAL_AUGMENTED：类别必填字段（见 planner_model 判别联合）
+      缺一即丢弃。
+    """
+
+    scope = row.scope_description.strip()
+    if edit_class == "KEEP":
+        violated = [
+            name
+            for name in _KEEP_FORBIDDEN_FIELDS
+            if _nonempty(getattr(row, name)) is not None
+        ]
+        if violated:
+            logger.warning(
+                "paragraph_planner/%s: KEEP 改写点携带契约外字段 %s，已按契约剥离",
+                paragraph_id,
+                violated,
+            )
+        return KeepPoint(
+            paragraph_id=paragraph_id,
+            edit_class="KEEP",
+            scope_description=scope or "保持原文",
+        )
+    if edit_class == "EDITORIAL":
+        payload, missing = _required_payload(row, _EDITORIAL_PAYLOAD_FIELDS)
+        if missing:
+            logger.warning(
+                "paragraph_planner/%s: EDITORIAL 改写点缺必填字段 %s，丢弃该改写点",
+                paragraph_id,
+                missing,
+            )
+            return None
+        return EditorialPoint(
+            paragraph_id=paragraph_id,
+            edit_class="EDITORIAL",
+            original_anchor=payload["original_anchor"],
+            scope_description=scope,
+            rewrite_instruction=payload["rewrite_instruction"],
+            advantages=payload["advantages"],
+            disadvantages=payload["disadvantages"],
+            rewrite_direction=payload["rewrite_direction"],
+        )
+    payload, missing = _required_payload(row, _RETRIEVAL_PAYLOAD_FIELDS)
+    if missing:
+        logger.warning(
+            "paragraph_planner/%s: RETRIEVAL_AUGMENTED 改写点缺必填字段 %s，丢弃该改写点",
+            paragraph_id,
+            missing,
+        )
+        return None
+    return RetrievalPoint(
+        paragraph_id=paragraph_id,
+        edit_class="RETRIEVAL_AUGMENTED",
+        original_anchor=payload["original_anchor"],
+        scope_description=scope,
+        retrieval_query=payload["retrieval_query"],
+        advantages=payload["advantages"],
+        disadvantages=payload["disadvantages"],
+        retrieval_direction=payload["retrieval_direction"],
+    )
+
+
+def _normalize_arithmetic_claim_rows(
+    rows: list[_PlannerArithmeticClaimRow],
+    paragraph_id: str,
+) -> list[ArithmeticClaim]:
+    """归一化疑似算术声明：出处片段与至少一项声称（合计或占比）为必要条件。
+
+    占比声称必须有分母（share_basis）；items 至少一条。不满足的行无法被确定性
+    代码裁决，丢弃并记录 warning。
+    """
+
+    claims: list[ArithmeticClaim] = []
+    for row in rows:
+        items = [item.strip() for item in row.items if item and item.strip()]
+        claimed_total = _nonempty(row.claimed_total)
+        claimed_share = _nonempty(row.claimed_share)
+        share_basis = _nonempty(row.share_basis)
+        source_excerpt = row.source_excerpt.strip()
+        if not source_excerpt or not items:
+            logger.warning(
+                "paragraph_planner/%s: 疑似算术声明缺出处片段或分项数值，丢弃",
+                paragraph_id,
+            )
+            continue
+        if claimed_total is None and claimed_share is None:
+            logger.warning(
+                "paragraph_planner/%s: 疑似算术声明无合计/占比声称，丢弃",
+                paragraph_id,
+            )
+            continue
+        if claimed_share is not None and share_basis is None:
+            logger.warning(
+                "paragraph_planner/%s: 占比声称缺分母片段，丢弃该占比声称",
+                paragraph_id,
+            )
+            claimed_share = None
+            if claimed_total is None:
+                continue
+        claims.append(
+            ArithmeticClaim(
+                paragraph_id=paragraph_id,
+                items=items,
+                claimed_total=claimed_total,
+                claimed_share=claimed_share,
+                share_basis=share_basis,
+                source_excerpt=source_excerpt,
+            )
+        )
+    return claims
+
 
 class QwenParagraphPlannerLlmClient:
-    """段落改写规划 adapter：单段落 + 上下文 → 1-N 个 EditPoint。
+    """段落改写规划 adapter：单段落 + 上下文 → 改写点判别联合 + 疑似算术声明。
 
     主路 ``with_structured_output``（与 parse / judgment / rewrite 各 seam 同形），
     网关不支持 function_calling 或返回无法归一的对象时回退 ``_invoke_json_fallback``。
@@ -3257,10 +3453,9 @@ class QwenParagraphPlannerLlmClient:
         arguments_summary: str,
         document_summary: str,
         prefetch_data: str,
-        arithmetic_errors: str,
         valid_prefetch_ids: frozenset[str],
         max_edit_points: int = 5,
-    ) -> list[EditPoint]:
+    ) -> ParagraphPlanResult:
         whitelist = "、".join(sorted(valid_prefetch_ids)) or "（无可用预取 ID）"
         payload = {
             "paragraph_id": paragraph_id,
@@ -3268,7 +3463,6 @@ class QwenParagraphPlannerLlmClient:
             "arguments_summary": arguments_summary,
             "document_summary": document_summary,
             "prefetch_data": prefetch_data,
-            "arithmetic_errors": arithmetic_errors,
         }
         prompt = (
             "你是文档改写规划器。给定一个段落及其上下文，判断该段落需要哪些改写，"
@@ -3279,16 +3473,24 @@ class QwenParagraphPlannerLlmClient:
             "- KEEP：仅在段落质量优秀，与文档整体一致，所有论点都有引用事实佐证时，保持原文不变；\n"
             "规则：\n"
             f"1. 至少输出 1 个改写点，最多 {max_edit_points} 个；\n"
-            "2. original_anchor 必须逐字摘自段落原文（精确子串），标明本改写点作用的原文"
-            "片段；\n"
+            "2. EDITORIAL 与 RETRIEVAL_AUGMENTED 必须给出 original_anchor（逐字摘自段落"
+            "原文的精确子串），标明本改写点作用的原文片段；KEEP 不得填写 "
+            "original_anchor、rewrite_instruction、retrieval_query 及任何推理字段；\n"
             "3. scope_description 用简体中文简述改写范围。\n"
-            "4. EDITORIAL 必须给出 rewrite_instruction（具体、可执行的改写指令，简体中文）。\n"
-            "5. RETRIEVAL_AUGMENTED 必须给出 retrieval_query（明确的检索问题，简体中文）；"
-            "如需引用预取数据，只能从下列合法预取 ID 中选择，不得编造其他 ID："
-            f"{whitelist}\n"
-            "6. advantages / disadvantages / rewrite_direction / retrieval_direction 填写"
-            "你的推理过程（简体中文），供人工审阅；不适用时为 null。\n"
-            "7. 算术错误、预取数据、论证结构与文档摘要都是判断依据；\n"
+            "4. EDITORIAL 必须给出 rewrite_instruction（具体、可执行的改写指令，简体中文），"
+            "并填写 advantages、disadvantages、rewrite_direction 三项推理过程"
+            "（简体中文），供人工审阅。\n"
+            "5. RETRIEVAL_AUGMENTED 必须给出 retrieval_query（明确的检索问题，简体中文），"
+            "并填写 advantages、disadvantages、retrieval_direction 三项推理过程"
+            "（简体中文），供人工审阅；如需引用预取数据，只能从下列合法预取 ID 中选择，"
+            f"不得编造其他 ID：{whitelist}\n"
+            "6. 若段落中出现分项数值与合计或占比的声称，且你怀疑其不一致，在 "
+            "suspected_arithmetic_claims 中逐条报告：items 填各分项数值的原文片段，"
+            "claimed_total 填声称合计的原文片段（无合计声称为 null），claimed_share "
+            "填声称占比的原文片段（无占比声称为 null），share_basis 填占比分母的原文"
+            "片段（无占比声称为 null），source_excerpt 填该声明出处的原文片段；"
+            "没有疑似算术声明时输出空列表。你只负责发现，是否成立由程序核验。\n"
+            "7. 预取数据、论证结构与文档摘要都是判断依据；\n"
             "只输出满足 schema 的 JSON，不要输出解释。\n\n"
             + json.dumps(payload, ensure_ascii=False)
         )
@@ -3318,6 +3520,9 @@ class QwenParagraphPlannerLlmClient:
             assert isinstance(fallback, _ParagraphPlanEnvelope)
             parsed = fallback
         # 先过滤非法 edit_class 再截断：非法行不占用 max_edit_points 额度。
+        # 判别联合交叉校验（issue #34）：KEEP 强制剥离契约外字段；
+        # EDITORIAL / RETRIEVAL_AUGMENTED 缺必填字段的行整条丢弃——
+        # 通过归一化的行在类型层就是合法判别联合成员。
         edit_points: list[EditPoint] = []
         dropped = 0
         for row in parsed.edit_points:
@@ -3332,20 +3537,9 @@ class QwenParagraphPlannerLlmClient:
             if len(edit_points) >= max_edit_points:
                 dropped += 1
                 continue
-            edit_points.append(
-                EditPoint(
-                    paragraph_id=paragraph_id,
-                    edit_class=edit_class,  # type: ignore[typeddict-item]
-                    original_anchor=row.original_anchor or None,
-                    scope_description=row.scope_description.strip(),
-                    rewrite_instruction=row.rewrite_instruction or None,
-                    retrieval_query=row.retrieval_query or None,
-                    advantages=row.advantages or None,
-                    disadvantages=row.disadvantages or None,
-                    rewrite_direction=row.rewrite_direction or None,
-                    retrieval_direction=row.retrieval_direction or None,
-                )
-            )
+            point = _normalize_edit_point_row(row, edit_class, paragraph_id)
+            if point is not None:
+                edit_points.append(point)
         if dropped:
             logger.warning(
                 "paragraph_planner/%s: 截断 %d 个超出 max_edit_points=%d 的改写点",
@@ -3353,7 +3547,13 @@ class QwenParagraphPlannerLlmClient:
                 dropped,
                 max_edit_points,
             )
-        return edit_points
+        claims = _normalize_arithmetic_claim_rows(
+            parsed.suspected_arithmetic_claims, paragraph_id
+        )
+        return ParagraphPlanResult(
+            edit_points=edit_points,
+            suspected_arithmetic_claims=claims,
+        )
 
 
 class _EditPointJudgmentRow(BaseModel):
@@ -3427,6 +3627,7 @@ class QwenCredibilityJudgeLlmClient:
         citations_text: str,
         valid_citation_ids: frozenset[str],
         document_summary: str,
+        arithmetic_errors: str = NO_ARITHMETIC_ERROR_TEXT,
     ) -> ParagraphCredibilityJudgment:
         whitelist = "、".join(sorted(valid_citation_ids)) or "（无可用 citation ID）"
         payload = {
@@ -3438,13 +3639,15 @@ class QwenCredibilityJudgeLlmClient:
             ],
             "citations_text": citations_text,
             "document_summary": document_summary,
+            "arithmetic_errors": arithmetic_errors,
         }
         prompt = (
             "你是改写质量闸门。给定一个段落、它的全部改写点（带下标）以及检索结果，"
             "逐个改写点做质量判断。\n"
             "判断规则：\n"
             "1. 对 KEEP 改写点：确认段落确实无需改写；若发现遗漏的事实错误，可改判 "
-            "REWRITE 并说明理由。\n"
+            "REWRITE 并说明理由。KEEP 被改判 REWRITE 时按整段改写处理——KEEP 不携带"
+            "任何局部定位依据，改写范围为整个段落。\n"
             "2. 对 EDITORIAL 改写点：反思该编辑判断是否真的不需要外部资料——若其实需要"
             "事实核查，改判 REWRITE 并说明；citation_quality 填 null。\n"
             "3. 对 RETRIEVAL_AUGMENTED 改写点：评估检索结果质量 citation_quality"
@@ -3457,7 +3660,9 @@ class QwenCredibilityJudgeLlmClient:
             f"citation ID，不得编造：{whitelist}；其他情况为 null。\n"
             "6. paragraph_credibility 综合评级：credible（整体可信）/ doubtful（存疑）/ "
             "error（有明确错误）。\n"
-            f"7. edit_point_judgments 必须覆盖每个输入改写点的下标（0 到 {len(edit_points) - 1}），"
+            "7. 输入中的算术核验结果是程序确定性重算的结论，若其指出不一致，"
+            "应视为确凿错误并据此判断。\n"
+            f"8. edit_point_judgments 必须覆盖每个输入改写点的下标（0 到 {len(edit_points) - 1}），"
             "每个恰好一条。\n"
             "只输出满足 schema 的 JSON，不要输出解释。\n\n"
             + json.dumps(payload, ensure_ascii=False)

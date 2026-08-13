@@ -35,12 +35,11 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 │    注：打回边当前未接线，拓扑为纯 DAG（见 STATE.md §1）        │
 └─────────────────────────────────────────────────────────────┘
     ↓
-┌──────────────────────────┬──────────────────────────────────┐
-│ ⑤a 文档摘要               │ ⑤b 内部算术核验                  │
-│    (document_summarize)   │    (internal_arithmetic_check)  │
-│    LLM 产 150-250 字摘要  │    确定性逐段算术核验（零 LLM）   │
-└──────────────────────────┴──────────────────────────────────┘
-    ↓（⑤a 与 ⑤b 并发，均完成后进入 ⑥）
+┌─────────────────────────────────────────────────────────────┐
+│ ⑤ 文档摘要 (document_summarize)                              │
+│    LLM 产 150-250 字摘要                                     │
+└─────────────────────────────────────────────────────────────┘
+    ↓
 ┌─────────────────────────────────────────────────────────────┐
 │ ⑥ 结构化预取 (structured_prefetch)                           │
 │    LLM 依 document_summary 从 18 个场景选 3-5 个做确定性预取  │
@@ -50,7 +49,14 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 ┌─────────────────────────────────────────────────────────────┐
 │ ⑦ 段落规划 (paragraph_planner)                               │
 │    并发逐段一次 LLM 调用，每段产 1-5 个 EditPoint             │
-│    每个 EditPoint 分类 KEEP / EDITORIAL / RETRIEVAL_AUGMENTED │
+│    EditPoint 为判别联合：KEEP / EDITORIAL / RETRIEVAL_AUGMENTED│
+│    附带上报疑似算术声明（LLM 只发现，不裁决）                  │
+└─────────────────────────────────────────────────────────────┘
+    ↓
+┌─────────────────────────────────────────────────────────────┐
+│ ⑦b 内部算术核验 (internal_arithmetic_check)                  │
+│    确定性重算裁决疑似算术声明（零 LLM）                        │
+│    关键词触发探测器保留为独立信号                             │
 └─────────────────────────────────────────────────────────────┘
     ↓
 ┌─────────────────────────────────────────────────────────────┐
@@ -101,7 +107,7 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 ### 核心设计原则
 
 - **前置判断**：planner 在检索之前判断每段的改写类别，只有 RETRIEVAL_AUGMENTED 类 EditPoint 触发检索，避免对高质量段落的盲目检索。
-- **细粒度编辑点**：一个段落可产 1-5 个 EditPoint，每个 EditPoint 锚定原文一处片段（`original_anchor`）并携带改写指令，取代旧架构「全动或全不动」的段落级假说。
+- **细粒度编辑点**：一个段落可产 1-5 个 EditPoint；EditPoint 是 `edit_class` 上的判别联合——EDITORIAL / RETRIEVAL_AUGMENTED 点锚定原文一处片段（`original_anchor`）并携带改写指令/检索查询与推理字段，KEEP 点在类型层不携带任何锚点或载荷字段（整段保持），取代旧架构「全动或全不动」的段落级假说。
 - **单向流动**：流程严格单向推进；hitl1 的受控打回边是设计 seam，但当前 MANIFEST 未接线，拓扑为纯 DAG、无条件边。
 - **降级保护**：多数环节失败都有降级策略，确保能输出结果（最差情况保留原文）；例外是 parallel_retrieval / judgment / hitl2 的硬失败原样上抛（作业级失败或正确性硬停）。
 - **人工把关**：两个人工确认关卡确保质量（hitl1 确认切分、hitl2 确认终稿）。
@@ -224,11 +230,14 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 ### 2.6 内部算术核验 (internal_arithmetic_check)
 
 **职责**：
-- 逐段确定性核验文内算术（学分合计、占比等，零 LLM）
-- 仅将 INCONSISTENT 段落写入 `arithmetic_errors`，供 planner 渲染真实错误详情
+- 在 paragraph_planner **之后**运行（算术权责倒置：LLM 只发现、代码裁决）
+- 主通道：对 planner 上报的疑似算术声明（`paragraph_arithmetic_claims`）逐条确定性重算裁决（零 LLM）
+- 独立信号：关键词触发探测器逐段盲扫「合计/总计/总学分」类模式（保留）
+- 仅将 INCONSISTENT 段落写入 `arithmetic_errors`，供 credibility_judge / rewrite 渲染真实错误详情
 
 **输入**：
 - `paragraph_list`: 段落列表
+- `paragraph_arithmetic_claims`: planner 上报的疑似算术声明（`paragraph_id → [ArithmeticClaim, ...]`）
 
 **输出**：
 - `arithmetic_errors`: `paragraph_id → 算术错误详情`（仅含不一致段）
@@ -236,10 +245,11 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 
 **实现位置**：
 - 纯函数：`src/agents/verification/internal_arithmetic_check.py` `check_internal_arithmetic`
+- 声明裁决：`src/agents/verification/internal_calculator.py` `adjudicate_suspected_claim`
 - 落图闭包：`src/agents/assembly.py` `_internal_arithmetic_check_node`
 
 **失败降级**：
-- 异常降级空映射（planner 渲染「无算术错误」）
+- 异常降级空映射（judge / rewrite 渲染「无算术错误」）
 
 ### 2.7 结构化预取 (structured_prefetch)
 
@@ -275,16 +285,18 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 
 **职责**：
 - 并发逐段（每段一次 LLM 调用）生成 1-5 个编辑点（EditPoint）
-- 每个 EditPoint 分类为 KEEP（保持不变）/ EDITORIAL（纯编辑性改写，无需检索）/ RETRIEVAL_AUGMENTED（需检索增强）
-- 每个 EditPoint 携带 `original_anchor`（原文锚点）、`scope_description`、`rewrite_instruction`、`retrieval_query` 及 planner 推理字段（`advantages` / `disadvantages` / `rewrite_direction` / `retrieval_direction`，仅供 hitl2 展示）
+- EditPoint 是 `edit_class` 上的判别联合：KEEP（整段保持，仅 `paragraph_id` / `edit_class` / `scope_description` 三字段，类型层不携带锚点与推理字段）/ EDITORIAL（纯编辑性改写，无需检索；必填 `original_anchor` / `rewrite_instruction` / `advantages` / `disadvantages` / `rewrite_direction`）/ RETRIEVAL_AUGMENTED（需检索增强；必填 `original_anchor` / `retrieval_query` / `advantages` / `disadvantages` / `retrieval_direction`）
+- 结构性段落（分段器据文档结构判定的纯标题/目录/空段）豁免：不产改写点、不进 judge/rewrite 链
+- 附带发现义务：段落中出现分项数值与合计/占比声称且疑似不一致时，上报疑似算术声明（`ArithmeticClaim`：分项、声称合计/占比、出处原文片段）；只发现不裁决，裁决归 internal_arithmetic_check
 - 输出校验：引用预取数据的 ID 经 `valid_prefetch_ids` 白名单过滤；`original_anchor` 做原文包含检查、失配记 warning
 
 **输入**：
 - `paragraph_list`、`argument_tree`、`document_summary`
-- `structured_snapshots`、`valid_prefetch_ids`、`arithmetic_errors`
+- `structured_snapshots`、`valid_prefetch_ids`
 
 **输出**：
-- `paragraph_edit_points`: `{paragraph_id: [EditPoint, ...]}`
+- `paragraph_edit_points`: `{paragraph_id: [EditPoint, ...]}`（判别联合成员）
+- `paragraph_arithmetic_claims`: `{paragraph_id: [ArithmeticClaim, ...]}`（仅含上报了声明的段）
 - `timings_ms`: 耗时
 
 **Prompt 位置**：
@@ -352,13 +364,15 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 - 质量闸门：每段一次 LLM 调用，对该段所有 EditPoint 逐点判 `rewrite_signal`（KEEP / REWRITE）
 - 对 RETRIEVAL_AUGMENTED 类评估检索证据质量（`citation_quality`: sufficient / insufficient / irrelevant）
 - 对 EDITORIAL 类反思 planner 的判断是否成立
+- KEEP 点被改判 REWRITE 时按整段改写处理（KEEP 不携带局部定位依据）
+- 算术核验结果（`arithmetic_errors`）为程序确定性重算结论，判定时视为确凿错误
 - 可给出 `refined_rewrite_instruction`（精炼改写指令）
 - 段落整体可信度评级（credible / doubtful / error）
 - 引用 citation 仅许 `valid_citation_ids` 白名单内 ID，幻觉 ID 过滤 + warning
 
 **输入**：
 - `paragraph_list`、`paragraph_edit_points`、`ai_search_bundles`
-- `valid_citation_ids`、`document_summary`
+- `valid_citation_ids`、`document_summary`、`arithmetic_errors`
 
 **输出**：
 - `credibility_judgments`: `{paragraph_id → ParagraphCredibilityJudgment}`
@@ -406,15 +420,16 @@ HypoArgus 采用**前置判断（paragraph planner）架构**：在检索之前�
 
 **职责**：
 - 对含至少一个 REWRITE 信号 EditPoint 的段落，一次性改写整个段落（而非逐 EditPoint 多次生成）
-- 只处理 REWRITE 信号的 EditPoint；改写只动 `original_anchor` 锚定范围，其余原文严格保持
+- 只处理 REWRITE 信号的 EditPoint；改写只动 `original_anchor` 锚定范围，其余原文严格保持；KEEP 点被 judge 翻转判 REWRITE 时无锚点，按整段改写处理
 - 每段两次 LLM 调用：plan-gate（产结构化改写计划 `RewriteMap`）→ write-gate（吃 plan + 原文产终稿文本）
 - plan 步骤接收真实 EditPoint 中文改写指令与锚点（经 `decision.metadata["edit_point_instructions"]` 注入 `build_plan_prompt`）
+- 段落命中算术错误时，`decision.metadata["arithmetic_errors"]` 注入 plan prompt：涉及该处数值必须采用确定性重算后的正确值，`delta_fact` 必须等于该正确值
 - 未改写段省略，hitl2 时逐字节复制原文
 
 **输入**：
 - `paragraph_edit_points`、`credibility_judgments`（edit_point 驱动路径）
 - `judgment_decisions`（legacy hypothesis 驱动路径）
-- `paragraph_list`、`argument_tree`、`ai_search_bundles`、`session_context`、`query_time_range`
+- `paragraph_list`、`argument_tree`、`ai_search_bundles`、`session_context`、`query_time_range`、`arithmetic_errors`
 
 **输出**：
 - `proposed_rewrites`: `{paragraph_id → 提议重写文本}`（仅被改写段）

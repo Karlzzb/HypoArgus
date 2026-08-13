@@ -1,7 +1,13 @@
-"""新架构数据结构：EditPoint、ParagraphCredibilityJudgment、EditPointJudgment（issue #22）。
+"""新架构数据结构:EditPoint 判别联合、ArithmeticClaim、段落级判断结果(issue #22 / #34)。
 
-这些 TypedDict 定义为 paragraph planner 架构的核心数据结构，替代 hypothesis-driven 架构。
+这些 TypedDict 定义为 paragraph planner 架构的核心数据结构,替代 hypothesis-driven 架构。
 见 issue #21 PRD 的 §2 数据结构。
+
+issue #34:EditPoint 以 ``edit_class`` 为 discriminator 拆为判别联合
+(:class:`KeepPoint` / :class:`EditorialPoint` / :class:`RetrievalPoint`),
+让非法状态在类型层不可表示——KEEP 点类型上没有 original_anchor / rewrite_instruction /
+retrieval_query / 推理字段,想填都填不了;EDITORIAL / RETRIEVAL_AUGMENTED 的必填字段
+在类型层必填。
 """
 
 from __future__ import annotations
@@ -9,49 +15,117 @@ from __future__ import annotations
 from typing import Literal, TypedDict
 
 
-class EditPoint(TypedDict, total=False):
-    """段落级改写点（issue #22）。
+class KeepPoint(TypedDict):
+    """KEEP 改写点:段落保持原文不变(issue #34)。
 
-    paragraph_planner 节点的输出单元，表示一个段落中的一处改写需求。
-    每个段落可输出 1-5 个 edit_point（可配置：MAX_EDIT_POINTS_PER_PARAGRAPH）。
-
-    字段:
-        paragraph_id: 所属段落 ID（p0001 格式）
-        edit_class: 改写类别（KEEP 保持不变 / EDITORIAL 纯编辑 / RETRIEVAL_AUGMENTED 需检索）
-        original_anchor: 需要修改的原文精确文本；整段改写时为 None
-        scope_description: 改写范围的自然语言描述
-        rewrite_instruction: 改写指令（可选）
-        retrieval_query: 检索查询（RETRIEVAL_AUGMENTED 时必填）
-        advantages: planner 推理：此改写的优势（仅供 hitl2 展示）
-        disadvantages: planner 推理：此改写的劣势（仅供 hitl2 展示）
-        rewrite_direction: planner 推理：改写方向说明（仅供 hitl2 展示）
-        retrieval_direction: planner 推理：检索方向说明（仅供 hitl2 展示）
+    类型层面不携带 original_anchor / rewrite_instruction / retrieval_query /
+    推理字段——KEEP 不产生任何局部定位依据。credibility_judge 把 KEEP 改判
+    REWRITE 时语义为「整段改写」,不再有局部定位依据。
     """
 
     paragraph_id: str
-    edit_class: Literal["KEEP", "EDITORIAL", "RETRIEVAL_AUGMENTED"]
-    original_anchor: str | None
+    edit_class: Literal["KEEP"]
     scope_description: str
-    rewrite_instruction: str | None
-    retrieval_query: str | None
-    # hitl2 展示字段（planner 输出，不持久化到最终结果）
-    advantages: str | None
-    disadvantages: str | None
-    rewrite_direction: str | None
-    retrieval_direction: str | None
+
+
+class EditorialPoint(TypedDict):
+    """EDITORIAL 改写点:纯文字编辑,不依赖外部资料(issue #34)。
+
+    original_anchor / rewrite_instruction / advantages / disadvantages /
+    rewrite_direction 均为必填——adapter 归一化时缺失即丢弃该改写点。
+    """
+
+    paragraph_id: str
+    edit_class: Literal["EDITORIAL"]
+    original_anchor: str
+    scope_description: str
+    rewrite_instruction: str
+    # hitl2 展示字段(planner 输出,不持久化到最终结果)
+    advantages: str
+    disadvantages: str
+    rewrite_direction: str
+
+
+class RetrievalPoint(TypedDict):
+    """RETRIEVAL_AUGMENTED 改写点:需检索外部资料佐证或修正(issue #34)。
+
+    original_anchor / retrieval_query / advantages / disadvantages /
+    retrieval_direction 均为必填——adapter 归一化时缺失即丢弃该改写点。
+    """
+
+    paragraph_id: str
+    edit_class: Literal["RETRIEVAL_AUGMENTED"]
+    original_anchor: str
+    scope_description: str
+    retrieval_query: str
+    # hitl2 展示字段(planner 输出,不持久化到最终结果)
+    advantages: str
+    disadvantages: str
+    retrieval_direction: str
+
+
+# 判别联合:以 edit_class 为 discriminator。消费方按 edit_class 收窄后,
+# 字段访问在类型层就是精确的(KEEP 点访问 original_anchor 直接过不了 mypy)。
+EditPoint = KeepPoint | EditorialPoint | RetrievalPoint
+
+
+class ArithmeticClaim(TypedDict, total=False):
+    """planner 上报的疑似算术声明(issue #34 根因三:算术权责倒置)。
+
+    LLM 负责发现(recall 强),确定性代码负责裁决(解析数字、重算、判
+    CONSISTENT/INCONSISTENT,见
+    :func:`agents.verification.internal_arithmetic_check.check_internal_arithmetic`)。
+
+    ``total=False`` 是 wire 宽进严出设计:LLM 输出不可信,声明的可选组合
+    (合计/占比至少其一、占比须有分母)由 adapter 归一化层
+    (:func:`infra.llm_adapters._normalize_arithmetic_claim_rows`)强制——
+    通过归一化的声明保证 ``paragraph_id`` / ``items``(≥1) / ``source_excerpt``
+    非空,且 ``claimed_total`` 与 ``claimed_share`` 至少其一。
+    裁决侧 :func:`agents.verification.internal_calculator.adjudicate_suspected_claim`
+    对字段缺失再行防御(``claim.get``),坏数据不向下传。
+
+    字段:
+        paragraph_id: 所属段落 ID
+        items: 分项数值的原文片段列表(每段含一个数字)
+        claimed_total: 文内声称的合计原文片段(无合计声称时为 None)
+        claimed_share: 文内声称的占比原文片段(无占比声称时为 None)
+        share_basis: 占比分母的原文片段(有占比声称时必填,否则为 None)
+        source_excerpt: 该声明出处的原文片段
+    """
+
+    paragraph_id: str
+    items: list[str]
+    claimed_total: str | None
+    claimed_share: str | None
+    share_basis: str | None
+    source_excerpt: str
+
+
+class ParagraphPlanResult(TypedDict):
+    """paragraph_planner 对单个段落的输出(issue #34):改写点 + 疑似算术声明。"""
+
+    edit_points: list[EditPoint]
+    suspected_arithmetic_claims: list[ArithmeticClaim]
+
+
+class ParagraphPlans(TypedDict):
+    """paragraph_planner 节点级输出:两个 channel 的内容(issue #34)。"""
+
+    edit_points: dict[str, list[EditPoint]]
+    suspected_arithmetic_claims: dict[str, list[ArithmeticClaim]]
 
 
 class EditPointJudgment(TypedDict, total=False):
-    """单个 edit_point 的质量判断结果（issue #22）。
+    """单个 edit_point 的质量判断结果(issue #22)。
 
     credibility_judge 节点对每个 edit_point 的判断输出。
 
     字段:
         edit_point_index: 对应 paragraph_edit_points[paragraph_id][index]
-        citation_quality: 检索结果质量（EDITORIAL 时为 None）
-        rewrite_signal: 是否应该改写（KEEP 保持原文 / REWRITE 执行改写）
+        citation_quality: 检索结果质量(EDITORIAL 时为 None)
+        rewrite_signal: 是否应该改写(KEEP 保持原文 / REWRITE 执行改写)
         rewrite_reason: 判断理由
-        refined_rewrite_instruction: 精炼后的改写指令（只对 RETRIEVAL_AUGMENTED + REWRITE 非空）
+        refined_rewrite_instruction: 精炼后的改写指令(只对 RETRIEVAL_AUGMENTED + REWRITE 非空)
     """
 
     edit_point_index: int
@@ -62,9 +136,9 @@ class EditPointJudgment(TypedDict, total=False):
 
 
 class ParagraphCredibilityJudgment(TypedDict):
-    """段落级可信度判断结果（issue #22）。
+    """段落级可信度判断结果(issue #22)。
 
-    credibility_judge 节点的输出单元，包含段落整体可信度判断和每个 edit_point 的判断。
+    credibility_judge 节点的输出单元,包含段落整体可信度判断和每个 edit_point 的判断。
 
     字段:
         paragraph_id: 段落 ID

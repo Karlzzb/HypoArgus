@@ -133,6 +133,10 @@ def build_plan_prompt(
     }
     if edit_point_instructions:
         payload["edit_point_instructions"] = edit_point_instructions
+    # 算术核验结果（issue #34，确定性裁决）：注入 payload，改写必须采用重算值。
+    arithmetic_errors = dict(decision.metadata or {}).get("arithmetic_errors")
+    if isinstance(arithmetic_errors, str) and arithmetic_errors.strip():
+        payload["arithmetic_errors"] = arithmetic_errors.strip()
     return _PLAN_INSTRUCTIONS + "\n\n" + json.dumps(payload, ensure_ascii=False)
 
 
@@ -155,6 +159,7 @@ _PLAN_INSTRUCTIONS = """你是 Rewrite 的 PLAN（规划）节点。请为本段
 5. forbidden_transfers 是硬约束：不得绑定会把其他主体的事实转移到本项目（programme）的证据。
 6. fact_closed=true 表示不允许任何外部新增内容；此时应输出 honest_empty，而不是编造。
 7. 如果不存在安全的、有证据支持的改动，输出空的 entries 列表并令 honest_empty=true（诚实的空操作逃生阀）。绝不编造，绝不做没有增量的同义替换。
+8. 若 payload 含 arithmetic_errors，那是程序确定性重算的结论：涉及该处数值时必须采用重算后的正确值，delta_fact 必须等于该正确值。
 
 返回一个严格的 JSON 对象：{"map": {"paragraph_id": "...", "entries": [...], "honest_empty": false}, "plan_reasoning": "..."}。不要使用 Markdown 代码块。"""
 

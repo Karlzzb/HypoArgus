@@ -98,6 +98,7 @@ from domain import (
 )
 from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
+from planner_model import KeepPoint, ParagraphPlans
 from status_machine import mark_argument_error
 from tree_invariants import TreeInvariantError
 
@@ -319,6 +320,7 @@ class ParagraphRewriteFn(Protocol):
         query_time_range: TimeRange,
         paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
         credibility_judgments: dict[str, dict[str, Any]] | None = None,
+        arithmetic_errors: dict[str, Any] | None = None,
     ) -> Any: ...
 
 
@@ -364,9 +366,10 @@ class DocumentSummarizeFn(Protocol):
 
 
 class ParagraphPlannerFn(Protocol):
-    """段落改写规划（issue #24）。
+    """段落改写规划（issue #24 / #34）。
 
-    对所有段落并发生成改写计划，每段输出 1-5 个 EditPoint（KEEP/EDITORIAL/RETRIEVAL_AUGMENTED）。
+    对所有非结构性段落并发生成改写计划，每段输出 1-5 个 EditPoint
+    （判别联合：KEEP/EDITORIAL/RETRIEVAL_AUGMENTED）与零到多条疑似算术声明。
     桩实现对每段返回单个 KEEP EditPoint；真实实现调用 LLM。
     """
 
@@ -376,9 +379,8 @@ class ParagraphPlannerFn(Protocol):
         argument_tree: list[Any],
         document_summary: str,
         structured_snapshots: list[Any],
-        arithmetic_errors: dict[str, Any],
         valid_prefetch_ids: frozenset[str],
-    ) -> dict[str, list[dict[str, Any]]]: ...
+    ) -> ParagraphPlans: ...
 
 
 class CredibilityJudgeFn(Protocol):
@@ -395,6 +397,7 @@ class CredibilityJudgeFn(Protocol):
         ai_search_bundles: dict[str, Any],
         valid_citation_ids: dict[str, frozenset[str]],
         document_summary: str,
+        arithmetic_errors: dict[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -467,6 +470,7 @@ def _stub_parse(original_paragraphs: OriginalParagraphs) -> ParseOutput:
             summary="",
             original_content=contents[pid],
             argument_tree_ids=[f"n-{pid}"],
+            is_structural=original_paragraphs.is_structural(pid),
         )
         for pid in pids
     ]
@@ -529,27 +533,26 @@ def _stub_paragraph_planner(
     argument_tree: list[Any],
     document_summary: str,
     structured_snapshots: list[Any],
-    arithmetic_errors: dict[str, Any],
     valid_prefetch_ids: frozenset[str],
-) -> dict[str, list[dict[str, Any]]]:
-    """paragraph_planner 桩（issue #24）：每段返回单个 KEEP EditPoint。"""
-    return {
-        record.paragraph_id: [
-            {
-                "paragraph_id": record.paragraph_id,
-                "edit_class": "KEEP",
-                "original_anchor": None,
-                "scope_description": "桩实现，保持原文",
-                "rewrite_instruction": None,
-                "retrieval_query": None,
-                "advantages": None,
-                "disadvantages": None,
-                "rewrite_direction": None,
-                "retrieval_direction": None,
-            }
-        ]
-        for record in paragraph_records
-    }
+) -> ParagraphPlans:
+    """paragraph_planner 桩（issue #24 / #34）：每段返回单个 KEEP EditPoint。
+
+    结构性段落（分段器结构判定，issue #34）不产改写点；桩不上报疑似算术声明。
+    """
+    return ParagraphPlans(
+        edit_points={
+            record.paragraph_id: [
+                KeepPoint(
+                    paragraph_id=record.paragraph_id,
+                    edit_class="KEEP",
+                    scope_description="桩实现，保持原文",
+                )
+            ]
+            for record in paragraph_records
+            if not record.is_structural
+        },
+        suspected_arithmetic_claims={},
+    )
 
 
 def _stub_credibility_judge(
@@ -558,6 +561,7 @@ def _stub_credibility_judge(
     ai_search_bundles: dict[str, Any],
     valid_citation_ids: dict[str, frozenset[str]],
     document_summary: str,
+    arithmetic_errors: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """credibility_judge 桩（issue #26）：对所有 edit_point 返回防御性 KEEP。"""
     from planner_model import ParagraphCredibilityJudgment
@@ -749,6 +753,7 @@ def _stub_paragraph_rewrite(
     query_time_range: TimeRange,
     paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
     credibility_judgments: dict[str, dict[str, Any]] | None = None,
+    arithmetic_errors: dict[str, Any] | None = None,
 ) -> Any:
     return rewrite_paragraphs(
         decisions=decisions,
@@ -760,6 +765,7 @@ def _stub_paragraph_rewrite(
         llm=None,
         paragraph_edit_points=paragraph_edit_points,
         credibility_judgments=credibility_judgments,
+        arithmetic_errors=arithmetic_errors,
     )
 
 
@@ -1390,18 +1396,25 @@ def _document_summarize_node(agents: Agents) -> NodeFn:
 
 def _internal_arithmetic_check_node(_agents: Agents) -> NodeFn:
     def internal_arithmetic_check_node(state: PipelineState) -> dict[str, object]:
-        """段落级内部算术核验（issue #29）。
+        """段落级内部算术核验（issue #29 / #34）。
 
-        读 ``paragraph_list`` 逐段调确定性计算器（无 LLM），收敛
-        ``INCONSISTENT`` 段落写入 ``arithmetic_errors`` channel，供
-        ``paragraph_planner`` 渲染真实算术错误详情。异常 → 降级空映射
-        （planner 渲染「无算术错误」，行为与上线前一致）。
+        在 paragraph_planner **之后**运行（issue #34 算术权责倒置）：裁决
+        planner 上报的疑似算术声明（``paragraph_arithmetic_claims`` channel，
+        确定性重算），关键词触发探测器保留为独立信号。``INCONSISTENT`` 段落
+        写入 ``arithmetic_errors`` channel，供 credibility_judge / rewrite
+        渲染真实错误详情。异常 → 降级空映射。
         """
         paragraph_list = state.get("paragraph_list", [])
+        suspected_claims = state.get("paragraph_arithmetic_claims", {})
         started = perf_counter()
 
         def body() -> dict[str, object]:
-            return {"arithmetic_errors": check_internal_arithmetic(paragraph_list)}
+            return {
+                "arithmetic_errors": check_internal_arithmetic(
+                    paragraph_list,
+                    suspected_claims=suspected_claims,
+                )
+            }
 
         patch = _guarded(
             "internal_arithmetic_check",
@@ -1420,21 +1433,18 @@ def _internal_arithmetic_check_node(_agents: Agents) -> NodeFn:
 
 def _paragraph_planner_node(agents: Agents) -> NodeFn:
     def paragraph_planner_node(state: PipelineState) -> dict[str, object]:
-        """段落改写规划（issue #24）。
+        """段落改写规划（issue #24 / #34）。
 
         读 ``paragraph_list`` + ``argument_tree`` + ``document_summary`` +
         ``structured_snapshots`` + ``valid_prefetch_ids``，调
-        ``agents.paragraph_planner``，写入 ``paragraph_edit_points``。
+        ``agents.paragraph_planner``，写入 ``paragraph_edit_points`` 与
+        ``paragraph_arithmetic_claims``（疑似算术声明，issue #34）。
         异常 → 降级空映射（不阻塞后续流程）。
         """
         paragraph_list = state.get("paragraph_list", [])
         argument_tree = state.get("argument_tree", [])
         document_summary = state.get("document_summary", "[摘要生成失败]")
         structured_snapshots = state.get("structured_snapshots", [])
-        arithmetic_errors_raw = state.get("arithmetic_errors") or {}
-        arithmetic_errors: dict[str, Any] = (
-            dict(arithmetic_errors_raw) if isinstance(arithmetic_errors_raw, dict) else {}
-        )
         valid_prefetch_ids = state.get("valid_prefetch_ids", frozenset())
         started = perf_counter()
 
@@ -1446,15 +1456,17 @@ def _paragraph_planner_node(agents: Agents) -> NodeFn:
                 argument_tree=argument_tree,
                 document_summary=document_summary,
                 structured_snapshots=structured_snapshots,
-                arithmetic_errors=arithmetic_errors,
                 valid_prefetch_ids=valid_prefetch_ids,
             )
-            return {"paragraph_edit_points": result}
+            return {
+                "paragraph_edit_points": result["edit_points"],
+                "paragraph_arithmetic_claims": result["suspected_arithmetic_claims"],
+            }
 
         patch = _guarded(
             "paragraph_planner",
             body,
-            lambda: {"paragraph_edit_points": {}},
+            lambda: {"paragraph_edit_points": {}, "paragraph_arithmetic_claims": {}},
         )
         return {
             **patch,
@@ -1480,6 +1492,7 @@ def _credibility_judge_node(agents: Agents) -> NodeFn:
         ai_search_bundles = state.get("ai_search_bundles", {})
         valid_citation_ids = state.get("valid_citation_ids", {})
         document_summary = state.get("document_summary", "[摘要生成失败]")
+        arithmetic_errors = state.get("arithmetic_errors", {})
         started = perf_counter()
 
         judge = agents.credibility_judge or _stub_credibility_judge
@@ -1491,6 +1504,7 @@ def _credibility_judge_node(agents: Agents) -> NodeFn:
                 ai_search_bundles=ai_search_bundles,
                 valid_citation_ids=valid_citation_ids,
                 document_summary=document_summary,
+                arithmetic_errors=arithmetic_errors,
             )
             return {"credibility_judgments": result}
 
@@ -2145,6 +2159,7 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
                 paragraph_edit_points=state.get("paragraph_edit_points"),
                 credibility_judgments=state.get("credibility_judgments"),
+                arithmetic_errors=state.get("arithmetic_errors"),
             )
             # No ensure_zero_drop_rewrites call (issue #14): empty output → KEEP, not secret backfill.
             elapsed_ms = int((perf_counter() - started) * 1000)
@@ -2674,7 +2689,7 @@ MANIFEST: tuple[AgentEntry, ...] = (
             if d.structured_prefetch_client is not None
             else None
         ),
-        deps=("document_summarize", "internal_arithmetic_check"),
+        deps=("document_summarize",),
         build=_structured_prefetch_node,
         label="结构化预取",
         node_type="structured_prefetch",
@@ -2701,14 +2716,15 @@ MANIFEST: tuple[AgentEntry, ...] = (
         field=None,
         stub=None,
         real=None,
-        deps=("hitl1",),
+        deps=("paragraph_planner",),
         build=_internal_arithmetic_check_node,
         label="内部算术核验",
         node_type="internal_arithmetic_check",
         color="#3498DB",
         desc=(
-            "确定性逐段文内算术核验（无 LLM）：收敛 INCONSISTENT 段落为 "
-            "arithmetic_errors，供 paragraph_planner 渲染真实错误详情（issue #29）。"
+            "确定性逐段文内算术核验（无 LLM）：裁决 planner 上报的疑似算术声明"
+            "（issue #34 算术权责倒置），关键词探测器为独立信号；收敛 "
+            "INCONSISTENT 段落为 arithmetic_errors，供 judge / rewrite 可见。"
         ),
     ),
     AgentEntry(
@@ -2718,8 +2734,8 @@ MANIFEST: tuple[AgentEntry, ...] = (
         real=_real_paragraph_planner_factory,
         # 单父依赖是有意设计：langgraph 对同 superstep 的多父触发合并为单次执行，
         # 但不同深度的多父会让节点执行多次（本流水线 LastValue channel 会并发写冲突）。
-        # structured_prefetch 已依赖 document_summarize + internal_arithmetic_check，
-        # 三者输出经此单链传递覆盖，planner 恰好在 prefetch 之后执行一次。
+        # structured_prefetch 已依赖 document_summarize，两者输出经此单链传递覆盖，
+        # planner 恰好在 prefetch 之后执行一次。
         deps=("structured_prefetch",),
         build=_paragraph_planner_node,
         label="段落改写规划",
@@ -2732,7 +2748,7 @@ MANIFEST: tuple[AgentEntry, ...] = (
         field=None,
         stub=None,
         real=None,
-        deps=("paragraph_planner",),
+        deps=("internal_arithmetic_check",),
         build=_batch_prepare_node,
         label="准备任务批次",
         node_type="task_batch_prepare",

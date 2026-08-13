@@ -1099,8 +1099,6 @@ def build_search_agent_payload_from_edit_points(
     Returns:
         SearchAgentInputState 列表，每个段落一条（如果有需要检索的 edit_point）
     """
-    from planner_model import EditPoint
-
     document_id = _document_fingerprint(paragraph_list)
     request_id = session_context.session_id or str(uuid.uuid4())
     user_id = session_context.user_id or None
@@ -1118,9 +1116,9 @@ def build_search_agent_payload_from_edit_points(
 
         # 只处理 RETRIEVAL_AUGMENTED 类型的 edit_point
         retrieval_edit_points = [
-            EditPoint(**ep) if isinstance(ep, dict) else ep
+            ep
             for ep in edit_points_raw
-            if (ep.get("edit_class") if isinstance(ep, dict) else ep.get("edit_class")) == "RETRIEVAL_AUGMENTED"
+            if ep.get("edit_class") == "RETRIEVAL_AUGMENTED"
         ]
 
         if not retrieval_edit_points:
@@ -1131,7 +1129,7 @@ def build_search_agent_payload_from_edit_points(
 
         # 为每个 RETRIEVAL_AUGMENTED edit_point 创建一个 ReverseItem
         for idx, edit_point in enumerate(retrieval_edit_points):
-            retrieval_query = edit_point.get("retrieval_query") if isinstance(edit_point, dict) else edit_point.get("retrieval_query")
+            retrieval_query = edit_point.get("retrieval_query")
             if not retrieval_query:
                 continue
 

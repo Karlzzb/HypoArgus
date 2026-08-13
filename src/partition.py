@@ -7,12 +7,19 @@
 换行、末尾空格）。切分粒度对 Lossless 不做「语义合并」承诺：宁可多段，绝不丢字节。
 
 代码块（fenced code block）内部含空行时不切分，避免把代码块撕碎。
+
+:func:`partition_sections` 额外为每个节段产出 ``is_structural`` 结构性标记
+（issue #34）：分段器切分时掌握文档结构，标题/目录/空段不是事实载体、不应进入
+LLM 改写通道——此标记把该结构信息以元数据形式透传给下游，不影响分区不变式
+（标记只是元数据，切分字节分文不动）。
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+
+from heading_normalize import is_navigation_line, is_toc_line
 
 __all__ = ["Paragraph", "partition", "partition_sections", "assert_partition_invariant"]
 
@@ -50,10 +57,39 @@ class Paragraph:
     """一个切分出的段落：``paragraph_id`` 与其原始 bytes。
 
     ``paragraph_id`` 为零填充序号（``p0001``、``p0002`` …），稳定反映分区顺序。
+
+    ``is_structural`` 为段落结构性标记（issue #34，仅 :func:`partition_sections` 产出）：
+    ``True`` 表示该段纯属文档结构（ATX 标题行 / 目录点引导符行 / 纯导航链接行 /
+    全空白），不是事实载体。
+    :func:`partition`（扁平 ``p000X``）不做此判定，恒为 ``False``。
     """
 
     paragraph_id: str
     content: bytes
+    is_structural: bool = False
+
+
+def _is_structural_chunk(chunk: bytes) -> bool:
+    """chunk 是否结构性段落（issue #34）：每个非空行都是 ATX 标题行、目录点引导符行
+    或纯导航链接行。
+
+    纯文档结构信息（markdown 语法特征）判定，不用字数阈值等启发式。全空白 chunk
+    （无非空行）视为结构性——空段不是事实载体。目录行/导航行判定复用
+    :func:`heading_normalize.is_toc_line` / :func:`heading_normalize.is_navigation_line`
+    （bytes 以 surrogateescape 解码，字节无损）。
+    """
+
+    for line in chunk.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _is_atx_heading(stripped):
+            continue
+        text = stripped.decode("utf-8", errors="surrogateescape")
+        if is_toc_line(text) or is_navigation_line(text):
+            continue
+        return False
+    return True
 
 
 def _is_blank(line: bytes) -> bool:
@@ -93,6 +129,9 @@ def partition(text: bytes) -> list[Paragraph]:
     - 代码栅栏（``` / ~~~）内的空行不触发切分，代码块保持原子。
 
     返回的段落按序拼接保证等于 ``text``（见 :func:`assert_partition_invariant`）。
+
+    本函数不做 ``is_structural`` 结构性判定（恒 ``False``）——扁平 ``p000X`` 粒度
+    不承载节段结构信息，主流水线用 :func:`partition_sections`（issue #34）。
     """
 
     if not isinstance(text, (bytes, bytearray)):
@@ -163,6 +202,13 @@ def partition_sections(text: bytes) -> list[Paragraph]:
     - ``#`` 出现在 ``##`` 之后（罕见表格式）→ 当顶层 ``"N"``（fallback，不当前言）。
     - 字节级无损：节段按原文标题行边界切、连续覆盖全文，拼接 == 原文（见
       :func:`assert_partition_invariant`）。代码栅栏内的 ``#`` 不当标题。
+
+    **``is_structural`` 结构性标记（issue #34，ADR-0009 补缝）**：分段器切分时掌握
+    文档结构，此标记把「该段不是事实载体」以元数据透传给下游（planner 豁免过滤），
+    不影响分区不变式。判定规则（前言段 ``"0"`` 与所有节段统一适用）：一段为结构性，
+    当且仅当其 chunk 内每个非空行都是 (a) ATX 标题行或 (b) 目录点引导符行
+    （:func:`heading_normalize.is_toc_line`）；全空白段（无非空行）也视为结构性。
+    这是纯 markdown 语法特征判定，不用字数阈值等启发式。
     """
 
     if not isinstance(text, (bytes, bytearray)):
@@ -203,11 +249,23 @@ def partition_sections(text: bytes) -> list[Paragraph]:
         # Whitespace-only documents are still documents: retain their bytes so
         # the pipeline's no-op path can reproduce the input exactly.
         if chunk:
-            paragraphs.append(Paragraph(paragraph_id="0", content=chunk))
+            paragraphs.append(
+                Paragraph(
+                    paragraph_id="0",
+                    content=chunk,
+                    is_structural=_is_structural_chunk(chunk),
+                )
+            )
         return paragraphs
     front = b"".join(lines[:first_h2])
     if front.strip():
-        paragraphs.append(Paragraph(paragraph_id="0", content=front))
+        paragraphs.append(
+            Paragraph(
+                paragraph_id="0",
+                content=front,
+                is_structural=_is_structural_chunk(front),
+            )
+        )
 
     # ---- Step C: 从第一个 h2 起，按标题边界切节段（fence 状态承接 Step A）----
     section_starts: list[int] = [first_h2]
@@ -242,7 +300,9 @@ def partition_sections(text: bytes) -> list[Paragraph]:
             counters.append(0)  # 补缺失中间层（跳级）
         counters[lvl - 1] += 1
         pid = ".".join(str(c) for c in counters)
-        paragraphs.append(Paragraph(paragraph_id=pid, content=chunk))
+        paragraphs.append(
+            Paragraph(paragraph_id=pid, content=chunk, is_structural=_is_structural_chunk(chunk))
+        )
     return paragraphs
 
 

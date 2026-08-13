@@ -1,26 +1,92 @@
-"""测试 paragraph_planner agent（issue #24）。"""
+"""测试 paragraph_planner agent（issue #24 / #34）。
+
+issue #34 契约：EditPoint 为判别联合（KeepPoint | EditorialPoint | RetrievalPoint）；
+LLM client 返回 ParagraphPlanResult（改写点 + 疑似算术声明）；plan_paragraphs 返回
+ParagraphPlans（edit_points / suspected_arithmetic_claims 两个 channel）；
+算术错误不再作为 planner 输入，由 LLM 上报疑似算术声明、确定性代码裁决；
+结构性段落（record.is_structural=True）被跳过，不产改写点、不调 LLM。
+"""
 
 from __future__ import annotations
+
+from typing import Any
 
 import pytest
 
 from agents.paragraph_planner import plan_paragraphs
 from api_layer.talent_models import StructuredSnapshotResult
 from domain import Argument, ArgumentType, ParagraphRecord
-from planner_model import EditPoint
+from planner_model import (
+    ArithmeticClaim,
+    EditorialPoint,
+    EditPoint,
+    KeepPoint,
+    ParagraphPlanResult,
+    RetrievalPoint,
+)
+
+
+def _keep_point(paragraph_id: str, scope_description: str = "段落质量良好，无需改写") -> KeepPoint:
+    return KeepPoint(
+        paragraph_id=paragraph_id,
+        edit_class="KEEP",
+        scope_description=scope_description,
+    )
+
+
+def _editorial_point(
+    paragraph_id: str,
+    original_anchor: str,
+    scope_description: str = "编辑改写",
+    rewrite_instruction: str = "改写该处表述",
+) -> EditorialPoint:
+    return EditorialPoint(
+        paragraph_id=paragraph_id,
+        edit_class="EDITORIAL",
+        original_anchor=original_anchor,
+        scope_description=scope_description,
+        rewrite_instruction=rewrite_instruction,
+        advantages="改写后表述更准确",
+        disadvantages="原表述存在问题",
+        rewrite_direction="提升表述质量",
+    )
+
+
+def _retrieval_point(
+    paragraph_id: str,
+    original_anchor: str,
+    retrieval_query: str,
+    scope_description: str = "检索佐证",
+) -> RetrievalPoint:
+    return RetrievalPoint(
+        paragraph_id=paragraph_id,
+        edit_class="RETRIEVAL_AUGMENTED",
+        original_anchor=original_anchor,
+        scope_description=scope_description,
+        retrieval_query=retrieval_query,
+        advantages="引入外部数据支撑",
+        disadvantages="原数据可能过时",
+        retrieval_direction="查询最新统计",
+    )
 
 
 class StubParagraphPlannerLlmClient:
-    """测试用 LLM 桩。"""
+    """测试用 LLM 桩（issue #34 契约：返回 ParagraphPlanResult）。"""
 
-    def __init__(self, edit_points_map: dict[str, list[EditPoint]] | None = None):
+    def __init__(
+        self,
+        edit_points_map: dict[str, list[EditPoint]] | None = None,
+        claims_map: dict[str, list[ArithmeticClaim]] | None = None,
+    ):
         """
         Args:
             edit_points_map: paragraph_id -> EditPoint 列表的映射（用于测试不同场景）
+            claims_map: paragraph_id -> 疑似算术声明列表的映射
         """
         self.edit_points_map = edit_points_map or {}
+        self.claims_map = claims_map or {}
         self.call_count = 0
-        self.last_call_args: dict[str, any] = {}
+        self.last_call_args: dict[str, Any] = {}
 
     def __call__(
         self,
@@ -29,10 +95,9 @@ class StubParagraphPlannerLlmClient:
         arguments_summary: str,
         document_summary: str,
         prefetch_data: str,
-        arithmetic_errors: str,
         valid_prefetch_ids: frozenset[str],
         max_edit_points: int = 5,
-    ) -> list[EditPoint]:
+    ) -> ParagraphPlanResult:
         self.call_count += 1
         self.last_call_args = {
             "paragraph_id": paragraph_id,
@@ -40,38 +105,28 @@ class StubParagraphPlannerLlmClient:
             "arguments_summary": arguments_summary,
             "document_summary": document_summary,
             "prefetch_data": prefetch_data,
-            "arithmetic_errors": arithmetic_errors,
             "valid_prefetch_ids": valid_prefetch_ids,
             "max_edit_points": max_edit_points,
         }
 
-        # 返回预设的 edit_points 或默认 KEEP
-        if paragraph_id in self.edit_points_map:
-            return self.edit_points_map[paragraph_id]
-
-        return [
-            EditPoint(
-                paragraph_id=paragraph_id,
-                edit_class="KEEP",
-                original_anchor=None,
-                scope_description="段落质量良好，无需改写",
-                rewrite_instruction=None,
-                retrieval_query=None,
-                advantages="原文表述准确",
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
-            )
-        ]
+        return ParagraphPlanResult(
+            edit_points=self.edit_points_map.get(
+                paragraph_id, [_keep_point(paragraph_id)]
+            ),
+            suspected_arithmetic_claims=self.claims_map.get(paragraph_id, []),
+        )
 
 
-def _make_paragraph_record(paragraph_id: str, content: str) -> ParagraphRecord:
+def _make_paragraph_record(
+    paragraph_id: str, content: str, is_structural: bool = False
+) -> ParagraphRecord:
     """构造测试用段落记录。"""
     return ParagraphRecord(
         paragraph_id=paragraph_id,
         summary="",
         original_content=content,
         argument_tree_ids=[],
+        is_structural=is_structural,
     )
 
 
@@ -98,7 +153,7 @@ def _make_structured_snapshot(
 # --------------------------------------------------------------------------- #
 
 
-def test_plan_paragraphs_basic():
+def test_plan_paragraphs_basic() -> None:
     """测试基本的段落规划流程。"""
     paragraph_records = [
         _make_paragraph_record("p1", "第一段内容。"),
@@ -111,20 +166,21 @@ def test_plan_paragraphs_basic():
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
     )
 
-    assert len(result) == 2
-    assert "p1" in result
-    assert "p2" in result
-    assert len(result["p1"]) == 1
-    assert result["p1"][0]["edit_class"] == "KEEP"
+    edit_points = result["edit_points"]
+    assert len(edit_points) == 2
+    assert "p1" in edit_points
+    assert "p2" in edit_points
+    assert len(edit_points["p1"]) == 1
+    assert edit_points["p1"][0]["edit_class"] == "KEEP"
+    assert result["suspected_arithmetic_claims"] == {}
 
 
-def test_plan_paragraphs_empty_list():
+def test_plan_paragraphs_empty_list() -> None:
     """测试空段落列表。"""
     llm_client = StubParagraphPlannerLlmClient()
 
@@ -134,13 +190,12 @@ def test_plan_paragraphs_empty_list():
             argument_tree=[],
             document_summary="文档摘要",
             structured_snapshots=[],
-            arithmetic_errors={},
             valid_prefetch_ids=frozenset(),
             llm_client=llm_client,
         )
 
 
-def test_plan_paragraphs_empty_document_summary():
+def test_plan_paragraphs_empty_document_summary() -> None:
     """测试空文档摘要。"""
     paragraph_records = [_make_paragraph_record("p1", "内容")]
     llm_client = StubParagraphPlannerLlmClient()
@@ -151,34 +206,20 @@ def test_plan_paragraphs_empty_document_summary():
             argument_tree=[],
             document_summary="",
             structured_snapshots=[],
-            arithmetic_errors={},
             valid_prefetch_ids=frozenset(),
             llm_client=llm_client,
         )
 
 
 # --------------------------------------------------------------------------- #
-# 四类段落分类测试（issue #24 acceptance criteria）
+# 三类改写点分类测试（issue #24 / #34 acceptance criteria）
 # --------------------------------------------------------------------------- #
 
 
-def test_high_quality_paragraph_returns_keep():
+def test_high_quality_paragraph_returns_keep() -> None:
     """测试高质量段落返回 KEEP。"""
-    edit_points_map = {
-        "p1": [
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="KEEP",
-                original_anchor=None,
-                scope_description="段落质量良好，论证充分",
-                rewrite_instruction=None,
-                retrieval_query=None,
-                advantages="论证逻辑清晰，数据来源明确",
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
-            )
-        ]
+    edit_points_map: dict[str, list[EditPoint]] = {
+        "p1": [_keep_point("p1", "段落质量良好，论证充分")]
     }
 
     llm_client = StubParagraphPlannerLlmClient(edit_points_map)
@@ -187,30 +228,23 @@ def test_high_quality_paragraph_returns_keep():
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
     )
 
-    assert result["p1"][0]["edit_class"] == "KEEP"
+    assert result["edit_points"]["p1"][0]["edit_class"] == "KEEP"
 
 
-def test_needs_retrieval_paragraph_returns_retrieval_augmented():
+def test_needs_retrieval_paragraph_returns_retrieval_augmented() -> None:
     """测试需要检索的段落返回 RETRIEVAL_AUGMENTED。"""
-    edit_points_map = {
+    edit_points_map: dict[str, list[EditPoint]] = {
         "p1": [
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="RETRIEVAL_AUGMENTED",
+            _retrieval_point(
+                "p1",
                 original_anchor="平均薪资 5000 元",
-                scope_description="更新就业薪资数据",
-                rewrite_instruction="根据最新数据更新薪资",
                 retrieval_query="计算机专业 2025 年平均薪资",
-                advantages=None,
-                disadvantages="原数据可能过时",
-                rewrite_direction="数据更新",
-                retrieval_direction="查询最新薪资统计",
+                scope_description="更新就业薪资数据",
             )
         ]
     }
@@ -221,31 +255,25 @@ def test_needs_retrieval_paragraph_returns_retrieval_augmented():
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
     )
 
-    assert result["p1"][0]["edit_class"] == "RETRIEVAL_AUGMENTED"
-    assert result["p1"][0]["retrieval_query"] == "计算机专业 2025 年平均薪资"
+    point = result["edit_points"]["p1"][0]
+    assert point["edit_class"] == "RETRIEVAL_AUGMENTED"
+    assert point["retrieval_query"] == "计算机专业 2025 年平均薪资"
 
 
-def test_needs_editorial_paragraph_returns_editorial():
+def test_needs_editorial_paragraph_returns_editorial() -> None:
     """测试需要编辑的段落返回 EDITORIAL。"""
-    edit_points_map = {
+    edit_points_map: dict[str, list[EditPoint]] = {
         "p1": [
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="EDITORIAL",
+            _editorial_point(
+                "p1",
                 original_anchor="课程设置合理",
                 scope_description="补充课程设置详细说明",
                 rewrite_instruction="扩展课程设置的具体内容",
-                retrieval_query=None,
-                advantages=None,
-                disadvantages="表述过于笼统",
-                rewrite_direction="增加细节描述",
-                retrieval_direction=None,
             )
         ]
     }
@@ -256,51 +284,101 @@ def test_needs_editorial_paragraph_returns_editorial():
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
     )
 
-    assert result["p1"][0]["edit_class"] == "EDITORIAL"
-    assert result["p1"][0]["retrieval_query"] is None
+    point = result["edit_points"]["p1"][0]
+    assert point["edit_class"] == "EDITORIAL"
+    assert "retrieval_query" not in point
 
 
-def test_arithmetic_error_paragraph_triggers_correction():
-    """测试算术错误段落触发纠正。"""
-    edit_points_map = {
+# --------------------------------------------------------------------------- #
+# 疑似算术声明测试（issue #34：算术权责倒置，planner 不再接收 arithmetic_errors）
+# --------------------------------------------------------------------------- #
+
+
+def test_suspected_arithmetic_claims_surface_in_paragraph_plans() -> None:
+    """LLM 上报的疑似算术声明进入 ParagraphPlans.suspected_arithmetic_claims。
+
+    issue #34 根因三：算术错误不再是 planner 的输入；LLM 负责发现（recall），
+    确定性代码负责裁决。planner 透传 LLM 上报的声明到独立 channel。
+    """
+    claims_map: dict[str, list[ArithmeticClaim]] = {
         "p1": [
-            EditPoint(
+            ArithmeticClaim(
                 paragraph_id="p1",
-                edit_class="EDITORIAL",
-                original_anchor="总学分 150 分",
-                scope_description="纠正学分计算错误",
-                rewrite_instruction="修正为正确的总学分 160 分",
-                retrieval_query=None,
-                advantages=None,
-                disadvantages="计算错误",
-                rewrite_direction="数据纠正",
-                retrieval_direction=None,
+                items=["必修课 120 学分", "选修课 30 学分"],
+                claimed_total="总学分 150 分",
+                claimed_share=None,
+                share_basis=None,
+                source_excerpt="总学分 150 分。",
             )
         ]
     }
 
-    llm_client = StubParagraphPlannerLlmClient(edit_points_map)
-    arithmetic_errors = {"p1": {"error": "总学分计算错误：实际 160，声称 150"}}
-
+    llm_client = StubParagraphPlannerLlmClient(claims_map=claims_map)
     result = plan_paragraphs(
         paragraph_records=[_make_paragraph_record("p1", "总学分 150 分。")],
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors=arithmetic_errors,
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
     )
 
-    assert result["p1"][0]["edit_class"] == "EDITORIAL"
-    assert "总学分" in result["p1"][0]["original_anchor"]
+    claims = result["suspected_arithmetic_claims"]
+    assert len(claims["p1"]) == 1
+    assert claims["p1"][0]["claimed_total"] == "总学分 150 分"
+    # edit_points channel 不受影响
+    assert result["edit_points"]["p1"][0]["edit_class"] == "KEEP"
+
+
+def test_no_claims_omits_paragraph_from_claims_channel() -> None:
+    """LLM 未上报疑似算术声明时，该段落不出现在 claims channel。"""
+    llm_client = StubParagraphPlannerLlmClient()
+    result = plan_paragraphs(
+        paragraph_records=[_make_paragraph_record("p1", "普通段落内容。")],
+        argument_tree=[],
+        document_summary="文档摘要",
+        structured_snapshots=[],
+        valid_prefetch_ids=frozenset(),
+        llm_client=llm_client,
+        max_workers=1,
+    )
+
+    assert result["suspected_arithmetic_claims"] == {}
+
+
+# --------------------------------------------------------------------------- #
+# 结构性段落测试（issue #34：标题/目录/前言不是事实载体）
+# --------------------------------------------------------------------------- #
+
+
+def test_structural_paragraphs_skipped() -> None:
+    """结构性段落被跳过：不产改写点、不调 LLM。"""
+    paragraph_records = [
+        _make_paragraph_record("title", "文档标题", is_structural=True),
+        _make_paragraph_record("p1", "正文段落内容。"),
+    ]
+
+    llm_client = StubParagraphPlannerLlmClient()
+    result = plan_paragraphs(
+        paragraph_records=paragraph_records,
+        argument_tree=[],
+        document_summary="文档摘要",
+        structured_snapshots=[],
+        valid_prefetch_ids=frozenset(),
+        llm_client=llm_client,
+        max_workers=1,
+    )
+
+    assert "title" not in result["edit_points"]
+    assert "title" not in result["suspected_arithmetic_claims"]
+    assert "p1" in result["edit_points"]
+    assert llm_client.call_count == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -308,23 +386,10 @@ def test_arithmetic_error_paragraph_triggers_correction():
 # --------------------------------------------------------------------------- #
 
 
-def test_original_anchor_exists_in_paragraph(caplog):
+def test_original_anchor_exists_in_paragraph(caplog: pytest.LogCaptureFixture) -> None:
     """测试 original_anchor 在原文中存在时不报 warning。"""
-    edit_points_map = {
-        "p1": [
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="EDITORIAL",
-                original_anchor="平均薪资",
-                scope_description="更新薪资数据",
-                rewrite_instruction="更新为最新薪资",
-                retrieval_query=None,
-                advantages=None,
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
-            )
-        ]
+    edit_points_map: dict[str, list[EditPoint]] = {
+        "p1": [_editorial_point("p1", original_anchor="平均薪资")]
     }
 
     llm_client = StubParagraphPlannerLlmClient(edit_points_map)
@@ -333,7 +398,6 @@ def test_original_anchor_exists_in_paragraph(caplog):
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
@@ -343,23 +407,10 @@ def test_original_anchor_exists_in_paragraph(caplog):
     assert "original_anchor" not in caplog.text
 
 
-def test_original_anchor_not_exists_logs_warning(caplog):
+def test_original_anchor_not_exists_logs_warning(caplog: pytest.LogCaptureFixture) -> None:
     """测试 original_anchor 不在原文中时记录 warning。"""
-    edit_points_map = {
-        "p1": [
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="EDITORIAL",
-                original_anchor="不存在的锚点",
-                scope_description="测试锚点",
-                rewrite_instruction="测试",
-                retrieval_query=None,
-                advantages=None,
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
-            )
-        ]
+    edit_points_map: dict[str, list[EditPoint]] = {
+        "p1": [_editorial_point("p1", original_anchor="不存在的锚点")]
     }
 
     llm_client = StubParagraphPlannerLlmClient(edit_points_map)
@@ -368,7 +419,6 @@ def test_original_anchor_not_exists_logs_warning(caplog):
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
@@ -384,21 +434,14 @@ def test_original_anchor_not_exists_logs_warning(caplog):
 # --------------------------------------------------------------------------- #
 
 
-def test_hallucinated_scenario_id_filtered_with_warning(caplog):
+def test_hallucinated_scenario_id_filtered_with_warning(caplog: pytest.LogCaptureFixture) -> None:
     """测试幻觉 scenario ID 被过滤并记录 warning。"""
-    edit_points_map = {
+    edit_points_map: dict[str, list[EditPoint]] = {
         "p1": [
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="RETRIEVAL_AUGMENTED",
+            _retrieval_point(
+                "p1",
                 original_anchor="薪资数据",
-                scope_description="检索薪资",
-                rewrite_instruction="更新薪资",
                 retrieval_query="参考 sr_valid_001 和 sr_hallucinated_999 的数据",
-                advantages=None,
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
             )
         ]
     }
@@ -411,7 +454,6 @@ def test_hallucinated_scenario_id_filtered_with_warning(caplog):
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=valid_prefetch_ids,
         llm_client=llm_client,
         max_workers=1,
@@ -426,46 +468,15 @@ def test_hallucinated_scenario_id_filtered_with_warning(caplog):
 # --------------------------------------------------------------------------- #
 
 
-def test_multiple_edit_points_per_paragraph():
+def test_multiple_edit_points_per_paragraph() -> None:
     """测试单个段落返回多个 edit_point。"""
-    edit_points_map = {
+    edit_points_map: dict[str, list[EditPoint]] = {
         "p1": [
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="EDITORIAL",
-                original_anchor="课程设置",
-                scope_description="补充课程设置详情",
-                rewrite_instruction="详细描述课程设置",
-                retrieval_query=None,
-                advantages=None,
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
+            _editorial_point("p1", original_anchor="课程设置"),
+            _retrieval_point(
+                "p1", original_anchor="就业率", retrieval_query="2025 年就业率"
             ),
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="RETRIEVAL_AUGMENTED",
-                original_anchor="就业率",
-                scope_description="更新就业率数据",
-                rewrite_instruction="更新为最新就业率",
-                retrieval_query="2025 年就业率",
-                advantages=None,
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
-            ),
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="EDITORIAL",
-                original_anchor="师资力量",
-                scope_description="补充师资信息",
-                rewrite_instruction="详细描述师资队伍",
-                retrieval_query=None,
-                advantages=None,
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
-            ),
+            _editorial_point("p1", original_anchor="师资力量"),
         ]
     }
 
@@ -477,35 +488,24 @@ def test_multiple_edit_points_per_paragraph():
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
     )
 
-    assert len(result["p1"]) == 3
-    assert result["p1"][0]["edit_class"] == "EDITORIAL"
-    assert result["p1"][1]["edit_class"] == "RETRIEVAL_AUGMENTED"
-    assert result["p1"][2]["edit_class"] == "EDITORIAL"
+    points = result["edit_points"]["p1"]
+    assert len(points) == 3
+    assert points[0]["edit_class"] == "EDITORIAL"
+    assert points[1]["edit_class"] == "RETRIEVAL_AUGMENTED"
+    assert points[2]["edit_class"] == "EDITORIAL"
 
 
-def test_max_edit_points_truncation(caplog):
+def test_max_edit_points_truncation(caplog: pytest.LogCaptureFixture) -> None:
     """测试超过 MAX_EDIT_POINTS_PER_PARAGRAPH 时截断。"""
     # 生成 7 个 edit_point（超过上限 5）
-    edit_points_map = {
+    edit_points_map: dict[str, list[EditPoint]] = {
         "p1": [
-            EditPoint(
-                paragraph_id="p1",
-                edit_class="EDITORIAL",
-                original_anchor=f"锚点{i}",
-                scope_description=f"编辑{i}",
-                rewrite_instruction=f"改写{i}",
-                retrieval_query=None,
-                advantages=None,
-                disadvantages=None,
-                rewrite_direction=None,
-                retrieval_direction=None,
-            )
+            _editorial_point("p1", original_anchor=f"锚点{i}")
             for i in range(7)
         ]
     }
@@ -516,14 +516,13 @@ def test_max_edit_points_truncation(caplog):
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=1,
     )
 
     # 应该截断为 5 个
-    assert len(result["p1"]) == 5
+    assert len(result["edit_points"]["p1"]) == 5
     assert "超过上限" in caplog.text
 
 
@@ -532,8 +531,8 @@ def test_max_edit_points_truncation(caplog):
 # --------------------------------------------------------------------------- #
 
 
-def test_llm_client_receives_correct_parameters():
-    """测试 LLM client 收到正确的参数。"""
+def test_llm_client_receives_correct_parameters() -> None:
+    """测试 LLM client 收到正确的参数（issue #34：不再有 arithmetic_errors 参数）。"""
     paragraph_records = [_make_paragraph_record("p1", "段落内容")]
     argument_tree = [
         Argument(
@@ -544,10 +543,9 @@ def test_llm_client_receives_correct_parameters():
         )
     ]
     document_summary = "这是一份关于计算机专业的培养方案文档"
-    structured_snapshots = [
+    structured_snapshots: list[StructuredSnapshotResult | dict[str, object]] = [
         _make_structured_snapshot("scenario_4", "sr_test_001", "就业数据")
     ]
-    arithmetic_errors = {"p1": {"error": "测试错误"}}
     valid_prefetch_ids = frozenset(["sr_test_001"])
 
     llm_client = StubParagraphPlannerLlmClient()
@@ -556,7 +554,6 @@ def test_llm_client_receives_correct_parameters():
         argument_tree=argument_tree,
         document_summary=document_summary,
         structured_snapshots=structured_snapshots,
-        arithmetic_errors=arithmetic_errors,
         valid_prefetch_ids=valid_prefetch_ids,
         llm_client=llm_client,
         max_workers=1,
@@ -569,7 +566,6 @@ def test_llm_client_receives_correct_parameters():
     assert "主论点文本" in args["arguments_summary"]
     assert args["document_summary"] == document_summary
     assert "sr_test_001" in args["prefetch_data"]
-    assert "测试错误" in args["arithmetic_errors"]
     assert args["valid_prefetch_ids"] == valid_prefetch_ids
     assert args["max_edit_points"] == 5
 
@@ -579,7 +575,7 @@ def test_llm_client_receives_correct_parameters():
 # --------------------------------------------------------------------------- #
 
 
-def test_concurrent_processing():
+def test_concurrent_processing() -> None:
     """测试并发处理多个段落。"""
     paragraph_records = [_make_paragraph_record(f"p{i}", f"内容{i}") for i in range(10)]
 
@@ -589,24 +585,33 @@ def test_concurrent_processing():
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=llm_client,
         max_workers=4,
     )
 
     # 验证所有段落都被处理
-    assert len(result) == 10
+    edit_points = result["edit_points"]
+    assert len(edit_points) == 10
     assert llm_client.call_count == 10
     for i in range(10):
-        assert f"p{i}" in result
+        assert f"p{i}" in edit_points
 
 
-def test_failure_returns_defensive_keep(caplog):
+def test_failure_returns_defensive_keep(caplog: pytest.LogCaptureFixture) -> None:
     """测试单个段落失败时返回防御性 KEEP。"""
 
     class FailingLlmClient:
-        def __call__(self, **kwargs):
+        def __call__(
+            self,
+            paragraph_id: str,
+            paragraph_text: str,
+            arguments_summary: str,
+            document_summary: str,
+            prefetch_data: str,
+            valid_prefetch_ids: frozenset[str],
+            max_edit_points: int = 5,
+        ) -> ParagraphPlanResult:
             raise RuntimeError("LLM 调用失败")
 
     paragraph_records = [_make_paragraph_record("p1", "内容")]
@@ -615,19 +620,19 @@ def test_failure_returns_defensive_keep(caplog):
         argument_tree=[],
         document_summary="文档摘要",
         structured_snapshots=[],
-        arithmetic_errors={},
         valid_prefetch_ids=frozenset(),
         llm_client=FailingLlmClient(),
         max_workers=1,
     )
 
     # 应该返回防御性 KEEP
-    assert result["p1"][0]["edit_class"] == "KEEP"
-    assert "段落规划失败" in result["p1"][0]["scope_description"]
+    point = result["edit_points"]["p1"][0]
+    assert point["edit_class"] == "KEEP"
+    assert "段落规划失败" in point["scope_description"]
     assert "failed" in caplog.text
 
 
-def test_prefetch_data_rendered_from_channel_dicts():
+def test_prefetch_data_rendered_from_channel_dicts() -> None:
     """channel 中的快照是 dict（model_dump 序列化），渲染结果与模型输入一致。
 
     锁定流水线真实形状：``structured_snapshots`` channel 类型为
@@ -636,14 +641,17 @@ def test_prefetch_data_rendered_from_channel_dicts():
     snapshot = _make_structured_snapshot("scenario_4", "sr_001", "就业数据")
     dict_snapshot = snapshot.model_dump(mode="json")
 
-    for snapshots in ([snapshot], [dict_snapshot]):
+    snapshots_variants: list[list[StructuredSnapshotResult | dict[str, object]]] = [
+        [snapshot],
+        [dict_snapshot],
+    ]
+    for snapshots in snapshots_variants:
         llm_client = StubParagraphPlannerLlmClient()
         plan_paragraphs(
             paragraph_records=[_make_paragraph_record("p1", "内容")],
             argument_tree=[],
             document_summary="文档摘要",
             structured_snapshots=snapshots,
-            arithmetic_errors={},
             valid_prefetch_ids=frozenset(),
             llm_client=llm_client,
             max_workers=1,

@@ -1,4 +1,4 @@
-"""测试 credibility_judge agent（issue #26）。"""
+"""测试 credibility_judge agent（issue #26 / #34 新契约）。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,13 @@ from domain import (
     AISearchSourceConfidence,
     ParagraphRecord,
 )
-from planner_model import EditPointJudgment, ParagraphCredibilityJudgment
+from planner_model import (
+    EditorialPoint,
+    EditPointJudgment,
+    KeepPoint,
+    ParagraphCredibilityJudgment,
+    RetrievalPoint,
+)
 
 
 class StubCredibilityJudgeLlmClient:
@@ -37,6 +43,7 @@ class StubCredibilityJudgeLlmClient:
         citations_text: str,
         valid_citation_ids: frozenset[str],
         document_summary: str,
+        arithmetic_errors: str = "（无算术错误）",
     ) -> ParagraphCredibilityJudgment:
         self.call_count += 1
         self.last_call_args = {
@@ -46,6 +53,7 @@ class StubCredibilityJudgeLlmClient:
             "citations_text": citations_text,
             "valid_citation_ids": valid_citation_ids,
             "document_summary": document_summary,
+            "arithmetic_errors": arithmetic_errors,
         }
 
         # 返回预设的 judgment 或默认 KEEP 所有 edit_point
@@ -68,6 +76,20 @@ class StubCredibilityJudgeLlmClient:
         )
 
 
+class RecordingStubClient(StubCredibilityJudgeLlmClient):
+    """按段落记录 arithmetic_errors 渲染文本的 LLM 桩（并发安全）。"""
+
+    def __init__(self, judgments_map: dict[str, ParagraphCredibilityJudgment] | None = None):
+        super().__init__(judgments_map)
+        self.arithmetic_errors_by_paragraph: dict[str, str] = {}
+
+    def __call__(self, paragraph_id, **kwargs):
+        self.arithmetic_errors_by_paragraph[paragraph_id] = kwargs.get(
+            "arithmetic_errors", "（无算术错误）"
+        )
+        return super().__call__(paragraph_id=paragraph_id, **kwargs)
+
+
 def _make_paragraph_record(paragraph_id: str, content: str) -> ParagraphRecord:
     """构造测试用段落记录。"""
     return ParagraphRecord(
@@ -75,6 +97,53 @@ def _make_paragraph_record(paragraph_id: str, content: str) -> ParagraphRecord:
         summary="",
         original_content=content,
         argument_tree_ids=[],
+    )
+
+
+def _make_keep_point(paragraph_id: str, scope_description: str = "段落质量良好") -> KeepPoint:
+    """构造 KEEP 改写点（仅三字段，issue #34 判别联合契约）。"""
+    return KeepPoint(
+        paragraph_id=paragraph_id,
+        edit_class="KEEP",
+        scope_description=scope_description,
+    )
+
+
+def _make_editorial_point(
+    paragraph_id: str,
+    original_anchor: str,
+    scope_description: str,
+    rewrite_instruction: str,
+) -> EditorialPoint:
+    """构造 EDITORIAL 改写点（含 hitl2 展示字段，issue #34 判别联合契约）。"""
+    return EditorialPoint(
+        paragraph_id=paragraph_id,
+        edit_class="EDITORIAL",
+        original_anchor=original_anchor,
+        scope_description=scope_description,
+        rewrite_instruction=rewrite_instruction,
+        advantages="提升可读性",
+        disadvantages="可能增加篇幅",
+        rewrite_direction="补充细节并保持原论断",
+    )
+
+
+def _make_retrieval_point(
+    paragraph_id: str,
+    original_anchor: str,
+    scope_description: str,
+    retrieval_query: str,
+) -> RetrievalPoint:
+    """构造 RETRIEVAL_AUGMENTED 改写点（含 hitl2 展示字段，issue #34 判别联合契约）。"""
+    return RetrievalPoint(
+        paragraph_id=paragraph_id,
+        edit_class="RETRIEVAL_AUGMENTED",
+        original_anchor=original_anchor,
+        scope_description=scope_description,
+        retrieval_query=retrieval_query,
+        advantages="数据更可靠",
+        disadvantages="依赖检索质量",
+        retrieval_direction="用检索结果更新数据",
     )
 
 
@@ -127,26 +196,8 @@ def test_judge_credibility_basic():
     ]
 
     paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "KEEP",
-                "original_anchor": None,
-                "scope_description": "段落质量良好",
-                "rewrite_instruction": None,
-                "retrieval_query": None,
-            }
-        ],
-        "p2": [
-            {
-                "paragraph_id": "p2",
-                "edit_class": "EDITORIAL",
-                "original_anchor": "第二段",
-                "scope_description": "补充细节",
-                "rewrite_instruction": "扩展描述",
-                "retrieval_query": None,
-            }
-        ],
+        "p1": [_make_keep_point("p1", "段落质量良好")],
+        "p2": [_make_editorial_point("p2", "第二段", "补充细节", "扩展描述")],
     }
 
     llm_client = StubCredibilityJudgeLlmClient()
@@ -185,18 +236,7 @@ def test_judge_credibility_empty_edit_points():
 
 def test_judge_credibility_empty_document_summary():
     """测试空文档摘要。"""
-    paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "KEEP",
-                "original_anchor": None,
-                "scope_description": "测试",
-                "rewrite_instruction": None,
-                "retrieval_query": None,
-            }
-        ]
-    }
+    paragraph_edit_points = {"p1": [_make_keep_point("p1", "测试")]}
     llm_client = StubCredibilityJudgeLlmClient()
 
     with pytest.raises(ValueError, match="document_summary 不能为空"):
@@ -236,14 +276,7 @@ def test_editorial_misjudgment_corrected():
     paragraph_records = [_make_paragraph_record("p1", "平均薪资较高。")]
     paragraph_edit_points = {
         "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "EDITORIAL",
-                "original_anchor": "平均薪资较高",
-                "scope_description": "补充具体数据",
-                "rewrite_instruction": "添加具体薪资数字",
-                "retrieval_query": None,
-            }
+            _make_editorial_point("p1", "平均薪资较高", "补充具体数据", "添加具体薪资数字")
         ]
     }
 
@@ -285,14 +318,7 @@ def test_editorial_correct_judgment_kept():
     paragraph_records = [_make_paragraph_record("p1", "课程设置合理。")]
     paragraph_edit_points = {
         "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "EDITORIAL",
-                "original_anchor": "课程设置合理",
-                "scope_description": "补充课程详情",
-                "rewrite_instruction": "详细描述课程设置",
-                "retrieval_query": None,
-            }
+            _make_editorial_point("p1", "课程设置合理", "补充课程详情", "详细描述课程设置")
         ]
     }
 
@@ -310,6 +336,45 @@ def test_editorial_correct_judgment_kept():
     # 验证正确判断被保留
     assert result["p1"]["edit_point_judgments"][0]["rewrite_signal"] == "REWRITE"
     assert result["p1"]["edit_point_judgments"][0]["refined_rewrite_instruction"] is not None
+
+
+def test_keep_point_flipped_to_rewrite_means_whole_paragraph():
+    """测试 KEEP 改写点被 judge 改判 REWRITE（语义为整段改写，无局部定位依据）。"""
+    judgments_map = {
+        "p1": ParagraphCredibilityJudgment(
+            paragraph_id="p1",
+            paragraph_credibility="error",
+            edit_point_judgments=[
+                EditPointJudgment(
+                    edit_point_index=0,
+                    citation_quality=None,
+                    rewrite_signal="REWRITE",
+                    rewrite_reason="发现遗漏的事实错误，需整段改写",
+                    refined_rewrite_instruction=None,
+                )
+            ],
+        )
+    }
+
+    paragraph_records = [_make_paragraph_record("p1", "本专业共开设 19 门课程。")]
+    paragraph_edit_points = {"p1": [_make_keep_point("p1", "段落质量良好")]}
+
+    llm_client = StubCredibilityJudgeLlmClient(judgments_map)
+    result = judge_credibility(
+        paragraph_records=paragraph_records,
+        paragraph_edit_points=paragraph_edit_points,
+        ai_search_bundles={},
+        valid_citation_ids={},
+        document_summary="文档摘要",
+        llm_client=llm_client,
+        max_workers=1,
+    )
+
+    # KEEP 被翻转为 REWRITE：整段改写，refined_rewrite_instruction 不携带局部定位
+    assert result["p1"]["paragraph_credibility"] == "error"
+    assert result["p1"]["edit_point_judgments"][0]["rewrite_signal"] == "REWRITE"
+    assert "整段改写" in result["p1"]["edit_point_judgments"][0]["rewrite_reason"]
+    assert result["p1"]["edit_point_judgments"][0]["refined_rewrite_instruction"] is None
 
 
 # --------------------------------------------------------------------------- #
@@ -338,14 +403,9 @@ def test_retrieval_sufficient_quality():
     paragraph_records = [_make_paragraph_record("p1", "平均薪资 5000 元。")]
     paragraph_edit_points = {
         "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "RETRIEVAL_AUGMENTED",
-                "original_anchor": "平均薪资 5000 元",
-                "scope_description": "更新薪资数据",
-                "rewrite_instruction": "根据最新数据更新薪资",
-                "retrieval_query": "计算机专业 2025 年平均薪资",
-            }
+            _make_retrieval_point(
+                "p1", "平均薪资 5000 元", "更新薪资数据", "计算机专业 2025 年平均薪资"
+            )
         ]
     }
 
@@ -400,14 +460,7 @@ def test_retrieval_insufficient_quality():
     paragraph_records = [_make_paragraph_record("p1", "就业率较高。")]
     paragraph_edit_points = {
         "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "RETRIEVAL_AUGMENTED",
-                "original_anchor": "就业率较高",
-                "scope_description": "更新就业率数据",
-                "rewrite_instruction": "根据最新数据更新就业率",
-                "retrieval_query": "计算机专业就业率",
-            }
+            _make_retrieval_point("p1", "就业率较高", "更新就业率数据", "计算机专业就业率")
         ]
     }
 
@@ -458,14 +511,7 @@ def test_retrieval_irrelevant_quality():
     paragraph_records = [_make_paragraph_record("p1", "师资力量雄厚。")]
     paragraph_edit_points = {
         "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "RETRIEVAL_AUGMENTED",
-                "original_anchor": "师资力量雄厚",
-                "scope_description": "补充师资数据",
-                "rewrite_instruction": "根据数据补充师资情况",
-                "retrieval_query": "计算机专业师资力量",
-            }
+            _make_retrieval_point("p1", "师资力量雄厚", "补充师资数据", "计算机专业师资力量")
         ]
     }
 
@@ -522,16 +568,7 @@ def test_hallucinated_citation_id_filtered_with_warning(caplog):
 
     paragraph_records = [_make_paragraph_record("p1", "测试内容。")]
     paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "RETRIEVAL_AUGMENTED",
-                "original_anchor": "测试",
-                "scope_description": "测试",
-                "rewrite_instruction": "测试",
-                "retrieval_query": "测试查询",
-            }
-        ]
+        "p1": [_make_retrieval_point("p1", "测试", "测试", "测试查询")]
     }
 
     valid_citation_ids = {"p1": frozenset(["citation_valid_001"])}
@@ -595,30 +632,9 @@ def test_multiple_edit_points_judgment():
     paragraph_records = [_make_paragraph_record("p1", "课程设置合理，就业率高，师资力量强。")]
     paragraph_edit_points = {
         "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "EDITORIAL",
-                "original_anchor": "课程设置合理",
-                "scope_description": "补充课程详情",
-                "rewrite_instruction": "详细描述课程",
-                "retrieval_query": None,
-            },
-            {
-                "paragraph_id": "p1",
-                "edit_class": "RETRIEVAL_AUGMENTED",
-                "original_anchor": "就业率高",
-                "scope_description": "更新就业率",
-                "rewrite_instruction": "更新就业率数据",
-                "retrieval_query": "就业率统计",
-            },
-            {
-                "paragraph_id": "p1",
-                "edit_class": "EDITORIAL",
-                "original_anchor": "师资力量强",
-                "scope_description": "检查表述",
-                "rewrite_instruction": "优化表述",
-                "retrieval_query": None,
-            },
+            _make_editorial_point("p1", "课程设置合理", "补充课程详情", "详细描述课程"),
+            _make_retrieval_point("p1", "就业率高", "更新就业率", "就业率统计"),
+            _make_editorial_point("p1", "师资力量强", "检查表述", "优化表述"),
         ]
     }
 
@@ -649,16 +665,7 @@ def test_llm_client_receives_correct_parameters():
     """测试 LLM client 收到正确的参数。"""
     paragraph_records = [_make_paragraph_record("p1", "段落内容")]
     paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "RETRIEVAL_AUGMENTED",
-                "original_anchor": "段落",
-                "scope_description": "测试",
-                "rewrite_instruction": "测试改写",
-                "retrieval_query": "测试查询",
-            }
-        ]
+        "p1": [_make_retrieval_point("p1", "段落", "测试", "测试查询")]
     }
 
     ai_search_bundles = {
@@ -694,6 +701,92 @@ def test_llm_client_receives_correct_parameters():
     assert "测试答案" in args["citations_text"]
     assert args["valid_citation_ids"] == frozenset(["citation_001"])
     assert args["document_summary"] == document_summary
+    # 未传 arithmetic_errors 时渲染为默认文本
+    assert args["arithmetic_errors"] == "（无算术错误）"
+
+
+def test_arithmetic_errors_passed_to_llm_client():
+    """测试算术核验结果（issue #34 确定性裁决）渲染后真实传入 LLM client。"""
+    paragraph_records = [
+        _make_paragraph_record("p1", "本专业共开设课程 19 门，其中必修 3 门、限选 3 门、任选 6 门。"),
+        _make_paragraph_record("p2", "第二段内容。"),
+    ]
+    paragraph_edit_points = {
+        "p1": [_make_keep_point("p1", "待核验算术声明")],
+        "p2": [_make_keep_point("p2", "无算术声明")],
+    }
+
+    arithmetic_errors = {
+        "p1": {
+            "status": "INCONSISTENT",
+            "reason": "文内分项加总为12门，与列示合计19门不一致",
+            "expression": "3 + 3 + 6",
+            "expected": "12",
+            "observed": "19",
+            "unit": "门",
+        }
+    }
+
+    llm_client = RecordingStubClient()
+    result = judge_credibility(
+        paragraph_records=paragraph_records,
+        paragraph_edit_points=paragraph_edit_points,
+        ai_search_bundles={},
+        valid_citation_ids={},
+        document_summary="文档摘要",
+        llm_client=llm_client,
+        arithmetic_errors=arithmetic_errors,
+        max_workers=1,
+    )
+
+    # 两段都被处理
+    assert len(result) == 2
+
+    # 渲染文本包含错误详情（reason / 算式 / 文内声称值）
+    rendered = llm_client.arithmetic_errors_by_paragraph["p1"]
+    assert rendered.startswith("算术错误：")
+    assert "文内分项加总为12门，与列示合计19门不一致" in rendered
+    assert "3 + 3 + 6" in rendered
+    assert "12门" in rendered
+    assert "19门" in rendered
+
+
+def test_arithmetic_errors_per_paragraph_isolation():
+    """测试算术错误按段落隔离：无错误段落收到默认渲染文本。"""
+    paragraph_records = [
+        _make_paragraph_record("p_err", "合计 19 门，分项 3、3、6。"),
+        _make_paragraph_record("p_ok", "正常段落。"),
+    ]
+    paragraph_edit_points = {
+        "p_err": [_make_keep_point("p_err", "待核验")],
+        "p_ok": [_make_keep_point("p_ok", "正常")],
+    }
+
+    arithmetic_errors = {
+        "p_err": {
+            "status": "INCONSISTENT",
+            "reason": "分项加总与合计不一致",
+            "expression": "3 + 3 + 6",
+            "expected": "12",
+            "observed": "19",
+            "unit": "门",
+        }
+    }
+
+    llm_client = RecordingStubClient()
+    judge_credibility(
+        paragraph_records=paragraph_records,
+        paragraph_edit_points=paragraph_edit_points,
+        ai_search_bundles={},
+        valid_citation_ids={},
+        document_summary="文档摘要",
+        llm_client=llm_client,
+        arithmetic_errors=arithmetic_errors,
+        max_workers=1,
+    )
+
+    assert llm_client.arithmetic_errors_by_paragraph["p_err"].startswith("算术错误：")
+    assert llm_client.arithmetic_errors_by_paragraph["p_ok"] == "（无算术错误）"
 
 
 # --------------------------------------------------------------------------- #
@@ -705,16 +798,7 @@ def test_concurrent_processing():
     """测试并发处理多个段落。"""
     paragraph_records = [_make_paragraph_record(f"p{i}", f"内容{i}") for i in range(10)]
     paragraph_edit_points = {
-        f"p{i}": [
-            {
-                "paragraph_id": f"p{i}",
-                "edit_class": "KEEP",
-                "original_anchor": None,
-                "scope_description": "测试",
-                "rewrite_instruction": None,
-                "retrieval_query": None,
-            }
-        ]
+        f"p{i}": [_make_keep_point(f"p{i}", "测试")]
         for i in range(10)
     }
 
@@ -745,16 +829,7 @@ def test_failure_returns_defensive_keep(caplog):
 
     paragraph_records = [_make_paragraph_record("p1", "内容")]
     paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "EDITORIAL",
-                "original_anchor": "内容",
-                "scope_description": "测试",
-                "rewrite_instruction": "测试",
-                "retrieval_query": None,
-            }
-        ]
+        "p1": [_make_editorial_point("p1", "内容", "测试", "测试")]
     }
 
     result = judge_credibility(
@@ -778,16 +853,7 @@ def test_missing_paragraph_record_returns_defensive_keep(caplog):
     """测试缺少 ParagraphRecord 时返回防御性 KEEP。"""
     # 不提供 paragraph_records，但提供 paragraph_edit_points
     paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "EDITORIAL",
-                "original_anchor": "测试",
-                "scope_description": "测试",
-                "rewrite_instruction": "测试",
-                "retrieval_query": None,
-            }
-        ]
+        "p1": [_make_editorial_point("p1", "测试", "测试", "测试")]
     }
 
     llm_client = StubCredibilityJudgeLlmClient()
@@ -817,16 +883,7 @@ def test_citations_rendering_with_sources():
     """测试有来源的检索结果正确渲染。"""
     paragraph_records = [_make_paragraph_record("p1", "内容")]
     paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "RETRIEVAL_AUGMENTED",
-                "original_anchor": "内容",
-                "scope_description": "测试",
-                "rewrite_instruction": "测试",
-                "retrieval_query": "测试查询",
-            }
-        ]
+        "p1": [_make_retrieval_point("p1", "内容", "测试", "测试查询")]
     }
 
     ai_search_bundles = {
@@ -869,16 +926,7 @@ def test_citations_rendering_without_sources():
     """测试无来源的检索结果正确渲染。"""
     paragraph_records = [_make_paragraph_record("p1", "内容")]
     paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "RETRIEVAL_AUGMENTED",
-                "original_anchor": "内容",
-                "scope_description": "测试",
-                "rewrite_instruction": "测试",
-                "retrieval_query": "测试查询",
-            }
-        ]
+        "p1": [_make_retrieval_point("p1", "内容", "测试", "测试查询")]
     }
 
     ai_search_bundles = {
@@ -912,16 +960,7 @@ def test_citations_rendering_empty_bundles():
     """测试无检索结果时渲染为默认文本。"""
     paragraph_records = [_make_paragraph_record("p1", "内容")]
     paragraph_edit_points = {
-        "p1": [
-            {
-                "paragraph_id": "p1",
-                "edit_class": "EDITORIAL",
-                "original_anchor": "内容",
-                "scope_description": "测试",
-                "rewrite_instruction": "测试",
-                "retrieval_query": None,
-            }
-        ]
+        "p1": [_make_editorial_point("p1", "内容", "测试", "测试")]
     }
 
     llm_client = StubCredibilityJudgeLlmClient()

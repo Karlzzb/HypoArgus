@@ -1,10 +1,15 @@
-"""测试 internal_arithmetic_check 节点（issue #29）。
+"""测试 internal_arithmetic_check 节点（issue #29 / #34）。
 
-单测锁定纯函数 :func:`check_internal_arithmetic` 的收敛语义与 planner 渲染；
-集成测试锁定 ``hitl1 →（document_summarize ∥ internal_arithmetic_check）→
-structured_prefetch → paragraph_planner`` 链路的 channel wiring：含算术不一致的
-文档跑完整流水线后，``state["arithmetic_errors"]`` 携带该段错误详情，且注入的
-planner 真实收到。
+issue #34 算术权责倒置后，核验分两条通道：
+
+1. **LLM 发现通道（主）**：planner LLM 上报疑似算术声明（``ArithmeticClaim``），
+   本模块经 :func:`adjudicate_suspected_claim` 确定性重算裁决；
+2. **关键词触发探测器（独立信号，保留）**：盲扫「合计/总计/总学分」类模式。
+
+单测锁定纯函数 :func:`check_internal_arithmetic` / :func:`adjudicate_suspected_claim`
+的裁决语义与渲染；集成测试锁定 ``paragraph_planner → internal_arithmetic_check →
+credibility_judge`` 链路的 channel wiring：含算术不一致的文档跑完整流水线后，
+``state["arithmetic_errors"]`` 携带该段错误详情，且注入的 judge 真实收到。
 """
 
 from __future__ import annotations
@@ -12,13 +17,18 @@ from __future__ import annotations
 from typing import Any
 
 from agents.assembly import create_stub_agents
-from agents.paragraph_planner.agent import _render_arithmetic_error
-from agents.verification import check_internal_arithmetic
+from agents.verification import (
+    InternalCalculationStatus,
+    adjudicate_suspected_claim,
+    check_internal_arithmetic,
+    render_arithmetic_error,
+)
 from domain import DEFAULT_SESSION_CONTEXT, ParagraphRecord
+from planner_model import ArithmeticClaim, ParagraphPlans
 from runtime.orchestrator import Orchestrator
 
 # --------------------------------------------------------------------------- #
-# 纯函数单测
+# 纯函数单测（关键词触发探测器通道）
 # --------------------------------------------------------------------------- #
 
 
@@ -78,14 +88,138 @@ def test_mixed_paragraphs_only_inconsistent_collected() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# planner 渲染单测
+# LLM 发现通道单测：adjudicate_suspected_claim（issue #34）
+# --------------------------------------------------------------------------- #
+
+
+def test_adjudicate_total_claim_inconsistent_credit_case() -> None:
+    """「共X学分」案例：分项 4.5 + 7.5 = 12 ≠ 声称 6 → INCONSISTENT。"""
+
+    claim = ArithmeticClaim(
+        paragraph_id="p0001",
+        items=["实践教学 4.5学分", "顶岗实习 7.5学分"],
+        claimed_total="共6学分",
+        source_excerpt="实践教学 4.5学分、顶岗实习 7.5学分，共6学分。",
+    )
+    result = adjudicate_suspected_claim(claim)
+
+    assert result.status is InternalCalculationStatus.INCONSISTENT
+    assert result.expected_value == 12.0
+    assert result.observed_value == 6.0
+    assert result.unit == "学分"
+    assert result.paragraph_id == "p0001"
+
+
+def test_adjudicate_total_claim_consistent() -> None:
+    """分项加总与声称合计一致 → CONSISTENT（不产错误条目）。"""
+
+    claim = ArithmeticClaim(
+        paragraph_id="p0001",
+        items=["通识课 3门", "专业课 3门", "实践课 6门"],
+        claimed_total="合计12门",
+        source_excerpt="课程设置包含通识课 3门、专业课 3门、实践课 6门，合计12门。",
+    )
+    result = adjudicate_suspected_claim(claim)
+    assert result.status is InternalCalculationStatus.CONSISTENT
+
+
+def test_adjudicate_share_claim_inconsistent() -> None:
+    """占比声明：分项合计 / 基数 ≠ 声称占比 → INCONSISTENT。"""
+
+    claim = ArithmeticClaim(
+        paragraph_id="p0001",
+        items=["实践环节 40学时"],
+        claimed_share="占比50%",
+        share_basis="总学时 100学时",
+        source_excerpt="实践环节 40学时，占总学时 100学时 的50%。",
+    )
+    result = adjudicate_suspected_claim(claim)
+
+    assert result.status is InternalCalculationStatus.INCONSISTENT
+    assert result.expected_value == 40.0
+    assert result.observed_value == 50.0
+
+
+def test_adjudicate_share_claim_consistent() -> None:
+    claim = ArithmeticClaim(
+        paragraph_id="p0001",
+        items=["实践环节 50学时"],
+        claimed_share="占比50%",
+        share_basis="总学时 100学时",
+        source_excerpt="实践环节 50学时，占总学时 100学时 的50%。",
+    )
+    assert adjudicate_suspected_claim(claim).status is InternalCalculationStatus.CONSISTENT
+
+
+def test_adjudicate_uncomputable_when_numbers_missing() -> None:
+    """数字无法解析（分项不足两项 / 声称无数值）→ UNCOMPUTABLE，不产错误。"""
+
+    claim = ArithmeticClaim(
+        paragraph_id="p0001",
+        items=["实践环节若干学时"],
+        claimed_total="共若干学时",
+        source_excerpt="实践环节若干学时，共若干学时。",
+    )
+    assert (
+        adjudicate_suspected_claim(claim).status
+        is InternalCalculationStatus.UNCOMPUTABLE
+    )
+
+
+def test_llm_claim_channel_adjudicated_and_preferred() -> None:
+    """check_internal_arithmetic：LLM 声明通道裁决为 INCONSISTENT 即收敛。"""
+
+    record = _record(
+        "p0001", "实践教学 4.5学分、顶岗实习 7.5学分，共6学分。"
+    )
+    claims = {
+        "p0001": [
+            ArithmeticClaim(
+                paragraph_id="p0001",
+                items=["实践教学 4.5学分", "顶岗实习 7.5学分"],
+                claimed_total="共6学分",
+                source_excerpt="实践教学 4.5学分、顶岗实习 7.5学分，共6学分。",
+            )
+        ]
+    }
+    errors = check_internal_arithmetic([record], suspected_claims=claims)
+
+    assert set(errors) == {"p0001"}
+    error = errors["p0001"]
+    assert error["status"] == "INCONSISTENT"
+    assert error["expected"] == "12"
+    assert error["observed"] == "6"
+    assert error["unit"] == "学分"
+
+
+def test_llm_claim_consistent_does_not_suppress_keyword_channel() -> None:
+    """LLM 声明裁决 CONSISTENT 但关键词探测器发现另一处不一致 → 仍收敛。"""
+
+    record = _record("p0001", "通识课 3门、专业课 3门、实践课 6门，合计19门。")
+    claims = {
+        "p0001": [
+            ArithmeticClaim(
+                paragraph_id="p0001",
+                items=["通识课 3门", "专业课 3门", "实践课 6门"],
+                claimed_total="共12门",
+                source_excerpt="通识课 3门、专业课 3门、实践课 6门，共12门。",
+            )
+        ]
+    }
+    errors = check_internal_arithmetic([record], suspected_claims=claims)
+    assert set(errors) == {"p0001"}
+    assert errors["p0001"]["observed"] == "19"
+
+
+# --------------------------------------------------------------------------- #
+# 渲染单测
 # --------------------------------------------------------------------------- #
 
 
 def test_render_arithmetic_error_none() -> None:
     """无错误段（channel 缺失）→ 渲染「无算术错误」，行为与上线前一致。"""
 
-    assert _render_arithmetic_error(None) == "（无算术错误）"
+    assert render_arithmetic_error(None) == "（无算术错误）"
 
 
 def test_render_arithmetic_error_details() -> None:
@@ -99,7 +233,7 @@ def test_render_arithmetic_error_details() -> None:
         "unit": "门",
         "reason": "文内分项加总为12门，与列示合计19门不一致",
     }
-    rendered = _render_arithmetic_error(error)
+    rendered = render_arithmetic_error(error)
     assert "算术错误" in rendered
     assert "3 + 3 + 6" in rendered
     assert "12门" in rendered
@@ -109,12 +243,12 @@ def test_render_arithmetic_error_details() -> None:
 def test_render_arithmetic_error_unknown_shape_fallback() -> None:
     """未知形状 → 回退通用渲染（不抛错）。"""
 
-    rendered = _render_arithmetic_error({"foo": "bar"})
+    rendered = render_arithmetic_error({"foo": "bar"})
     assert rendered.startswith("算术错误")
 
 
 # --------------------------------------------------------------------------- #
-# 集成测试：channel wiring + planner 真实消费
+# 集成测试：channel wiring + judge 真实消费
 # --------------------------------------------------------------------------- #
 
 # 第二节段含自然语言算术不一致（3 + 3 + 6 = 12 ≠ 19）。
@@ -192,22 +326,23 @@ def test_pipeline_consistent_doc_leaves_channel_empty() -> None:
     assert state["errors"] == []
 
 
-def test_paragraph_planner_receives_real_arithmetic_errors() -> None:
-    """注入捕获型 planner：生产路径下 planner 收到真实的算术错误输入。
+def test_credibility_judge_receives_real_arithmetic_errors() -> None:
+    """注入捕获型 judge：生产路径下 judge 收到真实的算术错误输入。
 
-    验证 ``arithmetic_errors`` channel → ``agents.paragraph_planner`` 的 wiring，
-    而非桩路径的优雅降级空映射。
+    issue #34 后 ``arithmetic_errors`` 在 planner 之后裁决、供 judge / rewrite
+    可见；验证 ``arithmetic_errors`` channel → ``agents.credibility_judge`` 的
+    wiring，而非桩路径的优雅降级空映射。
     """
 
     captured: dict[str, Any] = {}
     agents = create_stub_agents()
-    stub_planner = agents.paragraph_planner
+    stub_judge = agents.credibility_judge
 
-    def capturing_planner(**kwargs: Any) -> Any:
+    def capturing_judge(**kwargs: Any) -> Any:
         captured.update(kwargs)
-        return stub_planner(**kwargs)  # type: ignore[misc]
+        return stub_judge(**kwargs)  # type: ignore[misc]
 
-    agents.paragraph_planner = capturing_planner  # type: ignore[assignment]
+    agents.credibility_judge = capturing_judge  # type: ignore[assignment]
 
     state = _run_pipeline(_DOC_INCONSISTENT, agents=agents)
 
@@ -218,6 +353,71 @@ def test_paragraph_planner_receives_real_arithmetic_errors() -> None:
     assert error["status"] == "INCONSISTENT"
     assert error["expression"] == "3 + 3 + 6"
 
-    # planner 仍正常产出（捕获包装不改变行为）
-    paragraph_ids = [r.paragraph_id for r in state["paragraph_list"]]
-    assert set(state["paragraph_edit_points"]) == set(paragraph_ids)
+    # judge 仍正常产出（捕获包装不改变行为）
+    assert state["credibility_judgments"]
+
+
+def test_planner_reported_claim_flows_to_arithmetic_errors() -> None:
+    """「共X学分」端到端：planner 上报疑似声明 → 确定性裁决进 channel → judge 可见。
+
+    验证 issue #34 算术权责倒置的完整链路：
+    ``paragraph_arithmetic_claims`` channel → internal_arithmetic_check 裁决 →
+    ``arithmetic_errors`` channel → credibility_judge 输入。
+    """
+
+    agents = create_stub_agents()
+
+    def claiming_planner(**kwargs: Any) -> ParagraphPlans:
+        records: list[ParagraphRecord] = kwargs["paragraph_records"]
+        target = next(r for r in records if "合计19门" in r.original_content)
+        base = ParagraphPlans(
+            edit_points={},
+            suspected_arithmetic_claims={
+                target.paragraph_id: [
+                    ArithmeticClaim(
+                        paragraph_id=target.paragraph_id,
+                        items=["通识课 3门", "专业课 3门", "实践课 6门"],
+                        claimed_total="合计19门",
+                        source_excerpt="课程设置包含通识课 3门、专业课 3门、实践课 6门，合计19门。",
+                    )
+                ]
+            },
+        )
+        from planner_model import KeepPoint
+
+        base["edit_points"] = {
+            r.paragraph_id: [
+                KeepPoint(
+                    paragraph_id=r.paragraph_id,
+                    edit_class="KEEP",
+                    scope_description="桩实现，保持原文",
+                )
+            ]
+            for r in records
+            if not r.is_structural
+        }
+        return base
+
+    captured: dict[str, Any] = {}
+    stub_judge = agents.credibility_judge
+
+    def capturing_judge(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        return stub_judge(**kwargs)  # type: ignore[misc]
+
+    agents.paragraph_planner = claiming_planner  # type: ignore[assignment]
+    agents.credibility_judge = capturing_judge  # type: ignore[assignment]
+
+    state = _run_pipeline(_DOC_INCONSISTENT, agents=agents)
+
+    # planner 上报的声明经确定性裁决进 channel
+    arithmetic_errors = state["arithmetic_errors"]
+    assert len(arithmetic_errors) == 1
+    error = next(iter(arithmetic_errors.values()))
+    assert error["status"] == "INCONSISTENT"
+    assert error["expected"] == "12"
+    assert error["observed"] == "19"
+
+    # judge 真实收到裁决结果
+    assert captured["arithmetic_errors"] == arithmetic_errors
+    assert state["errors"] == []

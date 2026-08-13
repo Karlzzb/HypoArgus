@@ -22,7 +22,13 @@ from typing import Any
 import pytest
 
 from domain import DEFAULT_SESSION_CONTEXT
-from planner_model import EditPoint, EditPointJudgment, ParagraphCredibilityJudgment
+from planner_model import (
+    EditorialPoint,
+    EditPointJudgment,
+    KeepPoint,
+    ParagraphCredibilityJudgment,
+    RetrievalPoint,
+)
 from runtime.orchestrator import Orchestrator
 
 # markdown 节段文档：前言（"0"）+ 两个 ``##`` 顶层节段（"1" / "2"），
@@ -41,7 +47,13 @@ _DOC = (
     "课程体系包含通识课程、专业课程与实践环节三部分。\n"
 )
 
-_EDIT_POINT_KEYS = set(EditPoint.__annotations__)
+# 判别联合契约（issue #34）：每个 EditPoint 的键集合恰好等于其类别的 TypedDict
+# 注解集 —— KEEP 只有三字段（锚点/推理字段在类型层不可表示）。
+_POINT_KEYS_BY_CLASS = {
+    "KEEP": set(KeepPoint.__annotations__),
+    "EDITORIAL": set(EditorialPoint.__annotations__),
+    "RETRIEVAL_AUGMENTED": set(RetrievalPoint.__annotations__),
+}
 _EDIT_POINT_JUDGMENT_KEYS = set(EditPointJudgment.__annotations__)
 _PARAGRAPH_JUDGMENT_KEYS = set(ParagraphCredibilityJudgment.__annotations__)
 
@@ -85,9 +97,10 @@ def test_paragraph_edit_points_populated_per_paragraph(
         assert points, f"段落 {paragraph_id} 的 EditPoint 列表为空"
         for point in points:
             assert isinstance(point, dict)
-            assert set(point) <= _EDIT_POINT_KEYS
             assert point["paragraph_id"] == paragraph_id
-            assert point["edit_class"] in {"KEEP", "EDITORIAL", "RETRIEVAL_AUGMENTED"}
+            assert point["edit_class"] in _POINT_KEYS_BY_CLASS
+            # 键集合恰好等于该类别的判别联合成员形状：KEEP 无锚点/推理字段。
+            assert set(point) == _POINT_KEYS_BY_CLASS[point["edit_class"]]
             assert isinstance(point["scope_description"], str)
             assert point["scope_description"].strip()
 
@@ -135,3 +148,51 @@ def test_stub_pipeline_no_swallowed_errors(pipeline_state: dict[str, Any]) -> No
     """全程无节点异常被 ``_guarded`` 吞入 ``errors``（含 hitl2 桩签名一致性）。"""
 
     assert pipeline_state["errors"] == []
+
+
+# 前置部分仅含文档标题（每个非空行都是 ATX 标题行）→ 段落 "0" 为结构性段落。
+_DOC_STRUCTURAL_FRONT = (
+    "# 培养方案修订稿\n"
+    "\n"
+    "## 一、培养目标\n"
+    "\n"
+    "本专业培养具备扎实理论基础与实践能力的复合型人才。\n"
+    "\n"
+    "## 二、课程设置\n"
+    "\n"
+    "课程体系包含通识课程、专业课程与实践环节三部分。\n"
+)
+
+
+def test_structural_paragraph_exempt_from_edit_points() -> None:
+    """结构性段落（纯标题前言）不产改写点、不进 judge/rewrite 链（issue #34 根因二）。
+
+    段落 "0" 仅含一行 ATX 标题，分段器结构判定为结构性：planner 豁免它，
+    ``paragraph_edit_points`` / ``credibility_judgments`` 均不覆盖该段；
+    其余段落照常覆盖。
+    """
+
+    state = Orchestrator().graph.invoke(
+        {
+            "original_doc": _DOC_STRUCTURAL_FRONT.encode("utf-8"),
+            "session_context": DEFAULT_SESSION_CONTEXT,
+        }
+    )
+
+    structural = next(r for r in state["paragraph_list"] if r.paragraph_id == "0")
+    assert structural.is_structural
+
+    assert "0" not in state["paragraph_edit_points"]
+    assert "0" not in state["credibility_judgments"]
+    assert "0" not in state["proposed_rewrites"]
+
+    # 非结构性段落照常全链路覆盖
+    non_structural_ids = {
+        r.paragraph_id for r in state["paragraph_list"] if not r.is_structural
+    }
+    assert non_structural_ids == {"1", "2"}
+    assert set(state["paragraph_edit_points"]) == non_structural_ids
+    assert set(state["credibility_judgments"]) == non_structural_ids
+
+    assert state["final_document"] == _DOC_STRUCTURAL_FRONT.encode("utf-8")
+    assert state["errors"] == []

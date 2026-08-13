@@ -421,6 +421,7 @@ def _build_paragraph_list(
                 original_content=para_texts[pid],
                 role=_classify_paragraph_role(para_texts[pid]),
                 argument_tree_ids=nodes_by_pid[pid],
+                is_structural=original_paragraphs.is_structural(pid),
             )
             for pid in pids
         ],

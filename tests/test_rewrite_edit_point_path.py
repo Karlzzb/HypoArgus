@@ -56,6 +56,12 @@ class _FakeEditPointLlm:
         )
 
 
+class _InsubstantiveEditPointLlm(_FakeEditPointLlm):
+    def write_rewrite(self, *, rewrite_map, paragraph, sources):
+        self.write_calls += 1
+        return f"  {paragraph.original_content.rstrip('。')}。  "
+
+
 def _session_context() -> SessionContext:
     return SessionContext(current_time=datetime.now(UTC))
 
@@ -119,3 +125,32 @@ def test_edit_point_path_calls_plan_write_and_produces_proposal():
         f"REWRITE 批准的段落必须产出改写提议，diagnostics="
         f"{outcome.diagnostics.get('validation_rejection_samples')}"
     )
+
+
+def test_edit_point_path_downgrades_punctuation_only_rewrite_to_keep():
+    paragraph = ParagraphRecord(
+        paragraph_id="4.1.2",
+        summary="五育实践模块",
+        original_content="五育实践模块包括劳动教育、社会实践。",
+    )
+    paragraph_edit_points, credibility_judgments = _edit_point_state("4.1.2")
+    llm = _InsubstantiveEditPointLlm()
+
+    outcome = rewrite_paragraphs(
+        decisions={},
+        paragraph_list=[paragraph],
+        argument_tree=[],
+        ai_search_bundles={},
+        session_context=_session_context(),
+        query_time_range=None,
+        llm=llm,
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
+    )
+
+    assert outcome.proposed_rewrites == {}
+    assert outcome.rewrite_metadata == {}
+    assert outcome.diagnostics["rewrite_downgraded_to_keep_count"] == 1
+    assert outcome.diagnostics["validation_rejection_samples"][0][
+        "validation_reason"
+    ] == "INSUBSTANTIVE_REWRITE_KEEP"

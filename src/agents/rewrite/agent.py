@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
@@ -48,6 +49,7 @@ _VALIDATION_REJECTION_COUNTERS = {
     "PLAN_RETRY_EXHAUSTED_KEEP": "plan_retry_exhausted_keep_count",
     "WRITE_RETRY_EXHAUSTED_KEEP": "write_retry_exhausted_keep_count",
     "REWRITE_DOWNGRADED_TO_KEEP": "rewrite_downgraded_to_keep_count",
+    "INSUBSTANTIVE_REWRITE_KEEP": "insubstantive_rewrite_rejection_count",
 }
 # Programming errors must fail loud, not be mistaken for provider errors and
 # silently degraded to KEEP (see tests/test_rewrite_edit_point_path.py for the
@@ -62,6 +64,24 @@ _RAW_CITATION_MARKER_RE = re.compile(
     r"|(?:来源|source)\s*[:：]\s*(?=(?:[。；，、！？.!?]|$)))",
     re.I,
 )
+
+
+def _normalized_substantive_text(value: str) -> str:
+    """Ignore formatting/punctuation when deciding whether Rewrite changed prose."""
+
+    normalized = unicodedata.normalize("NFKC", value or "")
+    return "".join(
+        char
+        for char in normalized
+        if not char.isspace()
+        and not unicodedata.category(char).startswith(("P", "S"))
+    ).casefold()
+
+
+def _is_substantive_rewrite(original: str, proposal: str) -> bool:
+    return _normalized_substantive_text(original) != _normalized_substantive_text(
+        proposal
+    )
 @dataclass
 class ParagraphRewriteOutcome:
     proposed_rewrites: dict[str, str] = field(default_factory=dict)
@@ -362,6 +382,8 @@ def _rewrite_one_from_edit_points(
         if not proposal_text:
             last_write_reason = "EMPTY_WRITE"
             continue
+        if not _is_substantive_rewrite(paragraph.original_content, proposal_text):
+            return _downgrade("INSUBSTANTIVE_REWRITE_KEEP", called_flag=True)
         # Success: return proposal
         metadata = RewriteMetadata(
             paragraph_id=paragraph_id,
@@ -923,6 +945,12 @@ def rewrite_paragraphs(
                 if not proposal_text:
                     last_write_reason = "EMPTY_WRITE"
                     continue
+                if not _is_substantive_rewrite(
+                    paragraph.original_content, proposal_text
+                ):
+                    return _downgrade(
+                        "INSUBSTANTIVE_REWRITE_KEEP", called_flag=True
+                    )
                 # issue #35: write-gate 已删除,writer 输出直接接受。
                 applied_change_summary = str(
                     getattr(proposal_obj, "applied_change_summary", "") or ""
@@ -976,6 +1004,8 @@ def rewrite_paragraphs(
             return _downgrade(
                 provider_error or "EMPTY_REWRITE_CANDIDATE", called_flag=True
             )
+        if not _is_substantive_rewrite(paragraph.original_content, proposal_text):
+            return _downgrade("INSUBSTANTIVE_REWRITE_KEEP", called_flag=True)
         applied_change_summary = str(
             getattr(proposal_obj, "applied_change_summary", "") or ""
         ).strip()

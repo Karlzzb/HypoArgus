@@ -2181,7 +2181,18 @@ class DiagnosisResultProjector:
                 )
             )
 
-        mandatory_rewrite_ids = set(proposed.keys())
+        paragraph_original_by_id = {
+            paragraph.paragraph_id: paragraph.original_content
+            for paragraph in paragraphs
+        }
+        unknown_proposed_ids = set(proposed).difference(paragraph_original_by_id)
+        mandatory_rewrite_ids = unknown_proposed_ids | {
+            paragraph_id
+            for paragraph_id, candidate in proposed.items()
+            if paragraph_id in paragraph_original_by_id
+            and _normalized_rewrite_text(paragraph_original_by_id[paragraph_id])
+            != _normalized_rewrite_text(_sanitize_public_rewrite_text(candidate))
+        }
         missing_revision_ids = mandatory_rewrite_ids.difference(
             revision_by_paragraph
         )

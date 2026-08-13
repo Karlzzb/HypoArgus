@@ -82,6 +82,83 @@ def _is_substantive_rewrite(original: str, proposal: str) -> bool:
     return _normalized_substantive_text(original) != _normalized_substantive_text(
         proposal
     )
+
+
+def _materialize_rewrite_map(
+    paragraph: ParagraphRecord,
+    rewrite_map: RewriteMap,
+) -> tuple[str | None, str]:
+    """Deterministically apply a Plan map without a second LLM call.
+
+    ``RewriteMap.entries`` is the authoritative contract. Entries must be in
+    source order, target a non-empty span in the untouched original paragraph,
+    and provide non-empty replacement text.  Rejecting an ambiguous/broken map
+    is safer than allowing a writer model to reinterpret it or silently delete
+    content.
+    """
+
+    if rewrite_map.paragraph_id != paragraph.paragraph_id:
+        return None, "PLAN_PARAGRAPH_ID_MISMATCH"
+    if rewrite_map.honest_empty or not rewrite_map.entries:
+        return None, "HONEST_EMPTY_KEEP"
+
+    original = paragraph.original_content
+    located: list[tuple[int, int, int, object]] = []
+    for index, entry in enumerate(rewrite_map.entries):
+        original_span = entry.original_span
+        new_phrasing = entry.new_phrasing
+        if not original_span:
+            return None, f"PLAN_EMPTY_ORIGINAL_SPAN:{index}"
+        # An empty Plan replacement is not permission to delete source text.
+        # Treat it as a no-op and expose neither a revision nor a change row.
+        if not new_phrasing:
+            continue
+        start = original.find(original_span)
+        if start < 0:
+            return None, f"PLAN_TARGET_NOT_FOUND:{index}"
+        if original.find(original_span, start + 1) >= 0:
+            return None, f"PLAN_TARGET_AMBIGUOUS:{index}"
+        located.append((start, start + len(original_span), index, entry))
+
+    if not located:
+        return None, "PLAN_NO_EFFECTIVE_ENTRIES"
+    located.sort(key=lambda item: item[0])
+    for current, following in zip(located, located[1:], strict=False):
+        if current[1] > following[0]:
+            return None, f"PLAN_TARGET_OVERLAP:{current[2]}:{following[2]}"
+
+    cursor = 0
+    output: list[str] = []
+    for start, end, _index, entry in located:
+        output.append(original[cursor:start])
+        output.append(entry.new_phrasing)
+        cursor = end
+    output.append(original[cursor:])
+    return "".join(output), ""
+
+
+def _plan_bound_source_ids(rewrite_map: RewriteMap) -> list[str]:
+    """Return only evidence IDs actually bound by accepted Plan entries."""
+
+    return list(
+        dict.fromkeys(
+            entry.bound_evidence_id
+            for entry in rewrite_map.entries
+            if entry.bound_evidence_id and entry.new_phrasing
+        )
+    )
+
+
+def _missing_plan_source_ids(
+    rewrite_map: RewriteMap,
+    sources: list[Source],
+) -> list[str]:
+    available = {source.source_id for source in sources}
+    return [
+        source_id
+        for source_id in _plan_bound_source_ids(rewrite_map)
+        if source_id not in available
+    ]
 @dataclass
 class ParagraphRewriteOutcome:
     proposed_rewrites: dict[str, str] = field(default_factory=dict)
@@ -315,13 +392,10 @@ def _rewrite_one_from_edit_points(
     # Build sources from ai_search_bundles
     sources = _sources_for_edit_points(paragraph_id, approved_edit_points, ai_search_bundles)
 
-    # Check if LLM has plan_rewrite and write_rewrite methods
-    use_plan_write = hasattr(llm, "plan_rewrite") and hasattr(llm, "write_rewrite")
+    if not hasattr(llm, "plan_rewrite"):
+        return _downgrade("EDIT_POINT_REQUIRES_PLAN", called_flag=False)
 
-    if not use_plan_write:
-        return _downgrade("EDIT_POINT_REQUIRES_PLAN_WRITE", called_flag=False)
-
-    # ---- plan→plan-gate→write→write-gate (edit_point path) ----
+    # ---- plan → deterministic materialization (edit_point path) ----
     approved_map: RewriteMap | None = None
     plan_reason = ""
     for _attempt in range(_plan_retries()):
@@ -362,36 +436,31 @@ def _rewrite_one_from_edit_points(
             plan_reason or "PLAN_RETRY_EXHAUSTED_KEEP", called_flag=True
         )
 
-    last_write_reason = ""
-    for _attempt in range(_write_retries()):
-        called = True
-        proposal_obj: object = ""
-        try:
-            proposal_obj = llm.write_rewrite(
-                rewrite_map=approved_map,
-                paragraph=paragraph,
-                sources=sources,
-            )
-        except _PROGRAMMING_ERRORS:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            provider_error = f"{type(exc).__name__}: {exc}"
-            last_write_reason = provider_error or "WRITE_CALL_FAILED"
-            continue
-        proposal_text = _strip_raw_citation_markers(str(proposal_obj or ""))
-        if not proposal_text:
-            last_write_reason = "EMPTY_WRITE"
-            continue
-        if not _is_substantive_rewrite(paragraph.original_content, proposal_text):
-            return _downgrade("INSUBSTANTIVE_REWRITE_KEEP", called_flag=True)
-        # Success: return proposal
-        metadata = RewriteMetadata(
+    proposal_text, materialization_error = _materialize_rewrite_map(
+        paragraph,
+        approved_map,
+    )
+    if proposal_text is None:
+        return _downgrade(materialization_error, called_flag=True)
+    if not _is_substantive_rewrite(paragraph.original_content, proposal_text):
+        return _downgrade("INSUBSTANTIVE_REWRITE_KEEP", called_flag=True)
+    missing_source_ids = _missing_plan_source_ids(approved_map, sources)
+    if missing_source_ids:
+        return _downgrade(
+            f"PLAN_BOUND_SOURCE_NOT_AVAILABLE:{','.join(missing_source_ids)}",
+            called_flag=True,
+        )
+    bound_source_ids = _plan_bound_source_ids(approved_map)
+    source_by_id = {source.source_id: source for source in sources}
+    metadata = RewriteMetadata(
             paragraph_id=paragraph_id,
             # 公共词表(与 _public_rewrite_type 同规则):有准入来源即
             # EVIDENCE_BACKED,否则 JUDGMENT_DRIVEN。内部身份由
             # search_rewrite_type="EDIT_POINT" / direct_decision_source 携带,
             # 不得把内部标签写进该字段(result_projector 按公共枚举强转)。
-            rewrite_type="EVIDENCE_BACKED" if sources else "JUDGMENT_DRIVEN",
+            rewrite_type=(
+                "EVIDENCE_BACKED" if bound_source_ids else "JUDGMENT_DRIVEN"
+            ),
             diagnosis_title="edit_point改写",
             diagnosis_content=f"改写 {len(approved_edit_points)} 处锚点",
             revision_reason_plan="基于edit_point改写",
@@ -399,7 +468,7 @@ def _rewrite_one_from_edit_points(
             applied_change_summary=f"改写 {len(approved_edit_points)} 处锚点",
             applied_change_summary_fallback=False,
             hypothesis_ids=[],
-            source_ids=[s.source_id for s in sources],
+            source_ids=bound_source_ids,
             structured_result_ids=[],
             decision_reason="EDIT_POINT_REWRITE",
             rewrite_mode=RewriteMode.EVIDENCE_ENHANCEMENT,
@@ -409,22 +478,23 @@ def _rewrite_one_from_edit_points(
             rewrite_policy=RewritePolicy.EVIDENCE_ENHANCEMENT,
             rewrite_execution_kind=RewriteExecutionKind.EVIDENCE_REWRITE,
             search_rewrite_type="EDIT_POINT",
-            source_urls=[s.locator or "" for s in sources],
+            source_urls=[
+                source_by_id[source_id].locator or ""
+                for source_id in bound_source_ids
+                if source_id in source_by_id
+            ],
             evidence_type="",
             source_confidence="MEDIUM",
             direct_decision_source="CREDIBILITY_JUDGE",
+            rewrite_map=approved_map,
         )
-        return (
-            paragraph_id,
-            proposal_text,
-            metadata,
-            None,
-            called,
-            _diag(reason=""),
-        )
-    # write-gate exhausted → KEEP
-    return _downgrade(
-        last_write_reason or "WRITE_RETRY_EXHAUSTED_KEEP", called_flag=True
+    return (
+        paragraph_id,
+        proposal_text,
+        metadata,
+        None,
+        called,
+        _diag(reason=""),
     )
 
 
@@ -625,7 +695,11 @@ def rewrite_paragraphs(
 
     outcome = ParagraphRewriteOutcome(
         diagnostics={
+            # Compatibility aggregate: after Write removal every Rewrite LLM
+            # call is exactly one Plan call.
             "rewrite_llm_call_count": 0,
+            "rewrite_plan_call_count": 0,
+            "rewrite_write_call_count": 0,
             "rewrite_call_count": 0,
             "generated_rewrite_count": 0,
             "substantive_rewrite_count": 0,
@@ -838,6 +912,8 @@ def rewrite_paragraphs(
         def _success_metadata(
             final_text: str,
             applied_change_summary: str,
+            *,
+            rewrite_map: RewriteMap | None = None,
         ) -> RewriteMetadata:
             applied_change_summary_fallback = not bool(applied_change_summary)
             if applied_change_summary_fallback:
@@ -846,9 +922,19 @@ def rewrite_paragraphs(
                     final_text,
                     decision,
                 )
+            bound_source_ids = (
+                _plan_bound_source_ids(rewrite_map) if rewrite_map is not None else []
+            )
+            source_by_id = {source.source_id: source for source in sources}
             return RewriteMetadata(
                 paragraph_id=paragraph.paragraph_id,
-                rewrite_type=_public_rewrite_type(decision),
+                rewrite_type=(
+                    "EVIDENCE_BACKED"
+                    if bound_source_ids
+                    else "JUDGMENT_DRIVEN"
+                    if rewrite_map is not None
+                    else _public_rewrite_type(decision)
+                ),
                 diagnosis_title=decision.diagnosis_title,
                 diagnosis_content=decision.diagnosis_content,
                 revision_reason_plan=decision.revision_reason_plan or decision.reason,
@@ -856,7 +942,7 @@ def rewrite_paragraphs(
                 applied_change_summary=applied_change_summary,
                 applied_change_summary_fallback=applied_change_summary_fallback,
                 hypothesis_ids=list(dict.fromkeys([*decision.internal_claim_ids, *decision.external_task_ids])),
-                source_ids=list(decision.source_ids),
+                source_ids=(bound_source_ids if rewrite_map is not None else list(decision.source_ids)),
                 structured_result_ids=list(decision.structured_result_ids),
                 decision_reason=decision.reason,
                 rewrite_mode=mode,
@@ -866,10 +952,19 @@ def rewrite_paragraphs(
                 rewrite_policy=policy,
                 rewrite_execution_kind=action.rewrite_execution_kind,
                 search_rewrite_type=rewrite_type.value,
-                source_urls=list(decision.source_urls),
+                source_urls=(
+                    [
+                        source_by_id[source_id].locator or ""
+                        for source_id in bound_source_ids
+                        if source_id in source_by_id
+                    ]
+                    if rewrite_map is not None
+                    else list(decision.source_urls)
+                ),
                 evidence_type=decision.evidence_type.value if decision.evidence_type else "",
                 source_confidence=decision.source_confidence.value,
                 direct_decision_source="PARAGRAPH_JUDGMENT",
+                rewrite_map=rewrite_map,
             )
 
         def _downgrade(reason: str, *, called_flag: bool) -> tuple[
@@ -887,10 +982,10 @@ def rewrite_paragraphs(
         if llm is None:
             return _downgrade("REWRITE_LLM_NOT_CONFIGURED", called_flag=False)
 
-        use_plan_write = hasattr(llm, "plan_rewrite") and hasattr(llm, "write_rewrite")
+        use_plan_write = hasattr(llm, "plan_rewrite")
 
         if use_plan_write:
-            # ---- plan→plan-gate→write→write-gate (issue #16) ----
+            # ---- plan → deterministic materialization ----
             approved_map: RewriteMap | None = None
             plan_reason = ""
             for _attempt in range(_plan_retries()):
@@ -925,48 +1020,34 @@ def rewrite_paragraphs(
                     plan_reason or "PLAN_RETRY_EXHAUSTED_KEEP", called_flag=True
                 )
 
-            last_write_reason = ""
-            for _attempt in range(_write_retries()):
-                called = True
-                proposal_obj: object = ""
-                try:
-                    proposal_obj = llm.write_rewrite(
-                        rewrite_map=approved_map,
-                        paragraph=paragraph,
-                        sources=sources,
-                    )
-                except _PROGRAMMING_ERRORS:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    provider_error = f"{type(exc).__name__}: {exc}"
-                    last_write_reason = provider_error or "WRITE_CALL_FAILED"
-                    continue
-                proposal_text = _strip_raw_citation_markers(str(proposal_obj or ""))
-                if not proposal_text:
-                    last_write_reason = "EMPTY_WRITE"
-                    continue
-                if not _is_substantive_rewrite(
-                    paragraph.original_content, proposal_text
-                ):
-                    return _downgrade(
-                        "INSUBSTANTIVE_REWRITE_KEEP", called_flag=True
-                    )
-                # issue #35: write-gate 已删除,writer 输出直接接受。
-                applied_change_summary = str(
-                    getattr(proposal_obj, "applied_change_summary", "") or ""
-                ).strip()
-                metadata = _success_metadata(proposal_text, applied_change_summary)
-                return (
-                    paragraph.paragraph_id,
-                    proposal_text,
-                    metadata,
-                    None,
-                    called,
-                    _diag(),
+            proposal_text, materialization_error = _materialize_rewrite_map(
+                paragraph,
+                approved_map,
+            )
+            if proposal_text is None:
+                return _downgrade(materialization_error, called_flag=True)
+            if not _is_substantive_rewrite(
+                paragraph.original_content, proposal_text
+            ):
+                return _downgrade("INSUBSTANTIVE_REWRITE_KEEP", called_flag=True)
+            missing_source_ids = _missing_plan_source_ids(approved_map, sources)
+            if missing_source_ids:
+                return _downgrade(
+                    f"PLAN_BOUND_SOURCE_NOT_AVAILABLE:{','.join(missing_source_ids)}",
+                    called_flag=True,
                 )
-            # write-gate exhausted → KEEP (no secret fallback, no in-place correction).
-            return _downgrade(
-                last_write_reason or "WRITE_RETRY_EXHAUSTED_KEEP", called_flag=True
+            metadata = _success_metadata(
+                proposal_text,
+                "",
+                rewrite_map=approved_map,
+            )
+            return (
+                paragraph.paragraph_id,
+                proposal_text,
+                metadata,
+                None,
+                called,
+                _diag(),
             )
 
         # ---- legacy single-call fallback (propose_rewrite / rewrite_paragraph) ----
@@ -1041,6 +1122,9 @@ def rewrite_paragraphs(
         if called:
             outcome.diagnostics["rewrite_llm_call_count"] = (
                 int(outcome.diagnostics["rewrite_llm_call_count"]) + 1
+            )
+            outcome.diagnostics["rewrite_plan_call_count"] = (
+                int(outcome.diagnostics["rewrite_plan_call_count"]) + 1
             )
         if error is not None:
             outcome.diagnostics["rewrite_validator_warning_count"] = int(

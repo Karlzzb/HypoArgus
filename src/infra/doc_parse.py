@@ -19,17 +19,27 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import zipfile
 from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
 
 import requests
+from pypdf import PdfReader
 
 __all__ = [
     "parse_pdf_to_markdown",
     "parse_file_to_markdown",
     "ParseResult",
+    "DocumentProfile",
+    "DocumentTextMode",
+    "MarkdownProfile",
     "DEFAULT_DOC_PARSE_BASE_URL",
     "PdfParseError",
+    "profile_pdf_document",
+    "profile_markdown",
+    "validate_parsed_markdown",
 ]
 
 DEFAULT_DOC_PARSE_BASE_URL = "https://shx1.dc.huixingyun.com:53932"
@@ -46,6 +56,62 @@ class PdfParseError(RuntimeError):
     """PDF 解析服务返回的内容无法转为合法 Markdown 文本。"""
 
 
+class DocumentTextMode(StrEnum):
+    """PDF 页面的可提取文本画像。"""
+
+    TEXT = "TEXT"
+    SCANNED = "SCANNED"
+    MIXED = "MIXED"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class DocumentProfile:
+    """不调用 OCR 的轻量 PDF 画像。
+
+    ``analysis_failed`` 只表示本地 pypdf 预检失败，不代表远程 MinerU 一定无法
+    解析。失败时按 ``UNKNOWN``/``ocr_required=True`` 安全降级，同时允许远程服务
+    用其更完整的 PDF 引擎继续处理。
+    """
+
+    text_mode: DocumentTextMode
+    page_count: int
+    text_page_count: int
+    scanned_page_count: int
+    blank_page_count: int
+    extracted_character_count: int
+    ocr_required: bool
+    analysis_failed: bool = False
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "text_mode": self.text_mode.value,
+            "page_count": self.page_count,
+            "text_page_count": self.text_page_count,
+            "scanned_page_count": self.scanned_page_count,
+            "blank_page_count": self.blank_page_count,
+            "extracted_character_count": self.extracted_character_count,
+            "ocr_required": self.ocr_required,
+            "analysis_failed": self.analysis_failed,
+        }
+
+
+@dataclass(frozen=True)
+class MarkdownProfile:
+    """远程结果中真正可交给下游的正文画像。"""
+
+    effective_text_character_count: int
+    image_reference_count: int
+    nonempty_line_count: int
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "effective_text_character_count": self.effective_text_character_count,
+            "image_reference_count": self.image_reference_count,
+            "nonempty_line_count": self.nonempty_line_count,
+        }
+
+
 @dataclass(frozen=True)
 class ParseResult:
     """PDF/DOCX 解析结果：markdown + MinIO 图片 task_id（MinerU 响应头 ``X-Task-Id``）。
@@ -57,6 +123,183 @@ class ParseResult:
 
     markdown: str
     task_id: str | None = None
+    document_profile: DocumentProfile | None = None
+    markdown_profile: MarkdownProfile | None = None
+
+
+_MARKDOWN_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\([^\r\n)]*\)|!\[[^\]]*\]\[[^\]]*\]",
+    re.IGNORECASE,
+)
+_HTML_IMAGE_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_URL_RE = re.compile(r"(?:https?|minio)://\S+", re.IGNORECASE)
+
+
+def _meaningful_character_count(value: str) -> int:
+    """Count Unicode letters/digits without treating Markdown punctuation as body."""
+
+    return sum(1 for character in value if character.isalnum())
+
+
+def _resolve_pdf_object(value: Any) -> Any:
+    getter = getattr(value, "get_object", None)
+    if callable(getter):
+        try:
+            return getter()
+        except Exception:
+            return None
+    return value
+
+
+def _page_has_visual_content(page: Any) -> bool:
+    """检查图片/表单资源，不解码像素或渲染矢量内容。
+
+    一些扫描/扁平化 PDF 把整页包在 Form XObject 中，内部可能是图片，也可能是
+    文字轮廓；两者都没有可提取文本层，都需要远程页面级 OCR。
+    """
+
+    try:
+        resources = _resolve_pdf_object(page.get("/Resources")) or {}
+        xobjects = _resolve_pdf_object(resources.get("/XObject")) or {}
+        values = xobjects.values() if hasattr(xobjects, "values") else ()
+        for candidate in values:
+            obj = _resolve_pdf_object(candidate)
+            if obj is not None and str(obj.get("/Subtype", "")) in {"/Image", "/Form"}:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def profile_pdf_document(pdf_bytes: bytes) -> DocumentProfile:
+    """用 pypdf 对 PDF bytes 做 TEXT/SCANNED/MIXED 轻量分类。
+
+    画像只读取页面文本层和 resource 元数据，不渲染页面、不执行 OCR。空白页不参与
+    TEXT/SCANNED 二选一，避免封底空页把纯文本文件误判为 MIXED。
+    """
+
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes), strict=False)
+        pages = list(reader.pages)
+    except Exception:
+        return DocumentProfile(
+            text_mode=DocumentTextMode.UNKNOWN,
+            page_count=0,
+            text_page_count=0,
+            scanned_page_count=0,
+            blank_page_count=0,
+            extracted_character_count=0,
+            ocr_required=True,
+            analysis_failed=True,
+        )
+
+    text_pages = 0
+    scanned_pages = 0
+    blank_pages = 0
+    extracted_characters = 0
+    for page in pages:
+        try:
+            extracted = page.extract_text() or ""
+        except Exception:
+            extracted = ""
+        meaningful = _meaningful_character_count(str(extracted))
+        extracted_characters += meaningful
+        has_visual_content = _page_has_visual_content(page)
+        if meaningful:
+            # A short OCR text layer over a full-page image is still scan-like.
+            if has_visual_content and meaningful < 24:
+                scanned_pages += 1
+            else:
+                text_pages += 1
+        elif has_visual_content:
+            scanned_pages += 1
+        else:
+            blank_pages += 1
+
+    # A valid, non-empty PDF with no extractable text layer is scan-like even
+    # when pypdf cannot expose its rendering resources (inline graphics,
+    # malformed resource inheritance, or vector-outlined text).
+    if pages and not text_pages and not scanned_pages:
+        scanned_pages = len(pages)
+        blank_pages = 0
+
+    if text_pages and scanned_pages:
+        mode = DocumentTextMode.MIXED
+    elif scanned_pages:
+        mode = DocumentTextMode.SCANNED
+    elif text_pages:
+        mode = DocumentTextMode.TEXT
+    else:
+        mode = DocumentTextMode.UNKNOWN
+    return DocumentProfile(
+        text_mode=mode,
+        page_count=len(pages),
+        text_page_count=text_pages,
+        scanned_page_count=scanned_pages,
+        blank_page_count=blank_pages,
+        extracted_character_count=extracted_characters,
+        ocr_required=mode in {
+            DocumentTextMode.SCANNED,
+            DocumentTextMode.MIXED,
+            DocumentTextMode.UNKNOWN,
+        },
+        analysis_failed=False,
+    )
+
+
+def profile_markdown(markdown: str) -> MarkdownProfile:
+    """统计移除图片引用、URL 与 Markdown/HTML 标记后的有效正文。"""
+
+    image_reference_count = len(_MARKDOWN_IMAGE_RE.findall(markdown)) + len(
+        _HTML_IMAGE_RE.findall(markdown)
+    )
+    text = _MARKDOWN_IMAGE_RE.sub(" ", markdown)
+    text = _HTML_IMAGE_RE.sub(" ", text)
+    text = _URL_RE.sub(" ", text)
+    text = _HTML_TAG_RE.sub(" ", text)
+    effective = _meaningful_character_count(text)
+    return MarkdownProfile(
+        effective_text_character_count=effective,
+        image_reference_count=image_reference_count,
+        nonempty_line_count=sum(1 for line in markdown.splitlines() if line.strip()),
+    )
+
+
+def validate_parsed_markdown(
+    markdown: str,
+    *,
+    document_profile: DocumentProfile | None = None,
+    source: str = "parse-result",
+) -> MarkdownProfile:
+    """阻止图片壳或极低正文结果进入 Parse/Hypothesis。
+
+    对已确认的 SCANNED/MIXED PDF，最低正文量随扫描页数增长；阈值故意很低，
+    只拦截明显没有完成 OCR 的结果，不把正常的短段落误当失败。pypdf 分析失败的
+    UNKNOWN 文件仍交给远程服务，但图片引用壳在所有模式下都会被拒绝。
+    """
+
+    _validate_markdown_text(markdown, source=source)
+    result_profile = profile_markdown(markdown)
+    effective = result_profile.effective_text_character_count
+    if result_profile.image_reference_count and effective < 20:
+        raise PdfParseError(f"{source}: 解析结果只有图片引用，缺少可用正文")
+    if document_profile is not None and document_profile.text_mode in {
+        DocumentTextMode.SCANNED,
+        DocumentTextMode.MIXED,
+    }:
+        scan_pages = max(document_profile.scanned_page_count, 1)
+        # 人才培养方案是文本/表格密集型文档。旧门槛每扫描页只要
+        # 16 个有效字符，25 页文档只 OCR 出少量页面也可能被误放行。
+        # 改为与扫描页数成比例的低保真门槛；它仍只拦截明显不完整的
+        # OCR，页面旋转、裁边和表格结构质量由后续视觉验收确认。
+        minimum = max(120, min(scan_pages, 100) * 120)
+        if effective < minimum:
+            raise PdfParseError(
+                f"{source}: 扫描型文档 OCR 正文不足"
+                f"（有效字符 {effective}，最低门禁 {minimum}）"
+            )
+    return result_profile
 
 
 def _is_zip_payload(payload: bytes) -> bool:
@@ -161,11 +404,15 @@ def _post_to_parse(
     content_type: str,
     base_url: str | None,
     timeout: float | None,
+    document_profile: DocumentProfile | None = None,
 ) -> ParseResult:
     """POST /api/parse 上传文件 bytes、取 markdown + MinIO 图片 task_id（响应头）。"""
 
     base = (base_url or os.environ.get("DOC_PARSE_BASE_URL") or DEFAULT_DOC_PARSE_BASE_URL).rstrip("/")
     url = f"{base}/api/parse"
+    # 当前仓库确认的 MinerU 契约只有 multipart ``file``。不增加未经
+    # 确认的表单字段或自定义请求头；本地文档画像只进入 Trace 与返回
+    # 正文的 fail-closed 门禁，不改变现有远程 API 请求结构。
     resp = requests.post(
         url,
         files={"file": (filename, file_bytes, content_type)},
@@ -185,9 +432,19 @@ def _post_to_parse(
     from heading_normalize import promote_chapter_headings
 
     markdown = promote_chapter_headings(markdown)
+    markdown_profile = validate_parsed_markdown(
+        markdown,
+        document_profile=document_profile,
+        source="remote-parse-result",
+    )
     # MinerU 把图片上传 MinIO 后，响应头带 X-Task-Id（图片路径前缀）
     task_id = resp.headers.get("X-Task-Id")
-    return ParseResult(markdown=markdown, task_id=task_id)
+    return ParseResult(
+        markdown=markdown,
+        task_id=task_id,
+        document_profile=document_profile,
+        markdown_profile=markdown_profile,
+    )
 
 
 def parse_pdf_to_markdown(
@@ -196,6 +453,7 @@ def parse_pdf_to_markdown(
     filename: str = "doc.pdf",
     base_url: str | None = None,
     timeout: float | None = None,
+    document_profile: DocumentProfile | None = None,
 ) -> ParseResult:
     """调外部 ``POST /api/parse`` 把 PDF bytes 转 markdown + MinIO 图片 task_id（content-type 固定 pdf）。
 
@@ -209,12 +467,14 @@ def parse_pdf_to_markdown(
     :raises PdfParseError: 响应体无法转为合法 Markdown（含 ZIP 无 .md、含二进制等）。
     """
 
+    profile = document_profile or profile_pdf_document(pdf_bytes)
     return _post_to_parse(
         pdf_bytes,
         filename=filename,
         content_type="application/pdf",
         base_url=base_url,
         timeout=timeout,
+        document_profile=profile,
     )
 
 
@@ -224,6 +484,7 @@ def parse_file_to_markdown(
     filename: str = "doc.pdf",
     base_url: str | None = None,
     timeout: float | None = None,
+    document_profile: DocumentProfile | None = None,
 ) -> ParseResult:
     """调外部 ``POST /api/parse`` 把 PDF/DOCX bytes 转 markdown + MinIO 图片 task_id（按 extension 选 content-type）。
 
@@ -239,10 +500,16 @@ def parse_file_to_markdown(
 
     ext = os.path.splitext(filename)[1].lower()
     content_type = _DOC_CONTENT_TYPES.get(ext, "application/pdf")
+    profile = (
+        document_profile or profile_pdf_document(file_bytes)
+        if content_type == "application/pdf"
+        else None
+    )
     return _post_to_parse(
         file_bytes,
         filename=filename,
         content_type=content_type,
         base_url=base_url,
         timeout=timeout,
+        document_profile=profile,
     )

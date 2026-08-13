@@ -6037,7 +6037,7 @@ def _verified_explanations(
         != str(row.get("after_text") or "").strip()
     ]
     rendered_rows: list[str] = []
-    for before, after in changes[:3]:
+    for before, after in changes:
         if before and not after:
             rendered_rows.append(f"删除重复出现的“{before[:80]}”，保留其有效一次")
         elif after and not before:
@@ -6102,7 +6102,7 @@ def _verified_explanations(
     if citation_rows:
         claim_rows = "；".join(
             f"最终表述“{text[:90]}”由《{title or source_id}》支持（{source_url}）"
-            for text, source_id, source_url, title in citation_rows[:3]
+            for text, source_id, source_url, title in citation_rows
         )
         basis = f"依据已验证的 Claim—正文映射：{claim_rows}。"
     else:
@@ -6190,7 +6190,7 @@ def _verified_preservation_explanations(
         claim_rows = "；".join(
             f"{claim.origin_task_id or '任务'} 使用 Claim“{claim.claim_text[:100]}”"
             f"（source_id={claim.source_id}）"
-            for claim in claims[:3]
+            for claim in claims
         )
         basis = f"任务级 Evidence Outcome 由准入 Claim 判定：{claim_rows}。"
     else:

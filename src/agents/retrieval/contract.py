@@ -105,6 +105,11 @@ class RetrievalDiagnostics(BaseModel):
     active_paragraph_count: int = 0
     task_count: int = 0
     external_search_task_count: int = 0
+    external_search_dispatched_count: int = 0
+    external_task_retrieval_outcome_count: int = 0
+    query_handoff_ledger: list[dict[str, Any]] = Field(default_factory=list)
+    candidate_url_ledger: list[dict[str, Any]] = Field(default_factory=list)
+    external_task_retrieval_outcomes: list[dict[str, Any]] = Field(default_factory=list)
     web_search_call_count: int = 0
     ai_search_call_count: int = 0
     ai_search_success_count: int = 0
@@ -465,14 +470,65 @@ def map_retrieval_diagnostics(
         if decision.task_id and decision.item_id
     }
     structured_snapshots: list[dict[str, Any]] = []
-    for raw_row in structured.get("provisional_results", []):
+    provisional_rows = [
+        row
+        for row in structured.get("provisional_results", [])
+        if isinstance(row, dict)
+    ]
+    # Some SearchAgent versions expose a successful materialized result on the
+    # tool-call audit row but omit the redundant ``provisional_results`` list.
+    # A Structured-only task must still reach Judgment even when Web/AI Search
+    # produced no citation bundle.  Reconstruct only the structural snapshot
+    # metadata already present on that SUCCESS row; never invent result data.
+    if not provisional_rows:
+        provisional_rows = [
+            {
+                "structured_result_id": row.get("structured_result_id"),
+                "paragraph_id": row.get("paragraph_id"),
+                "scenario_key": row.get("scenario_key"),
+                "data_type": (
+                    row.get("data_type") or row.get("structured_data_type")
+                ),
+                "row_count": int(row.get("row_count") or 0),
+                "column_count": int(
+                    row.get("column_count")
+                    or row.get("structured_column_count")
+                    or 0
+                ),
+                "page_size": int(
+                    row.get("page_size")
+                    or row.get("structured_page_size")
+                    or 100
+                ),
+                "page_count": int(
+                    row.get("page_count")
+                    or row.get("structured_page_count")
+                    or 0
+                ),
+                **(
+                    {"task_ids": list(row.get("task_ids") or [])}
+                    if row.get("task_ids")
+                    else {}
+                ),
+            }
+            for row in structured_rows
+            if str(row.get("status") or "").upper() == "SUCCESS"
+            and row.get("structured_result_id")
+        ]
+    seen_structured_result_ids: set[str] = set()
+    for raw_row in provisional_rows:
         if (
             not isinstance(raw_row, dict)
-            or raw_row.get("status") != "SUCCESS"
             or not raw_row.get("structured_result_id")
         ):
             continue
+        if raw_row.get("status") not in (None, "SUCCESS"):
+            continue
         row = dict(raw_row)
+        result_id = str(row.get("structured_result_id") or "")
+        if result_id in seen_structured_result_ids:
+            continue
+        seen_structured_result_ids.add(result_id)
         execution_task_ids = row.get("task_ids") or row.get("target_task_ids") or []
         origin_item_ids = [
             item_id_by_execution_task[str(task_id)]
@@ -833,153 +889,25 @@ def _external_verification_query(
     hypothesis: Hypothesis,
     session_context: SessionContext | None = None,
 ) -> str:
-    """Build the provider query from the External Hypothesis contract.
+    """Return the canonical Hypothesis query without semantic reconstruction.
 
-    ``source_claim`` remains the proposition Judgment must decide.  It must not
-    displace the separately generated verification question at the provider
-    boundary, otherwise long paragraphs degrade into truncated keyword lists.
+    Scope, revision purpose and authority preferences are compiled once by
+    Hypothesis admission into ``contract.search_query``.  Retrieval is a
+    transport boundary: it may redact PII later, but it must not infer a
+    domain, replace the model's question, append a second policy, or silently
+    truncate the handoff.  Provider-specific hard limits are applied (and
+    audited) only at the actual provider dispatch layer.
     """
 
+    del session_context  # Dynamic context is already part of the contract query.
     contract = hypothesis.contract
-    question = (
-        str(contract.verification_question or "").strip()
-        if contract is not None
-        else ""
-    )
-    seed = str(hypothesis.verification_query or "").strip()
-    target_region_query = False
-    scope_values: list[str] = []
-    if contract is not None:
-        scope = contract.required_scope
-        for field in (
-            "region",
-            "professional_field",
-            "education_level",
-            "institution_type",
-            "document_type",
-        ):
-            value = str(getattr(scope, field, "") or "").strip()
-            if (
-                value
-                and value.casefold() != "any"
-                and not re.fullmatch(r"[A-Z][A-Z0-9_]+", value)
-                and value not in scope_values
-            ):
-                scope_values.append(value)
-    program = session_context.program_context if session_context is not None else None
-    if program is not None:
-        for value in (program.major_name, program.employment_region):
-            cleaned = str(value or "").strip()
-            if cleaned and cleaned not in scope_values:
-                scope_values.append(cleaned)
-    if program is not None and program.employment_region:
-        expected_region = str(program.employment_region).strip()
-        expected_stem = re.sub(r"(?:省|市|区|县)$", "", expected_region)
-        observed_regions = {
-            match.group(1).strip()
-            for match in _PROGRAM_REGION_CONTEXT_RE.finditer(
-                hypothesis.source_claim or hypothesis.text
-            )
-        }
-        if any(
-            re.sub(r"(?:省|市|区|县)$", "", value) != expected_stem
-            for value in observed_regions
-        ):
-            target_region_query = True
-            major = str(program.major_name or "当前专业").strip()
-            if not (
-                question
-                and expected_region in question
-                and major in question
-                and len(question) <= 210
-            ):
-                question = (
-                    f"{expected_region}人工智能产业的现行政策、规划或权威岗位资料明确支持"
-                    f"哪些应用领域、产业场景和技术能力，可用于修订{major}人才培养方案？"
-                )
-    measures = list(
-        dict.fromkeys(
-            re.findall(
-                r"\d+(?:\.\d+)?\s*(?:%|学分|学时|课时|小时|周|月|年|人|次)",
-                hypothesis.source_claim or hypothesis.text,
-                re.I,
-            )
-        )
-    )
-    target_facts = (
-        list(contract.target_fact_atoms)
-        if contract is not None
-        else []
-    )
-    target = re.sub(
-        r"\s+",
-        " ",
-        re.sub(r"<[^>]+>", " ", target_facts[0] if target_facts else ""),
-    ).strip(" ，,；;。")
-    generic_question = bool(
-        re.match(r"^(?:现行)?权威资料对以下原文主张", question)
-        or "是否包括像" in question
-        or (len(question) > 150 and not target_region_query)
-    )
-    if (not question or generic_question) and target:
-        clauses = [
-            value.strip()
-            for value in re.split(r"[。；;]", target)
-            if value.strip()
-        ]
-        measured = [
-            value
-            for value in clauses
-            if re.search(r"\d|不少于|不低于|至少|以上|以下|应|须|不得", value)
-        ]
-        selected = list(dict.fromkeys([*clauses[:2], *measured]))[:4]
-        compact_target = "；".join(selected)[:220] or target[:220]
-        question = f"现行权威政策、标准或官方资料如何规定：{compact_target}？"
-    else:
-        compact_target = target[:220]
-    if not question:
-        question = seed or str(hypothesis.verification_query or hypothesis.text).strip()
-    # The natural-language verification question is the provider contract.
-    # Do not append the old keyword-plan string: that reintroduced enum tokens
-    # and paragraph fragments after the handoff had been fixed.
-    details = " ".join([*scope_values, *measures]).strip()
-    topic_text = " ".join(
-        [hypothesis.source_claim, target, question]
-    )
-    if re.search(r"(?:教师|课程|教材|实训|人才培养|专业带头人|学分|学时)", topic_text):
-        role = next(
-            (
-                value
-                for value in (
-                    "兼职教师",
-                    "专任教师",
-                    "专业带头人",
-                    "教材选用",
-                    "校外实训基地",
-                )
-                if value in topic_text
-            ),
-            "",
-        )
-        if role and role not in question:
-            question = (
-                f"职业院校{role}的现行要求如何规定："
-                f"{compact_target or target[:180]}？"
-            )
-        provider_context = (
-            "检索范围优先为职业教育主管部门现行管理办法、专业教学标准或官方文件。"
-        )
-    elif re.search(r"(?:模型|服务器|数据集|OPC|工业数据|人工智能|算法)", topic_text, re.I):
-        provider_context = (
-            "检索范围优先为国家职业标准、行业标准或官方技术文档。"
-        )
-    else:
-        provider_context = "检索范围优先为主管部门或权威机构的现行公开资料。"
-    query = question.rstrip("。！？? ") + "？" + provider_context
-    if details:
-        query += f" 核验范围与检索线索：{details}。"
-    query += " 请直接返回可核验事实和权威来源，不要反问。"
-    return re.sub(r"\s+", " ", query).strip()[:420]
+    candidates = [
+        contract.search_query if contract is not None else "",
+        hypothesis.verification_query,
+        contract.verification_question if contract is not None else "",
+        hypothesis.text,
+    ]
+    return next((str(value).strip() for value in candidates if str(value).strip()), "")
 
 
 def build_search_agent_payload(
@@ -1136,6 +1064,21 @@ def build_search_agent_payload(
             existing_reverse_ids.add(hypothesis.hypothesis_id)
         if not forward_items and not reverse_items:
             continue
+        # Preserve the exact Hypothesis (假说) -> query handoff in the internal
+        # request.  Search providers may normalize or expand a query later,
+        # but the original verification question must remain auditable and
+        # must never be reconstructed from paragraph text.
+        hypothesis_items = [
+            {
+                "item_id": item.item_id,
+                "paragraph_id": record.paragraph_id,
+                "target_text": item.target_text,
+                "retrieval_query": item.retrieval_query or "",
+                "relation_to_original": item.relation_to_original,
+                "required_slots": list(item.required_slots),
+            }
+            for item in reverse_items
+        ]
         context_path = [
             {
                 "level": 1,
@@ -1151,7 +1094,7 @@ def build_search_agent_payload(
                 not has_external_hypotheses
                 or argument_id in external_argument_ids
             )
-        ][:3]
+        ]
         payloads.append(
             SearchAgentInputState(
                 request_id=request_id,
@@ -1162,6 +1105,7 @@ def build_search_agent_payload(
                     "paragraph_text": redacted_para,
                     "forward_items": forward_items,
                     "reverse_items": reverse_items,
+                    "hypothesis_items": hypothesis_items,
                     "argument_context": ArgumentContext(
                         argument_path=context_path,
                         boundary=boundary,
@@ -1189,6 +1133,15 @@ def build_search_agent_payload(
                     else None
                 ),
                 retrieval_policy={
+                    "coverage_ledger": {
+                        "paragraph_id": record.paragraph_id,
+                        "content_unit_seen": True,
+                        "external_hypothesis_count": len(reverse_items),
+                        "external_hypothesis_ids": [item.item_id for item in reverse_items],
+                        "query_handoff_count": len(
+                            [item for item in reverse_items if item.retrieval_query]
+                        ),
+                    },
                     "query_time_range": (
                         query_time_range.model_dump(mode="json")
                         if query_time_range is not None

@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Protocol
 
+from agents.hypothesis.table_checks import TABLE_DIAGNOSTIC_GENERATION_METHOD
 from agents.retrieval.source_quality import (
     filter_web_bundle_sources,
     source_claim_admission,
@@ -32,8 +33,8 @@ from domain import (
     Hypothesis,
     HypothesisProblemAtom,
     ParagraphJudgmentAction,
-    ParagraphJudgmentDecisionKind,
     ParagraphJudgmentDecision,
+    ParagraphJudgmentDecisionKind,
     ParagraphJudgmentDiagnosis,
     ParagraphJudgmentItemDecision,
     ParagraphJudgmentItemOrigin,
@@ -55,8 +56,15 @@ from domain import (
     TimeRange,
 )
 
-
 _logger = logging.getLogger(__name__)
+
+
+def _is_table_non_executable_diagnostic(item: Hypothesis) -> bool:
+    return bool(
+        item.generation_method == TABLE_DIAGNOSTIC_GENERATION_METHOD
+        and item.contract is not None
+        and "NON_EXECUTABLE_DIAGNOSTIC" in item.contract.admission_reasons
+    )
 
 
 class ParagraphJudgmentLlmClient(Protocol):
@@ -102,14 +110,32 @@ class FakeParagraphJudgmentLlmClient:
                 session_context,
                 query_time_range,
             )
+        actionable_internal = [
+            item
+            for item in internal_claims
+            if not _is_table_non_executable_diagnostic(item)
+        ]
+        diagnostic_internal = [
+            item
+            for item in internal_claims
+            if _is_table_non_executable_diagnostic(item)
+        ]
         rewrite_type = (
             ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
-            if internal_claims
+            if actionable_internal
             else None
         )
-        title = "段落内容保持完整" if rewrite_type is None else "段落问题需要处理"
+        title = (
+            "表格存在待人工核对项"
+            if diagnostic_internal and rewrite_type is None
+            else "段落内容保持完整"
+            if rewrite_type is None
+            else "段落问题需要处理"
+        )
         content = (
-            "本段主题、事实边界和表达关系清楚，与当前方案上下文一致，无需改写。"
+            "；".join(item.text for item in diagnostic_internal)
+            if diagnostic_internal and rewrite_type is None
+            else "本段主题、事实边界和表达关系清楚，与当前方案上下文一致，无需改写。"
             if rewrite_type is None
             else "本段存在上游已定位的内部问题，需要按所选动作局部处理并保留其余内容。"
         )
@@ -117,19 +143,31 @@ class FakeParagraphJudgmentLlmClient:
             f"I{index}": item.hypothesis_id
             for index, item in enumerate(internal_claims, start=1)
         }
-        item_decisions = [
-            ParagraphJudgmentItemDecision(
-                item_ref=f"I{index}",
-                origin=ParagraphJudgmentItemOrigin.INTERNAL_ISSUE,
-                outcome=EvidenceOutcome.CONFIRMED,
-                action=ParagraphJudgmentAction(
-                    type=RewriteActionType.RESTRUCTURE_SENTENCE,
-                    target_text=item.source_claim or paragraph.original_content,
-                    instruction=item.text,
-                ),
+        item_decisions = []
+        for index, item in enumerate(internal_claims, start=1):
+            diagnostic_only = _is_table_non_executable_diagnostic(item)
+            item_decisions.append(
+                ParagraphJudgmentItemDecision(
+                    item_ref=f"I{index}",
+                    origin=ParagraphJudgmentItemOrigin.INTERNAL_ISSUE,
+                    outcome=(
+                        EvidenceOutcome.INCONCLUSIVE
+                        if diagnostic_only
+                        else EvidenceOutcome.CONFIRMED
+                    ),
+                    action=(
+                        None
+                        if diagnostic_only
+                        else ParagraphJudgmentAction(
+                            type=RewriteActionType.RESTRUCTURE_SENTENCE,
+                            target_text=(
+                                item.source_claim or paragraph.original_content
+                            ),
+                            instruction=item.text,
+                        )
+                    ),
+                )
             )
-            for index, item in enumerate(internal_claims, start=1)
-        ]
         decision_kind = (
             ParagraphJudgmentDecisionKind.REWRITE
             if rewrite_type is not None
@@ -455,7 +493,7 @@ def _paragraph_elements(paragraph: ParagraphRecord) -> list[str]:
         rows = [row for row in paragraph.original_content.splitlines() if "|" in row]
         values = [
             complete_unit(value)
-            for row in rows[:3]
+            for row in rows
             for value in row.strip(" |").split("|")
             if value.strip() and not re.fullmatch(r"[-: ]+", value)
         ]
@@ -2163,22 +2201,9 @@ def _internal_actions(
                 f"按前述分项合计，将段末总学分由{stated_total:g}修正为{expected_total}学分",
             )
 
-    def repeated_unit() -> str:
-        units = [
-            value.strip(" \t\r\n。；;，,")
-            for value in re.split(r"[\n；;，,]", original)
-            if value.strip(" \t\r\n。；;，,")
-        ]
-        return next(
-            (
-                unit
-                for unit in units
-                if len(unit) >= 2 and original.count(unit) > 1
-            ),
-            "",
-        )
-
     for index, claim in enumerate(claims):
+        if _is_table_non_executable_diagnostic(claim):
+            continue
         target = (claim.source_claim or "").strip()
         if not target or target not in original:
             continue
@@ -2205,7 +2230,17 @@ def _internal_actions(
             action_type = RewriteActionType.RESOLVE_INTERNAL_CONFLICT
             expected = claim.supported_action or "消除可确定的文内计算冲突"
         elif "重复" in instruction:
-            duplicate_target = target if original.count(target) > 1 else repeated_unit()
+            # A model allegation is not deterministic proof.  Reuse the same
+            # structural verifier as Hypothesis Admission so a recurring term
+            # in different semantic roles cannot become a deletion Action.
+            from agents.hypothesis.admission import deterministic_duplicate_target
+
+            proven_duplicate = deterministic_duplicate_target(original)
+            duplicate_target = (
+                target
+                if proven_duplicate and original.count(target) > 1
+                else proven_duplicate
+            )
             if duplicate_target:
                 action_type = RewriteActionType.REMOVE_DUPLICATION
                 target = duplicate_target
@@ -2816,6 +2851,47 @@ def _complete_sentence_anchor(original: str, anchor: str) -> str:
     return expanded
 
 
+def _action_target_occurrences(
+    actions: list[RewriteActionContract],
+    items: list[Hypothesis],
+) -> dict[str, int]:
+    """Carry parser-proven target occurrences into the executable plan.
+
+    ``RewriteActionContract`` intentionally keeps the public Action shape
+    compact, while Hypothesis already owns parser-proven row/cell coordinates.
+    Join them by ``origin_task_id`` so a repeated short value or identical HTML
+    row can never silently collapse to the first textual occurrence.
+    """
+
+    item_by_id = {item.hypothesis_id: item for item in items}
+    occurrences: dict[str, int] = {}
+    for action in actions:
+        item = item_by_id.get(action.origin_task_id)
+        if item is None or item.contract is None:
+            continue
+        target = action.target_text.strip()
+        matching = {
+            span.occurrence
+            for span in item.contract.target_spans
+            if span.anchor_text.strip() == target
+        }
+        if len(matching) == 1:
+            occurrences[action.action_id] = next(iter(matching))
+    return occurrences
+
+
+def _nth_occurrence_start(text: str, anchor: str, occurrence: int) -> int:
+    """Return the start of one 1-based exact occurrence, or ``-1``."""
+
+    cursor = 0
+    for _ in range(max(1, occurrence)):
+        start = text.find(anchor, cursor)
+        if start < 0:
+            return -1
+        cursor = start + len(anchor)
+    return start
+
+
 def _semantic_contract_for_decision(
     paragraph: ParagraphRecord,
     *,
@@ -2823,6 +2899,7 @@ def _semantic_contract_for_decision(
     actions: list[RewriteActionContract],
     evidence_claims: list[EvidenceClaim],
     task_outcomes: dict[str, EvidenceOutcome],
+    action_target_occurrences: dict[str, int] | None = None,
 ) -> SemanticRevisionContract | None:
     """Compile Judgment output into the only executable production contract."""
 
@@ -2830,7 +2907,8 @@ def _semantic_contract_for_decision(
     if not ordered:
         return None
     claim_by_id = {claim.claim_id: claim for claim in evidence_claims}
-    span_by_anchor: dict[str, SemanticTargetSpan] = {}
+    occurrence_by_action = dict(action_target_occurrences or {})
+    span_by_anchor: dict[tuple[str, int], SemanticTargetSpan] = {}
     action_span: dict[str, str] = {}
     for action in ordered:
         anchor = _local_target_anchor(
@@ -2846,10 +2924,30 @@ def _semantic_contract_for_decision(
             anchor = _complete_sentence_anchor(paragraph.original_content, anchor)
         if not anchor or anchor not in paragraph.original_content:
             continue
-        occurrence = paragraph.original_content[: paragraph.original_content.find(anchor)].count(anchor) + 1
-        span = span_by_anchor.get(anchor)
-        if span is None:
+        declared_occurrence = (
+            occurrence_by_action.get(action.action_id)
+            if anchor == action.target_text.strip()
+            else None
+        )
+        if declared_occurrence is not None:
+            occurrence = max(1, declared_occurrence)
+            start = _nth_occurrence_start(
+                paragraph.original_content,
+                anchor,
+                occurrence,
+            )
+        else:
+            # Non-table legacy/prose Actions do not carry parser coordinates.
+            # Retain their established first-occurrence semantics. Table
+            # Actions always enter through ``declared_occurrence`` above, so a
+            # repeated short cell or duplicate row cannot use this fallback.
+            occurrence = 1
             start = paragraph.original_content.find(anchor)
+        if start < 0:
+            continue
+        span_key = (anchor, occurrence)
+        span = span_by_anchor.get(span_key)
+        if span is None:
             span = SemanticTargetSpan(
                 span_id=f"span-{paragraph.paragraph_id}-{len(span_by_anchor)}",
                 anchor=anchor,
@@ -2860,7 +2958,7 @@ def _semantic_contract_for_decision(
                 ],
                 action_ids=[],
             )
-            span_by_anchor[anchor] = span
+            span_by_anchor[span_key] = span
         span.action_ids.append(action.action_id)
         action_span[action.action_id] = span.span_id
 
@@ -2990,10 +3088,14 @@ def _semantic_contract_for_decision(
                     predicate_type=SemanticPredicateType.MINIMUM_MATERIALITY,
                     action_id=action.action_id,
                     span_id=span_id,
-                    old_text=span_by_anchor.get(
-                        next((key for key, value in span_by_anchor.items() if value.span_id == span_id), ""),
-                        SemanticTargetSpan(span_id="missing", anchor="", action_ids=[]),
-                    ).anchor,
+                    old_text=next(
+                        (
+                            value.anchor
+                            for value in span_by_anchor.values()
+                            if value.span_id == span_id
+                        ),
+                        "",
+                    ),
                 )
             )
         materializable_claim_ids: list[str] = []
@@ -3892,7 +3994,7 @@ def _legacy_judge_paragraphs_non_authoritative(
             if all_external_actions:
                 if used_claims and normalized_source_ids:
                     used_claim_text = "；".join(
-                        claim.claim_text[:120] for claim in used_claims[:3]
+                        claim.claim_text[:120] for claim in used_claims
                     )
                     revision_basis = (
                         "仅依据授权 Action 实际选中的准入 Claim："
@@ -3953,6 +4055,10 @@ def _legacy_judge_paragraphs_non_authoritative(
             actions=actions,
             evidence_claims=evidence_claims,
             task_outcomes=task_outcomes,
+            action_target_occurrences=_action_target_occurrences(
+                actions,
+                [*claims, *tasks],
+            ),
         )
         rewrite_required = bool(rewrite_required and semantic_contract is not None)
         return decision.model_copy(
@@ -4149,6 +4255,11 @@ def _compile_llm_judgment(
         if bundle.verified_packet is not None
         for claim in bundle.verified_packet.claims
     }
+    diagnostic_item_ids = {
+        item.hypothesis_id
+        for item in internal_items
+        if _is_table_non_executable_diagnostic(item)
+    }
     actions: list[RewriteActionContract] = []
     external_task_outcomes: dict[str, EvidenceOutcome] = {}
     used_claim_ids: list[str] = []
@@ -4163,6 +4274,10 @@ def _compile_llm_judgment(
             raise ValueError(f"unknown Judgment item_ref: {item.item_ref}")
         if item.origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE:
             external_task_outcomes[origin_item_id] = item.outcome
+        if origin_item_id in diagnostic_item_ids and item.action is not None:
+            raise ValueError(
+                "NON_EXECUTABLE table diagnostic cannot carry a Judgment Action"
+            )
         if item.action is None:
             continue
         if (
@@ -4256,6 +4371,10 @@ def _compile_llm_judgment(
             actions=actions,
             evidence_claims=selected_claims,
             task_outcomes=external_task_outcomes,
+            action_target_occurrences=_action_target_occurrences(
+                actions,
+                [*internal_items, *external_items],
+            ),
         )
         if semantic_contract is None:
             raise ValueError("REWRITE Judgment did not compile to an executable contract")
@@ -4276,6 +4395,12 @@ def _compile_llm_judgment(
             "external_task_drop_count": len(
                 {item.hypothesis_id for item in external_items}
                 - set(external_task_outcomes)
+            ),
+            "table_non_executable_diagnostic_count": len(
+                diagnostic_item_ids
+            ),
+            "non_executable_internal_claim_ids": sorted(
+                diagnostic_item_ids
             ),
             "rewrite_action_ids": [action.action_id for action in actions],
         }
@@ -4379,6 +4504,12 @@ def _judge_paragraphs_llm_authority(
 
         if not items:
             return None
+        diagnostic_items = [
+            item for item in items if _is_table_non_executable_diagnostic(item)
+        ]
+        actionable_items = [
+            item for item in items if not _is_table_non_executable_diagnostic(item)
+        ]
         allowed_atoms = {
             HypothesisProblemAtom.EXACT_TYPO,
             HypothesisProblemAtom.EXACT_DUPLICATION,
@@ -4393,11 +4524,19 @@ def _judge_paragraphs_llm_authority(
             not in item.contract.admission_reasons
             or not item.contract.problem_atoms
             or not set(item.contract.problem_atoms).issubset(allowed_atoms)
-            for item in items
+            for item in actionable_items
         ):
             return None
-        actions = _internal_actions(paragraph, items)
-        if not actions:
+        if any(
+            item.contract is None
+            or item.contract.problem_atoms
+            or "NON_EXECUTABLE_DIAGNOSTIC"
+            not in item.contract.admission_reasons
+            for item in diagnostic_items
+        ):
+            return None
+        actions = _internal_actions(paragraph, actionable_items)
+        if actionable_items and not actions:
             return None
 
         def item_for_action(
@@ -4421,7 +4560,7 @@ def _judge_paragraphs_llm_authority(
             return next(
                 (
                     item
-                    for item in items
+                    for item in actionable_items
                     if item.hypothesis_id not in covered_ids
                     if item.contract is not None
                     and any(atom in item.contract.problem_atoms for atom in preferred)
@@ -4439,50 +4578,98 @@ def _judge_paragraphs_llm_authority(
             owned_actions.append(
                 action.model_copy(update={"origin_task_id": owner.hypothesis_id})
             )
-        if covered_ids != {item.hypothesis_id for item in items}:
+        if covered_ids != {item.hypothesis_id for item in actionable_items}:
             return None
 
         changes = "；".join(action.expected_change for action in owned_actions)
+        diagnostic_notes = list(
+            dict.fromkeys(item.text.strip() for item in diagnostic_items if item.text.strip())
+        )
+        diagnostic_text = "；".join(diagnostic_notes)
+        has_rewrite = bool(owned_actions)
+        if has_rewrite:
+            diagnosis_content = f"依据当前段落可直接确认：{changes}。"
+            if diagnostic_text:
+                diagnosis_content = (
+                    f"{diagnosis_content} 另有非执行型人工核对项："
+                    f"{diagnostic_text}"
+                )
+            diagnosis_title = "原文内部存在可直接核验的问题"
+        else:
+            diagnosis_title = "表格存在待人工核对项（未自动改写）"
+            diagnosis_content = diagnostic_text
         diagnosis = ParagraphJudgmentDiagnosis(
-            title="原文内部存在可直接核验的问题",
-            content=f"依据当前段落可直接确认：{changes}。",
+            title=diagnosis_title,
+            content=diagnosis_content,
         )
         item_ref_by_id = {
             item.hypothesis_id: f"I{index}"
             for index, item in enumerate(items, start=1)
         }
-        decision = ParagraphJudgmentDecision(
-            paragraph_id=paragraph.paragraph_id,
-            decision=ParagraphJudgmentDecisionKind.REWRITE,
-            diagnosis=diagnosis,
-            item_decisions=[
+        action_by_owner = {
+            action.origin_task_id: action for action in owned_actions
+        }
+        item_decisions = []
+        for item in items:
+            action = action_by_owner.get(item.hypothesis_id)
+            item_decisions.append(
                 ParagraphJudgmentItemDecision(
-                    item_ref=item_ref_by_id[action.origin_task_id],
+                    item_ref=item_ref_by_id[item.hypothesis_id],
                     origin=ParagraphJudgmentItemOrigin.INTERNAL_ISSUE,
-                    outcome=EvidenceOutcome.CONFIRMED,
-                    action=ParagraphJudgmentAction(
-                        type=action.action_type,
-                        target_text=action.target_text,
-                        instruction=action.expected_change,
+                    outcome=(
+                        EvidenceOutcome.CONFIRMED
+                        if action is not None
+                        else EvidenceOutcome.INCONCLUSIVE
+                    ),
+                    action=(
+                        ParagraphJudgmentAction(
+                            type=action.action_type,
+                            target_text=action.target_text,
+                            instruction=action.expected_change,
+                        )
+                        if action is not None
+                        else None
                     ),
                 )
-                for action in owned_actions
-            ],
-            rewrite_plan=ParagraphJudgmentRewritePlan(
-                reason=changes,
-                basis="依据原文内部可复核的文字、重复项或计算关系完成修订。",
-                must_preserve=[],
-                forbidden_changes=["新增原文没有的事实", "改变课程属性或规范强度"],
+            )
+        internal_basis = (
+            "依据原文内部可复核的文字、重复项或计算关系完成修订。"
+        )
+        decision = ParagraphJudgmentDecision(
+            paragraph_id=paragraph.paragraph_id,
+            decision=(
+                ParagraphJudgmentDecisionKind.REWRITE
+                if has_rewrite
+                else ParagraphJudgmentDecisionKind.KEEP
             ),
-            rewrite_required=True,
-            rewrite_type=ParagraphJudgmentRewriteType.EDITORIAL_REWRITE,
+            diagnosis=diagnosis,
+            item_decisions=item_decisions,
+            rewrite_plan=(
+                ParagraphJudgmentRewritePlan(
+                    reason=changes,
+                    basis=internal_basis,
+                    must_preserve=[],
+                    forbidden_changes=[
+                        "新增原文没有的事实",
+                        "改变课程属性或规范强度",
+                    ],
+                )
+                if has_rewrite
+                else None
+            ),
+            rewrite_required=has_rewrite,
+            rewrite_type=(
+                ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+                if has_rewrite
+                else None
+            ),
             diagnosis_title=diagnosis.title,
             diagnosis_content=diagnosis.content,
-            revision_reason_plan=changes,
-            revision_basis="依据原文内部可复核的文字、重复项或计算关系完成修订。",
+            revision_reason_plan=changes if has_rewrite else "",
+            revision_basis=internal_basis if has_rewrite else "",
             reason=diagnosis.content,
-            basis="依据原文内部可复核的文字、重复项或计算关系完成修订。",
-            rewrite_instruction=changes,
+            basis=(internal_basis if has_rewrite else "源表信息不足以确定唯一修订值。"),
+            rewrite_instruction=changes if has_rewrite else "",
             internal_claim_ids=[item.hypothesis_id for item in items],
             actions=owned_actions,
             metadata={
@@ -4490,17 +4677,29 @@ def _judge_paragraphs_llm_authority(
                 "judgment_provider": "DETERMINISTIC_INTERNAL_MAP",
                 "deterministic_internal_contract": True,
                 "judgment_contract_rejected": False,
+                "table_non_executable_diagnostic_count": len(
+                    diagnostic_items
+                ),
+                "non_executable_internal_claim_ids": [
+                    item.hypothesis_id for item in diagnostic_items
+                ],
                 "item_ref_map": {
                     ref: item_id for item_id, ref in item_ref_by_id.items()
                 },
             },
         )
+        if not has_rewrite:
+            return decision
         contract = _semantic_contract_for_decision(
             paragraph,
             decision=decision,
             actions=owned_actions,
             evidence_claims=[],
             task_outcomes={},
+            action_target_occurrences=_action_target_occurrences(
+                owned_actions,
+                items,
+            ),
         )
         if contract is None:
             return None

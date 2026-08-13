@@ -55,6 +55,7 @@ from domain import (
     Argument,
     EvidenceDecision,
     Hypothesis,
+    HypothesisCoverageEntry,
     ParagraphJudgmentDecision,
     ParagraphRecord,
     ProgramContext,
@@ -185,6 +186,8 @@ class PipelineState(TypedDict, total=False):
     structured_snapshots: list[dict[str, object]]
     judgment_decisions: Annotated[dict[str, ParagraphJudgmentDecision], _merge_dict]
     hypothesis_generation_diagnostics: Annotated[dict[str, Any], _merge_dict]
+    hypothesis_coverage_ledger: list[HypothesisCoverageEntry]
+    parse_diagnostics: Annotated[dict[str, Any], _merge_dict]
     retrieval_diagnostics: Annotated[dict[str, Any], _merge_dict]
     timings_ms: Annotated[dict[str, Any], _merge_dict]
     rewrite_eligibilities: list[RewriteEligibility]

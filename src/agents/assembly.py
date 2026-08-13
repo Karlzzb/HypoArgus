@@ -55,7 +55,11 @@ from agents.judgment import (
     apply_evidence_decisions,
     judge_paragraphs,
 )
-from agents.parser import ArgumentLocationError, LlmClient
+from agents.parser import (
+    ArgumentLocationError,
+    LlmClient,
+    build_deterministic_paragraph_list,
+)
 from agents.parser import parse as parse_fn
 from agents.parser.contract import ParseOutput
 from agents.rewrite import rewrite_paragraphs
@@ -84,8 +88,8 @@ from domain import (
     EvidenceVerdict,
     Hypothesis,
     HypothesisAdmissionStatus,
-    HypothesisVerificationRoute,
     HypothesisOrigin,
+    HypothesisVerificationRoute,
     ParagraphJudgmentDecision,
     ParagraphJudgmentDecisionKind,
     ParagraphJudgmentRewriteType,
@@ -99,6 +103,7 @@ from domain import (
 )
 from infra.retrieval import Source
 from original_paragraphs import OriginalParagraphs
+from runtime.parse_cache import ParseCache
 from status_machine import mark_argument_error
 from tree_invariants import TreeInvariantError
 
@@ -700,7 +705,7 @@ def _guarded(
 
 def _parse_partition_node(agents: Agents) -> NodeFn:
     def parse_partition_node(state: PipelineState) -> dict[str, object]:
-        """Create and verify the immutable source-paragraph table only."""
+        """Create the immutable source table and deterministic layout skeleton."""
 
         started = perf_counter()
         original_doc: bytes = state["original_doc"]
@@ -710,9 +715,11 @@ def _parse_partition_node(agents: Agents) -> NodeFn:
             original_paragraphs.get(pid) for pid in original_paragraphs.paragraph_ids()
         )
         assert rebuilt == original_doc, "分区不变式自检失败：拼接 ≠ 原始输入"
+        paragraph_list = build_deterministic_paragraph_list(original_paragraphs)
 
         return {
             "original_paragraphs": original_paragraphs,
+            "paragraph_list": paragraph_list,
             "timings_ms": {"partition_ms": int((perf_counter() - started) * 1000)},
         }
 
@@ -724,14 +731,69 @@ def _parse_tree_node(agents: Agents) -> NodeFn:
 
     def parse_tree_node(state: PipelineState) -> dict[str, object]:
         started = perf_counter()
+        original_doc = bytes(state.get("original_doc") or b"")
+        cache = ParseCache()
+        source_skeleton = [
+            record.model_copy(deep=True) for record in state.get("paragraph_list", [])
+        ]
+        if not source_skeleton:
+            source_skeleton = build_deterministic_paragraph_list(
+                state["original_paragraphs"]
+            )
+
+        def build() -> dict[str, object]:
+            if original_doc:
+                cached = cache.load_snapshot(original_doc, filename="pipeline.md")
+                if cached is not None:
+                    parsed = _merge_parse_output_with_source_skeleton(
+                        ParseOutput.model_validate(cached["parse_output"]),
+                        source_skeleton,
+                    )
+                    patch = _parse_output_patch(parsed)
+                    patch["parse_tree_cache_hit"] = True
+                    patch["parse_tree_cache_key"] = cache.snapshot_key(
+                        original_doc, filename="pipeline.md"
+                    )
+                    return patch
+            parsed = _merge_parse_output_with_source_skeleton(
+                agents.parse(state["original_paragraphs"]),
+                source_skeleton,
+            )
+            if original_doc:
+                cache.store_snapshot(
+                    original_doc,
+                    filename="pipeline.md",
+                    parse_output=parsed.model_dump(mode="json"),
+                )
+            patch = _parse_output_patch(parsed)
+            patch["parse_tree_cache_hit"] = False
+            if original_doc:
+                patch["parse_tree_cache_key"] = cache.snapshot_key(
+                    original_doc, filename="pipeline.md"
+                )
+            return patch
+
         patch = _guarded(
             "parse_tree",
-            lambda: _parse_output_patch(agents.parse(state["original_paragraphs"])),
-            lambda: _parse_output_patch(ParseOutput()),
+            build,
+            lambda: {
+                **_parse_output_patch(ParseOutput(paragraph_list=source_skeleton)),
+                "parse_tree_cache_hit": False,
+            },
         )
         timings = dict(state.get("timings_ms", {}))
         timings["parse_tree_ms"] = int((perf_counter() - started) * 1000)
-        return {**patch, "timings_ms": timings}
+        cache_hit = bool(patch.pop("parse_tree_cache_hit", False))
+        cache_key = patch.pop("parse_tree_cache_key", None)
+        diagnostics = dict(state.get("parse_diagnostics", {}))
+        diagnostics.update(
+            {
+                "parse_tree_cache_hit": cache_hit,
+                "parse_tree_cache_key": cache_key,
+                "parse_tree_source": "cache" if cache_hit else "llm",
+            }
+        )
+        return {**patch, "parse_diagnostics": diagnostics, "timings_ms": timings}
 
     return parse_tree_node
 
@@ -806,6 +868,40 @@ def _parse_output_patch(out: ParseOutput) -> dict[str, object]:
         "query_time_range": out.query_time_range,
         "paragraph_list": out.paragraph_list,
     }
+
+
+def _merge_parse_output_with_source_skeleton(
+    out: ParseOutput,
+    source_skeleton: list[ParagraphRecord],
+) -> ParseOutput:
+    """Merge model-owned Parse fields into the deterministic source skeleton.
+
+    Parse may add only summaries and argument ownership.  Immutable text,
+    paragraph roles and recovered table grids are always retained from the
+    post-partition skeleton, including when a model or cached result omits a
+    paragraph.
+    """
+
+    parsed_by_id = {record.paragraph_id: record for record in out.paragraph_list}
+    paragraph_list: list[ParagraphRecord] = []
+    for source in source_skeleton:
+        parsed = parsed_by_id.get(source.paragraph_id)
+        paragraph_list.append(
+            source.model_copy(
+                deep=True,
+                update={
+                    "summary": parsed.summary if parsed is not None else "",
+                    "argument_tree_ids": (
+                        list(parsed.argument_tree_ids) if parsed is not None else []
+                    ),
+                },
+            )
+        )
+    return ParseOutput(
+        argument_tree=[argument.model_copy(deep=True) for argument in out.argument_tree],
+        query_time_range=out.query_time_range.model_copy(deep=True),
+        paragraph_list=paragraph_list,
+    )
 
 
 def _hitl1_outcome_patch(outcome: Hitl1Outcome) -> dict[str, object]:
@@ -1174,6 +1270,7 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
                 }
             return {
                 "hypotheses": outcome.hypotheses,
+                "hypothesis_coverage_ledger": outcome.coverage_ledger,
                 "hypothesis_generation_diagnostics": outcome.diagnostics,
             }
 
@@ -1182,6 +1279,7 @@ def _hypothesis_propose_node(agents: Agents) -> NodeFn:
             body,
             lambda: {
                 "hypotheses": {},
+                "hypothesis_coverage_ledger": [],
                 "hypothesis_generation_diagnostics": {
                     "generated_external_hypothesis_count": 0,
                     "errors": ["HYPOTHESIS_STAGE_FAILED"],
@@ -1489,10 +1587,35 @@ def _parallel_retrieval_node(agents: Agents) -> NodeFn:
                 raise RetrievalFlowError(
                     f"parallel_retrieval failed: {type(exc).__name__}: {exc}"
                 ) from exc
+            retrieval_diagnostics = outcome.diagnostics.model_dump(mode="json")
+            expected_task_ids = {
+                task.hypothesis_id
+                for tasks in external_tasks.values()
+                for task in tasks
+            }
+            dispatch_task_ids = {
+                str(row.get("task_id") or row.get("item_id") or "")
+                for row in retrieval_diagnostics.get("query_handoff_ledger") or []
+                if isinstance(row, dict)
+            }
+            retrieval_outcome_task_ids = {
+                str(row.get("task_id") or row.get("item_id") or "")
+                for row in retrieval_diagnostics.get(
+                    "external_task_retrieval_outcomes"
+                )
+                or []
+                if isinstance(row, dict)
+            }
+            terminal_no_candidate_signal = bool(
+                expected_task_ids
+                and expected_task_ids.issubset(dispatch_task_ids)
+                and expected_task_ids.issubset(retrieval_outcome_task_ids)
+            )
             has_retrieval_signal = bool(
                 outcome.ai_search_bundles
                 or outcome.citations
                 or outcome.diagnostics.structured_snapshots
+                or terminal_no_candidate_signal
             )
             if external_tasks and not has_retrieval_signal:
                 raise RetrievalFlowError(
@@ -1945,6 +2068,17 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
             for rows in state.get("external_search_tasks", {}).values()
             for item in rows
         }
+        non_executable_internal_ids = {
+            str(item_id)
+            for decision in decisions.values()
+            for item_id in (
+                decision.metadata.get("non_executable_internal_claim_ids") or []
+            )
+            if item_id
+        }
+        actionable_internal_ids = (
+            expected_internal_ids - non_executable_internal_ids
+        )
         represented_item_ids = {
             str(item_id)
             for decision in decisions.values()
@@ -1999,10 +2133,39 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                     rejected_judgments
                 ),
                 "judgment_contract_rejections": rejected_judgments,
-                "actionable_internal_item_count": len(expected_internal_ids),
+                "actionable_internal_item_count": len(actionable_internal_ids),
+                "non_executable_internal_diagnostic_count": len(
+                    non_executable_internal_ids
+                ),
                 "actionable_external_item_count": len(expected_external_ids),
                 "external_task_outcome_count": len(external_outcome_ids),
                 "external_task_action_count": len(external_action_ids),
+                "evidence_bundle_count": len(
+                    state.get("ai_search_bundles", {})
+                ),
+                "evidence_bundle_source_count": sum(
+                    len(bundle.sources)
+                    for bundle in state.get("ai_search_bundles", {}).values()
+                ),
+                "evidence_bundle_unique_url_count": len(
+                    {
+                        str(source.url or "").strip()
+                        for bundle in state.get("ai_search_bundles", {}).values()
+                        for source in bundle.sources
+                        if str(source.url or "").strip()
+                    }
+                ),
+                "verified_claim_count_visible_to_judgment": sum(
+                    len(bundle.verified_packet.claims)
+                    for bundle in state.get("ai_search_bundles", {}).values()
+                    if bundle.verified_packet is not None
+                ),
+                "hypothesis_coverage_ledger": [
+                    row.model_dump(mode="json")
+                    if hasattr(row, "model_dump")
+                    else dict(row)
+                    for row in state.get("hypothesis_coverage_ledger", [])
+                ],
                 # A task-level LLM item decision, not a Python-forced Action,
                 # is the new no-drop unit.
                 "external_task_applied_or_planned_count": len(external_outcome_ids),
@@ -2018,7 +2181,7 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                     for decision in decisions.values()
                 ),
                 "judgment_actionable_item_drop_count": len(
-                    (expected_internal_ids | expected_external_ids)
+                    (actionable_internal_ids | expected_external_ids)
                     - represented_item_ids
                 ),
                 "judgment_max_concurrency": _configured_concurrency(
@@ -2105,6 +2268,62 @@ def _rewrite_node(agents: Agents) -> NodeFn:
             elapsed_ms = int((perf_counter() - started) * 1000)
             diagnostics = dict(state.get("retrieval_diagnostics", {}))
             diagnostics.update(outcome.diagnostics)
+            hypothesis_rows = [
+                hypothesis
+                for rows in state.get("hypotheses", {}).values()
+                for hypothesis in rows
+            ]
+            paragraph_count = len(paragraph_list)
+            hypothesis_paragraph_ids = {
+                str(hypothesis.paragraph_id)
+                for hypothesis in hypothesis_rows
+                if getattr(hypothesis, "paragraph_id", None)
+            }
+            external_hypotheses = [
+                hypothesis
+                for hypothesis in hypothesis_rows
+                if hypothesis.verification_route is VerificationRoute.EXTERNAL_SEARCH
+            ]
+            internal_hypotheses = [
+                hypothesis
+                for hypothesis in hypothesis_rows
+                if hypothesis.verification_route is not VerificationRoute.EXTERNAL_SEARCH
+            ]
+            # Project the real upstream counts into the public diagnostics
+            # channel.  RewriteLoop historically overwrote these fields with
+            # zero defaults, which made a healthy Hypothesis→Search handoff
+            # appear empty in API metrics and audit reports.
+            diagnostics.update(
+                {
+                    "generated_hypothesis_count": len(hypothesis_rows),
+                    "generated_external_hypothesis_count": len(external_hypotheses),
+                    "generated_internal_hypothesis_count": len(internal_hypotheses),
+                    "generated_hypothesis_paragraph_count": len(hypothesis_paragraph_ids),
+                    "hypothesis_paragraph_coverage": (
+                        len(hypothesis_paragraph_ids) / paragraph_count
+                        if paragraph_count
+                        else 0.0
+                    ),
+                    "searched_hypothesis_count": sum(
+                        len(rows)
+                        for rows in state.get("external_search_tasks", {}).values()
+                    ),
+                    "internally_verified_hypothesis_count": sum(
+                        len(rows) for rows in state.get("internal_claims", {}).values()
+                    ),
+                    "judged_hypothesis_count": len(
+                        {
+                            task_id
+                            for decision in decisions.values()
+                            for task_id in decision.external_task_outcomes
+                        }
+                    ),
+                    "external_task_planned_count": sum(
+                        len(rows)
+                        for rows in state.get("external_search_tasks", {}).values()
+                    ),
+                }
+            )
             diagnostics.update(
                 {
                     "user_prompt_present": bool(

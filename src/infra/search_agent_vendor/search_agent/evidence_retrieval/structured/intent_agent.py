@@ -128,10 +128,13 @@ class StructuredIntentAgent:
             "task_id": task.task_id,
             "line_type": task.line_type.value,
             "target_text": task.target_text,
-            "retrieval_query": task.retrieval_query,
-            "required_slots": task.required_slots,
-            "atomic_claims": [claim.model_dump(mode="json") for claim in task.atomic_claims],
-            "source_refs": task.source_refs,
+            "retrieval_query": getattr(task, "retrieval_query", None),
+            "required_slots": list(getattr(task, "required_slots", []) or []),
+            "atomic_claims": [
+                claim.model_dump(mode="json")
+                for claim in (getattr(task, "atomic_claims", []) or [])
+            ],
+            "source_refs": list(getattr(task, "source_refs", []) or []),
         } for task in tasks]
         min_hint = (
             f"存在实质相关的已注册场景时，你必须至少调用 {min_tool_calls} 个真实场景工具；"
@@ -151,6 +154,11 @@ class StructuredIntentAgent:
             "调用 no_structured_query。"
             "企业名称只能从对应 task 的 target_text 或 retrieval_query 提取；paragraph 仅用于理解栏目，"
             "不得从同段其他表格行提取工具参数。不得生成 SQL、表名、API 地址或额外参数。\n"
+            "所有场景都按同一原则提取参数：只从对应 task 的 target_text 或 retrieval_query 取最小实体。"
+            "例如职业映射场景的 occupation_query 必须是任务中的一个职业名称或职业代码，不得传整段表格；"
+            "如果任务核验职业名称、职业编码、职业分类或职业面向关系且包含该最小实体，应选择"
+            "query_gb_esco_occupation_mapping；结构化映射只作为国标职业定义和 ESCO 映射补充，"
+            "不得宣称二者完全等同。如果任务没有该实体，则不得调用该场景。\n"
             f"paragraph_context：{paragraph_text}\n"
             f"任务：{json.dumps(task_payload, ensure_ascii=False, separators=(',', ':'))}"
         )

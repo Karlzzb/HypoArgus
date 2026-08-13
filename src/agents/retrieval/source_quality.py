@@ -93,6 +93,14 @@ _LOWER_EDUCATION_MARKERS = (
     "bachelor degree",
 )
 _OFFICIAL_DOMAIN_SUFFIXES = (".gov.cn", ".edu.cn")
+_CENTRAL_AUTHORITY_DOMAINS = (
+    "gov.cn",
+    "moe.gov.cn",
+    "mohrss.gov.cn",
+    "ndrc.gov.cn",
+    "samr.gov.cn",
+    "stats.gov.cn",
+)
 _QUESTION_ANSWER_MARKERS = (
     "查看答案",
     "点击查看答案",
@@ -103,16 +111,6 @@ _QUESTION_ANSWER_MARKERS = (
     "question and answer",
     "answer key",
 )
-_NORMATIVE_CLAIM_TYPES = frozenset(
-    {
-        ClaimType.EXTERNAL_COMPLIANCE,
-        ClaimType.NORMATIVE_REQUIREMENT,
-        ClaimType.PROGRAM_CONFIGURATION,
-        ClaimType.EXTERNAL_QUANTIFIED_CLAIM,
-    }
-)
-
-
 def _normalized(value: object) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(value or "").casefold())
 
@@ -161,17 +159,39 @@ def web_source_blacklist_reason(source: Any) -> str | None:
 
 
 def source_authority_type(source: Any) -> str:
-    """Classify source authority without treating a suffix as sufficient proof."""
+    """Classify the publisher, never an organisation merely quoted in the body."""
 
     host = _source_host(source)
-    text = _source_text(source)
+    publisher_text = " ".join(
+        _source_value(source, name)
+        for name in ("title", "site_name", "source_name", "origin")
+    ).casefold()
     if host == "gov.cn" or host.endswith(".gov.cn"):
-        return "MINISTRY" if any(x in text for x in ("教育部", "国务院", "部委")) else "LOCAL_AUTHORITY"
+        central_domain = host == "gov.cn" or any(
+            host == domain or host.endswith(f".{domain}")
+            for domain in _CENTRAL_AUTHORITY_DOMAINS
+            if domain != "gov.cn"
+        )
+        central_publisher = any(
+            marker in publisher_text
+            for marker in (
+                "国务院",
+                "中华人民共和国教育部",
+                "中华人民共和国人力资源和社会保障部",
+                "国家发展和改革委员会",
+                "国家市场监督管理总局",
+                "国家统计局",
+            )
+        )
+        return "MINISTRY" if central_domain or central_publisher else "LOCAL_AUTHORITY"
     if host == "edu.cn" or host.endswith(".edu.cn"):
         return "UNIVERSITY"
-    if any(marker in text for marker in ("国家标准", "行业标准", "标准化管理委员会")):
+    if any(
+        marker in publisher_text
+        for marker in ("国家标准", "行业标准", "标准化管理委员会")
+    ):
         return "STANDARD_BODY"
-    if any(marker in text for marker in ("官方文档", "技术文档", "产品文档")):
+    if any(marker in publisher_text for marker in ("官方文档", "技术文档", "产品文档")):
         return "FIRST_PARTY"
     return "OTHER"
 
@@ -181,7 +201,14 @@ def source_claim_admission(
     *,
     claim_type: ClaimType,
 ) -> tuple[EvidenceClaimAdmission, str, str]:
-    """Return claim-level write admission, authority type and stable reason."""
+    """Apply deterministic source-type gates and expose publisher authority.
+
+    Authority sufficiency for a particular claim, professional/region scope,
+    transferability and information gain are semantic Judgment concerns.  This
+    helper therefore rejects only the shared blacklist and downgrades clear
+    navigation/marketing content types; it never decides that a valid source is
+    inapplicable merely because of its publisher category.
+    """
 
     blacklist_reason = web_source_blacklist_reason(source)
     authority = source_authority_type(source)
@@ -194,7 +221,13 @@ def source_claim_admission(
     listing_page = bool(
         source_path.endswith("/")
         and not re.search(r"\.(?:pdf|docx?|xlsx?|pptx?)$", source_path)
-        and re.search(r"(?:局|厅|委|政府|门户网站|专题)$", source_title)
+        and (
+            re.search(r"(?:局|厅|委|政府|门户网站|专题)$", source_title)
+            or re.search(
+                r"(?:通知|公告|公示|政策|文件|新闻|资讯).{0,6}(?:列表|栏目)$",
+                source_title,
+            )
+        )
         and len(re.findall(r"20\d{2}(?:[-年]\d{1,2})?", text)) >= 3
     )
     if listing_page:
@@ -205,24 +238,6 @@ def source_claim_admission(
         )
     if any(marker in text for marker in ("广告", "营销", "推广", "软文")):
         return EvidenceClaimAdmission.REFERENCE_ONLY, authority, "MARKETING_OR_PROMOTIONAL"
-    if claim_type in _NORMATIVE_CLAIM_TYPES and authority not in {
-        "MINISTRY",
-        "LOCAL_AUTHORITY",
-        "UNIVERSITY",
-        "STANDARD_BODY",
-    }:
-        return (
-            EvidenceClaimAdmission.REFERENCE_ONLY,
-            authority,
-            "INSUFFICIENT_AUTHORITY_FOR_NORMATIVE_CHANGE",
-        )
-    if claim_type is ClaimType.EMPIRICAL_OUTCOME and authority == "OTHER":
-        scholarly = any(
-            marker in text
-            for marker in ("doi", "期刊", "学报", "研究院", "研究所", "论文")
-        )
-        if not scholarly:
-            return EvidenceClaimAdmission.REFERENCE_ONLY, authority, "NO_PRIMARY_ACADEMIC_SOURCE"
     return EvidenceClaimAdmission.WRITABLE, authority, "ADMITTED"
 
 
@@ -311,7 +326,12 @@ def filter_web_bundle_sources(
     paragraph: ParagraphRecord | None,
     session_context: SessionContext,
 ) -> tuple[AISearchEvidenceBundle, SourceFilterMetrics]:
-    """Filter a normalized WEB bundle before ranking or Judgment construction."""
+    """Apply deterministic source safety without deciding applicability.
+
+    Region, education level, professional field, authority sufficiency and
+    transferability are visible to Unified Judgment and are never classified
+    here.  This boundary removes only the shared hard blacklist.
+    """
 
     metrics = SourceFilterMetrics(web_source_count_before_blacklist=len(bundle.sources))
     accepted = []
@@ -329,18 +349,6 @@ def filter_web_bundle_sources(
             )
             continue
         metrics.web_source_count_after_blacklist += 1
-        applicability_reason = source_applicability_reason(
-            source,
-            paragraph=paragraph,
-            session_context=session_context,
-        )
-        if applicability_reason is not None:
-            metrics.source_applicability_rejection_count += 1
-            metrics.source_applicability_rejection_by_reason[applicability_reason] = (
-                metrics.source_applicability_rejection_by_reason.get(applicability_reason, 0)
-                + 1
-            )
-            continue
         accepted.append(source)
     metadata = {
         **bundle.metadata,
@@ -349,6 +357,7 @@ def filter_web_bundle_sources(
             "after_blacklist": metrics.web_source_count_after_blacklist,
             "blacklist_rejections": metrics.web_source_blacklist_rejection_by_reason,
             "applicability_rejections": metrics.source_applicability_rejection_by_reason,
+            "applicability_flags": [],
         },
     }
     return (

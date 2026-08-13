@@ -25,6 +25,7 @@ from domain import (
     Argument,
     ClaimType,
     Hypothesis,
+    HypothesisCoverageEntry,
     HypothesisAuthorityPolicy,
     HypothesisContract,
     HypothesisProblemAtom,
@@ -100,7 +101,10 @@ class AtomicCandidate(BaseModel):
     relation_preserved: bool = False
     keyword_only: bool = False
     verification_route: HypothesisVerificationRoute
+    selected_angle: str = ""
     verification_question: str = ""
+    expected_revision_effect: str = ""
+    routing_reason: str = ""
     required_scope: HypothesisScope = Field(default_factory=HypothesisScope)
     authority_policy: HypothesisAuthorityPolicy
     query_terms: HypothesisQueryPlan = Field(default_factory=HypothesisQueryPlan)
@@ -129,7 +133,10 @@ class HypothesisProposal(BaseModel):
     expected_policy_if_inconclusive: RewritePolicy = RewritePolicy.PRESERVE_AND_CLARIFY
     verification_route: HypothesisVerificationRoute | None = None
     problem_atoms: list[HypothesisProblemAtom] = Field(default_factory=list)
+    selected_angle: str = ""
     verification_question: str = ""
+    expected_revision_effect: str = ""
+    routing_reason: str = ""
     target_fact_atoms: list[str] = Field(default_factory=list)
     required_scope: HypothesisScope = Field(default_factory=HypothesisScope)
     forbidden_scope: list[str] = Field(default_factory=list)
@@ -370,6 +377,7 @@ class HypothesisGenerationOutcome(BaseModel):
     contracts: list[HypothesisContract] = Field(default_factory=list)
     candidate_issues: list[CandidateIssue] = Field(default_factory=list)
     atomic_candidates: list[AtomicCandidate] = Field(default_factory=list)
+    coverage_ledger: list[HypothesisCoverageEntry] = Field(default_factory=list)
     diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 

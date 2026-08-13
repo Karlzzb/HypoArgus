@@ -28,7 +28,7 @@ from ..schemas import (
 
 
 AI_SEARCH_ALLOWED_INCLUDE = (
-    "gov.cn", "政务", "edu.cn", "ac.cn", "org.cn", "mil.cn", "net.cn", "公益",
+    "gov.cn", "osta.mohrss.gov.cn", "政务", "edu.cn", "ac.cn", "org.cn", "mil.cn", "net.cn", "公益",
     "bj.cn", "sh.cn", "tj.cn", "cq.cn", "he.cn", "sx.cn", "nm.cn", "ln.cn",
     "jl.cn", "hl.cn", "js.cn", "zj.cn", "ah.cn", "fj.cn", "jx.cn", "sd.cn",
     "ha.cn", "hb.cn", "hn.cn", "gd.cn", "hi.cn", "sc.cn", "gz.cn", "yn.cn",

@@ -324,6 +324,11 @@ class ResultSummary(BaseModel):
     primary_hypothesis_count: int = 0
     safe_rewrite_attempt_count: int = 0
     rewrite_llm_call_count: int = 0
+    rewrite_plan_call_count: int = 0
+    rewrite_write_call_count: int = 0
+    rewrite_review_call_count: int = 0
+    rewrite_review_change_count: int = 0
+    rewrite_review_failure_count: int = 0
     action_executor_call_count: int = 0
     unified_rewrite_candidate_count: int = 0
     unified_rewrite_first_pass_success_count: int = 0

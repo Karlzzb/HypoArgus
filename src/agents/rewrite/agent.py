@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
+from typing import cast
 
+from pydantic import ValidationError
+
+from agents.rewrite.applier import ApplierAssertionError, apply_rewrite_map
+from agents.rewrite.map_validation import validate_rewrite_map
 from agents.rewrite_loop.contract import (
     ParagraphRewritePlan,
     RewriteActionUnit,
     RewriteLlmClient,
     RewriteMap,
+    RewriteMapEnvelope,
     RewriteMetadata,
 )
 from agents.verification.internal_arithmetic_check import render_arithmetic_error
@@ -35,18 +42,18 @@ from domain import (
 from infra.retrieval import RetrievalKind, Source
 
 _VALIDATION_REJECTION_COUNTERS = {
-    # provider-failure retries (issue #35: plan/write gate 已删除,仅保留
-    # provider 失败与空输出两类可重试原因)
+    # provider-failure retries（issue #37：write 去 LLM 化，write 侧计数器随
+    # write 重试循环一并下线；plan 侧保留 provider 失败一类）
     "PLAN_CALL_FAILED": "plan_call_failed_count",
-    "EMPTY_WRITE": "empty_write_rejection_count",
-    "WRITE_CALL_FAILED": "write_call_failed_count",
     # legacy single-call fallback
     "EMPTY_REWRITE_CANDIDATE": "empty_rewrite_candidate_rejection_count",
     "REWRITE_LLM_NOT_CONFIGURED": "rewrite_llm_not_configured_count",
     # degrade-to-KEEP outcomes (also counted by rewrite_downgraded_to_keep_count)
     "HONEST_EMPTY_KEEP": "honest_empty_keep_count",
     "PLAN_RETRY_EXHAUSTED_KEEP": "plan_retry_exhausted_keep_count",
-    "WRITE_RETRY_EXHAUSTED_KEEP": "write_retry_exhausted_keep_count",
+    # issue #37：契约/span 校验拒绝重试耗尽、applier 内联断言失败
+    "PLAN_VALIDATION_EXHAUSTED_KEEP": "plan_validation_exhausted_keep_count",
+    "APPLIER_ASSERTION_KEEP": "applier_assertion_keep_count",
     "REWRITE_DOWNGRADED_TO_KEEP": "rewrite_downgraded_to_keep_count",
 }
 # Programming errors must fail loud, not be mistaken for provider errors and
@@ -66,6 +73,9 @@ _RAW_CITATION_MARKER_RE = re.compile(
 class ParagraphRewriteOutcome:
     proposed_rewrites: dict[str, str] = field(default_factory=dict)
     rewrite_metadata: dict[str, RewriteMetadata] = field(default_factory=dict)
+    # issue #37：批准的 RewriteMap 全文（段落 → map），落 state channel 供
+    # trace 回放（含校验拒绝记录见 diagnostics.validation_rejection_samples）。
+    approved_maps: dict[str, RewriteMap] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     diagnostics: dict[str, object] = field(default_factory=dict)
 
@@ -234,15 +244,14 @@ def _rewrite_one_from_edit_points(
     session_context: SessionContext,
     llm: RewriteLlmClient | None,
     arithmetic_errors: dict[str, dict[str, str]] | None = None,
-) -> tuple[
-    str,
-    str | None,
-    RewriteMetadata | None,
-    str | None,
-    bool,
-    dict[str, object],
-]:
-    """Rewrite paragraph based on edit_points + credibility_judgments (issue #27)."""
+) -> ParagraphRewriteResult:
+    """Rewrite paragraph based on edit_points + credibility_judgments (issue #27).
+
+    Issue #37：plan→write 双 LLM 改为「plan LLM 融合 + 代码硬校验 + 确定性
+    applier」。plan 输出先过模型契约硬校验（结构化输出边界 ValidationError），
+    再过代码级 span 命中校验；两类失败均把原因回喂 plan 重试，预算耗尽降
+    KEEP。批准的 map 由 ``apply_rewrite_map`` 机械执行，write LLM 不再调用。
+    """
     paragraph_id = paragraph.paragraph_id
     edit_points = paragraph_edit_points.get(paragraph_id, [])
     judgment = credibility_judgments.get(paragraph_id) if credibility_judgments else None
@@ -260,6 +269,8 @@ def _rewrite_one_from_edit_points(
 
     called = False
     provider_error = ""
+    plan_violations: list[str] = []
+    applier_error = ""
 
     def _diag(
         *,
@@ -272,11 +283,12 @@ def _rewrite_one_from_edit_points(
             "provider_error": provider_error,
             "fallback_applied": fallback_applied,
             "approved_edit_point_count": len(approved_edit_points),
+            # issue #37 可观测性：校验拒绝记录随诊断落 trace。
+            "plan_validation_violations": list(plan_violations),
+            "applier_error": applier_error,
         }
 
-    def _downgrade(reason: str, *, called_flag: bool) -> tuple[
-        str, str | None, RewriteMetadata | None, str | None, bool, dict[str, object]
-    ]:
+    def _downgrade(reason: str, *, called_flag: bool) -> ParagraphRewriteResult:
         return (
             paragraph_id,
             None,
@@ -284,6 +296,7 @@ def _rewrite_one_from_edit_points(
             reason,
             called_flag,
             _diag(reason=reason, fallback_applied=True),
+            None,
         )
 
     if not approved_edit_points:
@@ -295,114 +308,76 @@ def _rewrite_one_from_edit_points(
     # Build sources from ai_search_bundles
     sources = _sources_for_edit_points(paragraph_id, approved_edit_points, ai_search_bundles)
 
-    # Check if LLM has plan_rewrite and write_rewrite methods
-    use_plan_write = hasattr(llm, "plan_rewrite") and hasattr(llm, "write_rewrite")
-
-    if not use_plan_write:
+    # issue #37：生产路径只需要 plan seam；write 由确定性 applier 执行。
+    if not hasattr(llm, "plan_rewrite"):
         return _downgrade("EDIT_POINT_REQUIRES_PLAN_WRITE", called_flag=False)
 
-    # ---- plan→plan-gate→write→write-gate (edit_point path) ----
-    approved_map: RewriteMap | None = None
-    plan_reason = ""
-    for _attempt in range(_plan_retries()):
-        called = True
-        envelope = None
-        try:
-            # The plan seam is decision-shaped (issue #16): the decision must
-            # carry the real EditPoint rewrite_instructions and original
-            # anchors, or they never reach the plan LLM (issue #21).
-            envelope = llm.plan_rewrite(
-                paragraph=paragraph,
-                decision=_decision_from_edit_points(
-                    paragraph_id,
-                    approved_edit_points,
-                    sources,
-                    arithmetic_error=(arithmetic_errors or {}).get(paragraph_id),
-                ),
-                sources=sources,
-                session_context=session_context,
-            )
-        except _PROGRAMMING_ERRORS:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            provider_error = f"{type(exc).__name__}: {exc}"
-            envelope = None
-        if envelope is None:
-            plan_reason = provider_error or "PLAN_CALL_FAILED"
-            continue
-        rewrite_map = envelope.map
-        # ⑦ honest-empty → KEEP, no secret fallback.
-        if rewrite_map.honest_empty or not rewrite_map.entries:
-            return _downgrade("HONEST_EMPTY_KEEP", called_flag=True)
-        # Skip detailed validation for now (edit_point path has different rules)
-        approved_map = rewrite_map
-        break
-    else:
-        return _downgrade(
-            plan_reason or "PLAN_RETRY_EXHAUSTED_KEEP", called_flag=True
+    # ---- plan→契约硬校验→span 命中校验→确定性 applier（edit_point path）----
+    def _call_plan(feedback: str | None) -> RewriteMapEnvelope | None:
+        # The plan seam is decision-shaped (issue #16): the decision must
+        # carry the real EditPoint rewrite_instructions and original
+        # anchors, or they never reach the plan LLM (issue #21).
+        return llm.plan_rewrite(
+            paragraph=paragraph,
+            decision=_decision_from_edit_points(
+                paragraph_id,
+                approved_edit_points,
+                sources,
+                arithmetic_error=(arithmetic_errors or {}).get(paragraph_id),
+            ),
+            sources=sources,
+            session_context=session_context,
+            retry_feedback=feedback,
         )
 
-    last_write_reason = ""
-    for _attempt in range(_write_retries()):
-        called = True
-        proposal_obj: object = ""
-        try:
-            proposal_obj = llm.write_rewrite(
-                rewrite_map=approved_map,
-                paragraph=paragraph,
-                sources=sources,
-            )
-        except _PROGRAMMING_ERRORS:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            provider_error = f"{type(exc).__name__}: {exc}"
-            last_write_reason = provider_error or "WRITE_CALL_FAILED"
-            continue
-        proposal_text = _strip_raw_citation_markers(str(proposal_obj or ""))
-        if not proposal_text:
-            last_write_reason = "EMPTY_WRITE"
-            continue
-        # Success: return proposal
-        metadata = RewriteMetadata(
-            paragraph_id=paragraph_id,
-            # 公共词表(与 _public_rewrite_type 同规则):有准入来源即
-            # EVIDENCE_BACKED,否则 JUDGMENT_DRIVEN。内部身份由
-            # search_rewrite_type="EDIT_POINT" / direct_decision_source 携带,
-            # 不得把内部标签写进该字段(result_projector 按公共枚举强转)。
-            rewrite_type="EVIDENCE_BACKED" if sources else "JUDGMENT_DRIVEN",
-            diagnosis_title="edit_point改写",
-            diagnosis_content=f"改写 {len(approved_edit_points)} 处锚点",
-            revision_reason_plan="基于edit_point改写",
-            revision_basis="edit_point + credibility_judgment",
-            applied_change_summary=f"改写 {len(approved_edit_points)} 处锚点",
-            applied_change_summary_fallback=False,
-            hypothesis_ids=[],
-            source_ids=[s.source_id for s in sources],
-            structured_result_ids=[],
-            decision_reason="EDIT_POINT_REWRITE",
-            rewrite_mode=RewriteMode.EVIDENCE_ENHANCEMENT,
-            quality_status="PASSED",
-            quality_grade="SUBSTANTIVE",
-            claim_type=ClaimType.DESCRIPTIVE_CONTENT,
-            rewrite_policy=RewritePolicy.EVIDENCE_ENHANCEMENT,
-            rewrite_execution_kind=RewriteExecutionKind.EVIDENCE_REWRITE,
-            search_rewrite_type="EDIT_POINT",
-            source_urls=[s.locator or "" for s in sources],
-            evidence_type="",
-            source_confidence="MEDIUM",
-            direct_decision_source="CREDIBILITY_JUDGE",
-        )
-        return (
-            paragraph_id,
-            proposal_text,
-            metadata,
-            None,
-            called,
-            _diag(reason=""),
-        )
-    # write-gate exhausted → KEEP
-    return _downgrade(
-        last_write_reason or "WRITE_RETRY_EXHAUSTED_KEEP", called_flag=True
+    plan_apply = _plan_and_apply(_call_plan, paragraph.original_content)
+    called = plan_apply.called
+    provider_error = plan_apply.provider_error
+    plan_violations = plan_apply.plan_violations
+    applier_error = plan_apply.applier_error
+    if plan_apply.status != "OK":
+        return _downgrade(plan_apply.status, called_flag=called)
+    approved_map = plan_apply.approved_map
+    proposal_text = plan_apply.proposal_text
+    assert approved_map is not None and proposal_text is not None
+    proposal_text = _strip_raw_citation_markers(proposal_text)
+    metadata = RewriteMetadata(
+        paragraph_id=paragraph_id,
+        # 公共词表(与 _public_rewrite_type 同规则):有准入来源即
+        # EVIDENCE_BACKED,否则 JUDGMENT_DRIVEN。内部身份由
+        # search_rewrite_type="EDIT_POINT" / direct_decision_source 携带,
+        # 不得把内部标签写进该字段(result_projector 按公共枚举强转)。
+        rewrite_type="EVIDENCE_BACKED" if sources else "JUDGMENT_DRIVEN",
+        diagnosis_title="edit_point改写",
+        diagnosis_content=f"改写 {len(approved_edit_points)} 处锚点",
+        revision_reason_plan="基于edit_point改写",
+        revision_basis="edit_point + credibility_judgment",
+        applied_change_summary=f"改写 {len(approved_edit_points)} 处锚点",
+        applied_change_summary_fallback=False,
+        hypothesis_ids=[],
+        source_ids=[s.source_id for s in sources],
+        structured_result_ids=[],
+        decision_reason="EDIT_POINT_REWRITE",
+        rewrite_mode=RewriteMode.EVIDENCE_ENHANCEMENT,
+        quality_status="PASSED",
+        quality_grade="SUBSTANTIVE",
+        claim_type=ClaimType.DESCRIPTIVE_CONTENT,
+        rewrite_policy=RewritePolicy.EVIDENCE_ENHANCEMENT,
+        rewrite_execution_kind=RewriteExecutionKind.EVIDENCE_REWRITE,
+        search_rewrite_type="EDIT_POINT",
+        source_urls=[s.locator or "" for s in sources],
+        evidence_type="",
+        source_confidence="MEDIUM",
+        direct_decision_source="CREDIBILITY_JUDGE",
+    )
+    return (
+        paragraph_id,
+        proposal_text,
+        metadata,
+        None,
+        called,
+        _diag(reason=""),
+        approved_map,
     )
 
 
@@ -560,7 +535,7 @@ def _max_workers() -> int:
 
 
 def _plan_retries() -> int:
-    """Per-paragraph plan-call / plan-gate retry budget (issue #16)."""
+    """Per-paragraph plan-call / 契约+span 校验 retry budget (issue #16/#37)."""
 
     raw = os.getenv("HYPOARGUS_REWRITE_PLAN_RETRIES", "2")
     try:
@@ -569,17 +544,137 @@ def _plan_retries() -> int:
         return 2
 
 
-def _write_retries() -> int:
-    """Per-paragraph write-call / write-gate retry budget (issue #16)."""
-
-    raw = os.getenv("HYPOARGUS_REWRITE_WRITE_RETRIES", "2")
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 2
-
-
 # _deterministic_safe_fallback removed (issue #14): empty output → KEEP, no secret punctuation backfill.
+
+# 单段改写结果的 7 元组：(paragraph_id, proposal, metadata, error, called,
+# validation_diagnostic, approved_map)。rewrite_one 两条路径（edit_point /
+# legacy）共用同一形状供结果归集循环解包。
+ParagraphRewriteResult = tuple[
+    str,
+    "str | None",
+    "RewriteMetadata | None",
+    "str | None",
+    bool,
+    dict[str, object],
+    "RewriteMap | None",
+]
+
+
+@dataclass
+class _PlanApplyOutcome:
+    """plan 重试循环 + 确定性 applier 的统一结果（issue #37）。
+
+    ``status`` 为 ``"OK"`` 时 ``proposal_text`` / ``approved_map`` 必有值；
+    其余取值为降 KEEP 原因（``HONEST_EMPTY_KEEP`` /
+    ``PLAN_VALIDATION_EXHAUSTED_KEEP`` / ``APPLIER_ASSERTION_KEEP`` /
+    provider 失败原因串）。
+    """
+
+    status: str
+    proposal_text: str | None = None
+    approved_map: RewriteMap | None = None
+    called: bool = False
+    provider_error: str = ""
+    # 全部尝试的校验违规历史（含最终被拒绝/被修正的轮次）——可观测性要求
+    # 「校验拒绝记录」随诊断落 trace（issue #37 spec 改动 5），不做每轮覆盖。
+    plan_violations: list[str] = field(default_factory=list)
+    applier_error: str = ""
+
+
+def _plan_and_apply(
+    call_plan: Callable[[str | None], RewriteMapEnvelope | None],
+    original_content: str,
+) -> _PlanApplyOutcome:
+    """plan→契约硬校验→span 命中校验→确定性 applier 的共用循环（issue #37）。
+
+    edit_point 与 legacy 两条路径仅在「如何构造 plan 调用」上不同，收敛为
+    ``call_plan`` 闭包入参；重试/校验/applier 语义只此一份：
+
+    - ValidationError（契约硬校验）与 span 校验违规：原因回喂 plan 重试；
+    - provider 失败：直接重试（不回喂），耗尽原因按 provider 记录；
+    - 重试预算耗尽：validation → ``PLAN_VALIDATION_EXHAUSTED_KEEP``，
+      provider → 具体错误串或 ``PLAN_RETRY_EXHAUSTED_KEEP``；
+    - 批准的 map 由 ``apply_rewrite_map`` 机械执行，内联断言失败 →
+      ``APPLIER_ASSERTION_KEEP``，坏数据不向下传。
+    """
+
+    provider_error = ""
+    plan_violations: list[str] = []
+    plan_reason = ""
+    plan_failure_kind = ""  # "provider" | "validation"
+    retry_feedback: str | None = None
+    # 预算下限为 1（_plan_retries），循环至少执行一次 → 所有返回路径 called=True。
+    for _attempt in range(_plan_retries()):
+        envelope = None
+        try:
+            envelope = call_plan(retry_feedback)
+        except _PROGRAMMING_ERRORS:
+            raise
+        except ValidationError as exc:
+            # 契约硬校验（issue #37）：结构化输出边界拒绝非法 map（null 绑定 /
+            # 标记≠绑定），校验原因回喂 plan 重试。
+            plan_violations.append(f"输出未通过 RewriteMap 契约校验：{exc}")
+            retry_feedback = plan_violations[-1]
+            plan_reason = ""
+            plan_failure_kind = "validation"
+            continue
+        except Exception as exc:  # noqa: BLE001
+            provider_error = f"{type(exc).__name__}: {exc}"
+            envelope = None
+        if envelope is None:
+            plan_reason = provider_error or "PLAN_CALL_FAILED"
+            plan_failure_kind = "provider"
+            retry_feedback = None
+            continue
+        rewrite_map = envelope.map
+        # ⑦ honest-empty → KEEP, no secret fallback.
+        if rewrite_map.honest_empty or not rewrite_map.entries:
+            return _PlanApplyOutcome(
+                status="HONEST_EMPTY_KEEP",
+                called=True,
+                provider_error=provider_error,
+                plan_violations=plan_violations,
+            )
+        # span 命中校验（issue #37）：字面命中、唯一、entry 间不重叠；违规原因
+        # 回喂 plan 重试，预算耗尽降 KEEP。
+        violations = validate_rewrite_map(rewrite_map, original_content)
+        if violations:
+            plan_violations.extend(violations)
+            retry_feedback = "\n".join(f"- {row}" for row in violations)
+            plan_reason = ""
+            plan_failure_kind = "validation"
+            continue
+        # 确定性 applier（issue #37）：机械执行批准的 map；内联断言（未覆盖
+        # 区域 diff 为空、表格/标题标记平衡、** 奇偶守恒）失败即降 KEEP。
+        try:
+            proposal_text = apply_rewrite_map(original_content, rewrite_map)
+        except ApplierAssertionError as exc:
+            return _PlanApplyOutcome(
+                status="APPLIER_ASSERTION_KEEP",
+                called=True,
+                provider_error=provider_error,
+                plan_violations=plan_violations,
+                applier_error=str(exc),
+            )
+        return _PlanApplyOutcome(
+            status="OK",
+            proposal_text=proposal_text,
+            approved_map=rewrite_map,
+            called=True,
+            provider_error=provider_error,
+            plan_violations=plan_violations,
+        )
+    # plan 校验/provider 重试耗尽 → KEEP。
+    return _PlanApplyOutcome(
+        status=(
+            "PLAN_VALIDATION_EXHAUSTED_KEEP"
+            if plan_failure_kind == "validation"
+            else (plan_reason or "PLAN_RETRY_EXHAUSTED_KEEP")
+        ),
+        called=True,
+        provider_error=provider_error,
+        plan_violations=plan_violations,
+    )
 
 def rewrite_paragraphs(
     *,
@@ -608,22 +703,23 @@ def rewrite_paragraphs(
             "generated_rewrite_count": 0,
             "substantive_rewrite_count": 0,
             "rewrite_validation_rejection_count": 0,
-            # provider-failure / empty-output counters (issue #35: gate 计数器已删)
+            # provider-failure counters（issue #37：write 去 LLM 化，write 侧
+            # 计数器随 write 重试循环一并下线）
             "plan_call_failed_count": 0,
-            "empty_write_rejection_count": 0,
-            "write_call_failed_count": 0,
             # legacy single-call fallback
             "empty_rewrite_candidate_rejection_count": 0,
             "rewrite_llm_not_configured_count": 0,
             # degrade-to-KEEP outcomes (issue #16 retry strategy)
             "honest_empty_keep_count": 0,
             "plan_retry_exhausted_keep_count": 0,
-            "write_retry_exhausted_keep_count": 0,
+            # issue #37：校验拒绝/耗尽与 applier 断言失败
+            "plan_validation_rejection_count": 0,
+            "plan_validation_exhausted_keep_count": 0,
+            "applier_assertion_keep_count": 0,
             "rewrite_downgraded_to_keep_count": 0,
             "rewrite_success_count": 0,
             "rewrite_max_concurrency": _max_workers(),
             "plan_retry_limit": _plan_retries(),
-            "write_retry_limit": _write_retries(),
             "generic_revision_reason_fallback_count": 0,
             "internal_instruction_conflict_count": sum(
                 len(
@@ -695,14 +791,7 @@ def rewrite_paragraphs(
 
     def rewrite_one(
         paragraph: ParagraphRecord,
-    ) -> tuple[
-        str,
-        str | None,
-        RewriteMetadata | None,
-        str | None,
-        bool,
-        dict[str, object],
-    ]:
+    ) -> ParagraphRewriteResult:
         # Detect input mode: edit_point-driven or legacy hypothesis-driven
         if paragraph_edit_points is not None and paragraph.paragraph_id in paragraph_edit_points:
             return _rewrite_one_from_edit_points(
@@ -790,6 +879,8 @@ def rewrite_paragraphs(
         )
         called = False
         provider_error = ""
+        plan_violations: list[str] = []
+        applier_error = ""
 
         def _diag(
             *,
@@ -811,6 +902,9 @@ def rewrite_paragraphs(
                 "fallback_applied": fallback_applied,
                 "candidate_corrected": False,
                 "candidate_preserved_after_warning": False,
+                # issue #37 可观测性：校验拒绝记录随诊断落 trace。
+                "plan_validation_violations": list(plan_violations),
+                "applier_error": applier_error,
             }
 
         def _success_metadata(
@@ -850,9 +944,7 @@ def rewrite_paragraphs(
                 direct_decision_source="PARAGRAPH_JUDGMENT",
             )
 
-        def _downgrade(reason: str, *, called_flag: bool) -> tuple[
-            str, str | None, RewriteMetadata | None, str | None, bool, dict[str, object]
-        ]:
+        def _downgrade(reason: str, *, called_flag: bool) -> ParagraphRewriteResult:
             return (
                 paragraph.paragraph_id,
                 None,
@@ -860,85 +952,51 @@ def rewrite_paragraphs(
                 reason,
                 called_flag,
                 _diag(reason=reason, fallback_applied=True),
+                None,
             )
 
         if llm is None:
             return _downgrade("REWRITE_LLM_NOT_CONFIGURED", called_flag=False)
 
-        use_plan_write = hasattr(llm, "plan_rewrite") and hasattr(llm, "write_rewrite")
-
-        if use_plan_write:
-            # ---- plan→plan-gate→write→write-gate (issue #16) ----
-            approved_map: RewriteMap | None = None
-            plan_reason = ""
-            for _attempt in range(_plan_retries()):
-                called = True
-                envelope = None
-                try:
-                    envelope = llm.plan_rewrite(
-                        paragraph=paragraph,
-                        decision=decision,
-                        sources=sources,
-                        session_context=session_context,
-                    )
-                except _PROGRAMMING_ERRORS:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    provider_error = f"{type(exc).__name__}: {exc}"
-                    envelope = None
-                if envelope is None:
-                    plan_reason = provider_error or "PLAN_CALL_FAILED"
-                    continue
-                rewrite_map = envelope.map
-                # ⑦ honest-empty → KEEP, no secret fallback.
-                if rewrite_map.honest_empty or not rewrite_map.entries:
-                    return _downgrade("HONEST_EMPTY_KEEP", called_flag=True)
-                # issue #35: plan-gate 已删除;map 由 plan prompt 的构造式指令
-                # 约束(空 allowed set 时不得产生 [[id]] 指令),此处直接批准。
-                approved_map = rewrite_map
-                break
-            else:
-                # plan-gate exhausted → KEEP.
-                return _downgrade(
-                    plan_reason or "PLAN_RETRY_EXHAUSTED_KEEP", called_flag=True
+        if hasattr(llm, "plan_rewrite"):
+            # ---- plan→契约硬校验→span 命中校验→确定性 applier（issue #37）----
+            def _call_plan(feedback: str | None) -> RewriteMapEnvelope | None:
+                return llm.plan_rewrite(
+                    paragraph=paragraph,
+                    decision=decision,
+                    sources=sources,
+                    session_context=session_context,
+                    retry_feedback=feedback,
                 )
 
-            last_write_reason = ""
-            for _attempt in range(_write_retries()):
-                called = True
-                proposal_obj: object = ""
-                try:
-                    proposal_obj = llm.write_rewrite(
-                        rewrite_map=approved_map,
-                        paragraph=paragraph,
-                        sources=sources,
-                    )
-                except _PROGRAMMING_ERRORS:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    provider_error = f"{type(exc).__name__}: {exc}"
-                    last_write_reason = provider_error or "WRITE_CALL_FAILED"
-                    continue
-                proposal_text = _strip_raw_citation_markers(str(proposal_obj or ""))
-                if not proposal_text:
-                    last_write_reason = "EMPTY_WRITE"
-                    continue
-                # issue #35: write-gate 已删除,writer 输出直接接受。
-                applied_change_summary = str(
-                    getattr(proposal_obj, "applied_change_summary", "") or ""
-                ).strip()
-                metadata = _success_metadata(proposal_text, applied_change_summary)
-                return (
-                    paragraph.paragraph_id,
-                    proposal_text,
-                    metadata,
-                    None,
-                    called,
-                    _diag(),
-                )
-            # write-gate exhausted → KEEP (no secret fallback, no in-place correction).
-            return _downgrade(
-                last_write_reason or "WRITE_RETRY_EXHAUSTED_KEEP", called_flag=True
+            plan_apply = _plan_and_apply(_call_plan, paragraph.original_content)
+            called = plan_apply.called
+            provider_error = plan_apply.provider_error
+            plan_violations = plan_apply.plan_violations
+            applier_error = plan_apply.applier_error
+            if plan_apply.status != "OK":
+                return _downgrade(plan_apply.status, called_flag=called)
+            approved_map = plan_apply.approved_map
+            proposal_text = plan_apply.proposal_text
+            assert approved_map is not None and proposal_text is not None
+            proposal_text = _strip_raw_citation_markers(proposal_text)
+            # write LLM 已下线：applied_change_summary 不再有 LLM 来源，统一由
+            # diff 摘要生成器产出；传空串会恒走 fallback 并污染
+            # generic_revision_reason_fallback_count（issue #37 review）。
+            metadata = _success_metadata(
+                proposal_text,
+                _final_diff_change_summary(
+                    paragraph.original_content, proposal_text, decision
+                ),
+            )
+            return (
+                paragraph.paragraph_id,
+                proposal_text,
+                metadata,
+                None,
+                called,
+                _diag(),
+                approved_map,
             )
 
         # ---- legacy single-call fallback (propose_rewrite / rewrite_paragraph) ----
@@ -946,7 +1004,7 @@ def rewrite_paragraphs(
         # degrades to KEEP with no secret fallback (issue #14 invariant preserved);
         # issue #35 removed the write-gate, non-empty output is accepted directly.
         called = True
-        proposal_obj = ""
+        proposal_obj: object = ""
         try:
             if hasattr(llm, "rewrite_paragraph"):
                 proposal_obj = llm.rewrite_paragraph(
@@ -987,6 +1045,7 @@ def rewrite_paragraphs(
             None,
             called,
             _diag(),
+            None,
         )
 
     if len(work) <= 1 or _max_workers() == 1:
@@ -1004,10 +1063,29 @@ def rewrite_paragraphs(
             # Resolve in submission order so result projection stays stable.
             results = [future.result() for future in futures]
 
-    for paragraph_id, proposal, metadata, error, called, validation_diagnostic in results:
+    for (
+        paragraph_id,
+        proposal,
+        metadata,
+        error,
+        called,
+        validation_diagnostic,
+        approved_map,
+    ) in results:
         outcome.diagnostics["rewrite_call_count"] = (
             int(outcome.diagnostics["rewrite_call_count"]) + 1
         )
+        plan_violations = cast(
+            "list[str]",
+            validation_diagnostic.get("plan_validation_violations") or [],
+        )
+        if plan_violations:
+            prev_rejection_count = outcome.diagnostics.get(
+                "plan_validation_rejection_count", 0
+            )
+            outcome.diagnostics["plan_validation_rejection_count"] = int(
+                str(prev_rejection_count)
+            ) + len(plan_violations)
         if called:
             outcome.diagnostics["rewrite_llm_call_count"] = (
                 int(outcome.diagnostics["rewrite_llm_call_count"]) + 1
@@ -1045,6 +1123,8 @@ def rewrite_paragraphs(
             continue
         outcome.proposed_rewrites[paragraph_id] = proposal
         outcome.rewrite_metadata[paragraph_id] = metadata
+        if approved_map is not None:
+            outcome.approved_maps[paragraph_id] = approved_map
         if metadata.applied_change_summary_fallback:
             outcome.diagnostics["generic_revision_reason_fallback_count"] = (
                 int(outcome.diagnostics["generic_revision_reason_fallback_count"])

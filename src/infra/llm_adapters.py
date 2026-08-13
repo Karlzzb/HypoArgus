@@ -2988,12 +2988,16 @@ class QwenParagraphRewriteLlmClient:
         decision: ParagraphJudgmentDecision,
         sources: list[Source],
         session_context: SessionContext,
+        retry_feedback: str | None = None,
     ) -> RewriteMapEnvelope | None:
         """Plan call: emit a structured ``RewriteMap`` for the paragraph.
 
         Returns ``None`` only on a transport-level failure the caller treats as
         an honest no-op (degrade to KEEP). An honest-empty map is an envelope
         with ``map.honest_empty=True`` (or empty ``entries``), NOT ``None``.
+
+        ``retry_feedback``（issue #37）：上一次输出的代码级校验失败原因，
+        并入 prompt 尾部供 LLM 针对性修正。
         """
 
         # Deferred import avoids an import cycle between the rewrite package
@@ -3007,6 +3011,11 @@ class QwenParagraphRewriteLlmClient:
             sources=sources,
             session_context=session_context,
         )
+        if retry_feedback:
+            prompt += (
+                "\n\n上一次输出的 rewrite_map 未通过代码校验。请根据下列原因"
+                "逐条修正，重新输出完整的 JSON：\n" + retry_feedback
+            )
         config = self._invoke_config("plan")
         try:
             result = self._get_plan_chain().invoke(prompt, config=config)

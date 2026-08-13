@@ -2,11 +2,13 @@
 
 约定（见 src/agents/rewrite/agent.py 的 ``_PROGRAMMING_ERRORS``）：
 - ``AttributeError``/``TypeError``/``NameError``/``ImportError``/``KeyError``
-  属于编程错误，必须从 plan/write 重试循环中直接上抛，不能被静默降级为
+  属于编程错误，必须从 plan 重试循环中直接上抛，不能被静默降级为
   KEEP（否则链路"没效果"且无显性报错，只能翻 trace 才能发现）。
 - 其余异常（如 ``RuntimeError`` 等 provider 类错误）维持现有语义：记
   provider_error、重试、耗尽后降级 KEEP。
-两条路径（edit_point 与 legacy）的 plan 循环和 write 循环都要覆盖。
+两条路径（edit_point 与 legacy）的 plan 循环都要覆盖。issue #37 起 write
+去 LLM 化（确定性 applier 执行批准的 map），原 write 循环的两类编程错误
+测试随之退役——applier 断言失败是数据问题（降 KEEP），不是编程错误。
 """
 
 from __future__ import annotations
@@ -16,12 +18,6 @@ from datetime import UTC, datetime
 import pytest
 
 from agents.rewrite.agent import rewrite_paragraphs
-from agents.rewrite_loop.contract import (
-    RewriteMap,
-    RewriteMapEntry,
-    RewriteMapEnvelope,
-    RewriteMapEvidenceKind,
-)
 from domain import (
     ParagraphJudgmentDecision,
     ParagraphJudgmentRewriteType,
@@ -34,52 +30,17 @@ def _session_context() -> SessionContext:
     return SessionContext(current_time=datetime.now(UTC))
 
 
-def _valid_envelope(paragraph_id: str) -> RewriteMapEnvelope:
-    return RewriteMapEnvelope(
-        map=RewriteMap(
-            paragraph_id=paragraph_id,
-            entries=[
-                RewriteMapEntry(
-                    original_span="课程设置包括若干模块。",
-                    defect="缺少模块描述",
-                    action="add_description",
-                    evidence_kind=RewriteMapEvidenceKind.INTERNAL_ARITHMETIC,
-                    bound_evidence_id=None,
-                    delta_fact="",
-                    new_phrasing="课程设置包括若干模块，每个模块附有简短描述。",
-                )
-            ],
-        )
-    )
-
-
 class _PlanRaisesLlm:
-    """plan_rewrite 抛指定异常；write_rewrite 正常。"""
+    """plan_rewrite 抛指定异常。"""
 
     def __init__(self, exc: Exception) -> None:
         self.exc = exc
         self.plan_calls = 0
 
-    def plan_rewrite(self, *, paragraph, decision, sources, session_context):
+    def plan_rewrite(
+        self, *, paragraph, decision, sources, session_context, retry_feedback=None
+    ):
         self.plan_calls += 1
-        raise self.exc
-
-    def write_rewrite(self, *, rewrite_map, paragraph, sources):
-        return paragraph.original_content
-
-
-class _WriteRaisesLlm:
-    """plan_rewrite 返回合法 map；write_rewrite 抛指定异常。"""
-
-    def __init__(self, exc: Exception) -> None:
-        self.exc = exc
-        self.write_calls = 0
-
-    def plan_rewrite(self, *, paragraph, decision, sources, session_context):
-        return _valid_envelope(paragraph.paragraph_id)
-
-    def write_rewrite(self, *, rewrite_map, paragraph, sources):
-        self.write_calls += 1
         raise self.exc
 
 
@@ -89,12 +50,11 @@ class _PlanReturnsNoneLlm:
     def __init__(self) -> None:
         self.plan_calls = 0
 
-    def plan_rewrite(self, *, paragraph, decision, sources, session_context):
+    def plan_rewrite(
+        self, *, paragraph, decision, sources, session_context, retry_feedback=None
+    ):
         self.plan_calls += 1
         return None
-
-    def write_rewrite(self, *, rewrite_map, paragraph, sources):
-        return paragraph.original_content
 
 
 # --------------------------------------------------------------------------- #
@@ -159,12 +119,6 @@ def test_edit_point_plan_programming_error_propagates():
         _run_edit_point_path(_PlanRaisesLlm(AttributeError("no such enum member")))
 
 
-def test_edit_point_write_programming_error_propagates():
-    """edit_point 路径 write 循环中的 TypeError 必须上抛，不得降级 KEEP。"""
-    with pytest.raises(TypeError, match="bad kwarg"):
-        _run_edit_point_path(_WriteRaisesLlm(TypeError("bad kwarg")))
-
-
 def test_edit_point_plan_provider_error_still_degrades_to_keep():
     """provider 类错误（RuntimeError）维持现状：重试耗尽后降级 KEEP。"""
     llm = _PlanRaisesLlm(RuntimeError("provider timeout"))
@@ -222,12 +176,6 @@ def test_legacy_plan_programming_error_propagates():
     """legacy 路径 plan 循环中的 AttributeError 必须上抛，不得降级 KEEP。"""
     with pytest.raises(AttributeError, match="no such attribute"):
         _run_legacy_path(_PlanRaisesLlm(AttributeError("no such attribute")))
-
-
-def test_legacy_write_programming_error_propagates():
-    """legacy 路径 write 循环中的 KeyError 必须上抛，不得降级 KEEP。"""
-    with pytest.raises(KeyError):
-        _run_legacy_path(_WriteRaisesLlm(KeyError("missing_key")))
 
 
 def test_legacy_plan_provider_error_still_degrades_to_keep():

@@ -53,6 +53,8 @@
 对**被触达段**放弃三条承诺，对**未触达段**与「HITL-2 为唯一决策闸门」承诺保持：
 
 1. 重写阶段（被触达段）放弃：「终稿逐字节一致」；「段落原文永不被 LLM 改写」——被触达段的终稿文本由 LLM 提议重写（`rewrite_loop` 节点；`original_content` 仅作推理输入喂 LLM，终稿落 `proposed_rewrites`、不回写 `ParagraphRecord.original_content`）；「幂等纯函数回写」——重写是 LLM 生成式，非纯函数子串替换。
+
+   > **状态注记（issue #37，2026-08）**：执行形态演进为「plan LLM 融合 + 代码硬校验 + 确定性 applier」——散文生成收敛到 plan LLM 的 `new_phrasing`（全上下文 + thinking），write LLM 下线，批准的 `RewriteMap` 由 `agents/rewrite/applier.py` 区间拼接执行；「未触达段逐字节忠实」强化为「未覆盖区域 char 级 diff 为空」的构造性保证 + 内联断言。本注记不推翻上述承诺取舍（HITL-2 唯一闸门、被触达段放弃逐字节一致均不变），仅记录提议文本的生成机制变化。
 2. 未触达段仍逐字节忠实：未被任何 supported 假说 / 相关 citation 触达的段落，终稿逐字节拷回原文（底线不变）。
 3. HITL-2 仍是唯一决策闸门（ADR-0010 不动）：`rewrite_loop` 只**提议**重写文本（`proposed_rewrites: dict[paragraph_id, str]`），HITL-2 逐段确认 / 编辑 / 驳回后才落 `final_document`。被确认段用提议文本、被驳回段回退原文、未触达段逐字节原文 → 拼成终稿。绝不替人拍板自动采纳。
 4. 原 `writeback` 节点裁撤：终稿在 HITL-2 落地，不再有独立回写节点；`adopted → corrected` 状态机（ADR-0011）的回写幂等续跑语义随 `rewrite_loop` 重写适配（`tests/test_orchestrator_resume.py`）。

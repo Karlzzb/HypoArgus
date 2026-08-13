@@ -189,6 +189,9 @@ class PipelineState(TypedDict, total=False):
     rewrite_diagnostics: Annotated[dict[str, Any], _merge_dict]
     proposed_rewrites: Annotated[dict[str, str], _merge_dict]
     rewrite_metadata: Annotated[dict[str, Any], _merge_dict]
+    # Issue #37: 批准的 RewriteMap 全文（段落 → map JSON），落 state channel
+    # 供 trace 回放（校验拒绝记录随 rewrite_diagnostics 落 trace）。
+    approved_rewrite_maps: Annotated[dict[str, Any], _merge_dict]
     partition_retry_count: int
     hitl1_route: str
     final_document: bytes

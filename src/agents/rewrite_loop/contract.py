@@ -17,12 +17,13 @@ T-02 取代原先每个节点各拷一份的 ``Argument.content``）+ 段内 ``A
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from domain import (
     Argument,
@@ -56,6 +57,7 @@ __all__ = [
     "RewriteMapEntry",
     "RewriteMap",
     "RewriteMapEnvelope",
+    "CITATION_MARKER_RE",
 ]
 
 
@@ -120,6 +122,11 @@ class JudgmentActionExecutionEnvelope(BaseModel):
     used_citation_ids: list[str] = Field(default_factory=list)
 
 
+# 行内引用标记 ``[[source_id]]``（issue #35 单一命名空间；issue #37 硬校验）。
+# 公开导出：map_validation 的代码级校验与模型层硬校验共用同一份正则。
+CITATION_MARKER_RE = re.compile(r"\[\[([^\[\]\s]+)\]\]")
+
+
 class RewriteMapEvidenceKind(StrEnum):
     """How a single ``RewriteMapEntry`` derives its ``delta_fact``.
 
@@ -167,6 +174,37 @@ class RewriteMapEntry(BaseModel):
         if isinstance(value, str) and value.strip().lower() in {"", "none", "null"}:
             return None
         return value
+
+    @model_validator(mode="after")
+    def _enforce_evidence_binding(self) -> RewriteMapEntry:
+        """证据链硬校验（issue #37）：非法 entry 在契约边界即不可表示。
+
+        诊断基线 trace-ba688976 段 14.2：plan 产出 ``external_citation`` 但
+        ``bound_evidence_id=null`` 的 entry，write 忠实执行后纯编造书名进入
+        终稿。两条规则：
+
+        1. ``external_citation`` ⇒ ``bound_evidence_id`` 必填（null 直接
+           ValidationError）；
+        2. ``new_phrasing`` 内 ``[[id]]`` 标记集合必须 == ``{bound_evidence_id}``
+           ——无绑定则不得携带任何标记，有绑定则标记不多不少恰好是它。
+        """
+
+        markers = set(CITATION_MARKER_RE.findall(self.new_phrasing or ""))
+        if (
+            self.evidence_kind is RewriteMapEvidenceKind.EXTERNAL_CITATION
+            and self.bound_evidence_id is None
+        ):
+            raise ValueError(
+                "external_citation entry 必须绑定 bound_evidence_id"
+                "（无证据场景应输出 honest_empty 或改用 internal_arithmetic）"
+            )
+        expected = {self.bound_evidence_id} if self.bound_evidence_id else set()
+        if markers != expected:
+            raise ValueError(
+                f"new_phrasing 的 [[id]] 标记集合 {sorted(markers)} 必须 == "
+                f"bound_evidence_id {sorted(expected)}（标记≠绑定即为编造引用）"
+            )
+        return self
 
 
 class RewriteMap(BaseModel):
@@ -506,7 +544,11 @@ class RewriteLlmClient(Protocol):
     provider。T-04：``Argument`` 不存原文字段，段原文取自 ``ParagraphRecord.original_content``。
 
     - :meth:`plan_rewrite`：Issue #16 plan-gate: 生成 ``RewriteMap``（结构化改写计划）。
+      Issue #37 起接受 ``retry_feedback``：上一次输出的代码级校验失败原因
+      （契约/span 命中违规），适配器须把它并入重试 prompt 供 LLM 修正。
     - :meth:`write_rewrite`：Issue #16 write-gate: 吃 plan + 原文，产最终重写文本。
+      Issue #37 起生产编排不再调用（write 去 LLM 化，确定性 applier 替代），
+      方法保留做 binary 兼容。
     """
 
     def plan_rewrite(
@@ -516,6 +558,7 @@ class RewriteLlmClient(Protocol):
         decision: ParagraphJudgmentDecision,
         sources: list[Source],
         session_context: SessionContext,
+        retry_feedback: str | None = None,
     ) -> RewriteMapEnvelope | None: ...
 
     def write_rewrite(

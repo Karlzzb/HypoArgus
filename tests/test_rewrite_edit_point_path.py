@@ -23,13 +23,15 @@ from domain import ParagraphRecord, SessionContext
 
 
 class _FakeEditPointLlm:
-    """实现 plan/write seam 的最小假客户端，记录调用次数。"""
+    """实现 plan seam 的最小假客户端，记录调用次数（issue #37：write 去 LLM 化，
+    批准的 map 由确定性 applier 执行，不再有 write 调用）。"""
 
     def __init__(self) -> None:
         self.plan_calls = 0
-        self.write_calls = 0
 
-    def plan_rewrite(self, *, paragraph, decision, sources, session_context):
+    def plan_rewrite(
+        self, *, paragraph, decision, sources, session_context, retry_feedback=None
+    ):
         self.plan_calls += 1
         return RewriteMapEnvelope(
             map=RewriteMap(
@@ -46,13 +48,6 @@ class _FakeEditPointLlm:
                     )
                 ],
             )
-        )
-
-    def write_rewrite(self, *, rewrite_map, paragraph, sources):
-        self.write_calls += 1
-        return paragraph.original_content.replace(
-            "课程设置包括若干模块。",
-            "课程设置包括若干模块，每个模块附有简短描述。",
         )
 
 
@@ -91,8 +86,8 @@ def _edit_point_state(paragraph_id: str) -> tuple[dict, dict]:
     return paragraph_edit_points, credibility_judgments
 
 
-def test_edit_point_path_calls_plan_write_and_produces_proposal():
-    """judge 判定 REWRITE 的段落必须走到 plan→write，产出 proposed_rewrites。"""
+def test_edit_point_path_calls_plan_and_produces_proposal():
+    """judge 判定 REWRITE 的段落必须走到 plan→applier，产出 proposed_rewrites。"""
     paragraph = ParagraphRecord(
         paragraph_id="4",
         summary="课程设置",
@@ -114,8 +109,11 @@ def test_edit_point_path_calls_plan_write_and_produces_proposal():
     )
 
     assert llm.plan_calls >= 1, "edit_point 路径必须调用 plan_rewrite"
-    assert llm.write_calls >= 1, "edit_point 路径必须调用 write_rewrite"
-    assert outcome.proposed_rewrites.get("4"), (
+    proposal = outcome.proposed_rewrites.get("4")
+    assert proposal, (
         f"REWRITE 批准的段落必须产出改写提议，diagnostics="
         f"{outcome.diagnostics.get('validation_rejection_samples')}"
     )
+    # issue #37：提议文本由确定性 applier 按 map 拼接，span 替换逐字生效。
+    assert proposal == "课程设置包括若干模块，每个模块附有简短描述。"
+    assert "4" in outcome.approved_maps, "批准的 RewriteMap 必须落 outcome 供 trace 回放"

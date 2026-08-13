@@ -9,7 +9,7 @@ Bug 背景（生产 trace 确认，HONEST_EMPTY_KEEP 导致零实质改写）：
 真实的 EditPoint 中文 rewrite_instruction 与 original_anchor 因此从未
 到达 LLM 的 plan 步骤。
 
-本测试在 plan/write seam 上用 spy 客户端断言用户可见的契约：
+本测试在 plan seam 上用 spy 客户端断言用户可见的契约：
 plan 步骤收到的 decision 必须携带 EditPoint 的真实中文改写指令与锚点，
 而不是 ``"改写 N 处锚点"`` 占位符。
 """
@@ -37,7 +37,9 @@ class _SpyEditPointLlm:
     def __init__(self) -> None:
         self.plan_decisions: list[ParagraphJudgmentDecision] = []
 
-    def plan_rewrite(self, *, paragraph, decision, sources, session_context):
+    def plan_rewrite(
+        self, *, paragraph, decision, sources, session_context, retry_feedback=None
+    ):
         self.plan_decisions.append(decision)
         return RewriteMapEnvelope(
             map=RewriteMap(
@@ -54,12 +56,6 @@ class _SpyEditPointLlm:
                     )
                 ],
             )
-        )
-
-    def write_rewrite(self, *, rewrite_map, paragraph, sources):
-        return paragraph.original_content.replace(
-            "课程设置包括若干模块。",
-            "课程设置包括若干模块，每个模块附有简短描述。",
         )
 
 

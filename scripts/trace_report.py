@@ -5,6 +5,7 @@
 - 总览统计（改写点类别分布、字段填写率、judge 信号分布、防线状态）
 - prompt 契约检查（KEEP+anchor、空白锚点、非精确子串锚点、必填字段缺失）
 - 引用标记核验（[[...]] marker vs 检索 bundle source_ids，标记幻觉 ID）
+- 批准 RewriteMap 回放面（issue #37：逐 entry 离线复核 span 命中/绑定一致）
 - 可疑内容标记清单（供 agent 做内容层幻觉复核，脚本本身不做语义判断）
 - 全部改写点逐条明细附录表
 
@@ -35,6 +36,9 @@ _MARKER_AS_CONTENT_RE = re.compile(r"(如|并|为|是|：)\[\[[^\]]+\]\]|，并\
 # refined instruction 中出现机构名 → 提示跨主体污染复核
 _ORG_NAME_RE = re.compile(r"[一-鿿]{2,}(?:大学|学院|学校|职业技术学院|专科学校)")
 
+# 离线扫描用宽松标记正则：故意比 contract.CITATION_MARKER_RE（`[[id]]`
+# 无空白严格形态）宽——幻觉分析要连畸形标记（含空白/异常内容）一并捞出，
+# 严格形态是「合法标记」定义，宽松形态是「可疑标记」渔网，二者分工不同。
 CITATION_MARKER_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
 # 判别联合契约（issue #34）：KEEP 无任何载荷/推理字段（豁免填写率统计）；
@@ -218,6 +222,62 @@ def analyze(trace: dict[str, Any]) -> dict[str, Any]:
                 }
             )
 
+    # issue #37：批准 RewriteMap 回放面——逐 entry 离线复核契约规则
+    # （span 命中/唯一/不重叠、绑定与标记一致、绑定 id 在本段 bundle 内）。
+    approved_maps: dict[str, dict[str, Any]] = trace.get("approved_rewrite_maps") or {}
+    approved_map_rows: list[dict[str, Any]] = []
+    for pid, amap in approved_maps.items():
+        if not isinstance(amap, dict):
+            continue
+        text = pmap.get(pid, "")
+        entries = [e for e in (amap.get("entries") or []) if isinstance(e, dict)]
+        intervals: list[tuple[int, int, int]] = []  # (start, end, entry 序号)
+        for i, entry in enumerate(entries):
+            span = str(entry.get("original_span") or "")
+            bound = entry.get("bound_evidence_id") or None
+            kind = str(entry.get("evidence_kind") or "?")
+            markers = set(CITATION_MARKER_RE.findall(str(entry.get("new_phrasing") or "")))
+            problems: list[str] = []
+            if not span:
+                problems.append("span 为空")
+            else:
+                hit = text.count(span)
+                if hit == 0:
+                    problems.append("span 未命中原文")
+                elif hit > 1:
+                    problems.append(f"span 多义（命中 {hit} 次）")
+                else:
+                    start = text.find(span)
+                    intervals.append((start, start + len(span), i))
+            if kind == "external_citation" and bound is None:
+                problems.append("external_citation 未绑定 bound_evidence_id")
+            expected = {bound} if bound else set()
+            if markers != expected:
+                problems.append(f"[[id]] 标记 {sorted(markers)} ≠ 绑定 {sorted(expected)}")
+            if bound and bound not in avail.get(pid, set()):
+                problems.append("绑定 id 不在本段 bundle")
+            approved_map_rows.append(
+                {
+                    "pid": pid,
+                    "idx": i,
+                    "kind": kind,
+                    "bound": bound or "—",
+                    "span": span,
+                    "verdict": "✓" if not problems else "✗ " + "；".join(problems),
+                }
+            )
+        intervals.sort()
+        for (_prev_start, prev_end, prev_i), (start, _end, cur_i) in zip(
+            intervals, intervals[1:], strict=False
+        ):
+            if start < prev_end:
+                for row in approved_map_rows:
+                    if row["pid"] == pid and row["idx"] in (prev_i, cur_i):
+                        if row["verdict"] == "✓":
+                            row["verdict"] = "✗ 与其他 entry span 重叠"
+                        elif "重叠" not in row["verdict"]:
+                            row["verdict"] += "；span 重叠"
+
     return {
         "total_edit_points": total,
         "class_dist": class_dist,
@@ -229,6 +289,8 @@ def analyze(trace: dict[str, Any]) -> dict[str, Any]:
         "missing_required": missing_required,
         "cited_rows": cited_rows,
         "suspicious": suspicious,
+        "approved_map_rows": approved_map_rows,
+        "approved_map_count": len(approved_maps),
         "pmap": pmap,
         "avail": avail,
     }
@@ -269,6 +331,15 @@ def render(trace_path: Path, trace: dict[str, Any], a: dict[str, Any]) -> str:
     add("- judge 信号分布：" + " / ".join(f"{k} {v}" for k, v in a["signal_dist"].most_common()) +
         "；citation_quality：" + (" / ".join(f"{k} {v}" for k, v in a["quality_dist"].most_common()) or "无") + "。")
     add(f"- 最终改写段落数：{len(pr)}。")
+    # issue #37：批准 RewriteMap 回放面 + plan 校验防线状态。
+    add(f"- 批准 RewriteMap 段落数：{a['approved_map_count']}"
+        f"（entry 共 {len(a['approved_map_rows'])} 条）。")
+    rd = trace.get("rewrite_diagnostics") or {}
+    if rd:
+        add(f"- plan 校验防线：校验拒绝 {rd.get('plan_validation_rejection_count', 0)} 条 / "
+            f"校验耗尽降 KEEP {rd.get('plan_validation_exhausted_keep_count', 0)} 段 / "
+            f"applier 断言降 KEEP {rd.get('applier_assertion_keep_count', 0)} 段 / "
+            f"provider 耗尽降 KEEP {rd.get('plan_retry_exhausted_keep_count', 0)} 段。")
     # issue #35：citations / valid_citation_ids channel 已删除，citation 事实源 =
     # ai_search_bundles 就地推导（白名单 = 渲染进 prompt 的 bundle source_id 集合）。
     bundles = trace.get("ai_search_bundles") or {}
@@ -326,7 +397,23 @@ def render(trace_path: Path, trace: dict[str, Any], a: dict[str, Any]) -> str:
         add("最终改写中无 `[[...]]` 引用标记。")
     add("")
 
-    add("## 四、内容层待复核清单（脚本标记，需语义复核）")
+    add("## 四、批准 RewriteMap（issue #37 回放面）")
+    add("")
+    if a["approved_map_rows"]:
+        add("| 段落 | # | evidence_kind | bound | span（摘自原文） | 离线复核 |")
+        add("|---|---|---|---|---|---|")
+        for r in a["approved_map_rows"]:
+            add(f"| {r['pid']} | {r['idx']} | {r['kind']} | `{_short(r['bound'], 30)}` "
+                f"| {_short(r['span'], 50)} | {r['verdict']} |")
+        add("")
+        n_bad = sum(1 for r in a["approved_map_rows"] if r["verdict"] != "✓")
+        add(f"批准 map 共 {len(a['approved_map_rows'])} 条 entry，离线复核异常 {n_bad} 条"
+            "（✓ = span 唯一命中、绑定与标记一致、绑定 id 在本段 bundle 内）。")
+    else:
+        add("trace 中无 `approved_rewrite_maps` channel（无批准 map，或 trace 由旧版本管线产出）。")
+    add("")
+
+    add("## 五、内容层待复核清单（脚本标记，需语义复核）")
     add("")
     add("以下为脚本按规则标记的可疑项，**不一定是幻觉**；由 agent/人工逐项核实后写入结论。")
     add("")
@@ -339,9 +426,9 @@ def render(trace_path: Path, trace: dict[str, Any], a: dict[str, Any]) -> str:
         add("无可疑项。")
     add("")
 
-    add("## 五、内容层复核结论（agent 补写区）")
+    add("## 六、内容层复核结论（agent 补写区）")
     add("")
-    add("> 对第四节每一项给出 CONFIRMED / REFUTED 判定与证据（bundle 来源 URL/标题 vs 文档主体），")
+    add("> 对第五节每一项给出 CONFIRMED / REFUTED 判定与证据（bundle 来源 URL/标题 vs 文档主体），")
     add("> 并按 planner → retrieval → credibility_judge → rewrite → 下游校验 的传播路径归因。")
     add("")
 

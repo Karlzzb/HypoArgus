@@ -26,7 +26,8 @@ def test_rewrite_map_entry_contract_has_seven_fields():
         evidence_kind=RewriteMapEvidenceKind.EXTERNAL_CITATION,
         bound_evidence_id="id_1",
         delta_fact="test fact",
-        new_phrasing="new text",
+        # issue #37 硬校验：[[id]] 标记集合必须 == {bound_evidence_id}。
+        new_phrasing="new text [[id_1]]",
     )
     assert entry.original_span == "test span"
     assert entry.defect == "test defect"
@@ -34,7 +35,7 @@ def test_rewrite_map_entry_contract_has_seven_fields():
     assert entry.evidence_kind == RewriteMapEvidenceKind.EXTERNAL_CITATION
     assert entry.bound_evidence_id == "id_1"
     assert entry.delta_fact == "test fact"
-    assert entry.new_phrasing == "new text"
+    assert entry.new_phrasing == "new text [[id_1]]"
 
 
 def test_rewrite_map_has_entries_and_honest_empty():

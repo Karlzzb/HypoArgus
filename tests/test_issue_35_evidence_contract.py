@@ -298,6 +298,7 @@ def test_plan_prompt_with_evidence_variant_when_allowed_set_nonempty():
 
 
 def _entry(bound_evidence_id: str | None) -> RewriteMapEntry:
+    bound = bound_evidence_id is not None
     return RewriteMapEntry(
         original_span="原句",
         defect="缺少依据",
@@ -309,7 +310,8 @@ def _entry(bound_evidence_id: str | None) -> RewriteMapEntry:
         ),
         bound_evidence_id=bound_evidence_id,
         delta_fact="",
-        new_phrasing="新句",
+        # issue #37 硬校验：有绑定则 new_phrasing 必须携带对应 [[id]] 标记。
+        new_phrasing=f"新句 [[{bound_evidence_id}]]" if bound else "新句",
     )
 
 

@@ -1845,6 +1845,12 @@ def _rewrite_node(agents: Agents) -> NodeFn:
                     key: value.model_dump(mode="json")
                     for key, value in outcome.rewrite_metadata.items()
                 },
+                # issue #37 可观测性：批准的 RewriteMap 全文落 state channel，
+                # trace 可回放。
+                "approved_rewrite_maps": {
+                    key: value.model_dump(mode="json")
+                    for key, value in outcome.approved_maps.items()
+                },
                 "rewrite_diagnostics": diagnostics,
                 "timings_ms": timings,
             }

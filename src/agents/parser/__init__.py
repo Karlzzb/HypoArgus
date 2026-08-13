@@ -8,7 +8,6 @@ ADR-0014 子包拆分：``contract.py`` 放 Protocol + Fake 桩 + 结构化 I/O 
 
 from agents.parser.agent import (
     ArgumentLocationError,
-    build_deterministic_paragraph_list,
     parse,
 )
 from agents.parser.contract import (
@@ -33,7 +32,6 @@ __all__ = [
     "is_substantive",
     "LlmClient",
     "FakeLlmClient",
-    "build_deterministic_paragraph_list",
     "parse",
     "ArgumentLocationError",
 ]

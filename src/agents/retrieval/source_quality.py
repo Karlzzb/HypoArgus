@@ -188,6 +188,21 @@ def source_claim_admission(
     if blacklist_reason is not None:
         return EvidenceClaimAdmission.REJECTED, authority, blacklist_reason
     text = _source_text(source)
+    source_url = _source_value(source, "url", "locator")
+    source_path = urlparse(source_url).path.casefold()
+    source_title = _source_value(source, "title").strip()
+    listing_page = bool(
+        source_path.endswith("/")
+        and not re.search(r"\.(?:pdf|docx?|xlsx?|pptx?)$", source_path)
+        and re.search(r"(?:局|厅|委|政府|门户网站|专题)$", source_title)
+        and len(re.findall(r"20\d{2}(?:[-年]\d{1,2})?", text)) >= 3
+    )
+    if listing_page:
+        return (
+            EvidenceClaimAdmission.REFERENCE_ONLY,
+            authority,
+            "NAVIGATION_OR_LISTING_PAGE",
+        )
     if any(marker in text for marker in ("广告", "营销", "推广", "软文")):
         return EvidenceClaimAdmission.REFERENCE_ONLY, authority, "MARKETING_OR_PROMOTIONAL"
     if claim_type in _NORMATIVE_CLAIM_TYPES and authority not in {

@@ -30,6 +30,7 @@ from domain import (
     EvidenceClaimAdmission,
     EvidenceOutcome,
     Hypothesis,
+    HypothesisProblemAtom,
     ParagraphJudgmentAction,
     ParagraphJudgmentDecisionKind,
     ParagraphJudgmentDecision,
@@ -2638,7 +2639,7 @@ def _action_expected_literal(action: RewriteActionContract) -> str:
         return (match.group(1) if match else expected).strip(" ‘“\"'’”")
     if action.action_type is RewriteActionType.RESOLVE_INTERNAL_CONFLICT:
         match = re.search(
-            r"(?:修正|更正|调整)[^。；]{0,48}?(?:为|至)\s*"
+            r"(?:修正|更正|调整)[^。；]{0,48}?(?:为|至)\s*[‘“\"']?(?:共\s*)?"
             r"(\d+(?:\.\d+)?\s*(?:学分|学时|课时|小时|周|月|年|%))|"
             r"(?:总(?:计|学分)(?:为|至))\s*"
             r"(\d+(?:\.\d+)?\s*(?:学分|学时|课时|小时|周|月|年|%))",
@@ -2677,6 +2678,25 @@ def _remove_entire_target_requested(expected_change: str) -> bool:
         re.search(r"(?:删除|移除|删去)(?:该|此|上述|重复的)?(?:整句|句子|表述|内容)", value)
         or re.search(r"(?:删除|移除|删去)重复的句子", value)
     )
+
+
+def _repeated_action_atom(paragraph: ParagraphRecord, action: RewriteActionContract) -> str:
+    """Recover the repeated atomic unit from an LLM's wider target span."""
+
+    candidates = re.findall(
+        r"[\u4e00-\u9fffA-Za-z0-9]+(?:（[^）\n]{2,80}）|\([^\)\n]{2,80}\))",
+        action.target_text,
+    )
+    repeated = next(
+        (
+            value
+            for value in candidates
+            if candidates.count(value) > 1
+            and paragraph.original_content.count(value) > 1
+        ),
+        "",
+    )
+    return repeated or action.target_text
 
 
 def _local_numeric_components(
@@ -2720,7 +2740,11 @@ def _local_numeric_components(
         for match in _MEASURE_RE.finditer("；".join(clauses[-3:]))
         if match.group(2).casefold() == unit.casefold()
     ]
-    return nearby[-2:]
+    # A terminal total commonly sums three adjacent semicolon-delimited
+    # components.  Truncating this list to two made a valid 4+4+4=12 contract
+    # internally impossible.  The three-clause window above is already the
+    # locality bound, so retain every same-unit component in that window.
+    return nearby
 
 
 def _local_target_anchor(
@@ -2883,16 +2907,17 @@ def _semantic_contract_for_decision(
                 )
             )
         elif action.action_type is RewriteActionType.REMOVE_DUPLICATION:
+            repeated_atom = _repeated_action_atom(paragraph, action)
             predicates.append(
                 SemanticAcceptancePredicate(
                     predicate_id=f"predicate-{action.action_id}-count",
                     predicate_type=SemanticPredicateType.COUNT_EQUALS,
                     action_id=action.action_id,
                     span_id=span_id,
-                    old_text=action.target_text,
+                    old_text=repeated_atom,
                     expected_count=(
                         0
-                        if paragraph.original_content.count(action.target_text) == 1
+                        if paragraph.original_content.count(repeated_atom) == 1
                         and _remove_entire_target_requested(action.expected_change)
                         else 1
                     ),
@@ -4188,6 +4213,7 @@ def _compile_llm_judgment(
                     rewrite_plan.forbidden_changes if rewrite_plan else []
                 ),
                 selected_claim_ids=selected_claim_ids,
+                selected_structured_result_ids=selected_structured_ids,
                 selected_source_ids=list(
                     dict.fromkeys(
                         claim.source_id for claim in selected_claims if claim.source_id
@@ -4337,11 +4363,161 @@ def _judge_paragraphs_llm_authority(
         if paragraph_id:
             snapshots_by_paragraph[paragraph_id].append(row)
 
+    def deterministic_internal_decision(
+        paragraph: ParagraphRecord,
+        items: list[Hypothesis],
+    ) -> ParagraphJudgmentDecision | None:
+        """Close only machine-verifiable document-internal defects.
+
+        This is the narrow Deterministic Map（确定性映射）borrowed from the
+        reference architecture.  It bypasses Judgment LLM only when every item
+        was explicitly admitted as a deterministic internal contract and the
+        paragraph itself proves the typo, duplication, arithmetic conflict,
+        term inconsistency, or structure defect.  Open-world facts, Search
+        evidence and prose-quality judgments always remain model decisions.
+        """
+
+        if not items:
+            return None
+        allowed_atoms = {
+            HypothesisProblemAtom.EXACT_TYPO,
+            HypothesisProblemAtom.EXACT_DUPLICATION,
+            HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT,
+            HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT,
+            HypothesisProblemAtom.INCONSISTENT_TERM,
+            HypothesisProblemAtom.STRUCTURE_DEFECT,
+        }
+        if any(
+            item.contract is None
+            or "DETERMINISTIC_INTERNAL_CONTRACT"
+            not in item.contract.admission_reasons
+            or not item.contract.problem_atoms
+            or not set(item.contract.problem_atoms).issubset(allowed_atoms)
+            for item in items
+        ):
+            return None
+        actions = _internal_actions(paragraph, items)
+        if not actions:
+            return None
+
+        def item_for_action(
+            action: RewriteActionContract,
+            covered_ids: set[str],
+        ) -> Hypothesis | None:
+            preferred: tuple[HypothesisProblemAtom, ...]
+            if action.action_type is RewriteActionType.REMOVE_DUPLICATION:
+                preferred = (HypothesisProblemAtom.EXACT_DUPLICATION,)
+            elif action.action_type is RewriteActionType.RESOLVE_INTERNAL_CONFLICT:
+                preferred = (
+                    HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT,
+                    HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT,
+                )
+            elif action.action_type is RewriteActionType.FIX_TYPO:
+                preferred = (HypothesisProblemAtom.EXACT_TYPO,)
+            elif action.action_type is RewriteActionType.NORMALIZE_TERM:
+                preferred = (HypothesisProblemAtom.INCONSISTENT_TERM,)
+            else:
+                preferred = (HypothesisProblemAtom.STRUCTURE_DEFECT,)
+            return next(
+                (
+                    item
+                    for item in items
+                    if item.hypothesis_id not in covered_ids
+                    if item.contract is not None
+                    and any(atom in item.contract.problem_atoms for atom in preferred)
+                ),
+                None,
+            )
+
+        owned_actions: list[RewriteActionContract] = []
+        covered_ids: set[str] = set()
+        for action in actions:
+            owner = item_for_action(action, covered_ids)
+            if owner is None:
+                continue
+            covered_ids.add(owner.hypothesis_id)
+            owned_actions.append(
+                action.model_copy(update={"origin_task_id": owner.hypothesis_id})
+            )
+        if covered_ids != {item.hypothesis_id for item in items}:
+            return None
+
+        changes = "；".join(action.expected_change for action in owned_actions)
+        diagnosis = ParagraphJudgmentDiagnosis(
+            title="原文内部存在可直接核验的问题",
+            content=f"依据当前段落可直接确认：{changes}。",
+        )
+        item_ref_by_id = {
+            item.hypothesis_id: f"I{index}"
+            for index, item in enumerate(items, start=1)
+        }
+        decision = ParagraphJudgmentDecision(
+            paragraph_id=paragraph.paragraph_id,
+            decision=ParagraphJudgmentDecisionKind.REWRITE,
+            diagnosis=diagnosis,
+            item_decisions=[
+                ParagraphJudgmentItemDecision(
+                    item_ref=item_ref_by_id[action.origin_task_id],
+                    origin=ParagraphJudgmentItemOrigin.INTERNAL_ISSUE,
+                    outcome=EvidenceOutcome.CONFIRMED,
+                    action=ParagraphJudgmentAction(
+                        type=action.action_type,
+                        target_text=action.target_text,
+                        instruction=action.expected_change,
+                    ),
+                )
+                for action in owned_actions
+            ],
+            rewrite_plan=ParagraphJudgmentRewritePlan(
+                reason=changes,
+                basis="依据原文内部可复核的文字、重复项或计算关系完成修订。",
+                must_preserve=[],
+                forbidden_changes=["新增原文没有的事实", "改变课程属性或规范强度"],
+            ),
+            rewrite_required=True,
+            rewrite_type=ParagraphJudgmentRewriteType.EDITORIAL_REWRITE,
+            diagnosis_title=diagnosis.title,
+            diagnosis_content=diagnosis.content,
+            revision_reason_plan=changes,
+            revision_basis="依据原文内部可复核的文字、重复项或计算关系完成修订。",
+            reason=diagnosis.content,
+            basis="依据原文内部可复核的文字、重复项或计算关系完成修订。",
+            rewrite_instruction=changes,
+            internal_claim_ids=[item.hypothesis_id for item in items],
+            actions=owned_actions,
+            metadata={
+                "canonical_judgment_v2": True,
+                "judgment_provider": "DETERMINISTIC_INTERNAL_MAP",
+                "deterministic_internal_contract": True,
+                "judgment_contract_rejected": False,
+                "item_ref_map": {
+                    ref: item_id for item_id, ref in item_ref_by_id.items()
+                },
+            },
+        )
+        contract = _semantic_contract_for_decision(
+            paragraph,
+            decision=decision,
+            actions=owned_actions,
+            evidence_claims=[],
+            task_outcomes={},
+        )
+        if contract is None:
+            return None
+        return decision.model_copy(update={"semantic_contract": contract})
+
     def judge_one(paragraph: ParagraphRecord) -> ParagraphJudgmentDecision:
         paragraph_id = paragraph.paragraph_id
         internal_items = list(internal_by_paragraph.get(paragraph_id, []))
         external_items = list(external_by_paragraph.get(paragraph_id, []))
         bundles = list(bundles_by_paragraph.get(paragraph_id, []))
+        if not external_items:
+            deterministic = deterministic_internal_decision(
+                paragraph,
+                internal_items,
+            )
+            if deterministic is not None:
+                return deterministic
         raw_decision = llm.judge_paragraph(
             paragraph,
             internal_items,

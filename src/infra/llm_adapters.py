@@ -50,6 +50,8 @@ from agents.rewrite_loop.contract import (
     JudgmentActionExecutionEnvelope,
     ParagraphRewritePlan,
     RewriteRepairRequest,
+    RewritePlanEnvelope,
+    RewriteWriteEnvelope,
 )
 from agents.rewrite_loop.loop import (
     AuditEnvelope,
@@ -439,6 +441,8 @@ def _build_batch_propose_prompt(
         "可由段内确定的错字或截断、精确重复、算术或配置冲突、术语不一致、结构破损；"
         "可由外部权威核验的规范数字或比例、政策或标准、资格要求、机构状态、"
         "当前或本地适用性及时效性；以及与权威 ProgramContext 的显式冲突。"
+        "输入若带 program_context_conflicts，必须读取 program_context_conflict_details 中的 expected、observed 和 source_excerpt，"
+        "优先围绕该明确冲突生成可执行 proposal；尤其要定位表格中出现旧值的最小单元格，而不是改查表格第一行或其他无关内容。"
         "不得为了避免 NO_ACTIONABLE_DEFECT 而编造问题。\n\n"
         if any(item.get("no_action_challenge") == "true" for item in items)
         else ""
@@ -506,49 +510,36 @@ def _build_batch_propose_prompt(
         "本地流程、证书名称或其他未提供的相邻事实。\n\n"
     )
     verification_first_policy = (
-        "路由必须按以下优先级判断：1. DOCUMENT_INTERNAL：问题可由所给文档本身完整判定；"
-        "2. EXTERNAL_VERIFICATION：外部权威信息能够实质帮助后续 Judgment 核验、反驳、限定、更新、"
-        "界定范围或补充语境中的有意义原文命题；3. NO_ACTIONABLE_DEFECT：仅当前两者均不适用。"
-        "External verification is triggered by verifiability, not only by prior suspicion "
-        "that the original text is wrong. Do not require evidence that the source claim is "
-        "probably incorrect before choosing EXTERNAL_VERIFICATION. If external authoritative "
-        "evidence could materially help Judgment decide whether the text should be kept, "
-        "corrected, qualified, updated, or adapted, prefer EXTERNAL_VERIFICATION over "
-        "NO_ACTIONABLE_DEFECT."
-        "可外部核验命题，是其正确性、当前适用性、范围或权威性可由外部权威来源合理检验的实质性事实或规范命题，"
-        "包括法律政策与标准要求、数量阈值与时效、资格职业要求、专业课程能力与岗位行业需求关系、"
-        "地区机构市场事实、机构/合作/项目的当前存在或状态，以及外部证据能实质改善 Judgment 的其他命题。"
-        "这是语义指导而非关键词门禁；纯标题、局部格式、简单模块名列表或纯文内配置在外部证据无增益时不送 Search。"
-        "不知道原文可能有错，或句子看起来通顺，都不能单独成为 NO_ACTIONABLE_DEFECT 的理由。\n\n"
+        "对每个 owner 先在内部按六个视角检查：事实/时效、适用范围、政策标准、岗位课程匹配、"
+        "文内一致性、外部证据可补充的专业维度；只输出影响最大的一项，不输出思考过程。\n"
+        "按顺序选择一条路线：\n"
+        "1. DOCUMENT_INTERNAL（文档内部核验）：原文可直接证明的错字、残缺、重复、算术/配置冲突、术语或结构问题。\n"
+        "2. EXTERNAL_VERIFICATION（外部核验）：原文含可纠错、更新或专业增强的外部命题。这里的 text 必须说明"
+        "具体 Revision Gap（修订缺口），不能复制 source_claim。缺口既可以是错误/过时/范围错配，也可以是"
+        "原文过于笼统，而现行权威资料可能提供可自然补入的具体方法、类别、能力、条件或限定。\n"
+        "3. NO_ACTIONABLE_DEFECT（无可操作缺陷）：仅当前两类都不存在时选择；不得为标题、表头、签名空格或私人身份凑 Search。\n"
+        "External verification is triggered by verifiability, not by a fixed quota.\n"
+        "External 的 verification_question 必须让答案直接提供可写的纠正或增量内容，例如询问‘现行标准要求"
+        "哪些具体项目/方法/条件’，而不是只问‘原文是否正确’。查询必须包含最小主体、关系、对象及必要范围；"
+        "不得复制整段、课程清单或表格。列表只选一个类别关系；机构表格只选一个具名机构的一项关系。\n"
+        "地区适配查询 ProgramContext 的目标地区，不能机械替换旧地区；跨领域资料可作为带‘可结合/可参考’"
+        "边界的扩展，但不得写成当前专业已经实施。\n\n"
     )
     return (
         challenge_prefix
         + context_block
         + verification_first_policy
-        + "你是全文修订的可核验假说生成器。请对下面每个 owner 独立处理，"
-        "每个 owner 最多生成 2 条互不重叠的原子假说；混合问题必须拆成文内和外部两条；"
-        "每个 owner 必须先检查可由当前文档直接判定的问题（如精确错字、重复、算术或配置冲突、术语和结构缺陷），"
-        "再检查外部权威信息能否实质帮助裁决当前规范、事实、范围、时效或依据命题；"
-        "外部核验不要求预先怀疑原文错误，也不得预判最终答案。"
-        "只有文内无可判定问题且没有值得核验的有意义外部命题时，才返回一条 verification_route=NO_ACTIONABLE_DEFECT 的显式 proposal；"
-        "该 proposal 的 text 使用 NO_ACTIONABLE_DEFECT、relation 使用 advance、problem_atoms 必须为 []；"
-        "NO_ACTIONABLE_DEFECT 是 verification_route，不得写入 problem_atoms。不得返回空 proposals。"
-        "假说必须针对输入原文中真实存在且可定位的主张，不得凭空新增课程、技术、政策、数字或机构。"
-        "source_claim 必须逐字摘录原文中的完整主张；verification_query 只用于检索，"
-        "应核验与 source_claim 相同的主体、对象和关系。"
+        + "你是全文修订的可核验假说生成器。请对下面每个 owner 独立处理。"
+        "每个 owner 恰好返回一条 proposal。NO_ACTIONABLE_DEFECT 使用同名 text、advance relation 和空 problem_atoms。"
+        "其他路线的 source_claim 必须逐字摘录最小完整原文主张；不得凭空预设课程、政策、数字或机构。"
         "对于 DOCUMENT_INTERNAL 或 EXTERNAL_VERIFICATION，必须填写 verification_route、problem_atoms、verification_question、target_fact_atoms、"
         "required_scope、forbidden_scope、authority_policy、query_terms，以及text、relation、confidence、source_claim、verification_query、"
         "evidence_requirement、supported_action、refuted_action、conflict_action、"
-        "inconclusive_action。relation 仅允许 oppose、advance、expand：只有明确纠错、过时、"
-        "强因果、绝对化或无口径风险才用 oppose；原意成立但需澄清、限定或重组时优先 advance；"
-        "有证据可补充缺失维度时使用 expand，不要机械地全部输出 oppose。"
-        "四种 action 必须分别说明支持、反驳、冲突、证据不足时如何修改正文；"
-        "INCONCLUSIVE 只能收紧原文口径或删除无证据强归因，不得采用未证实新事实。"
+        "inconclusive_action。oppose 用于纠错，advance 用于澄清，expand 用于证据可提供的缺失专业维度。"
+        "supported_action 必须说明证据命中后如何修改 source_claim；INCONCLUSIVE 只保留或做文内安全编辑，"
+        "不得写检索失败、反问用户或研究建议。"
         "每项 user_prompt 只用于确定该 owner 的核验重点，不是证据，不能授权修改保护值、"
         "规范强度或新增无依据课程内容。"
-        "外部 verification_query 必须中立，不得嵌入建议目标值或预选答案；"
-        "DOCUMENT_INTERNAL 只能执行事实封闭的错字、去重、句式、术语、结构或文内冲突修复，"
-        "不得新增数字、改变课程属性或填写签名/盖章/审批/人工日期字段。"
         "输出 items，且每项 owner_id 必须与输入完全一致，不得合并或遗漏 owner。\n\n"
         "输入：\n"
         + json.dumps(items, ensure_ascii=False, separators=(",", ":"))
@@ -844,9 +835,85 @@ def _resolution_repair_batch_schema(
     return batch_model
 
 
+def _normalize_hypothesis_proposal_payload(raw: Any) -> Any:
+    """Normalize provider syntax aliases without making a semantic decision."""
+
+    if not isinstance(raw, dict):
+        return raw
+    normalized = dict(raw)
+    route = str(normalized.get("verification_route") or "")
+    relation = str(normalized.get("relation") or "")
+    raw_atoms = normalized.get("problem_atoms")
+    atoms = list(raw_atoms) if isinstance(raw_atoms, list) else raw_atoms
+    no_action_atom = isinstance(atoms, list) and any(
+        str(atom) in {"NO_OP", "NO_ACTIONABLE_DEFECT"} for atom in atoms
+    )
+    if (
+        route == HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT.value
+        or relation == "NO_ACTIONABLE_DEFECT"
+        or no_action_atom
+    ):
+        normalized.update(
+            {
+                "text": "NO_ACTIONABLE_DEFECT",
+                "relation": HypothesisRelation.ADVANCE.value,
+                "verification_route": (
+                    HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT.value
+                ),
+                "problem_atoms": [],
+            }
+        )
+    elif isinstance(atoms, list):
+        legacy_atom_aliases = {
+            "EXTERNAL_COMPLIANCE": (
+                HypothesisProblemAtom.UNSUPPORTED_EXTERNAL_ASSERTION.value
+            ),
+            "REGION": HypothesisProblemAtom.POSSIBLE_SCOPE_MISMATCH.value,
+            "REGION_MISMATCH": (
+                HypothesisProblemAtom.POSSIBLE_SCOPE_MISMATCH.value
+            ),
+        }
+        normalized["problem_atoms"] = [
+            legacy_atom_aliases.get(str(atom), atom) for atom in atoms
+        ]
+    forbidden_scope = normalized.get("forbidden_scope")
+    if isinstance(forbidden_scope, dict):
+        normalized["forbidden_scope"] = [
+            f"{key}={value}" for key, value in forbidden_scope.items()
+            if str(value).strip()
+        ]
+    elif isinstance(forbidden_scope, str):
+        normalized["forbidden_scope"] = (
+            [forbidden_scope] if forbidden_scope.strip() else []
+        )
+    return normalized
+
+
+def _normalize_hypothesis_batch_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(payload)
+    items = normalized.get("items")
+    if not isinstance(items, list):
+        return normalized
+    normalized["items"] = [
+        {
+            **raw_item,
+            "proposals": [
+                _normalize_hypothesis_proposal_payload(proposal)
+                for proposal in raw_item.get("proposals", [])
+            ],
+        }
+        if isinstance(raw_item, dict)
+        and isinstance(raw_item.get("proposals"), list)
+        else raw_item
+        for raw_item in items
+    ]
+    return normalized
+
+
 def _batch_proposals_from_payload(payload: dict[str, Any]) -> _BatchProposalsEnvelope:
     """Validate a batch without letting one malformed proposal erase valid owners."""
 
+    payload = _normalize_hypothesis_batch_payload(payload)
     try:
         return _BatchProposalsEnvelope.model_validate(payload)
     except Exception as batch_error:  # noqa: BLE001
@@ -866,14 +933,16 @@ def _batch_proposals_from_payload(payload: dict[str, Any]) -> _BatchProposalsEnv
             valid: list[HypothesisProposal] = []
             for index, raw_proposal in enumerate(raw_proposals):
                 try:
-                    valid.append(HypothesisProposal.model_validate(raw_proposal))
+                    normalized = _normalize_hypothesis_proposal_payload(raw_proposal)
+                    valid.append(HypothesisProposal.model_validate(normalized))
                 except Exception as proposal_error:  # noqa: BLE001
                     logger.warning(
                         "hypothesis batch ignored invalid proposal owner_id=%s "
-                        "proposal_index=%d error=%s",
+                        "proposal_index=%d error=%s detail=%s",
                         owner_id,
                         index,
                         type(proposal_error).__name__,
+                        str(proposal_error)[:1200],
                     )
             salvaged.append(
                 _OwnedProposalsEnvelope(owner_id=owner_id, proposals=valid)
@@ -3734,6 +3803,7 @@ class _ParagraphJudgmentMutatingOtherActionWire(_ParagraphJudgmentActionWire):
     )
 
 
+
 class _ParagraphJudgmentExternalMutatingActionWire(_ParagraphJudgmentActionWire):
     """Single provider branch for every concrete External paragraph mutation."""
 
@@ -3958,6 +4028,184 @@ class _ParagraphJudgmentStructured(
     """Discriminated KEEP/REWRITE wire contract rendered into the real prompt."""
 
 
+class _ParagraphJudgmentLeanTransport(BaseModel):
+    """Provider-facing Judgment shape without nested decision/action unions.
+
+    Exact item ownership, branch compatibility, Claim authority and Action
+    semantics are still validated against the paragraph-specific canonical
+    schema and the post-parse checks below.  Keeping those checks out of the
+    tool schema avoids asking an OpenAI-compatible provider to reproduce a
+    deeply nested union solely for transport.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: ParagraphJudgmentDecisionKind
+    rewrite_type: ParagraphJudgmentRewriteType | None = None
+    diagnosis: ParagraphJudgmentDiagnosis
+    item_decisions: list[ParagraphJudgmentItemDecision] = Field(
+        description="One item decision for each required_item_ref, in input order."
+    )
+    rewrite_plan: ParagraphJudgmentRewritePlan | None = None
+
+
+def _paragraph_judgment_transport_schema(
+    prompt: "ParagraphJudgmentPromptBundle",
+) -> type[BaseModel]:
+    """Build a shallow provider schema aligned with each item's real options.
+
+    Canonical validation remains authoritative below.  This transport schema
+    deliberately avoids the old nested KEEP/REWRITE and outcome/action unions,
+    but it no longer tells the provider that impossible no-Claim outcomes or
+    Claim-gated Actions are available.  That prevents invalid tool arguments at
+    generation time without growing another semantic rule layer.
+    """
+
+    rows_by_ref: dict[str, dict[str, Any]] = {}
+    for key in ("internal_issues", "external_evidence"):
+        for row in list(prompt.payload.get(key) or []):
+            if isinstance(row, dict) and row.get("ref"):
+                rows_by_ref[str(row["ref"])] = row
+    if not rows_by_ref:
+        return _ParagraphJudgmentLeanTransport
+
+    force_keep_without_evidence = all(
+        prompt.item_origins_by_ref[item_ref]
+        is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE
+        and not list(
+            dict(rows_by_ref[item_ref].get("output_contract") or {}).get(
+                "supporting_claim_refs_allowed"
+            )
+            or []
+        )
+        and not list(
+            dict(rows_by_ref[item_ref].get("output_contract") or {}).get(
+                "action_used_structured_refs_allowed"
+            )
+            or []
+        )
+        for item_ref in prompt.item_ids_by_ref
+    )
+
+    def parameterize(origin: Any, parameters: Any) -> Any:
+        return origin[parameters]
+
+    item_models: list[type[BaseModel]] = []
+    for index, item_ref in enumerate(prompt.item_ids_by_ref, start=1):
+        row = rows_by_ref[item_ref]
+        contract = dict(row.get("output_contract") or {})
+        outcomes = tuple(
+            EvidenceOutcome(str(value))
+            for value in contract.get("outcomes_allowed") or []
+        )
+        action_types = tuple(
+            RewriteActionType(str(value))
+            for value in contract.get("action_types_allowed") or []
+        )
+        claim_refs = tuple(
+            str(value)
+            for value in contract.get("supporting_claim_refs_allowed") or []
+        )
+        action_claim_refs = tuple(
+            str(value)
+            for value in contract.get("action_used_claim_refs_allowed") or []
+        )
+        structured_refs = tuple(
+            str(value)
+            for value in contract.get("action_used_structured_refs_allowed") or []
+        )
+
+        def bounded_refs(values: tuple[str, ...], *, description: str) -> tuple[Any, Any]:
+            if values:
+                literal = parameterize(Literal, values)
+                return parameterize(list, literal), Field(
+                    default_factory=list,
+                    description=description,
+                )
+            return list[str], Field(default_factory=list, max_length=0, description=description)
+
+        action_claim_type, action_claim_field = bounded_refs(
+            action_claim_refs,
+            description="Only same-item WRITABLE Claim refs exposed in the input.",
+        )
+        structured_type, structured_field = bounded_refs(
+            structured_refs,
+            description="Only same-item Structured refs exposed in the input.",
+        )
+        action_model = (
+            create_model(
+                f"_ParagraphJudgmentLeanAction_{prompt.output_schema.__name__}_{index}",
+                __base__=ParagraphJudgmentAction,
+                type=(
+                    parameterize(Literal, action_types),
+                    Field(description="Choose only an Action type available to this item."),
+                ),
+                used_claim_refs=(action_claim_type, action_claim_field),
+                used_structured_refs=(structured_type, structured_field),
+            )
+            if action_types and not force_keep_without_evidence
+            else None
+        )
+        supporting_type, supporting_field = bounded_refs(
+            claim_refs,
+            description="Only same-item admitted Claim refs exposed in the input.",
+        )
+        item_models.append(
+            create_model(
+                f"_ParagraphJudgmentLeanItem_{prompt.output_schema.__name__}_{index}",
+                __base__=ParagraphJudgmentItemDecision,
+                item_ref=(parameterize(Literal, (item_ref,)), Field()),
+                origin=(
+                    parameterize(
+                        Literal,
+                        (prompt.item_origins_by_ref[item_ref],),
+                    ),
+                    Field(),
+                ),
+                outcome=(parameterize(Literal, outcomes), Field()),
+                supporting_claim_refs=(supporting_type, supporting_field),
+                action=(
+                    action_model | None if action_model is not None else type(None),
+                    Field(default=None),
+                ),
+            )
+        )
+
+    item_union: Any = item_models[0]
+    for model in item_models[1:]:
+        item_union = item_union | model
+    discriminated_item = parameterize(
+        Annotated,
+        (item_union, Field(discriminator="item_ref")),
+    )
+    suffix = hashlib.sha1(
+        prompt.output_schema.__name__.encode("utf-8")
+    ).hexdigest()[:8]
+    branch_fields: dict[str, tuple[Any, Any]] = {}
+    if force_keep_without_evidence:
+        branch_fields = {
+            "decision": (
+                Literal[ParagraphJudgmentDecisionKind.KEEP],
+                Field(description="No admitted evidence exists; preserve the paragraph."),
+            ),
+            "rewrite_type": (type(None), Field(default=None)),
+            "rewrite_plan": (type(None), Field(default=None)),
+        }
+    return create_model(
+        f"_ParagraphJudgmentLeanTransport_{suffix}",
+        __base__=_ParagraphJudgmentLeanTransport,
+        item_decisions=(
+            parameterize(list, discriminated_item),
+            Field(
+                min_length=len(item_models),
+                max_length=len(item_models),
+                description="Every required item exactly once, in input order.",
+            ),
+        ),
+        **branch_fields,
+    )
+
+
 class _ParagraphJudgmentNoClaimProtectiveActionWire(
     _ParagraphJudgmentProtectiveActionWire
 ):
@@ -4073,6 +4321,7 @@ _ParagraphJudgmentItemSchemaSpec = tuple[
     ParagraphJudgmentItemOrigin,
     tuple[str, ...],
     tuple[str, ...],
+    tuple[str, ...],
 ]
 
 
@@ -4100,24 +4349,31 @@ def _paragraph_judgment_schema_for_items(
     fingerprint = "|".join(
         (
             f"{item_ref}:{origin.value}:"
-            f"{','.join(claim_refs)}:{','.join(writable_refs)}"
+            f"{','.join(claim_refs)}:{','.join(writable_refs)}:"
+            f"{','.join(structured_refs)}"
         )
-        for item_ref, origin, claim_refs, writable_refs in item_specs
+        for item_ref, origin, claim_refs, writable_refs, structured_refs in item_specs
     )
     suffix = hashlib.sha1(fingerprint.encode("ascii")).hexdigest()[:8]
 
     # PARAGRAPH_DIRECT may supplement required upstream items, but it never
     # owns an External Claim.
     schema_specs: tuple[
-        tuple[str | None, ParagraphJudgmentItemOrigin, tuple[str, ...], tuple[str, ...]],
+        tuple[
+            str | None,
+            ParagraphJudgmentItemOrigin,
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+        ],
         ...,
     ] = (
         *item_specs,
-        (None, ParagraphJudgmentItemOrigin.PARAGRAPH_DIRECT, (), ()),
+        (None, ParagraphJudgmentItemOrigin.PARAGRAPH_DIRECT, (), (), ()),
     )
     has_external_item = any(
         origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE
-        for _item_ref, origin, _claim_refs, _writable_refs in item_specs
+        for _item_ref, origin, _claim_refs, _writable_refs, _structured_refs in item_specs
     )
     keep_items: list[type[BaseModel]] = []
     rewrite_items: list[Any] = []
@@ -4131,7 +4387,13 @@ def _paragraph_judgment_schema_for_items(
         ),
     )
 
-    for index, (item_ref, origin, claim_refs, writable_refs) in enumerate(
+    for index, (
+        item_ref,
+        origin,
+        claim_refs,
+        writable_refs,
+        structured_refs,
+    ) in enumerate(
         schema_specs, start=1
     ):
         item_suffix = f"{suffix}_{index}"
@@ -4151,6 +4413,21 @@ def _paragraph_judgment_schema_for_items(
                 default_factory=list,
                 max_length=0,
                 description="This item owns no External Claim refs.",
+            )
+
+        if structured_refs:
+            structured_ref_literal = runtime_parameterize(Literal, structured_refs)
+            structured_ref_list = runtime_parameterize(list, structured_ref_literal)
+            structured_ref_field = Field(
+                default_factory=list,
+                description="Only R-refs owned by this exact item.",
+            )
+        else:
+            structured_ref_list = list[_ParagraphJudgmentStructuredRef]
+            structured_ref_field = Field(
+                default_factory=list,
+                max_length=0,
+                description="This item owns no Structured Result refs.",
             )
 
         localized_target_field = Field(
@@ -4174,6 +4451,7 @@ def _paragraph_judgment_schema_for_items(
             f"_ParagraphJudgmentProtectiveAction_{item_suffix}",
             __base__=_ParagraphJudgmentProtectiveActionWire,
             used_claim_refs=(claim_ref_list, claim_ref_field),
+            used_structured_refs=(structured_ref_list, structured_ref_field),
             target_text=(str, localized_target_field),
             instruction=(str, localized_instruction_field),
         )
@@ -4182,6 +4460,7 @@ def _paragraph_judgment_schema_for_items(
             f"_ParagraphJudgmentOtherAction_{item_suffix}",
             __base__=other_action_base,
             used_claim_refs=(claim_ref_list, claim_ref_field),
+            used_structured_refs=(structured_ref_list, structured_ref_field),
             target_text=(str, localized_target_field),
             instruction=(str, localized_instruction_field),
         )
@@ -4211,7 +4490,7 @@ def _paragraph_judgment_schema_for_items(
                 )
             external_action_base = (
                 _ParagraphJudgmentExternalMutatingActionWire
-                if writable_refs
+                if writable_refs or structured_refs
                 else _ParagraphJudgmentMutatingOtherActionWire
             )
             rewrite_action = create_model(
@@ -4220,6 +4499,7 @@ def _paragraph_judgment_schema_for_items(
                 target_text=(str, localized_target_field),
                 instruction=(str, localized_instruction_field),
                 used_claim_refs=(external_ref_list, external_ref_field),
+                used_structured_refs=(structured_ref_list, structured_ref_field),
             )
         elif writable_refs:
             writable_ref_literal = runtime_parameterize(Literal, writable_refs)
@@ -4238,6 +4518,7 @@ def _paragraph_judgment_schema_for_items(
                         ),
                     ),
                 ),
+                used_structured_refs=(structured_ref_list, structured_ref_field),
             )
             rewrite_action = runtime_parameterize(
                 Annotated,
@@ -4247,24 +4528,38 @@ def _paragraph_judgment_schema_for_items(
                 ),
             )
 
-        keep_action_annotation: Any = protective_action
+        keep_action_annotation: Any = runtime_union((protective_action, type(None)))
         keep_action_field: Any = Field(
+            default=None,
             description=(
-                "Required document-facing protective Action for this External item."
-            )
+                "Optional non-mutating protection for KEEP. External evidence that "
+                "does not justify a useful document change may end with action=null."
+            ),
         )
-        if origin is not ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE:
-            keep_action_annotation = runtime_union((protective_action, type(None)))
-            keep_action_field = Field(
-                default=None,
-                description="Optional protective Action for a non-External KEEP item.",
-            )
 
         keep_item = create_model(
             f"_ParagraphJudgmentKeepItem_{item_suffix}",
             __base__=_ParagraphJudgmentKeepItemWire,
             item_ref=(item_ref_literal, Field(description="Exact required item ref.")),
             origin=(origin_literal, Field(description="Exact item origin.")),
+            **(
+                {
+                    "outcome": (
+                        ungrounded_outcome_literal,
+                        Field(
+                            description=(
+                                "Only uncertainty, insufficiency or scope-mismatch "
+                                "outcomes are available because this External item "
+                                "owns no admitted Claim. Do not claim that evidence "
+                                "supports the original."
+                            )
+                        ),
+                    )
+                }
+                if origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE
+                and not claim_refs
+                else {}
+            ),
             supporting_claim_refs=(claim_ref_list, claim_ref_field),
             action=(keep_action_annotation, keep_action_field),
         )
@@ -4303,6 +4598,13 @@ def _paragraph_judgment_schema_for_items(
                         ),
                     ),
                 )
+            elif structured_refs:
+                rewrite_item = create_model(
+                    f"_ParagraphJudgmentStructuredRewriteItem_{item_suffix}",
+                    __base__=_ParagraphJudgmentRewriteItemWire,
+                    **rewrite_item_fields,
+                    supporting_claim_refs=(claim_ref_list, claim_ref_field),
+                )
             else:
                 rewrite_item = create_model(
                     f"_ParagraphJudgmentNoClaimRewriteItem_{item_suffix}",
@@ -4331,20 +4633,23 @@ def _paragraph_judgment_schema_for_items(
         rewrite_items.append(rewrite_item)
 
     def exact_item_sequence_type(models: list[type[BaseModel]]) -> Any:
-        """Use provider-compatible homogeneous arrays with item-owned branches.
+        """Select each canonical item model by its exact ``item_ref``.
 
-        Qwen function calling does not reliably honor JSON Schema ``prefixItems``
-        emitted for heterogeneous tuples and may return only the first required
-        item.  A regular ``items:anyOf`` array exposes the same item-specific
-        Literal ownership while ``minItems``/``maxItems`` and the Pydantic
-        validator below keep exact coverage deterministic.
+        The old plain ``items:anyOf`` union tried I2 against I1 first and could
+        reject an otherwise valid multi-item response. A discriminated item
+        union keeps the regular array shape while routing every row directly to
+        the owner-specific model identified by its Literal item reference.
         """
 
         available_models = tuple(
             models[: len(item_specs)] if has_external_item else models
         )
-        item_model = runtime_union(available_models)
-        return runtime_parameterize(list, item_model)
+        item_union = runtime_union(available_models)
+        discriminated_item = runtime_parameterize(
+            Annotated,
+            (item_union, Field(discriminator="item_ref")),
+        )
+        return runtime_parameterize(list, discriminated_item)
 
     required_item_refs = tuple(item_ref for item_ref, *_rest in item_specs)
     permitted_item_ref_sequences = {required_item_refs}
@@ -4394,16 +4699,12 @@ def _paragraph_judgment_schema_for_items(
             item_sequence_field,
         ),
     )
-    root_annotation = (
-        rewrite_wire
-        if has_external_item
-        else runtime_parameterize(
-            Annotated,
-            (
-                keep_wire | rewrite_wire,
-                Field(discriminator="decision"),
-            ),
-        )
+    root_annotation = runtime_parameterize(
+        Annotated,
+        (
+            keep_wire | rewrite_wire,
+            Field(discriminator="decision"),
+        ),
     )
     root_type = runtime_parameterize(RootModel, root_annotation)
     return create_model(
@@ -4440,15 +4741,31 @@ PARAGRAPH_JUDGMENT_SYSTEM_PROMPT = """你是人才培养方案的段落级 Judgm
 def _paragraph_judgment_system_message(
     output_schema: type[BaseModel] = _ParagraphJudgmentStructured,
 ) -> str:
-    """Return concise semantics; function calling carries the dynamic schema."""
+    """Return concise semantics; function calling carries ownership details."""
 
     del output_schema
-    return (
-        f"{PARAGRAPH_JUDGMENT_SYSTEM_PROMPT}\n"
-        "instruction 只描述改动；used_claim_refs / used_structured_refs 是实际使用证据的唯一授权清单，"
-        "不得在自由文本中提及或消费未声明的 C/R 引用。范围或限定类 Action 只能收窄、限定、保留或说明边界，"
-        "不得借此新增外部事实细节。"
-    )
+    return """你是人才培养方案的 Paragraph Judgment（段落裁决）节点。你只判断当前段落是否应修改、为什么修改以及执行什么 Action（动作）；不要生成最终正文。
+
+请按以下顺序思考并直接返回结构化结果：
+1. 先理解段落、ProgramContext（项目上下文）和每个 required item（必审事项），再判断证据实际证明了什么。Evidence Admission（证据准入）只是可用上限，不代表 Claim（主张）与当前段落相关，也不代表必须采用。
+   Hypothesis text、target 和 proposed wording（假说文本、目标和建议写法）都只是待验证方案，不是证据，也不证明其中的新地区、数字、等级、称号或事实值正确。若没有直接 WRITABLE Claim 证明该新值，不能执行替换；当唯一设想的修改就是这种替换时选择 KEEP。
+2. 每个 required item 必须恰好生成一个 ItemDecision（事项裁决），所以执行过 Search（检索）不会静默丢失；但“执行过 Search”不等于“必须修改正文”。
+   对每个 WRITABLE Claim 先逐条比较 paragraph：区分“原文已完整包含”“提供了可自然补入的新内容”“与本段修改目标无关”。只要存在第二类，就必须优先把该新增内容规划成 EVIDENCE_ENHANCEMENT（证据增强）；只有全部属于第一类或第三类时才可 KEEP。不要把“证据支持原文”误当成“证据没有新增可写内容”。例如原文列出同类事项 A、B，权威 Claim 在同一适用范围内列出 A、B、C，则 C 是可写增量，应补入而不是 KEEP。
+   “原文已完整包含”按语义判断，不要求逐字相同：若原文已经具有质量监控、评价、分析反馈和持续改进机制，Claim 仅把同一机制换一种说法，就不构成新增内容；不得为消耗 Claim 在段尾追加同义句。
+3. 只有存在具体、可执行且能提高正文质量的修改时才选择 REWRITE。若外部证据仅支持原文、与当前主体/教育层次/地区不匹配、没有可写增量，且原文本身不存在需要收窄的断言，可以选择 KEEP，External Item 的 action=null；Diagnosis（诊断）应说明原文为何可保留。
+4. 禁止为了消耗 Search 结果而把“未找到证据、现有资料不足、建议进一步研究、请用户补充、实际情况可能不同”等后台过程写入正文。STATE_EVIDENCE_BOUNDARY、ADD_SCOPE_BOUNDARY 等 Action 只有在原文确实作出了超出证据的事实断言时才使用，而且 instruction 必须给出自然的正文改法，不能要求写检索免责声明。
+5. External Evidence（外部证据）只有在 Claim 的主体、对象、教育层次、地区、时间和规范强度与修改目标相容时才能授权正文事实。其他地区或其他学校资料可以作为有明确边界的参考扩展，但不能写成当前地区已经实施的政策或当前专业已经具备的事实。
+   若当前 Item 的 WRITABLE Claim 提供了原文尚未写出的具体技术方法、岗位能力、建设条件、课程/实训实施要求或可核验限定，并且能以“可结合、可采用、可参考”等边界写法自然补入当前段落，应优先选择 REWRITE + EVIDENCE_ENHANCEMENT，而不是仅因 Claim 没有否定原文就 KEEP。只有 Claim 与修改目标没有实质新增信息时才 KEEP。
+6. Internal Issue（内部问题）不需要 Claim，可直接修复错字、重复、算术冲突、术语、句法或结构问题。地区冲突不能机械替换：ProgramContext 指向新地区而原文属于旧地区时，如需新增新地区事实，应由目标地区证据支持。
+   但 Internal Issue 仍是待复核事项，不是既定事实：只有 paragraph 本身能直接确认缺陷时才能 CONFIRMED 并修改。若所谓“错字”实际改变国家级/省级/国际级等事实等级，所谓“术语不一致”没有在原文中出现两个可定位术语，或所谓“结构问题”只能通过新增地区、机构、政策或专业事实来解决，应判为未确认并 KEEP，不得照抄上游建议。
+7. SUPPORTS、REFUTES、PARTIALLY_SUPPORTS 等证据关系必须使用当前 Item 自己的 supporting_claim_refs；需要证据授权的 Action 也只能在 used_claim_refs 中使用当前 Item 自己的 WRITABLE Claim。Internal/PARAGRAPH_DIRECT 不得引用 External Claim。
+8. REWRITE 必须提供完整 Diagnosis、rewrite_type、统一 rewrite_plan 及至少一个面向正文的 mutating Action（修改动作）。Action 的 target_text 必须可在原文定位；instruction 必须写清可验收的内容变化，不得只写“优化、加强、完善”。KEEP 不得携带 mutating Action。
+   若选择 REWRITE，rewrite_type 只能是 FACT_CORRECTION、EVIDENCE_ENHANCEMENT、EDITORIAL_REWRITE 之一且绝不能遗漏；每个 ItemDecision.outcome 必须逐字选自 output_contract.outcomes_allowed，每个 Action.type 必须逐字选自 output_contract.action_types_allowed。outcome 描述裁决结果，Action.type 描述如何修改，绝不能把 Action.type 填进 outcome。
+9. 保留原文中未被证据否定的主体、课程名、数值、适用范围和规范强度。不要将小学、中职、其他院校或其他行业案例直接嫁接为当前高职人工智能专业的既有事实。
+10. FACT_CORRECTION（事实纠正）、INSERT_EVIDENCE（插入证据）和 STRENGTHEN_WITH_EVIDENCE（证据增强）必须绑定至少一个直接证明拟写内容、且属于当前 Item 的 WRITABLE Claim 或 Structured Result。若证据只提供宏观背景、相邻主题或一般倡议，不能用它纠正具体称号、数字或事实；此时选择 KEEP，不要输出无证据授权的事实型 Action。NARROW_CLAIM（收窄主张）只能删除、弱化或限定原文中未获支持的具体性，不能把一个地区、数字、等级、称号或事实值替换成另一个值；这种替换仍属于 FACT_CORRECTION，必须有直接 WRITABLE Claim 或精确匹配主体的 Structured Result。
+11. Structured Result（结构化结果）若与当前专业、地区、企业或岗位主题直接相关，可以作为补充性证据形成有边界的专业增强，不要求它先否定或证明原文。如果结果中的具名主体与当前段落主体精确一致，并提供原文尚未包含的中性事实（如企业状态、资质标签、实习规模或专业分布），应优先将该事实规划为独立的 EVIDENCE_ENHANCEMENT，而不是仅因它不能证明原断言就 KEEP。使用时必须在 Action.used_structured_refs 中引用当前 Item 自己的 R-ref，并准确保留指标名称、口径和数值；补充事实与原断言必须分开表达，不得把企业资质或实习数据写成其已经开展具体校企合作的证明，也不得把专业总体分布写成某一家企业或某个地区的既有事实。
+
+严格遵守 Dynamic Schema（动态结构约束），只返回裁决对象。"""
 
 
 @dataclass(frozen=True)
@@ -4486,6 +4803,7 @@ def _paragraph_judgment_item_output_contract(
     origin: ParagraphJudgmentItemOrigin,
     admitted_claim_refs: list[str],
     writable_claim_refs: list[str],
+    structured_refs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Project the exact dynamic Schema branch beside each model-facing item.
 
@@ -4512,11 +4830,13 @@ def _paragraph_judgment_item_output_contract(
         RewriteActionType.INSERT_EVIDENCE.value,
         RewriteActionType.STRENGTHEN_WITH_EVIDENCE.value,
     ]
+    structured_refs = list(structured_refs or [])
+    has_materializing_evidence = bool(writable_claim_refs or structured_refs)
     if origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE:
         action_types = [
             *materializing,
             *non_materializing,
-        ] if writable_claim_refs else non_materializing
+        ] if has_materializing_evidence else non_materializing
     else:
         action_types = [
             *(materializing if writable_claim_refs else []),
@@ -4527,13 +4847,29 @@ def _paragraph_judgment_item_output_contract(
             RewriteActionType.PRESERVE_COURSE_ATTRIBUTE.value,
             RewriteActionType.PROTECT_FIELD.value,
         ]
+    outcomes_allowed = [outcome.value for outcome in EvidenceOutcome]
+    if (
+        origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE
+        and not admitted_claim_refs
+        and not structured_refs
+    ):
+        outcomes_allowed = [
+            outcome.value
+            for outcome in EvidenceOutcome
+            if outcome not in _PARAGRAPH_JUDGMENT_CLAIM_GROUNDED_OUTCOMES
+        ]
     return {
         "item_ref": item_ref,
+        "outcomes_allowed": outcomes_allowed,
         "supporting_claim_refs_allowed": admitted_claim_refs,
         "action_used_claim_refs_allowed": writable_claim_refs,
+        "action_used_structured_refs_allowed": structured_refs,
         "action_types_allowed": action_types,
         "claim_required_action_types": (
-            materializing if writable_claim_refs else []
+            materializing if writable_claim_refs and not structured_refs else []
+        ),
+        "claim_or_structured_required_action_types": (
+            materializing if has_materializing_evidence else []
         ),
     }
 
@@ -4541,6 +4877,9 @@ def _paragraph_judgment_item_output_contract(
 def _snapshot_task_ids(row: dict[str, object]) -> set[str]:
     values = row.get("task_ids") or row.get("target_task_ids") or []
     result = {str(value) for value in values if value}
+    result.update(
+        str(value) for value in (row.get("origin_task_ids") or []) if value
+    )
     task_id = row.get("task_id")
     if task_id:
         result.add(str(task_id))
@@ -4569,7 +4908,7 @@ def _bounded_structured_projection(
         {
             "ref": structured_ref,
             "scenario": row.get("scenario_key") or row.get("scenario"),
-            "query_arguments": row.get("query_arguments"),
+            "query_arguments": row.get("query_arguments") or row.get("arguments"),
             "status": row.get("status"),
             "row_count": row_count,
             "column_count": row.get("column_count")
@@ -4582,6 +4921,11 @@ def _bounded_structured_projection(
             ),
             "summary": _bounded_text(
                 row.get("result_summary") or row.get("query_summary"), 800
+            ),
+            "document_action_authority": "ALLOWED_INDEPENDENT_SUPPLEMENT",
+            "usage_boundary": (
+                "May add an exact neutral fact from this result as a separate "
+                "supplement. It does not prove any other assertion in the paragraph."
             ),
         }
     )
@@ -4794,6 +5138,7 @@ def build_paragraph_judgment_prompt(
                         writable_claim_refs=[
                             row["claim_ref"] for row in grouped["writable"]
                         ],
+                        structured_refs=[row["ref"] for row in structured_rows],
                     ),
                     "issue": task.text,
                     "target": target,
@@ -4856,6 +5201,29 @@ def build_paragraph_judgment_prompt(
             }
             for item_ref in item_ids_by_ref
         ],
+        "response_contract": {
+            "KEEP": {
+                "required": ["decision", "diagnosis", "item_decisions"],
+                "rewrite_type": None,
+                "rewrite_plan": None,
+            },
+            "REWRITE": {
+                "required": [
+                    "decision",
+                    "rewrite_type",
+                    "diagnosis",
+                    "item_decisions",
+                    "rewrite_plan",
+                ],
+                "rewrite_type_allowed": [
+                    item.value for item in ParagraphJudgmentRewriteType
+                ],
+                "action_type_rule": (
+                    "each Action.type must exactly match its Item output_contract."
+                    "action_types_allowed"
+                ),
+            },
+        },
     }
     if session_context.user_prompt.strip():
         payload["user_instruction"] = session_context.user_prompt.strip()
@@ -4883,6 +5251,11 @@ def build_paragraph_judgment_prompt(
                 if owner_ref == item_ref
                 and claim_by_ref[claim_ref].admission
                 is EvidenceClaimAdmission.WRITABLE
+            ),
+            tuple(
+                structured_ref
+                for structured_ref, owner_ref in structured_item_ref_by_ref.items()
+                if owner_ref == item_ref
             ),
         )
         for item_ref in item_ids_by_ref
@@ -5011,6 +5384,82 @@ def _paragraph_judgment_contract_rejection(
     )
 
 
+def _paragraph_judgment_parse_error_code(
+    prompt: ParagraphJudgmentPromptBundle,
+    payload: dict[str, Any] | None,
+) -> str:
+    """Preserve a precise semantic code when dynamic parsing fails early."""
+
+    for item in list((payload or {}).get("item_decisions") or []):
+        if not isinstance(item, dict):
+            continue
+        item_ref = str(item.get("item_ref") or "")
+        if (
+            prompt.item_origins_by_ref.get(item_ref)
+            is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE
+            and str(item.get("outcome") or "")
+            in {value.value for value in _PARAGRAPH_JUDGMENT_CLAIM_GROUNDED_OUTCOMES}
+            and not list(item.get("supporting_claim_refs") or [])
+        ):
+            return "EVIDENCE_OUTCOME_UNGROUNDED"
+    return "STRUCTURED_OUTPUT_INVALID"
+
+
+def _normalize_paragraph_judgment_transport_payload(
+    prompt: ParagraphJudgmentPromptBundle,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Normalize one equivalent internal Action label in the same response.
+
+    Models often call an arithmetic correction ``FACT_CORRECTION`` even though
+    the canonical contract names a contradiction derivable solely from the
+    paragraph ``RESOLVE_INTERNAL_CONFLICT``. When the item is Internal and uses
+    no external Claim or Structured ref, these labels denote the same closed
+    operation. No target, instruction, outcome, evidence choice, or decision is
+    changed, and no additional model call is made.
+    """
+
+    normalized = dict(payload)
+    rows: list[Any] = []
+    for value in list(payload.get("item_decisions") or []):
+        if not isinstance(value, dict):
+            rows.append(value)
+            continue
+        item = dict(value)
+        action_value = item.get("action")
+        if isinstance(action_value, dict):
+            action = dict(action_value)
+            item_ref = str(item.get("item_ref") or "")
+            if (
+                prompt.item_origins_by_ref.get(item_ref)
+                is ParagraphJudgmentItemOrigin.INTERNAL_ISSUE
+                and str(action.get("type") or "")
+                == RewriteActionType.FACT_CORRECTION.value
+                and not list(action.get("used_claim_refs") or [])
+                and not list(action.get("used_structured_refs") or [])
+            ):
+                action["type"] = RewriteActionType.RESOLVE_INTERNAL_CONFLICT.value
+            item["action"] = action
+            if (
+                str(item.get("outcome") or "")
+                in {
+                    outcome.value
+                    for outcome in _PARAGRAPH_JUDGMENT_CLAIM_GROUNDED_OUTCOMES
+                }
+                and not list(item.get("supporting_claim_refs") or [])
+                and list(action.get("used_claim_refs") or [])
+            ):
+                # The Action already selected same-item evidence authority; use
+                # that exact selection to fill the omitted outcome-grounding
+                # field. No Claim choice or semantic outcome is invented.
+                item["supporting_claim_refs"] = list(
+                    action.get("used_claim_refs") or []
+                )
+        rows.append(item)
+    normalized["item_decisions"] = rows
+    return normalized
+
+
 class QwenParagraphJudgmentLlmClient:
     """Single-call paragraph Judgment adapter and sole semantic authority."""
 
@@ -5062,7 +5511,16 @@ class QwenParagraphJudgmentLlmClient:
         # PydanticToolsParser otherwise records an ERROR span before our
         # existing contract-rejection path can quarantine a malformed payload.
         # Canonical validation still happens below with ``output_schema``.
-        transport_schema = convert_to_openai_tool(output_schema, strict=True)
+        # Provider transport stays deliberately shallow.  The previous dynamic
+        # tool schema repeated decision and Action unions per Claim owner; Qwen
+        # occasionally timed out and returned ``invalid_tool_call`` before our
+        # canonical validation could run.  Semantic authority is unchanged:
+        # the same paragraph-specific schema and post-parse ownership checks
+        # validate the single response below.
+        transport_schema = convert_to_openai_tool(
+            _paragraph_judgment_transport_schema(prompt),
+            strict=True,
+        )
         with self._chain_lock:
             chain = self._chains.get(output_schema)
             if chain is None:
@@ -5100,6 +5558,10 @@ class QwenParagraphJudgmentLlmClient:
                         # Deterministic recovery of the same response only. A
                         # provider may return schema-valid JSON in message
                         # content without populating LangChain's ``parsed``.
+                        raw_payload = _normalize_paragraph_judgment_transport_payload(
+                            prompt,
+                            raw_payload,
+                        )
                         parsed = output_schema.model_validate(raw_payload)
                     except Exception as exc:
                         return _paragraph_judgment_contract_rejection(
@@ -5107,7 +5569,10 @@ class QwenParagraphJudgmentLlmClient:
                             prompt=prompt,
                             payload=raw_payload,
                             error=parsing_error or exc,
-                            error_code="STRUCTURED_OUTPUT_INVALID",
+                            error_code=_paragraph_judgment_parse_error_code(
+                                prompt,
+                                raw_payload,
+                            ),
                         )
                 else:
                     return _paragraph_judgment_contract_rejection(
@@ -5122,6 +5587,11 @@ class QwenParagraphJudgmentLlmClient:
             parsed = result
         if not isinstance(parsed, output_schema):
             try:
+                if isinstance(parsed, dict):
+                    parsed = _normalize_paragraph_judgment_transport_payload(
+                        prompt,
+                        parsed,
+                    )
                 parsed = output_schema.model_validate(parsed)
             except Exception as exc:
                 return _paragraph_judgment_contract_rejection(
@@ -5129,7 +5599,10 @@ class QwenParagraphJudgmentLlmClient:
                     prompt=prompt,
                     payload=(parsed if isinstance(parsed, dict) else raw_payload),
                     error=exc,
-                    error_code="STRUCTURED_OUTPUT_INVALID",
+                    error_code=_paragraph_judgment_parse_error_code(
+                        prompt,
+                        parsed if isinstance(parsed, dict) else raw_payload,
+                    ),
                 )
         parsed = parsed.root
         parsed_payload = parsed.model_dump(mode="json")
@@ -5196,20 +5669,29 @@ class QwenParagraphJudgmentLlmClient:
                     "Judgment item origin does not match supplied item_ref",
                 )
             if item.origin is ParagraphJudgmentItemOrigin.EXTERNAL_EVIDENCE:
-                if item.action is None:
+                if (
+                    parsed.decision is ParagraphJudgmentDecisionKind.REWRITE
+                    and item.action is None
+                ):
                     return reject(
                         "EXTERNAL_ACTION_REQUIRED",
-                        "Every External Evidence item requires a document-facing Action: "
+                        "Every External Evidence item in a REWRITE decision requires "
+                        "a document-facing Action: "
                         f"item_ref={item.item_ref}",
                     )
                 if (
                     item.outcome in _PARAGRAPH_JUDGMENT_CLAIM_GROUNDED_OUTCOMES
                     and not item.supporting_claim_refs
+                    and not (
+                        item.action is not None
+                        and item.action.used_structured_refs
+                    )
                 ):
                     return reject(
                         "EVIDENCE_OUTCOME_UNGROUNDED",
                         "Evidence relationship outcome requires at least one same-item "
-                        f"admitted Claim ref: item_ref={item.item_ref}, outcome={item.outcome.value}",
+                        "admitted Claim ref or Structured ref: "
+                        f"item_ref={item.item_ref}, outcome={item.outcome.value}",
                     )
             for claim_ref in item.supporting_claim_refs:
                 if claim_ref not in prompt.claim_by_ref:
@@ -5239,12 +5721,15 @@ class QwenParagraphJudgmentLlmClient:
                 continue
             if (
                 item.action.type.value in materializing_actions
-                and not item.action.used_claim_refs
+                and not (
+                    item.action.used_claim_refs
+                    or item.action.used_structured_refs
+                )
             ):
                 return reject(
-                    "MATERIALIZING_ACTION_REQUIRES_WRITABLE_CLAIM",
+                    "MATERIALIZING_ACTION_REQUIRES_EVIDENCE_REF",
                     "FACT_CORRECTION/INSERT_EVIDENCE/STRENGTHEN_WITH_EVIDENCE "
-                    "requires at least one same-item WRITABLE Claim ref: "
+                    "requires at least one same-item WRITABLE Claim or Structured ref: "
                     f"item_ref={item.item_ref}",
                 )
             instruction_refs = {
@@ -5624,7 +6109,7 @@ def build_paragraph_rewrite_prompt(
 
 
 class QwenParagraphRewriteLlmClient:
-    """Single-call structured span-patch adapter for full-document Rewrite."""
+    """Plan/Write adapter with the legacy span-patch seam kept for rollback."""
 
     def __init__(
         self,
@@ -5638,8 +6123,13 @@ class QwenParagraphRewriteLlmClient:
         self._callbacks = list(callbacks) if callbacks else []
         self._metadata = dict(metadata) if metadata else {}
         self._run_name = run_name.strip() or "paragraph_rewrite"
-        self._chains: dict[type[BaseModel], Any] = {}
+        self._chains: dict[object, Any] = {}
         self._chain_lock = threading.Lock()
+        self._plan_thinking = os.environ.get(
+            "HYPOARGUS_REWRITE_PLAN_ENABLE_THINKING", "0"
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        raw_budget = os.environ.get("HYPOARGUS_REWRITE_PLAN_THINKING_BUDGET", "")
+        self._plan_thinking_budget = int(raw_budget) if raw_budget.strip() else None
 
     def _config(self, *, repair: bool) -> dict[str, Any]:
         config: dict[str, Any] = {
@@ -5650,6 +6140,127 @@ class QwenParagraphRewriteLlmClient:
         if self._metadata:
             config["metadata"] = self._metadata
         return config
+
+    def _plan_write_config(self, stage: str) -> dict[str, Any]:
+        config: dict[str, Any] = {"run_name": f"{self._run_name}_{stage}"}
+        if self._callbacks:
+            config["callbacks"] = self._callbacks
+        if self._metadata:
+            config["metadata"] = {**self._metadata, "rewrite_stage": stage}
+        return config
+
+    def _invoke_plan_write_structured(
+        self,
+        *,
+        model_type: type[BaseModel],
+        system_prompt: str,
+        user_prompt: str,
+        stage: str,
+        thinking: bool,
+    ) -> BaseModel:
+        key = (model_type, stage, thinking)
+        with self._chain_lock:
+            chain = self._chains.get(key)
+            if chain is None:
+                bound: Any = self._chat
+                if thinking:
+                    extra_body = _thinking_extra_body(
+                        True, self._plan_thinking_budget
+                    )
+                    if extra_body is not None:
+                        bound = bound.bind(extra_body=extra_body)
+                transport_schema = convert_to_openai_tool(model_type, strict=True)
+                try:
+                    chain = bound.with_structured_output(
+                        transport_schema,
+                        method="function_calling",
+                        include_raw=True,
+                    )
+                except TypeError:
+                    chain = bound.with_structured_output(
+                        transport_schema,
+                        method="function_calling",
+                    )
+                self._chains[key] = chain
+        result = chain.invoke(
+            [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=user_prompt),
+            ],
+            config=self._plan_write_config(stage),
+        )
+        raw_payload: dict[str, Any] | None = None
+        if isinstance(result, dict) and (
+            "parsed" in result or "raw" in result or "parsing_error" in result
+        ):
+            parsed = result.get("parsed")
+            raw_payload = _structured_payload_from_raw(result.get("raw"))
+            if parsed is None:
+                if raw_payload is None:
+                    raise ValueError(
+                        f"{stage.upper()}_STRUCTURED_OUTPUT_INVALID:"
+                        + str(result.get("parsing_error") or "missing tool arguments")
+                    )
+                parsed = raw_payload
+        else:
+            parsed = result
+        if isinstance(parsed, model_type):
+            return parsed
+        return model_type.model_validate(parsed or raw_payload)
+
+    def plan_rewrite(
+        self,
+        *,
+        paragraph: ParagraphRecord,
+        decision: ParagraphJudgmentDecision,
+        sources: list[Source],
+        session_context: SessionContext,
+    ) -> RewritePlanEnvelope:
+        from agents.rewrite.plan_prompt import build_plan_prompt
+
+        prompt = build_plan_prompt(
+            paragraph=paragraph,
+            decision=decision,
+            sources=sources,
+            session_context=session_context,
+        )
+        return RewritePlanEnvelope.model_validate(
+            self._invoke_plan_write_structured(
+                model_type=RewritePlanEnvelope,
+                system_prompt=prompt.system_prompt,
+                user_prompt=prompt.user_prompt,
+                stage="plan",
+                thinking=self._plan_thinking,
+            )
+        )
+
+    def write_rewrite(
+        self,
+        *,
+        paragraph: ParagraphRecord,
+        decision: ParagraphJudgmentDecision,
+        rewrite_plan: RewritePlanEnvelope,
+        sources: list[Source],
+        session_context: SessionContext,
+    ) -> RewriteWriteEnvelope:
+        from agents.rewrite.write_prompt import build_write_prompt
+
+        prompt = build_write_prompt(
+            paragraph=paragraph,
+            decision=decision,
+            rewrite_plan=rewrite_plan,
+            sources=sources,
+            session_context=session_context,
+        )
+        return RewriteWriteEnvelope.model_validate(
+            self._invoke_plan_write_structured(
+                model_type=RewriteWriteEnvelope,
+                system_prompt=prompt.system_prompt,
+                user_prompt=prompt.user_prompt,
+                stage="write",
+                thinking=False,
+            )
+        )
 
     def rewrite_paragraph(
         self,

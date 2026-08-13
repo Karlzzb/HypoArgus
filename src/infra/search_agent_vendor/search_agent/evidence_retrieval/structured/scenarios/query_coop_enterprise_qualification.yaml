@@ -57,6 +57,7 @@ sql: |
   WHERE
       e.rn = 1
       AND l.is_deleted = 0
+      AND (:enterprise_name = '' OR e.ent_name LIKE :enterprise_name)
       AND (
           :label_type = ''
           OR l.type = CASE :label_type
@@ -85,6 +86,12 @@ sql: |
       established_years DESC;
 
 params:
+  enterprise_name:
+    type: string
+    required: false
+    description: 指定企业名称，支持模糊匹配；留空表示不限企业
+    wildcard: like
+    default: ''
   label_type:
     type: string
     required: false
@@ -106,4 +113,3 @@ return:
     - {name: red_flag,          description: 经营异常红牌标记（正常登记状态为0，其余为1）}
 
 limit: 50
-

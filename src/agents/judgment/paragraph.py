@@ -15,7 +15,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from typing import Protocol
+from typing import Any, Protocol
 
 from agents.retrieval.source_quality import filter_web_bundle_sources
 from domain import (
@@ -104,9 +104,9 @@ class FakeParagraphJudgmentLlmClient:
             reason="FAKE_PARAGRAPH_JUDGMENT",
             basis="fake",
             rewrite_instruction=(
-                "Integrate every accepted work item into one complete revised paragraph."
+                "将每个已接受的工作事项整合为一段完整的修订段落。"
                 if rewrite_type is not None
-                else "Preserve the original paragraph."
+                else "保留原段落。"
             ),
         )
 
@@ -135,9 +135,8 @@ def _external_evidence_instruction() -> str:
     """Safe minimum instruction when a source-backed Judgment omits one."""
 
     return (
-        "Retain the paragraph's verified local requirements. Use the selected AI Search "
-        "evidence to add or qualify only its directly supported factual basis, scope, or "
-        "conditions; do not weaken stricter local requirements or add unsupported facts."
+        "保留段落中已核实的本地要求。仅使用所选 AI Search 证据补充或限定其直接支持的"
+        "事实依据、范围或条件；不得削弱更严格的本地要求，也不得添加无证据支持的事实。"
     )
 
 
@@ -145,19 +144,16 @@ def _external_attribution_guard() -> str:
     """Keep source-specific facts from becoming facts about the current programme."""
 
     return (
-        "Attribution guard: identify each selected source's actual institution, programme, "
-        "population, region, and policy scope. State a source fact as a current local fact "
-        "only when it explicitly concerns this programme or institution, its current region, "
-        "or an applicable national scope. Otherwise frame it as an external reference, "
-        "comparative example, benchmark, or minimum; never infer a current-institution, "
-        "current-programme, or current-city fact from it. An external institution's procedure "
-        "is a reference practice whose local implementation follows current institutional rules. "
-        "An external outcome, rate, ratio, threshold, credit, class-hour, duration, or staffing "
-        "value remains an external example, never a new local achievement, target, minimum, or "
-        "mandatory requirement. Preserve stricter original local values and normative "
-        "requirements. A single external case shows reference value, not universal effectiveness; "
-        "a national source may be described only at national scope unless it directly establishes "
-        "local applicability."
+        "归属守卫：识别每个所选来源实际的机构、专业、人群、地区与政策适用范围。"
+        "仅当来源事实明确涉及本专业或本机构、当前所在地区、或适用的国家层面范围时，"
+        "才能将其表述为当前本地事实；否则应将其定位为外部参考、比较案例、基准或下限，"
+        "绝不能由此推断出当前机构、当前专业或当前城市的事实。"
+        "外部机构的流程只是参考做法，本地实施须遵循本机构现行规则。"
+        "外部的成果、比率、比例、阈值、学分、学时、时长或编制数值始终保持为外部示例，"
+        "绝不成为本地的新成就、目标、下限或强制要求。"
+        "保留原文中更严格的本地数值与规范性要求。"
+        "单个外部案例只体现参考价值，不代表普遍有效性；"
+        "国家层面来源只能按国家范围描述，除非其直接确立了对本地的适用性。"
     )
 
 
@@ -1577,11 +1573,11 @@ def _fallback_decision(
         revision_reason_plan=revision_reason_plan,
         revision_basis=revision_basis,
         reason="DETERMINISTIC_PARAGRAPH_JUDGMENT",
-        basis="aggregated retrieval and internal claims",
+        basis="汇总检索结果与内部主张",
         rewrite_instruction=(
-            "Integrate the adopted evidence into a complete revised paragraph."
+            "将已采纳的证据整合为一段完整的修订段落。"
             if rewrite_type is not None
-            else "Preserve the original paragraph."
+            else "保留原段落。"
         ),
         confidence=0.78,
         source_ids=source_ids,
@@ -1605,6 +1601,118 @@ def _fallback_decision(
             if has_answer
             else AISearchSourceConfidence.UNKNOWN
         ),
+    )
+
+
+def _credibility_adjudication_decision(
+    paragraph: ParagraphRecord,
+    edit_points: list[dict[str, Any]],
+    credibility: dict[str, Any],
+    bundles: list[AISearchEvidenceBundle],
+) -> ParagraphJudgmentDecision:
+    """依据 credibility_judge 逐 EditPoint 的 KEEP/REWRITE 信号做段落级裁决（issue #21）。
+
+    非生成式：不调用 LLM，只把 credibility_judge 已给出的逐点信号聚合为一个
+    段落裁决——任一 EditPoint 被判 REWRITE 则本段改写，全部 KEEP 则保留原文。
+    """
+
+    paragraph_id = paragraph.paragraph_id
+
+    def edit_point_for(row: dict[str, Any]) -> dict[str, Any]:
+        index = row.get("edit_point_index")
+        if isinstance(index, int) and 0 <= index < len(edit_points):
+            return edit_points[index]
+        return {}
+
+    ep_judgments = [
+        row
+        for row in credibility.get("edit_point_judgments", [])
+        if isinstance(row, dict)
+    ]
+    rewrite_rows = [
+        row for row in ep_judgments if row.get("rewrite_signal") == "REWRITE"
+    ]
+    source_ids, source_urls = _bundle_sources(bundles)
+    if not rewrite_rows:
+        diagnosis_title, diagnosis_content = _pass_explanation(paragraph)
+        keep_reasons = list(
+            dict.fromkeys(
+                reason
+                for row in ep_judgments
+                if (reason := str(row.get("rewrite_reason") or "").strip())
+            )
+        )
+        return ParagraphJudgmentDecision(
+            paragraph_id=paragraph_id,
+            rewrite_type=None,
+            diagnosis_title=diagnosis_title,
+            diagnosis_content=diagnosis_content,
+            reason="CREDIBILITY_JUDGMENT_ADJUDICATED",
+            basis="；".join(keep_reasons[:3]) or "可信度判断未给出改写信号",
+            rewrite_instruction="保留原段落。",
+            confidence=0.9,
+            source_ids=source_ids,
+            source_urls=source_urls,
+        )
+
+    # edit_class → rewrite_type：RETRIEVAL_AUGMENTED 且证据不足/无关 → 事实修正；
+    # RETRIEVAL_AUGMENTED 且证据可用 → 证据增强；其余 → 编辑性改写。
+    # 多个 REWRITE 信号并存时按 FACT_CORRECTION > EVIDENCE_ENHANCEMENT >
+    # EDITORIAL_REWRITE 取最强裁决。
+    rewrite_type = ParagraphJudgmentRewriteType.EDITORIAL_REWRITE
+    for row in rewrite_rows:
+        if str(edit_point_for(row).get("edit_class") or "") != "RETRIEVAL_AUGMENTED":
+            continue
+        if row.get("citation_quality") in {"insufficient", "irrelevant"}:
+            rewrite_type = ParagraphJudgmentRewriteType.FACT_CORRECTION
+            break
+        rewrite_type = ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT
+
+    def row_instruction(row: dict[str, Any]) -> str:
+        refined = str(row.get("refined_rewrite_instruction") or "").strip()
+        if refined:
+            return refined
+        reason = str(row.get("rewrite_reason") or "").strip()
+        if reason:
+            return reason
+        return str(edit_point_for(row).get("scope_description") or "").strip()
+
+    items = list(
+        dict.fromkeys(
+            value for row in rewrite_rows if (value := row_instruction(row))
+        )
+    )
+    rewrite_instruction = (
+        f"据可信度判断的改写信号处理本段全部改写点：{'；'.join(items)}。"
+        if items
+        else "据可信度判断的改写信号改写本段。"
+    )
+    reasons = list(
+        dict.fromkeys(
+            reason
+            for row in rewrite_rows
+            if (reason := str(row.get("rewrite_reason") or "").strip())
+        )
+    )
+    reason_summary = "；".join(reasons[:3])
+    topic = _short(_heading_topic(paragraph), 12)
+    return ParagraphJudgmentDecision(
+        paragraph_id=paragraph_id,
+        rewrite_type=rewrite_type,
+        diagnosis_title=f"{topic}表述需改写",
+        diagnosis_content=(
+            f"可信度判断对本段 {len(rewrite_rows)} 处改写点给出 REWRITE 信号"
+            + (f"：{reason_summary}。" if reason_summary else "。")
+            + "其余未见缺陷的部分保持原文。"
+        ),
+        revision_reason_plan=rewrite_instruction,
+        revision_basis=reason_summary or "依据 credibility_judge 的逐点可信度判断",
+        reason="CREDIBILITY_JUDGMENT_ADJUDICATED",
+        basis=reason_summary or "依据 credibility_judge 的逐点 REWRITE 信号裁决",
+        rewrite_instruction=rewrite_instruction,
+        confidence=0.9,
+        source_ids=source_ids,
+        source_urls=source_urls,
     )
 
 
@@ -1691,8 +1799,16 @@ def judge_paragraphs(
     session_context: SessionContext,
     query_time_range: TimeRange,
     llm: ParagraphJudgmentLlmClient | None,
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    credibility_judgments: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, ParagraphJudgmentDecision]:
-    """Return exactly one decision per input paragraph, with no prose output."""
+    """Return exactly one decision per input paragraph, with no prose output.
+
+    issue #21 拓扑下（``credibility_judgments`` 非空且覆盖该段），judgment 只做
+    非生成式段落级裁决：把 credibility_judge 的逐 EditPoint KEEP/REWRITE 信号
+    聚合为一个段落裁决；#21 channel 缺失（None/空）时保持 legacy
+    hypothesis 五合一裁决路径不变。
+    """
 
     internal_by_paragraph = _by_paragraph(internal_claims)
     external_by_paragraph = _by_paragraph(external_search_tasks)
@@ -1719,6 +1835,17 @@ def judge_paragraphs(
             for bundle in bundles_by_paragraph.get(paragraph_id, [])
         ]
         snapshots = snapshots_by_paragraph.get(paragraph_id, [])
+        credibility = (credibility_judgments or {}).get(paragraph_id)
+        if credibility_judgments and isinstance(credibility, dict):
+            # issue #21 拓扑：credibility_judge 已完成逐 EditPoint KEEP/REWRITE
+            # 判断，judgment 据此做确定性段落级 adjudication；legacy
+            # hypothesis channel 恒空，不走五合一裁决与后续证据归一化。
+            return _credibility_adjudication_decision(
+                paragraph,
+                list((paragraph_edit_points or {}).get(paragraph_id, [])),
+                credibility,
+                bundles,
+            )
         if llm is None or not (claims or tasks or bundles or snapshots):
             decision = _fallback_decision(paragraph, claims, tasks, bundles, snapshots)
         else:

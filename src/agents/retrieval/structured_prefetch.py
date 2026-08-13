@@ -51,6 +51,15 @@ class DorisStructuredPrefetchClient:
         self._config = config
         self._client: DorisQueryClient | None = None
         self._lock = threading.Lock()
+        # never-raise 契约下的诊断出口：最近一次 query 静默吞掉的失败原因，
+        # 由 selector 在读不到 response 时写入 prefetch diagnostics（issue #21）。
+        self._last_error: str | None = None
+
+    @property
+    def last_error(self) -> str | None:
+        """最近一次 ``query`` 静默失败的原因（成功或未调用时为 ``None``）。"""
+
+        return self._last_error
 
     def _ensure_config(self) -> EvidenceRetrievalConfig:
         if self._config is None:
@@ -78,7 +87,9 @@ class DorisStructuredPrefetchClient:
         scenario_key: str,
         params: dict[str, Any],
     ) -> StructuredQueryResponse | None:
+        self._last_error = None
         if not self.configured:
+            self._last_error = "CLIENT_UNCONFIGURED: Doris 连接未配置"
             return None
         client = self._ensure_client()
         timeout = self._query_timeout_seconds()
@@ -95,6 +106,7 @@ class DorisStructuredPrefetchClient:
                 scenario_key,
                 timeout,
             )
+            self._last_error = f"STRUCTURED_TIMEOUT: 查询超过 {timeout:.1f}s 未返回"
             return None
         except Exception as exc:  # noqa: BLE001 — degrade, never raise
             logger.warning(
@@ -103,6 +115,7 @@ class DorisStructuredPrefetchClient:
                 type(exc).__name__,
                 exc,
             )
+            self._last_error = f"STRUCTURED_QUERY_ERROR: {type(exc).__name__}: {exc}"
             return None
 
     def _query_timeout_seconds(self) -> float:

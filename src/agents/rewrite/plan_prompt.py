@@ -99,6 +99,15 @@ def build_plan_prompt(
         _allowed_citation_payload(decision, sources)
     )
     allowed_ids = sorted({row["source_id"] for row in evidence_sources})
+    # EditPoint-driven paragraphs (issue #27) carry their real anchor →
+    # instruction list on the decision (issue #21); surface it so the plan
+    # call plans against the actual approved edit_points.
+    edit_point_instructions = [
+        dict(row)
+        for row in dict(decision.metadata or {}).get("edit_point_instructions", [])
+        or []
+        if isinstance(row, dict)
+    ]
     payload: dict[str, Any] = {
         "paragraph_id": paragraph.paragraph_id,
         "original_paragraph": paragraph.original_content,
@@ -112,9 +121,8 @@ def build_plan_prompt(
         },
         "advisory_soft_hints": {
             "note": (
-                "These judgment-side hints are advisory context only; they are "
-                "NOT load-bearing. The rewrite_map entries you emit are the "
-                "authoritative contract (issue #16)."
+                "以下判断侧（judgment-side）提示仅为参考性上下文，不具备约束力。"
+                "你输出的 rewrite_map entries 才是权威契约（issue #16）。"
             ),
             "rewrite_instruction": decision.rewrite_instruction,
             "revision_reason_plan": decision.revision_reason_plan,
@@ -123,30 +131,32 @@ def build_plan_prompt(
         "protected_constraints": list(decision.protected_constraints),
         "session_context": session_context.model_dump(mode="json"),
     }
+    if edit_point_instructions:
+        payload["edit_point_instructions"] = edit_point_instructions
     return _PLAN_INSTRUCTIONS + "\n\n" + json.dumps(payload, ensure_ascii=False)
 
 
-_PLAN_INSTRUCTIONS = """You are the Rewrite PLAN node. Produce a structured rewrite_map for this paragraph. Do NOT emit prose; the writer node does that.
+_PLAN_INSTRUCTIONS = """你是 Rewrite 的 PLAN（规划）节点。请为本段落产出结构化的 rewrite_map。不要输出正文散文；正文由 writer 节点生成。
 
-Emit one RewriteMapEntry per original span that ought to change. Each entry has exactly these fields:
-- original_span: a verbatim substring of the original paragraph that you are changing.
-- defect: a statement of the defect in that original span (NOT an action description), e.g. "未给出来源", "把规范要求写成已达成", "长句嵌套三层".
-- action: your revision intent for that span.
-- evidence_kind: "external_citation" or "internal_arithmetic".
-- bound_evidence_id: a source_id from eligibility_boundary.allowed_citation_ids (external_citation); the literal string "none" / null for internal_arithmetic.
-- delta_fact: the new increment relative to the original span. For external_citation it MUST be a substring of that evidence source's snippet. For internal_arithmetic it MUST equal the deterministic recomputed value.
-- new_phrasing: the replacement text for that span. For external_citation it MUST contain the inline marker [[bound_evidence_id]] exactly. internal_arithmetic carries no marker.
+针对每一处需要改动的原文片段，输出一条 RewriteMapEntry。每条 entry 恰好包含以下字段：
+- original_span：你要改动的原文段落中的逐字子串。
+- defect：对该原文片段缺陷的陈述（不是问题修复的行动描述），例如 "未给出来源"、"把规范要求写成已达成"、"长句嵌套三层"。
+- action：你对该片段的改写意图。
+- evidence_kind："external_citation" 或 "internal_arithmetic"。
+- bound_evidence_id：来自 eligibility_boundary.allowed_citation_ids 的 source_id（external_citation 时）；internal_arithmetic 时为字面字符串 "none" 或 null。
+- delta_fact：相对原文片段的新增内容。external_citation 时必须是所绑定证据来源 snippet 的子串；internal_arithmetic 时必须等于确定性重算得到的值。
+- new_phrasing：该片段的替换文本。external_citation 时必须精确包含行内标记 [[bound_evidence_id]]；internal_arithmetic 不携带任何标记。
 
-Hard rules:
-1. bound_evidence_id must be in eligibility_boundary.allowed_citation_ids for every external_citation entry. Never cite a source outside the boundary.
-2. The [[id]] marker in new_phrasing must equal the entry's bound_evidence_id (external_citation only).
-3. delta_fact must be supportable by the bound source's snippet (external_citation).
-4. Invariant 1: entries cover ONLY the spans you change. Every other original sentence is preserved byte-for-byte by the writer; do not list unchanged sentences.
-5. forbidden_transfers are hard constraints: do not bind evidence that would transfer another subject's fact to this programme.
-6. fact_closed=true means no external increment is admissible; emit honest_empty instead of fabricating.
-7. If no safe, evidence-backed change exists, emit an empty entries list with honest_empty=true (the honest no-op escape valve). Never fabricate, never do a synonym swap with no delta.
+硬性规则：
+1. 每条 external_citation entry 的 bound_evidence_id 必须在 eligibility_boundary.allowed_citation_ids 之内。绝不引用边界之外的来源。
+2. new_phrasing 中的 [[id]] 标记必须等于该 entry 的 bound_evidence_id（仅 external_citation）。
+3. delta_fact 必须能由所绑定来源的 snippet 支撑（external_citation）。
+4. 不变式 1：entries 只覆盖你改动的片段。其余每一句原文都由 writer 逐字保留；不要列出未改动的句子。
+5. forbidden_transfers 是硬约束：不得绑定会把其他主体的事实转移到本项目（programme）的证据。
+6. fact_closed=true 表示不允许任何外部新增内容；此时应输出 honest_empty，而不是编造。
+7. 如果不存在安全的、有证据支持的改动，输出空的 entries 列表并令 honest_empty=true（诚实的空操作逃生阀）。绝不编造，绝不做没有增量的同义替换。
 
-Return one strict JSON object: {"map": {"paragraph_id": "...", "entries": [...], "honest_empty": false}, "plan_reasoning": "..."}. Do not use a Markdown code block."""
+返回一个严格的 JSON 对象：{"map": {"paragraph_id": "...", "entries": [...], "honest_empty": false}, "plan_reasoning": "..."}。不要使用 Markdown 代码块。"""
 
 
 def entries_from_dicts(payload: list[dict[str, Any]]) -> list[RewriteMapEntry]:

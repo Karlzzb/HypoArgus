@@ -300,6 +300,8 @@ class ParagraphJudgmentFn(Protocol):
         structured_snapshots: list[dict[str, object]],
         session_context: SessionContext,
         query_time_range: TimeRange,
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+        credibility_judgments: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, ParagraphJudgmentDecision]: ...
 
 
@@ -720,6 +722,8 @@ def _stub_paragraph_judgment(
     structured_snapshots: list[dict[str, object]],
     session_context: SessionContext,
     query_time_range: TimeRange,
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    credibility_judgments: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, ParagraphJudgmentDecision]:
     return judge_paragraphs(
         paragraph_list=paragraph_list,
@@ -730,6 +734,8 @@ def _stub_paragraph_judgment(
         session_context=session_context,
         query_time_range=query_time_range,
         llm=FakeParagraphJudgmentLlmClient(),
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
     )
 
 
@@ -1834,6 +1840,8 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 structured_snapshots=state.get("structured_snapshots", []),
                 session_context=state["session_context"],
                 query_time_range=state.get("query_time_range", DEFAULT_QUERY_TIME_RANGE),
+                paragraph_edit_points=state.get("paragraph_edit_points"),
+                credibility_judgments=state.get("credibility_judgments"),
             )
             actionable_internal_item_ids = {
                 item_id
@@ -1910,6 +1918,11 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                 for paragraph in state.get("paragraph_list", [])
             }
             finalized_decisions: dict[str, ParagraphJudgmentDecision] = {}
+            # issue #21 拓扑下 credibility_judge 已带 citation 白名单完成质量
+            # 闸门，judgment 的裁决不再依赖 legacy 结构化结果持久化；只有
+            # legacy hypothesis 路径（credibility_judgments 缺失）才执行
+            # 「证据型裁决但证据未持久化 → 降级」守卫。
+            legacy_persistence_gate = not state.get("credibility_judgments")
             for paragraph_id, decision in decisions.items():
                 surviving_ids = [
                     result_id
@@ -1926,7 +1939,8 @@ def _paragraph_judgment_node(agents: Agents) -> NodeFn:
                     },
                 }
                 if (
-                    decision.rewrite_type
+                    legacy_persistence_gate
+                    and decision.rewrite_type
                     in {
                         ParagraphJudgmentRewriteType.FACT_CORRECTION,
                         ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,

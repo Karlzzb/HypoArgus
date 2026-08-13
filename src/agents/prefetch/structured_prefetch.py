@@ -568,6 +568,12 @@ class StructuredPrefetchClient(Protocol):
     (:class:`~agents.retrieval.structured_prefetch.DorisStructuredPrefetchClient`)
     bridges to the async :class:`DorisQueryClient` on the retrieval worker loop;
     fakes back this Protocol for provider-free tests.
+
+    Because the never-raise contract conflates timeout / query error /
+    unconfigured into a bare ``None``, implementations MAY expose an optional
+    ``last_error: str | None`` attribute carrying the most recent swallowed
+    failure detail; the selector reads it via ``getattr`` when recording
+    per-query diagnostics, so clients without the attribute stay compatible.
     """
 
     @property
@@ -629,6 +635,10 @@ class StructuredPrefetchSelector:
             else:
                 if plans:
                     diagnostics["plan_source"] = "llm"
+                    # 记录 LLM 实际选中的 scenario，便于排查 plan_source="llm" 的运行。
+                    diagnostics["llm_selected_scenarios"] = [
+                        plan.scenario_key for plan in plans
+                    ]
                     return plans
                 logger.warning("LLM scenario 选择返回空计划，降级为规则式计划")
                 diagnostics["llm_selection_empty"] = True
@@ -665,6 +675,10 @@ class StructuredPrefetchSelector:
             diagnostics["reason"] = "NO_PLANS"
             return PrefetchOutcome(snapshots=[], diagnostics=diagnostics)
 
+        # 记录本次尝试的 scenario keys（llm / rule 两种 plan 来源都覆盖），
+        # 便于全失败时定位是哪些 scenario 失败。
+        diagnostics["attempted_scenarios"] = [plan.scenario_key for plan in plans]
+
         snapshots: list[StructuredSnapshotResult] = []
         for plan in plans:
             diagnostics["executed_count"] += 1
@@ -679,6 +693,14 @@ class StructuredPrefetchSelector:
                 )
                 continue
             if response is None:
+                # never-raise 契约下客户端以 None 表面失败（超时/查询异常），
+                # 必须记录 per-query 失败详情，否则全失败时 errors 为空（issue #21）。
+                diagnostics["errors"].append(
+                    {
+                        "scenario_key": plan.scenario_key,
+                        "error": self._client_failure_detail(),
+                    }
+                )
                 continue
             snapshot = build_prefetch_snapshot(plan, response, job_id=job_id)
             if snapshot is not None:
@@ -689,6 +711,19 @@ class StructuredPrefetchSelector:
             diagnostics["degraded"] = True
             diagnostics["reason"] = "ALL_QUERIES_FAILED"
         return PrefetchOutcome(snapshots=snapshots, diagnostics=diagnostics)
+
+    def _client_failure_detail(self) -> str:
+        """取出客户端 never-raise 契约下静默吞掉的最近一次失败原因。
+
+        客户端可选暴露 ``last_error`` 属性（真实 Doris 适配器会记录
+        STRUCTURED_TIMEOUT / STRUCTURED_QUERY_ERROR 等错误码）；没有该属性的
+        fake 客户端退回到通用描述，保持向后兼容。
+        """
+
+        detail = getattr(self._client, "last_error", None)
+        if isinstance(detail, str) and detail:
+            return detail
+        return "QUERY_FAILED: 客户端静默失败（超时或查询异常，详见 retrieval worker 日志）"
 
 
 class FakeStructuredPrefetchClient:

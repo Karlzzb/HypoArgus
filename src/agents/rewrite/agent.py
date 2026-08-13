@@ -8,7 +8,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass, field
 
-from agents.rewrite.edit_point_prompt import build_edit_point_plan_prompt
 from agents.rewrite_loop.contract import (
     ParagraphRewritePlan,
     RewriteActionUnit,
@@ -324,19 +323,12 @@ def _rewrite_one_from_edit_points(
         called = True
         envelope = None
         try:
-            # Build Chinese prompt from edit_points
-            build_edit_point_plan_prompt(
-                paragraph=paragraph,
-                edit_points=approved_edit_points,
-                sources=sources,
-                session_context=session_context,
-            )
-            # Call plan_rewrite with custom prompt (if supported)
-            # For now, use standard plan_rewrite interface with a dummy decision
-            # Real implementation would need LLM adapter to support raw prompts
+            # The plan seam is decision-shaped (issue #16): the decision must
+            # carry the real EditPoint rewrite_instructions and original
+            # anchors, or they never reach the plan LLM (issue #21).
             envelope = llm.plan_rewrite(
                 paragraph=paragraph,
-                decision=_dummy_decision_from_edit_points(paragraph_id, approved_edit_points, sources),
+                decision=_decision_from_edit_points(paragraph_id, approved_edit_points, sources),
                 sources=sources,
                 session_context=session_context,
             )
@@ -420,21 +412,53 @@ def _rewrite_one_from_edit_points(
     )
 
 
-def _dummy_decision_from_edit_points(
+def _decision_from_edit_points(
     paragraph_id: str,
     approved_edit_points: list[tuple[int, dict[str, object], dict[str, object]]],
     sources: list[Source],
 ) -> ParagraphJudgmentDecision:
-    """Create a dummy decision for compatibility with existing plan_rewrite interface."""
+    """Build the plan-step decision from the real approved edit_points.
+
+    The ``plan_rewrite`` seam is decision-shaped (issue #16), so the real
+    EditPoint Chinese ``rewrite_instruction``s and ``original_anchor``s must
+    ride on the decision — instructions aggregated into
+    ``rewrite_instruction``, anchors and scope carried in
+    ``metadata["edit_point_instructions"]`` (surfaced into the plan prompt by
+    ``build_plan_prompt``). A placeholder decision starves the plan LLM and
+    forces every paragraph to HONEST_EMPTY_KEEP (issue #21).
+    """
     from domain import AISearchSourceConfidence
 
+    anchor_instructions: list[dict[str, object]] = []
+    instruction_lines: list[str] = []
+    for ep_index, edit_point, ep_judgment in approved_edit_points:
+        instruction = str(
+            ep_judgment.get("refined_rewrite_instruction")
+            or edit_point.get("rewrite_instruction")
+            or ""
+        ).strip()
+        anchor = str(edit_point.get("original_anchor") or "").strip()
+        anchor_instructions.append(
+            {
+                "index": ep_index,
+                "original_anchor": anchor,
+                "scope_description": str(edit_point.get("scope_description") or ""),
+                "edit_class": str(edit_point.get("edit_class") or ""),
+                "rewrite_instruction": instruction,
+                "rewrite_reason": str(ep_judgment.get("rewrite_reason") or ""),
+            }
+        )
+        if instruction:
+            target = f"锚点「{anchor}」" if anchor else f"第 {ep_index} 个锚点"
+            instruction_lines.append(f"{len(instruction_lines) + 1}. {target}：{instruction}")
+    rewrite_instruction = "\n".join(instruction_lines)
     source_ids = [s.source_id for s in sources]
     return ParagraphJudgmentDecision(
         paragraph_id=paragraph_id,
         rewrite_type=ParagraphJudgmentRewriteType.EVIDENCE_ENHANCEMENT,
         reason="EDIT_POINT_DRIVEN",
         basis="edit_point改写",
-        rewrite_instruction=f"改写 {len(approved_edit_points)} 处锚点",
+        rewrite_instruction=rewrite_instruction,
         revision_reason_plan="基于edit_point改写",
         revision_basis="edit_point + credibility_judgment",
         source_ids=source_ids,
@@ -446,8 +470,8 @@ def _dummy_decision_from_edit_points(
         evidence_type=None,
         source_confidence=AISearchSourceConfidence.UNKNOWN,
         diagnosis_title="edit_point改写",
-        diagnosis_content=f"改写 {len(approved_edit_points)} 处锚点",
-        metadata={},
+        diagnosis_content=rewrite_instruction,
+        metadata={"edit_point_instructions": anchor_instructions},
     )
 
 

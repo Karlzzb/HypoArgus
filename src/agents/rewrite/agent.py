@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -56,6 +57,7 @@ _VALIDATION_REJECTION_COUNTERS = {
     "PLAN_VALIDATION_EXHAUSTED_KEEP": "plan_validation_exhausted_keep_count",
     "APPLIER_ASSERTION_KEEP": "applier_assertion_keep_count",
     "REWRITE_DOWNGRADED_TO_KEEP": "rewrite_downgraded_to_keep_count",
+    "INSUBSTANTIVE_REWRITE_KEEP": "insubstantive_rewrite_rejection_count",
 }
 # Programming errors must fail loud, not be mistaken for provider errors and
 # silently degraded to KEEP (see tests/test_rewrite_edit_point_path.py for the
@@ -70,6 +72,26 @@ _RAW_CITATION_MARKER_RE = re.compile(
     r"|(?:来源|source)\s*[:：]\s*(?=(?:[。；，、！？.!?]|$)))",
     re.I,
 )
+
+
+def _normalized_substantive_text(value: str) -> str:
+    """Ignore formatting/punctuation when deciding whether Rewrite changed prose."""
+
+    normalized = unicodedata.normalize("NFKC", value or "")
+    return "".join(
+        char
+        for char in normalized
+        if not char.isspace()
+        and not unicodedata.category(char).startswith(("P", "S"))
+    ).casefold()
+
+
+def _is_substantive_rewrite(original: str, proposal: str) -> bool:
+    return _normalized_substantive_text(original) != _normalized_substantive_text(
+        proposal
+    )
+
+
 @dataclass
 class ParagraphRewriteOutcome:
     proposed_rewrites: dict[str, str] = field(default_factory=dict)
@@ -348,6 +370,10 @@ def _rewrite_one_from_edit_points(
     proposal_text = plan_apply.proposal_text
     assert approved_map is not None and proposal_text is not None
     proposal_text = _strip_raw_citation_markers(proposal_text)
+    # 标点/空白级伪改写降 KEEP（契约修复 091284b 移植到 applier 路径）：
+    # 与原文无实质差异的产出不得作为改写提议下传。
+    if not _is_substantive_rewrite(paragraph.original_content, proposal_text):
+        return _downgrade("INSUBSTANTIVE_REWRITE_KEEP", called_flag=called)
     metadata = RewriteMetadata(
         paragraph_id=paragraph_id,
         # 公共词表(与 _public_rewrite_type 同规则):有准入来源即
@@ -996,6 +1022,14 @@ def rewrite_paragraphs(
             proposal_text = plan_apply.proposal_text
             assert approved_map is not None and proposal_text is not None
             proposal_text = _strip_raw_citation_markers(proposal_text)
+            # 标点/空白级伪改写降 KEEP（契约修复 091284b 移植到 applier 路径）：
+            # 与原文无实质差异的产出不得作为改写提议下传。
+            if not _is_substantive_rewrite(
+                paragraph.original_content, proposal_text
+            ):
+                return _downgrade(
+                    "INSUBSTANTIVE_REWRITE_KEEP", called_flag=called
+                )
             # write LLM 已下线：applied_change_summary 不再有 LLM 来源，统一由
             # diff 摘要生成器产出；传空串会恒走 fallback 并污染
             # generic_revision_reason_fallback_count（issue #37 review）。
@@ -1050,6 +1084,8 @@ def rewrite_paragraphs(
             return _downgrade(
                 provider_error or "EMPTY_REWRITE_CANDIDATE", called_flag=True
             )
+        if not _is_substantive_rewrite(paragraph.original_content, proposal_text):
+            return _downgrade("INSUBSTANTIVE_REWRITE_KEEP", called_flag=True)
         applied_change_summary = str(
             getattr(proposal_obj, "applied_change_summary", "") or ""
         ).strip()

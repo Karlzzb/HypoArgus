@@ -2268,6 +2268,10 @@ class DiagnosisResultProjector:
                 )
             )
 
+        # 零丢失防线对全部 proposal 生效：标点级 proposal 由上方 revision 循环
+        # 按质量门裁决（PASSED → 暴露为 revision；否则跳过并在此处显式失败），
+        # 不得在此静默过滤（091284b 的过滤写法会削弱零丢失契约，已随合并回退；
+        # 新管线由 rewrite agent 的 INSUBSTANTIVE_REWRITE_KEEP 在源头拦截）。
         mandatory_rewrite_ids = set(proposed.keys())
         missing_revision_ids = mandatory_rewrite_ids.difference(
             revision_by_paragraph

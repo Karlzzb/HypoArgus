@@ -51,19 +51,52 @@ class _FakeEditPointLlm:
         )
 
 
+class _InsubstantiveEditPointLlm(_FakeEditPointLlm):
+    """plan 产出与原文仅差标点的 map（契约修复 091284b 的伪改写场景）。
+
+    issue #37 后 write seam 已下线：文本由确定性 applier 按 map 拼接，
+    伪改写只能在 applier 产出之后、与原文做实质差异比对时识别。
+    """
+
+    def plan_rewrite(
+        self, *, paragraph, decision, sources, session_context, retry_feedback=None
+    ):
+        self.plan_calls += 1
+        return RewriteMapEnvelope(
+            map=RewriteMap(
+                paragraph_id=paragraph.paragraph_id,
+                entries=[
+                    RewriteMapEntry(
+                        original_span="五育实践模块包括劳动教育、社会实践。",
+                        defect="标点使用不当",
+                        action="fix_punctuation",
+                        evidence_kind=RewriteMapEvidenceKind.INTERNAL_ARITHMETIC,
+                        bound_evidence_id=None,
+                        delta_fact="",
+                        new_phrasing="五育实践模块包括劳动教育，社会实践。",
+                    )
+                ],
+            )
+        )
+
+
 def _session_context() -> SessionContext:
     return SessionContext(current_time=datetime.now(UTC))
 
 
-def _edit_point_state(paragraph_id: str) -> tuple[dict, dict]:
+def _edit_point_state(
+    paragraph_id: str,
+    anchor: str = "课程设置包括若干模块。",
+    instruction: str = "为每个课程模块添加简短的描述。",
+) -> tuple[dict, dict]:
     paragraph_edit_points = {
         paragraph_id: [
             {
                 "paragraph_id": paragraph_id,
                 "edit_class": "EDITORIAL",
-                "original_anchor": "课程设置包括若干模块。",
+                "original_anchor": anchor,
                 "scope_description": "整段",
-                "rewrite_instruction": "为每个课程模块添加简短的描述。",
+                "rewrite_instruction": instruction,
                 "retrieval_query": None,
             }
         ]
@@ -117,3 +150,36 @@ def test_edit_point_path_calls_plan_and_produces_proposal():
     # issue #37：提议文本由确定性 applier 按 map 拼接，span 替换逐字生效。
     assert proposal == "课程设置包括若干模块，每个模块附有简短描述。"
     assert "4" in outcome.approved_maps, "批准的 RewriteMap 必须落 outcome 供 trace 回放"
+
+
+def test_edit_point_path_downgrades_punctuation_only_rewrite_to_keep():
+    paragraph = ParagraphRecord(
+        paragraph_id="4.1.2",
+        summary="五育实践模块",
+        original_content="五育实践模块包括劳动教育、社会实践。",
+    )
+    paragraph_edit_points, credibility_judgments = _edit_point_state(
+        "4.1.2",
+        anchor="五育实践模块包括劳动教育、社会实践。",
+        instruction="修正标点使用。",
+    )
+    llm = _InsubstantiveEditPointLlm()
+
+    outcome = rewrite_paragraphs(
+        decisions={},
+        paragraph_list=[paragraph],
+        argument_tree=[],
+        ai_search_bundles={},
+        session_context=_session_context(),
+        query_time_range=None,
+        llm=llm,
+        paragraph_edit_points=paragraph_edit_points,
+        credibility_judgments=credibility_judgments,
+    )
+
+    assert outcome.proposed_rewrites == {}
+    assert outcome.rewrite_metadata == {}
+    assert outcome.diagnostics["rewrite_downgraded_to_keep_count"] == 1
+    assert outcome.diagnostics["validation_rejection_samples"][0][
+        "validation_reason"
+    ] == "INSUBSTANTIVE_REWRITE_KEEP"

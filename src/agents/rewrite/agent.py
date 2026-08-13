@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from agents.rewrite.applier import ApplierAssertionError, apply_rewrite_map
 from agents.rewrite.map_validation import validate_rewrite_map
+from agents.rewrite.plan_prompt import allowed_citation_ids
 from agents.rewrite_loop.contract import (
     ParagraphRewritePlan,
     RewriteActionUnit,
@@ -313,24 +314,30 @@ def _rewrite_one_from_edit_points(
         return _downgrade("EDIT_POINT_REQUIRES_PLAN_WRITE", called_flag=False)
 
     # ---- plan→契约硬校验→span 命中校验→确定性 applier（edit_point path）----
+    # The plan seam is decision-shaped (issue #16): the decision must
+    # carry the real EditPoint rewrite_instructions and original
+    # anchors, or they never reach the plan LLM (issue #21).
+    decision = _decision_from_edit_points(
+        paragraph_id,
+        approved_edit_points,
+        sources,
+        arithmetic_error=(arithmetic_errors or {}).get(paragraph_id),
+    )
+
     def _call_plan(feedback: str | None) -> RewriteMapEnvelope | None:
-        # The plan seam is decision-shaped (issue #16): the decision must
-        # carry the real EditPoint rewrite_instructions and original
-        # anchors, or they never reach the plan LLM (issue #21).
         return llm.plan_rewrite(
             paragraph=paragraph,
-            decision=_decision_from_edit_points(
-                paragraph_id,
-                approved_edit_points,
-                sources,
-                arithmetic_error=(arithmetic_errors or {}).get(paragraph_id),
-            ),
+            decision=decision,
             sources=sources,
             session_context=session_context,
             retry_feedback=feedback,
         )
 
-    plan_apply = _plan_and_apply(_call_plan, paragraph.original_content)
+    plan_apply = _plan_and_apply(
+        _call_plan,
+        paragraph.original_content,
+        allowed_citation_ids(decision, sources),
+    )
     called = plan_apply.called
     provider_error = plan_apply.provider_error
     plan_violations = plan_apply.plan_violations
@@ -584,18 +591,22 @@ class _PlanApplyOutcome:
 def _plan_and_apply(
     call_plan: Callable[[str | None], RewriteMapEnvelope | None],
     original_content: str,
+    allowed_ids: set[str],
 ) -> _PlanApplyOutcome:
     """plan→契约硬校验→span 命中校验→确定性 applier 的共用循环（issue #37）。
 
     edit_point 与 legacy 两条路径仅在「如何构造 plan 调用」上不同，收敛为
     ``call_plan`` 闭包入参；重试/校验/applier 语义只此一份：
 
-    - ValidationError（契约硬校验）与 span 校验违规：原因回喂 plan 重试；
+    - ValidationError（契约硬校验）与 span/白名单校验违规：原因回喂 plan 重试；
     - provider 失败：直接重试（不回喂），耗尽原因按 provider 记录；
     - 重试预算耗尽：validation → ``PLAN_VALIDATION_EXHAUSTED_KEEP``，
       provider → 具体错误串或 ``PLAN_RETRY_EXHAUSTED_KEEP``；
     - 批准的 map 由 ``apply_rewrite_map`` 机械执行，内联断言失败 →
       ``APPLIER_ASSERTION_KEEP``，坏数据不向下传。
+
+    ``allowed_ids`` 是本段落 eligibility boundary 的允许引用集合（与 plan
+    prompt 同源，issue #43），用于 ``bound_evidence_id ∈ allowed`` 硬校验。
     """
 
     provider_error = ""
@@ -635,9 +646,10 @@ def _plan_and_apply(
                 provider_error=provider_error,
                 plan_violations=plan_violations,
             )
-        # span 命中校验（issue #37）：字面命中、唯一、entry 间不重叠；违规原因
-        # 回喂 plan 重试，预算耗尽降 KEEP。
-        violations = validate_rewrite_map(rewrite_map, original_content)
+        # span 命中 + eligibility boundary 白名单校验（issue #37/#43）：字面命中、
+        # 唯一、entry 间不重叠、绑定 id ∈ allowed 集合；违规原因回喂 plan 重试，
+        # 预算耗尽降 KEEP。
+        violations = validate_rewrite_map(rewrite_map, original_content, allowed_ids)
         if violations:
             plan_violations.extend(violations)
             retry_feedback = "\n".join(f"- {row}" for row in violations)
@@ -969,7 +981,11 @@ def rewrite_paragraphs(
                     retry_feedback=feedback,
                 )
 
-            plan_apply = _plan_and_apply(_call_plan, paragraph.original_content)
+            plan_apply = _plan_and_apply(
+                _call_plan,
+                paragraph.original_content,
+                allowed_citation_ids(decision, sources),
+            )
             called = plan_apply.called
             provider_error = plan_apply.provider_error
             plan_violations = plan_apply.plan_violations

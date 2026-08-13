@@ -29,6 +29,32 @@ from domain import (
 from infra.retrieval import Source
 
 
+def allowed_citation_ids(
+    decision: ParagraphJudgmentDecision,
+    sources: list[Source],
+) -> set[str]:
+    """本段落 plan 闸门的 eligibility boundary：允许绑定的引用 id 集合。
+
+    与 plan prompt 的 ``eligibility_boundary.allowed_citation_ids`` 同源同规则
+    （issue #43）：``decision.source_ids`` ∪ evidence_scope_contract 准入 claim
+    的 source_id，再交上 ``sources`` 实有 id（prompt 只声明能随 sources 给出
+    snippet 的 id）。plan 闸门（``validate_rewrite_map``）用同一集合做
+    ``bound_evidence_id ∈ allowed`` 硬校验，杜绝 LLM 编造候选池之外的 id。
+    """
+
+    contract = dict(decision.metadata.get("evidence_scope_contract") or {})
+    admitted = {
+        str(row.get("source_id") or "")
+        for row in contract.get("admitted_claims", []) or []
+        if isinstance(row, dict)
+        and row.get("claim")
+        and row.get("writable", True)
+        and row.get("source_id")
+    }
+    ids = set(decision.source_ids) | admitted
+    return ids & {source.source_id for source in sources}
+
+
 def _allowed_citation_payload(
     decision: ParagraphJudgmentDecision,
     sources: list[Source],
@@ -98,7 +124,8 @@ def build_plan_prompt(
     evidence_sources, forbidden_transfers, allowed_claims, fact_closed = (
         _allowed_citation_payload(decision, sources)
     )
-    allowed_ids = sorted({row["source_id"] for row in evidence_sources})
+    # 与 plan 闸门（validate_rewrite_map）同源：allowed 集合只此一处规则（issue #43）。
+    allowed_ids = sorted(allowed_citation_ids(decision, sources))
     # EditPoint-driven paragraphs (issue #27) carry their real anchor →
     # instruction list on the decision (issue #21); surface it so the plan
     # call plans against the actual approved edit_points.

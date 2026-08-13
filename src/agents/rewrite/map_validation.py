@@ -2,7 +2,8 @@
 
 plan LLM 返回 ``RewriteMap`` 后、applier 执行前的校验闸门。模型层硬校验
 （``RewriteMapEntry`` 的绑定/标记规则）保证「非法状态不可表示」；本模块是
-需要段落原文才能判定的 span 规则，外加对 ``model_construct`` 旁路的纵深
+需要段落原文才能判定的 span 规则、需要段落级上下文才能判定的 eligibility
+boundary 白名单规则（issue #43），外加对 ``model_construct`` 旁路的纵深
 防御。每条违规产出一条中文、可操作（含 entry 序号与原因）的反馈文本，由
 调用方回喂 plan 重试；预算耗尽降 KEEP。
 """
@@ -25,8 +26,12 @@ def _preview(span: str) -> str:
     return text[:_SPAN_PREVIEW_LEN] + "…"
 
 
-def validate_rewrite_map(rewrite_map: RewriteMap, original_content: str) -> list[str]:
-    """校验 map 的 span 命中性与绑定一致性，返回违规反馈列表（空 = 合法）。
+def validate_rewrite_map(
+    rewrite_map: RewriteMap,
+    original_content: str,
+    allowed_citation_ids: set[str] | None = None,
+) -> list[str]:
+    """校验 map 的 span 命中性、绑定一致性与引用白名单，返回违规反馈列表（空 = 合法）。
 
     规则（序号与 plan prompt 硬性规则对齐）：
 
@@ -36,6 +41,9 @@ def validate_rewrite_map(rewrite_map: RewriteMap, original_content: str) -> list
     3. 纵深防御：``external_citation`` 必须绑定 ``bound_evidence_id``，
        ``[[id]]`` 标记集合必须 == ``{bound_evidence_id}``（模型层已硬校验，
        此处兜住 ``model_construct`` 等旁路构造）。
+    4. eligibility boundary（issue #43）：传入 ``allowed_citation_ids`` 时，
+       每条 ``external_citation`` entry 的 ``bound_evidence_id`` 必须在集合内——
+       编造候选池之外的 id 并自洽绑定可骗过规则 3，只能由本规则拦截。
     """
 
     violations: list[str] = []
@@ -67,6 +75,20 @@ def validate_rewrite_map(rewrite_map: RewriteMap, original_content: str) -> list
         ):
             violations.append(
                 f"entry[{index}]：external_citation 必须绑定 bound_evidence_id"
+            )
+        # eligibility boundary（issue #43）：绑定 id 必须 ∈ 本段落允许集合，
+        # 自洽绑定（标记 == 绑定）但 id 系编造的 entry 只能在此拦截。
+        if (
+            allowed_citation_ids is not None
+            and entry.evidence_kind is RewriteMapEvidenceKind.EXTERNAL_CITATION
+            and entry.bound_evidence_id is not None
+            and entry.bound_evidence_id not in allowed_citation_ids
+        ):
+            violations.append(
+                f"entry[{index}]：bound_evidence_id「{entry.bound_evidence_id}」"
+                "不在本段落的允许引用集合内，必须从 "
+                "eligibility_boundary.allowed_citation_ids 中选取，"
+                "不得绑定候选池之外的 id"
             )
         markers = set(CITATION_MARKER_RE.findall(entry.new_phrasing or ""))
         expected = {entry.bound_evidence_id} if entry.bound_evidence_id else set()

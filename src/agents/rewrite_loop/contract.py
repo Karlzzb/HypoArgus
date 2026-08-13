@@ -146,8 +146,9 @@ class RewriteMapEntry(BaseModel):
 
     The entry is the load-bearing contract for both the writer and the
     validator: the writer substitutes ``original_span`` with ``new_phrasing``
-    verbatim; the validator checks the entry against the eligibility boundary
-    (``bound_evidence_id ∈ allowed_citation_ids``), the marker binding
+    verbatim; the code-level gate (``validate_rewrite_map``) checks the entry
+    against the eligibility boundary
+    (``bound_evidence_id ∈ allowed_citation_ids``, issue #43), the marker binding
     (``[[bound_evidence_id]]`` in ``new_phrasing``), and the delta provenance
     (``delta_fact ⊆ snippet`` for external citations).
     """

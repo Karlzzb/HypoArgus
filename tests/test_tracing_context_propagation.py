@@ -154,7 +154,14 @@ def test_judge_credibility_workers_inherit_caller_context():
             query="检索查询",
             target_text="",
             answer="检索答案",
-            sources=[AISearchSource(source_id=f"citation_{record.paragraph_id}")],
+            sources=[
+                # issue #42：无 summary/snippet 的来源不可引用（等同零源，不进 LLM），
+                # 必须带正文节选才能保证 LLM 被触达。
+                AISearchSource(
+                    source_id=f"citation_{record.paragraph_id}",
+                    snippet="检索来源正文节选",
+                )
+            ],
             source_ids=[f"citation_{record.paragraph_id}"],
             source_urls=[],
             evidence_type=AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS,

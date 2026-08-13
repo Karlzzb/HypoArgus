@@ -11,12 +11,18 @@
 citation id 单一命名空间（issue #35 决策 2）：合法 citation ID = 本段渲染进
 prompt 的 bundle ``source_id`` 集合，白名单由渲染集合就地推导（结构性恒等，
 prompt 展示集 ≡ 白名单集），不再有独立的 ``valid_citation_ids`` 通道。
+
+裁决材料（issue #42）：bundle ``answer`` 不下传任何 prompt（观测用途，仅落盘
+trace）；judge 只见每个来源的 title + URL + summary/snippet 正文节选（有界截断），
+``sufficient`` 的依据从「answer 看起来有料」变为「来源节选确实支撑该改写点」。
+无正文节选的来源不渲染、不入白名单，段落级零源 = 无可渲染 snippet/summary。
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import logging
+import re
 from contextvars import copy_context
 from typing import TYPE_CHECKING, Literal
 
@@ -29,6 +35,9 @@ if TYPE_CHECKING:
     from domain import AISearchEvidenceBundle, ParagraphRecord
 
 logger = logging.getLogger(__name__)
+
+# 来源正文节选（summary/snippet）注入 prompt 的最大字符数（issue #42，有界截断）
+_SOURCE_EXCERPT_MAX_CHARS = 520
 
 
 def judge_credibility(
@@ -129,15 +138,20 @@ def _render_citations(
     全部来源 ``source_id`` 集合——judge 的可引用白名单与 prompt 展示集结构性恒等
     （issue #35 决策 2：citation id 单一命名空间 = bundle ``source_id``）。
 
+    issue #42：bundle ``answer`` 是「来源实证 + LLM 推测」的混合体，不下传任何
+    prompt；judge 的裁决材料为每个来源的 title + URL + summary/snippet 正文节选
+    （有界截断）。无正文节选的来源不可引用（judge 无从核对），既不渲染也不入
+    白名单——段落级「零可引用来源」因此等价于「无可渲染 snippet/summary」。
+
     格式：
     检索结果：
     - [item_id_1] 查询：xxx
-      回答：yyy
       来源：[source_id_1] 标题 - URL
+            节选：正文节选
             [source_id_2] 标题 - URL
+            节选：正文节选
 
     - [item_id_2] 查询：xxx
-      回答：yyy
       来源：无
     """
     # 筛选属于该段落的 bundle
@@ -154,18 +168,27 @@ def _render_citations(
     lines: list[str] = ["检索结果："]
     for item_id, bundle in relevant_bundles:
         lines.append(f"- [{item_id}] 查询：{bundle.query or '（无）'}")
-        lines.append(f"  回答：{bundle.answer or '（无）'}")
 
-        if bundle.sources:
+        source_lines: list[str] = []
+        for source in bundle.sources or []:
+            source_id = getattr(source, "source_id", "")
+            if not source_id:
+                continue
+            # 裁决依据是来源正文节选（issue #42）：无 summary/snippet 的来源不可引用
+            excerpt = re.sub(
+                r"\s+", " ", (getattr(source, "summary", "") or getattr(source, "snippet", "") or "")
+            ).strip()
+            if not excerpt:
+                continue
+            title = getattr(source, "title", "") or "（无标题）"
+            url = getattr(source, "url", "") or "（无 URL）"
+            citable_ids.add(source_id)
+            source_lines.append(f"        [{source_id}] {title} - {url}")
+            source_lines.append(f"          节选：{excerpt[:_SOURCE_EXCERPT_MAX_CHARS]}")
+
+        if source_lines:
             lines.append("  来源：")
-            for source in bundle.sources:
-                title = getattr(source, "title", "（无标题）")
-                url = getattr(source, "url", "（无 URL）")
-                source_id = getattr(source, "source_id", "")
-                if not source_id:
-                    continue
-                citable_ids.add(source_id)
-                lines.append(f"        [{source_id}] {title} - {url}")
+            lines.extend(source_lines)
         else:
             lines.append("  来源：无")
         lines.append("")

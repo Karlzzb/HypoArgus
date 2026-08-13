@@ -2081,8 +2081,9 @@ def _build_search_rewrite_prompt(
     """Build one compact Judgment+Rewrite prompt.
 
     Search and source admission have already finished.  This prompt therefore
-    contains only the exact claim, a bounded local paragraph window, the AI
-    Search synthesis and at most three admitted source excerpts.  The same
+    contains only the exact claim, a bounded local paragraph window and at most
+    three admitted source excerpts.  The bundle answer never enters the prompt
+    (issue #42: it is an unverifiable evidence+speculation mix).  The same
     model call must return both the KEEP/REWRITE decision and the final local
     replacement text, eliminating the normal second rewrite-model call.
     """
@@ -2108,7 +2109,6 @@ def _build_search_rewrite_prompt(
         bundle.target_text,
         max_chars=5200,
     )
-    answer = re.sub(r"\s+", " ", bundle.answer or "").strip()[:2600]
     structured_context = list(bundle.metadata.get("structured_context") or [])[:1]
     structured_block = (
         json.dumps(structured_context, ensure_ascii=False)[:1200]
@@ -2166,7 +2166,6 @@ def _build_search_rewrite_prompt(
         f"query={bundle.query}\n"
         f"search_target_text={bundle.target_text}\n"
         f"paragraph_text=\n{paragraph_context}\n\n"
-        f"ai_search_answer={answer or '(none)'}\n"
         f"admitted_sources=\n{sources}\n"
         f"structured_context={structured_block}\n"
     )
@@ -2756,7 +2755,8 @@ class QwenParagraphJudgmentLlmClient:
             ],
             "ai_search": [
                 {
-                    "answer": bundle.answer,
+                    # issue #42：bundle answer 是「来源实证 + LLM 推测」混合体，
+                    # 不下传任何 prompt；裁决材料仅为来源 title/url/summary 节选。
                     "sources": [
                         {
                             "source_id": source.source_id,
@@ -3656,9 +3656,10 @@ class QwenCredibilityJudgeLlmClient:
             "逐个改写点做质量判断。\n"
             "判断规则：\n"
             "1. 评估检索结果质量 citation_quality"
-            "（sufficient 足以支撑 / insufficient 不足 / irrelevant 无关）；检索结果不足"
-            "或无关时 rewrite_signal 判 KEEP 并在 rewrite_reason 说明。\n"
-            "2. sufficient 以存在可引用来源为前提：检索结果只有结论性回答、没有任何"
+            "（sufficient 足以支撑 / insufficient 不足 / irrelevant 无关），"
+            "依据是来源的正文节选是否确实支撑该改写点，而非来源标题或查询措辞；"
+            "检索结果不足或无关时 rewrite_signal 判 KEEP 并在 rewrite_reason 说明。\n"
+            "2. sufficient 以存在可引用来源为前提：检索结果没有任何带正文节选的"
             "可引用来源时，citation_quality 不得判 sufficient。\n"
             "3. rewrite_signal 只有 KEEP / REWRITE 两种；判 REWRITE 时必须给出 "
             "rewrite_reason（简体中文）。\n"

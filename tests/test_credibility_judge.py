@@ -10,6 +10,11 @@ issue #35 决策 3（按 edit_class 分流）：
 issue #35 决策 2（citation id 单一命名空间）：``valid_citation_ids`` 白名单不再
 是独立入参，由 agent 从本段渲染进 prompt 的 bundle ``source_id`` 集合就地推导
 （渲染集 ≡ 白名单集），``_filter_hallucinated_citation_ids`` 已删除。
+
+issue #42（裁决材料换人）：bundle ``answer`` 不进 judge prompt（也不进任何下游
+LLM prompt），judge 只见每个来源的 title + URL + summary/snippet 正文节选
+（有界截断 520 字符）；无正文节选的来源不渲染、不入白名单，段落级零源 =
+无可渲染 snippet/summary，维持强制 insufficient → KEEP 分支。
 """
 
 from __future__ import annotations
@@ -167,7 +172,12 @@ def _make_ai_search_bundle(
     answer: str,
     sources: list[dict[str, str]] | None = None,
 ) -> AISearchEvidenceBundle:
-    """构造测试用 AI 搜索结果。"""
+    """构造测试用 AI 搜索结果。
+
+    issue #42：judge 的裁决材料是来源正文节选（summary/snippet），无节选的来源
+    不渲染、不入白名单。来源默认带非空 snippet（贴合真实检索数据）；要构造
+    「有来源但零节选」的零源场景，显式传 ``snippet=""`` 且不给 ``summary``。
+    """
     source_objects = []
     if sources:
         for source in sources:
@@ -176,6 +186,8 @@ def _make_ai_search_bundle(
                     source_id=source["source_id"],
                     title=source.get("title", "测试标题"),
                     url=source.get("url", "http://example.com"),
+                    snippet=source.get("snippet", "测试来源摘要"),
+                    summary=source.get("summary", ""),
                 )
             )
 
@@ -631,7 +643,8 @@ def test_llm_client_receives_correct_parameters():
     assert args["paragraph_text"] == "段落内容"
     assert len(args["edit_points"]) == 1
     assert "测试查询" in args["citations_text"]
-    assert "测试答案" in args["citations_text"]
+    # issue #42：answer 不进 prompt
+    assert "测试答案" not in args["citations_text"]
     # issue #35 决策 2：白名单 = 本段渲染进 prompt 的 bundle source_id 集合
     assert args["valid_citation_ids"] == frozenset(["citation_001"])
     assert args["document_summary"] == document_summary
@@ -841,7 +854,10 @@ def test_missing_paragraph_record_returns_defensive_keep(caplog):
 
 
 def test_citations_rendering_with_sources():
-    """测试有来源的检索结果正确渲染，且白名单 ≡ 渲染的 source_id 集合。"""
+    """有来源的检索结果渲染 title + URL + 正文节选，白名单 ≡ 渲染的 source_id 集合。
+
+    issue #42：bundle answer 不得出现在渲染文本中。
+    """
     paragraph_records = [_make_paragraph_record("p1", "内容")]
     paragraph_edit_points = {
         "p1": [_make_retrieval_point("p1", "内容", "测试", "测试查询")]
@@ -854,8 +870,18 @@ def test_citations_rendering_with_sources():
             query="测试查询",
             answer="测试答案",
             sources=[
-                {"source_id": "citation_001", "title": "来源1", "url": "http://example.com/1"},
-                {"source_id": "citation_002", "title": "来源2", "url": "http://example.com/2"},
+                {
+                    "source_id": "citation_001",
+                    "title": "来源1",
+                    "url": "http://example.com/1",
+                    "snippet": "来源一正文节选",
+                },
+                {
+                    "source_id": "citation_002",
+                    "title": "来源2",
+                    "url": "http://example.com/2",
+                    "summary": "来源二正文节选",
+                },
             ],
         )
     }
@@ -875,11 +901,15 @@ def test_citations_rendering_with_sources():
     citations_text = args["citations_text"]
     assert "item_p1_0" in citations_text
     assert "测试查询" in citations_text
-    assert "测试答案" in citations_text
+    # issue #42：answer 不进 prompt，裁决材料为来源正文节选
+    assert "测试答案" not in citations_text
+    assert "回答" not in citations_text
     assert "citation_001" in citations_text
     assert "citation_002" in citations_text
     assert "来源1" in citations_text
     assert "来源2" in citations_text
+    assert "来源一正文节选" in citations_text
+    assert "来源二正文节选" in citations_text
     # issue #35 决策 2：白名单与渲染集结构性恒等
     assert args["valid_citation_ids"] == frozenset(["citation_001", "citation_002"])
 
@@ -908,3 +938,87 @@ def test_citations_rendering_empty_bundles():
 
     assert "（无检索结果）" in citations_text
     assert citable_ids == frozenset()
+
+
+def test_source_without_excerpt_not_citable():
+    """issue #42：无 summary/snippet 正文节选的来源不渲染、不入白名单。"""
+    ai_search_bundles = {
+        "item_p1_0": _make_ai_search_bundle(
+            paragraph_id="p1",
+            item_id="item_p1_0",
+            query="测试查询",
+            answer="测试答案",
+            sources=[
+                {"source_id": "citation_001", "title": "无节选来源", "snippet": ""},
+                {"source_id": "citation_002", "title": "有节选来源", "snippet": "有效正文节选"},
+            ],
+        )
+    }
+
+    citations_text, citable_ids = _render_citations("p1", ai_search_bundles)
+
+    assert "citation_001" not in citations_text
+    assert "无节选来源" not in citations_text
+    assert "citation_002" in citations_text
+    assert "有效正文节选" in citations_text
+    assert citable_ids == frozenset(["citation_002"])
+
+
+def test_retrieval_excerptless_sources_forced_keep_without_llm():
+    """issue #42：来源全部无正文节选 = 零源段落，强制 insufficient → KEEP，不调 LLM。"""
+    paragraph_records = [_make_paragraph_record("p1", "就业率较高。")]
+    paragraph_edit_points = {
+        "p1": [
+            _make_retrieval_point("p1", "就业率较高", "更新就业率数据", "计算机专业就业率")
+        ]
+    }
+
+    # 有来源条目但全部零 summary/snippet：judge 无从核对，等同零源
+    ai_search_bundles = {
+        "item_p1_0": _make_ai_search_bundle(
+            paragraph_id="p1",
+            item_id="item_p1_0",
+            query="计算机专业就业率",
+            answer="就业率比较高。",
+            sources=[{"source_id": "citation_001", "title": "就业调查", "snippet": ""}],
+        )
+    }
+
+    llm_client = StubCredibilityJudgeLlmClient()
+    result = judge_credibility(
+        paragraph_records=paragraph_records,
+        paragraph_edit_points=paragraph_edit_points,
+        ai_search_bundles=ai_search_bundles,
+        document_summary="文档摘要",
+        llm_client=llm_client,
+        max_workers=1,
+    )
+
+    assert llm_client.call_count == 0
+    judgment = result["p1"]["edit_point_judgments"][0]
+    assert judgment["citation_quality"] == "insufficient"
+    assert judgment["rewrite_signal"] == "KEEP"
+    assert "无可引用来源" in judgment["rewrite_reason"]
+
+
+def test_citations_excerpt_truncation_bounded():
+    """issue #42：来源正文节选注入 prompt 前有界截断（空白折叠 + 长度上限）。"""
+    long_excerpt = "长正文 " * 200  # 远超 520 字符上限
+    ai_search_bundles = {
+        "item_p1_0": _make_ai_search_bundle(
+            paragraph_id="p1",
+            item_id="item_p1_0",
+            query="测试查询",
+            answer="测试答案",
+            sources=[{"source_id": "citation_001", "snippet": long_excerpt}],
+        )
+    }
+
+    citations_text, citable_ids = _render_citations("p1", ai_search_bundles)
+
+    excerpt_lines = [line for line in citations_text.splitlines() if "节选：" in line]
+    assert len(excerpt_lines) == 1
+    excerpt = excerpt_lines[0].split("节选：", 1)[1]
+    assert len(excerpt) == 520
+    assert len(excerpt) < len(long_excerpt.strip())
+    assert citable_ids == frozenset(["citation_001"])

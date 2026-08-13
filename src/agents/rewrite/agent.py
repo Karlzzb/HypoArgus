@@ -375,7 +375,11 @@ def _rewrite_one_from_edit_points(
         # Success: return proposal
         metadata = RewriteMetadata(
             paragraph_id=paragraph_id,
-            rewrite_type="EDIT_POINT_DRIVEN",
+            # 公共词表(与 _public_rewrite_type 同规则):有准入来源即
+            # EVIDENCE_BACKED,否则 JUDGMENT_DRIVEN。内部身份由
+            # search_rewrite_type="EDIT_POINT" / direct_decision_source 携带,
+            # 不得把内部标签写进该字段(result_projector 按公共枚举强转)。
+            rewrite_type="EVIDENCE_BACKED" if sources else "JUDGMENT_DRIVEN",
             diagnosis_title="edit_point改写",
             diagnosis_content=f"改写 {len(approved_edit_points)} 处锚点",
             revision_reason_plan="基于edit_point改写",

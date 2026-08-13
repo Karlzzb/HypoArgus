@@ -1679,12 +1679,16 @@ def validate_result_integrity(result: RevisionJobResult, state: dict[str, Any]) 
         if revision.proposed_text != paragraph.proposed_content:
             raise ResultProjectionError(f"修订 {revision.revision_id} proposed_text 不一致")
         if not revision.hypothesis_id:
-            raise ResultProjectionError(f"修订 {revision.revision_id} 缺少 Hypothesis")
-        hypothesis_owner = owner_by_hypothesis.get(revision.hypothesis_id)
-        if hypothesis_owner is None or hypothesis_owner[1] != revision.paragraph_id:
-            raise ResultProjectionError(
-                f"修订 {revision.revision_id} 的 Hypothesis 归属错误"
-            )
+            if owner_by_hypothesis:
+                raise ResultProjectionError(f"修订 {revision.revision_id} 缺少 Hypothesis")
+            # paragraph-planner 新管线(issue #28 起)无 Hypothesis 记录,
+            # 修订以段落裁决为追溯锚点,公开契约允许 hypothesis_id=None。
+        else:
+            hypothesis_owner = owner_by_hypothesis.get(revision.hypothesis_id)
+            if hypothesis_owner is None or hypothesis_owner[1] != revision.paragraph_id:
+                raise ResultProjectionError(
+                    f"修订 {revision.revision_id} 的 Hypothesis 归属错误"
+                )
         if not set(revision.source_ids).issubset(source_by_id):
             raise ResultProjectionError(f"修订 {revision.revision_id} 引用了不存在的 Source")
         if not set(revision.related_source_ids).issubset(source_by_id):
@@ -1828,6 +1832,12 @@ class DiagnosisResultProjector:
                     hypothesis.hypothesis_id,
                     (argument.argument_id, hypothesis.paragraph_id),
                 )
+
+        # Hypothesis 模块已移除(issue #28):paragraph-planner 新管线的 state
+        # 不再携带任何 Hypothesis 记录,其实质修订以段落裁决为追溯锚点
+        # (公开 API 契约允许 revisions[].hypothesis_id 为 null)。
+        # 旧模型 job 仍保持 Hypothesis 追溯性守卫的严格性。
+        has_hypothesis_records = bool(hypothesis_owner)
 
         for item_id, decision in decisions.items():
             expected_paragraph_id = owner_by_argument.get(item_id)
@@ -2001,9 +2011,20 @@ class DiagnosisResultProjector:
                     hypothesis_owner=hypothesis_owner,
                     is_direct_rewrite=is_direct_rewrite,
                 )
-            rewrite_type = RewriteType(
+            raw_rewrite_type = (
                 metadata.rewrite_type if metadata is not None else "EVIDENCE_BACKED"
             )
+            if raw_rewrite_type == "EDIT_POINT_DRIVEN":
+                # issue #27 的 edit_point 生产者在公共词表修复前写入的内部标签。
+                # 按证据形态归一化,使修复前已持久化的 job state 仍可投影;
+                # 当前生产者直接发公共词表,不再经过此分支。
+                raw_rewrite_type = (
+                    "EVIDENCE_BACKED"
+                    if metadata is not None
+                    and (metadata.source_ids or metadata.structured_result_ids)
+                    else "JUDGMENT_DRIVEN"
+                )
+            rewrite_type = RewriteType(raw_rewrite_type)
             eligible_rows = eligible_by_paragraph.get(paragraph_id, [])
             source_ids = list(
                 dict.fromkeys(
@@ -2087,13 +2108,17 @@ class DiagnosisResultProjector:
                 RewriteType.SAFE_EDITORIAL,
             }:
                 source_ids = []
-            if metadata is not None and not metadata.hypothesis_ids:
+            if (
+                metadata is not None
+                and not metadata.hypothesis_ids
+                and has_hypothesis_records
+            ):
                 raise ResultProjectionError(
                     f"实质修订段落 {paragraph_id} 的 RewriteMetadata 缺少 Hypothesis"
                 )
             hypothesis_id = (
                 metadata.hypothesis_ids[0]
-                if metadata is not None
+                if metadata is not None and metadata.hypothesis_ids
                 else eligible_rows[0].hypothesis_id
                 if eligible_rows and eligible_rows[0].hypothesis_id
                 else None
@@ -2108,14 +2133,17 @@ class DiagnosisResultProjector:
                     None,
                 )
             if not hypothesis_id:
-                raise ResultProjectionError(
-                    f"实质修订段落 {paragraph_id} 缺少可追溯 Hypothesis"
-                )
-            owner = hypothesis_owner.get(hypothesis_id)
-            if owner is None or owner[1] != paragraph_id:
-                raise ResultProjectionError(
-                    f"修订段落 {paragraph_id} 的 Hypothesis {hypothesis_id} 归属错误"
-                )
+                if has_hypothesis_records:
+                    raise ResultProjectionError(
+                        f"实质修订段落 {paragraph_id} 缺少可追溯 Hypothesis"
+                    )
+                # 新管线:无 Hypothesis 可追溯,以段落裁决为锚点,hypothesis_id=None。
+            else:
+                owner = hypothesis_owner.get(hypothesis_id)
+                if owner is None or owner[1] != paragraph_id:
+                    raise ResultProjectionError(
+                        f"修订段落 {paragraph_id} 的 Hypothesis {hypothesis_id} 归属错误"
+                    )
             paragraph_judgment = paragraph_judgments.get(paragraph_id)
             reason, reason_fallback = _revision_reason(
                 metadata,
@@ -2178,9 +2206,13 @@ class DiagnosisResultProjector:
             revision = revision_by_paragraph_id[paragraph_id]
             hypothesis_id = revision.hypothesis_id
             if not hypothesis_id:
-                raise ResultProjectionError(
-                    f"实质修订段落 {paragraph_id} 缺少可追溯 Hypothesis"
-                )
+                if has_hypothesis_records:
+                    raise ResultProjectionError(
+                        f"实质修订段落 {paragraph_id} 缺少可追溯 Hypothesis"
+                    )
+                # 新管线:无 Hypothesis 可锚定;该段的可见诊断由下方
+                # PARAGRAPH_JUDGMENT 兜底循环生成(携带 revision_id 关联)。
+                continue
             if any(
                 diagnosis.hypothesis_id == hypothesis_id
                 for diagnosis in diagnoses

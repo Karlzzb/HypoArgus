@@ -27,8 +27,14 @@ import re
 import threading
 from functools import partial
 from time import perf_counter
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    # 仅类型注解；assembly 对 agents.retrieval 为 lazy import，此处反向 TYPE_CHECKING
+    # import 不构成运行时循环。让 mypy 将 build_real_retrieval 的返回静态核对到
+    # RetrievalFn Protocol，防止签名漂移（issue: 生产 TypeError 事故）。
+    from agents.assembly import RetrievalFn
 
 from search_agent.evidence_retrieval.public_contracts import SearchAgentOutputState
 
@@ -721,9 +727,9 @@ def real_retrieval(
     query_time_range: TimeRange,
     session_context: SessionContext,
     paragraph_list: list[ParagraphRecord],
+    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
     *,
     runtime: RetrievalRuntime,
-    paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
 ) -> RetrievalOutcome:
     """真实检索 ``RetrievalFn``（5 输入、实现 :class:`agents.assembly.RetrievalFn`）。
 
@@ -880,17 +886,36 @@ def real_retrieval(
 
 def build_real_retrieval(
     runtime: RetrievalRuntime,
-) -> Any:
-    """返回绑定 runtime 的 ``RetrievalFn``（``partial(real_retrieval, runtime=...)`` 形）。
+) -> RetrievalFn:
+    """返回绑定 runtime 的 ``RetrievalFn``。
 
-    供 MANIFEST retrieval ``real`` 工厂（``partial(_real_retrieval, runtime=d.retrieval_runtime)``
-    同 judgment ``partial(judge_and_adjudicate, llm=d.judgment_llm)`` 形）与测试 ``replace`` 注入。
+    用显式闭包而非 ``partial``：mypy 不把 partial 的关键字绑定建模进 Protocol
+    兼容性检查（``paragraph_edit_points`` 被误置 keyword-only 时静默通过、生产
+    路径才 TypeError）；闭包内联调用让签名漂移在 mypy 阶段即报错。
+
+    供 MANIFEST retrieval ``real`` 工厂（同 judgment ``partial(judge_and_adjudicate, llm=d.judgment_llm)``
+    装配位）与测试 ``replace`` 注入。
     """
 
-    return partial(
-        real_retrieval,
-        runtime=runtime,
-    )
+    def bound(
+        argument_tree: list[Argument],
+        hypotheses: dict[str, list[Hypothesis]],
+        query_time_range: TimeRange,
+        session_context: SessionContext,
+        paragraph_list: list[ParagraphRecord],
+        paragraph_edit_points: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> RetrievalOutcome:
+        return real_retrieval(
+            argument_tree,
+            hypotheses,
+            query_time_range,
+            session_context,
+            paragraph_list,
+            paragraph_edit_points,
+            runtime=runtime,
+        )
+
+    return bound
 
 
 def real_rewrite_recovery(

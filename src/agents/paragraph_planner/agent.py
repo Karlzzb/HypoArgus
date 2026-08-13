@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+from contextvars import copy_context
 from typing import TYPE_CHECKING
 
 from id_validation import filter_hallucinated_ids
@@ -69,8 +70,11 @@ def plan_paragraphs(
     paragraph_edit_points: dict[str, list[EditPoint]] = {}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # copy_context().run：把调用线程的 contextvars（含 LangChain 注入的
+        # Langfuse callback）带进 worker 线程，否则线程内 LLM 调用不落 trace。
         futures = {
             executor.submit(
+                copy_context().run,
                 _plan_single_paragraph,
                 record,
                 arguments_by_paragraph.get(record.paragraph_id, []),

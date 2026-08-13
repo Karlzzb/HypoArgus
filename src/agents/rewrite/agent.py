@@ -65,6 +65,11 @@ _VALIDATION_REJECTION_COUNTERS = {
     "WRITE_RETRY_EXHAUSTED_KEEP": "write_retry_exhausted_keep_count",
     "REWRITE_DOWNGRADED_TO_KEEP": "rewrite_downgraded_to_keep_count",
 }
+# Programming errors must fail loud, not be mistaken for provider errors and
+# silently degraded to KEEP (see tests/test_rewrite_edit_point_path.py for the
+# incident: a bad enum member reference raised AttributeError inside the plan
+# try-block and every paragraph degraded to KEEP with no visible error).
+_PROGRAMMING_ERRORS = (AttributeError, TypeError, NameError, ImportError, KeyError)
 _RAW_CITATION_MARKER_RE = re.compile(
     r"(?:[\[【]\s*(?:引用|引文|citation)\s*"
     r"(?:(?:[:：]\s*)?\d+(?:\s*[,，;；]\s*\d+)*)?\s*[\]】]"
@@ -335,6 +340,8 @@ def _rewrite_one_from_edit_points(
                 sources=sources,
                 session_context=session_context,
             )
+        except _PROGRAMMING_ERRORS:
+            raise
         except Exception as exc:  # noqa: BLE001
             provider_error = f"{type(exc).__name__}: {exc}"
             envelope = None
@@ -363,6 +370,8 @@ def _rewrite_one_from_edit_points(
                 paragraph=paragraph,
                 sources=sources,
             )
+        except _PROGRAMMING_ERRORS:
+            raise
         except Exception as exc:  # noqa: BLE001
             provider_error = f"{type(exc).__name__}: {exc}"
             last_write_reason = provider_error or "WRITE_CALL_FAILED"
@@ -435,7 +444,7 @@ def _dummy_decision_from_edit_points(
         structured_result_ids=[],
         protected_constraints=[],
         evidence_type=None,
-        source_confidence=AISearchSourceConfidence.HIGH,
+        source_confidence=AISearchSourceConfidence.UNKNOWN,
         diagnosis_title="edit_point改写",
         diagnosis_content=f"改写 {len(approved_edit_points)} 处锚点",
         metadata={},
@@ -1213,6 +1222,8 @@ def rewrite_paragraphs(
                         sources=sources,
                         session_context=session_context,
                     )
+                except _PROGRAMMING_ERRORS:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     provider_error = f"{type(exc).__name__}: {exc}"
                     envelope = None
@@ -1250,6 +1261,8 @@ def rewrite_paragraphs(
                         paragraph=paragraph,
                         sources=sources,
                     )
+                except _PROGRAMMING_ERRORS:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     provider_error = f"{type(exc).__name__}: {exc}"
                     last_write_reason = provider_error or "WRITE_CALL_FAILED"

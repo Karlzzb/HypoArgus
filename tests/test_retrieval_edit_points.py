@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from agents.retrieval.agent import real_retrieval
+from agents.retrieval.agent import build_real_retrieval, real_retrieval
 from agents.retrieval.contract import (
     FakeSearchAgentRuntime,
     build_search_agent_payload_from_edit_points,
@@ -235,3 +235,34 @@ def test_real_retrieval_backward_compatibility_with_hypotheses():
     # 应该返回空结果（因为 hypotheses 为空）
     assert outcome.valid_citation_ids == {}
     assert outcome.citations == {}
+
+
+def test_real_retrieval_accepts_protocol_positional_call_shape():
+    """real_retrieval 必须接受 RetrievalFn Protocol 的 6 位置参数调用形。
+
+    回归测试：``parallel_retrieval_node``（assembly.py）按 Protocol 以位置参数传入
+    ``paragraph_edit_points``，而 real_retrieval 曾将其声明为 ``runtime`` 之后的
+    keyword-only 参数 → 生产路径 TypeError（测试全用 keyword 调用，未能捕获）。
+    本测试以 ``build_real_retrieval``（生产装配路径）+ 位置参数调用锁定契约。
+    """
+    # 与生产 create_real_agents 相同装配：build_real_retrieval(runtime)
+    # 空输入在触碰 runtime 前提前返回，Fake runtime 即可验证参数绑定。
+    fn = build_real_retrieval(FakeSearchAgentRuntime())
+
+    session_context = SessionContext(
+        session_id="test-session",
+        current_time=datetime(2024, 1, 1),
+    )
+    time_range = TimeRange(start_date="2024-01-01", end_date="2024-12-31")
+
+    outcome = fn(
+        [],              # argument_tree
+        {},              # hypotheses
+        time_range,      # query_time_range
+        session_context, # session_context
+        [],              # paragraph_list
+        None,            # paragraph_edit_points（第 6 个位置参数）
+    )
+
+    assert outcome.citations == {}
+    assert outcome.valid_citation_ids == {}

@@ -9,6 +9,7 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import re
+from contextvars import copy_context
 from typing import TYPE_CHECKING
 
 from id_validation import filter_hallucinated_ids
@@ -60,8 +61,11 @@ def judge_credibility(
     credibility_judgments: dict[str, ParagraphCredibilityJudgment] = {}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # copy_context().run：把调用线程的 contextvars（含 LangChain 注入的
+        # Langfuse callback）带进 worker 线程，否则线程内 LLM 调用不落 trace。
         futures = {
             executor.submit(
+                copy_context().run,
                 _judge_single_paragraph,
                 paragraph_id,
                 paragraph_by_id.get(paragraph_id),

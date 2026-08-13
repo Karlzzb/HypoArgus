@@ -39,6 +39,7 @@ from domain import (
     AISearchEvidenceBundle,
     Argument,
     EvidenceDecision,
+    EvidenceOutcome,
     EvidenceVerdict,
     Hypothesis,
     HypothesisOrigin,
@@ -53,6 +54,7 @@ from domain import (
     SearchRewriteType,
     SemanticRevisionContract,
     SemanticVerificationStatus,
+    VerificationRoute,
 )
 from infra.retrieval import RetrievalKind, Source
 
@@ -2763,6 +2765,111 @@ class DiagnosisResultProjector:
             is RewriteExecutionKind.INTERNAL_VERIFIED_REWRITE
             for row in accepted_metadata
         )
+        # Derive closure metrics from the canonical decisions and accepted
+        # revisions.  The Plan/Write route does not populate several legacy
+        # rewrite diagnostics, which previously made a healthy real run appear
+        # as zero actionable/applied hypotheses and zero materialized citations.
+        judged_hypothesis_ids = {
+            hypothesis_id
+            for decision in paragraph_judgments.values()
+            for hypothesis_id in (
+                *decision.internal_claim_ids,
+                *decision.external_task_ids,
+            )
+        }
+        actionable_hypothesis_ids = {
+            action.origin_task_id
+            for decision in paragraph_judgments.values()
+            if decision.rewrite_required
+            for action in decision.actions
+            if action.document_patch_required and action.origin_task_id
+        }
+        applied_hypothesis_ids = {
+            hypothesis_id
+            for metadata in accepted_metadata
+            for hypothesis_id in metadata.hypothesis_ids
+        }
+        applied_external_hypothesis_ids = {
+            hypothesis_id
+            for hypothesis_id in applied_hypothesis_ids
+            if hypothesis_id in hypothesis_by_id
+            and hypothesis_by_id[hypothesis_id].verification_route
+            is VerificationRoute.EXTERNAL_SEARCH
+        }
+        applied_internal_hypothesis_ids = applied_hypothesis_ids - applied_external_hypothesis_ids
+        non_grounding_outcomes = {
+            EvidenceOutcome.INCONCLUSIVE,
+            EvidenceOutcome.NO_ADMISSIBLE_DIRECT_CLAIM,
+            EvidenceOutcome.INSUFFICIENT,
+            EvidenceOutcome.SCOPE_MISMATCH,
+        }
+        grounded_external_task_ids = {
+            task_id
+            for decision in paragraph_judgments.values()
+            for task_id, outcome in decision.external_task_outcomes.items()
+            if outcome not in non_grounding_outcomes
+        }
+        citation_obligations = [
+            obligation
+            for metadata in accepted_metadata
+            if metadata.semantic_contract is not None
+            for obligation in metadata.semantic_contract.plan.citation_obligations
+        ]
+        citation_materializations = [
+            row
+            for metadata in accepted_metadata
+            for row in metadata.citation_materializations
+        ]
+        generated_external_count = int(
+            dict(state.get("rewrite_diagnostics") or {}).get(
+                "generated_external_hypothesis_count", 0
+            )
+        )
+        generated_internal_count = int(
+            dict(state.get("rewrite_diagnostics") or {}).get(
+                "generated_internal_hypothesis_count", 0
+            )
+        )
+        flow_metrics.update(
+            {
+                "judged_hypothesis_count": len(judged_hypothesis_ids),
+                "actionable_hypothesis_count": len(actionable_hypothesis_ids),
+                "decision_actionable_hypothesis_count": len(actionable_hypothesis_ids),
+                "decision_action_rate": (
+                    len(actionable_hypothesis_ids) / len(judged_hypothesis_ids)
+                    if judged_hypothesis_ids
+                    else 0.0
+                ),
+                "applied_hypothesis_count": len(applied_hypothesis_ids),
+                "applied_external_hypothesis_count": len(applied_external_hypothesis_ids),
+                "applied_internal_hypothesis_count": len(applied_internal_hypothesis_ids),
+                "hypothesis_action_rate": (
+                    len(applied_hypothesis_ids)
+                    / max(1, generated_external_count + generated_internal_count)
+                ),
+                "external_hypothesis_action_rate": (
+                    len(applied_external_hypothesis_ids) / generated_external_count
+                    if generated_external_count
+                    else 0.0
+                ),
+                "internal_hypothesis_action_rate": (
+                    len(applied_internal_hypothesis_ids) / generated_internal_count
+                    if generated_internal_count
+                    else 0.0
+                ),
+                "hypothesis_driven_rewrite_paragraph_count": len(
+                    {metadata.paragraph_id for metadata in accepted_metadata if metadata.hypothesis_ids}
+                ),
+                "external_task_grounded_count": len(grounded_external_task_ids),
+                "citation_obligation_count": len(citation_obligations),
+                "citation_materialized_count": len(citation_materializations),
+                "citation_materialization_required_count": len(citation_obligations),
+                "citation_materialization_success_count": len(citation_materializations),
+                "citation_materialization_failure_count": max(
+                    0, len(citation_obligations) - len(citation_materializations)
+                ),
+            }
+        )
         result = RevisionJobResult(
             job_id=job_id,
             status=RevisionJobStatus.RESULT_READY,
@@ -2875,17 +2982,17 @@ class DiagnosisResultProjector:
                     direct_external_decision_count,
                 ),
                 internally_verified_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("internally_verified_hypothesis_count", 0)),
-                judged_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("judged_hypothesis_count", 0)),
-                actionable_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("actionable_hypothesis_count", 0)),
-                decision_actionable_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("decision_actionable_hypothesis_count", 0)),
-                decision_action_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("decision_action_rate", 0.0)),
-                applied_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("applied_hypothesis_count", 0)),
-                applied_external_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("applied_external_hypothesis_count", 0)),
-                applied_internal_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("applied_internal_hypothesis_count", 0)),
-                hypothesis_action_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_action_rate", 0.0)),
-                external_hypothesis_action_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("external_hypothesis_action_rate", 0.0)),
-                internal_hypothesis_action_rate=float(dict(state.get("rewrite_diagnostics") or {}).get("internal_hypothesis_action_rate", 0.0)),
-                hypothesis_driven_rewrite_paragraph_count=int(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_driven_rewrite_paragraph_count", 0)),
+                judged_hypothesis_count=int(flow_metrics.get("judged_hypothesis_count", 0)),
+                actionable_hypothesis_count=int(flow_metrics.get("actionable_hypothesis_count", 0)),
+                decision_actionable_hypothesis_count=int(flow_metrics.get("decision_actionable_hypothesis_count", 0)),
+                decision_action_rate=float(flow_metrics.get("decision_action_rate", 0.0)),
+                applied_hypothesis_count=int(flow_metrics.get("applied_hypothesis_count", 0)),
+                applied_external_hypothesis_count=int(flow_metrics.get("applied_external_hypothesis_count", 0)),
+                applied_internal_hypothesis_count=int(flow_metrics.get("applied_internal_hypothesis_count", 0)),
+                hypothesis_action_rate=float(flow_metrics.get("hypothesis_action_rate", 0.0)),
+                external_hypothesis_action_rate=float(flow_metrics.get("external_hypothesis_action_rate", 0.0)),
+                internal_hypothesis_action_rate=float(flow_metrics.get("internal_hypothesis_action_rate", 0.0)),
+                hypothesis_driven_rewrite_paragraph_count=int(flow_metrics.get("hypothesis_driven_rewrite_paragraph_count", 0)),
                 hypothesis_paragraph_coverage=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_paragraph_coverage", 0.0)),
                 hypothesis_content_coverage=float(dict(state.get("rewrite_diagnostics") or {}).get("hypothesis_content_coverage", 0.0)),
                 substantive_without_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("substantive_without_hypothesis_count", 0)),
@@ -2919,6 +3026,11 @@ class DiagnosisResultProjector:
                 primary_hypothesis_count=int(dict(state.get("rewrite_diagnostics") or {}).get("primary_hypothesis_count", 0)),
                 safe_rewrite_attempt_count=int(dict(state.get("rewrite_diagnostics") or {}).get("safe_rewrite_attempt_count", 0)),
                 rewrite_llm_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_llm_call_count", 0)),
+                rewrite_plan_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_plan_call_count", 0)),
+                rewrite_write_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_write_call_count", 0)),
+                rewrite_review_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_review_call_count", 0)),
+                rewrite_review_change_count=int(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_review_change_count", 0)),
+                rewrite_review_failure_count=int(dict(state.get("rewrite_diagnostics") or {}).get("rewrite_review_failure_count", 0)),
                 action_executor_call_count=int(dict(state.get("rewrite_diagnostics") or {}).get("action_executor_call_count", 0)),
                 unified_rewrite_candidate_count=int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_candidate_count", 0)),
                 unified_rewrite_first_pass_success_count=int(dict(state.get("rewrite_diagnostics") or {}).get("unified_rewrite_first_pass_success_count", 0)),

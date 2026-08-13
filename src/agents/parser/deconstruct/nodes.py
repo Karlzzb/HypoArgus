@@ -18,7 +18,6 @@ from .. import config
 from .planner import INITIAL_PARAMS, is_good_enough, next_params, param_key
 from .postprocess import postprocess
 from .scoring import cross_parent_violations
-from .tree_repair import canonicalize_argument_tree
 from .state import (
     AlignmentResult,
     ArgumentationTree,
@@ -28,6 +27,7 @@ from .state import (
     ParagraphSummaries,
     QueryTimeRange,
 )
+from .tree_repair import canonicalize_argument_tree
 
 # 初始参数来自 planner.INITIAL_PARAMS；后续轮次由 evaluate→next_params 自适应规划。
 
@@ -151,14 +151,12 @@ def _normalize_argument_tree_payload(payload: object) -> dict:
     - ``[{...}]``。
     同时归一化少量稳定别名，如 ``type -> node_type``。
     """
-    keyed_nodes: dict[str, object] | None = None
     if isinstance(payload, list):
         nodes_raw: object = payload
     elif isinstance(payload, dict):
         if "nodes" in payload:
             nodes_raw = payload["nodes"]
         elif payload and all(re.fullmatch(r"node_\d+", str(key)) for key in payload):
-            keyed_nodes = payload
             nodes_raw = payload
         else:
             raise ValueError("parse_tree JSON 顶层缺少 nodes，且不是 node_id 映射")
@@ -167,7 +165,6 @@ def _normalize_argument_tree_payload(payload: object) -> dict:
 
     normalized: list[dict] = []
     if isinstance(nodes_raw, dict):
-        keyed_nodes = nodes_raw
         iterable = list(nodes_raw.items())
     elif isinstance(nodes_raw, list):
         iterable = [(None, item) for item in nodes_raw]
@@ -199,11 +196,10 @@ def _normalize_argument_tree_payload(payload: object) -> dict:
     return {"nodes": normalized}
 
 
-def parse_tree_node(state: dict) -> dict:
-    print(f"🔍 [1] 解析论证树（LLM 建树，≤{config.PARSE_MAX_NODES} 节点）…", flush=True)
-    doc_text = read_doc_text(state["doc_path"])
-    llm = config.make_llm()
-    prompt = f"""你是论证结构解析智能体。把下面的文档解构为论证树，最多 3 层：
+def _build_parse_tree_prompt(doc_text: str) -> str:
+    """Build a domain-neutral parser prompt for the current source only."""
+
+    return f"""你是论证结构解析智能体。把下面的文档解构为论证树，最多 3 层：
 L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 限定条件(qualification)挂在论点上、不计层级；背景(background)/评价(evaluation)作为只读影子节点。
 
@@ -213,9 +209,9 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 - text_anchor：必须从原文中**连续逐字复制** 6-60 字，禁止改写、概括、拼接和补词。
   如果找不到可逐字复制的片段，就不要创建该节点；代码不会把找不到的节点回退到首段。
 - argument_weight：0-100 整数，按以下 rubric 打分：
-  - 90-100：带具体数据/统计/权威引源的论据（如"实践教学学时不低于总课时量的50%"）
-  - 60-89：有原文直接依据但无具体数据（如"采用工学结合·理实一体课程体系"）
-  - 30-59：泛泛断言、政策口号（如"增强学生实践能力"）
+  - 90-100：带可核验的具体数据、统计或权威引源；具体值和来源必须逐字来自当前原文
+  - 60-89：有原文直接事实、做法或因果依据，但没有可独立核验的量化值或引源
+  - 30-59：泛泛断言、原则性口号或缺少下位支撑的目标陈述
   - 1-29：非常模糊、无实质内容
   - 0：影子节点（background/evaluation）必填 0
 
@@ -227,9 +223,9 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 - 若某分论点在原文中找不到独立的具体论据，**宁可给 0 条 evidence，也不要用复述凑数**。
 
 【示例】（仅示形状，非本文内容）
-- node_001 [main_claim] depth=1 parent=null content="有必要构建实习质量评价指标体系" text_anchor="有必要构建本科院校实习质量评价指标体系" argument_weight=70
-- node_002 [sub_claim] depth=2 parent=node_001 content="通过递阶层次模型分层分析影响因素" text_anchor="通过建立递阶层次结构模型，分析所有影响实习质量评价的因素" argument_weight=65
-- node_003 [evidence] depth=3 parent=node_002 content="实践学时占比不低于50%" text_anchor="实践教学学时不低于总课时量的50%" argument_weight=95
+- node_001 [main_claim] depth=1 parent=null content="<主论点简短概括>" text_anchor="<当前原文中的连续片段A>" argument_weight=70
+- node_002 [sub_claim] depth=2 parent=node_001 content="<分论点简短概括>" text_anchor="<当前原文中的连续片段B>" argument_weight=65
+- node_003 [evidence] depth=3 parent=node_002 content="<具体证据简短概括>" text_anchor="<与父节点不同的连续证据片段C>" argument_weight=90
 
 规则：
 - node_id 形如 node_001、node_002…全局唯一且稳定。
@@ -266,6 +262,13 @@ L1 主论点(main_claim) → L2 分论点(sub_claim) → L3 论据(evidence)。
 
 原文：
 {doc_text}"""
+
+
+def parse_tree_node(state: dict) -> dict:
+    print(f"🔍 [1] 解析论证树（LLM 建树，≤{config.PARSE_MAX_NODES} 节点）…", flush=True)
+    doc_text = read_doc_text(state["doc_path"])
+    llm = config.make_llm()
+    prompt = _build_parse_tree_prompt(doc_text)
     response = llm.invoke(prompt)
     payload = _json_payload_from_response(response)
     normalized_payload = _normalize_argument_tree_payload(payload)

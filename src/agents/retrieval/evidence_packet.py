@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-from difflib import SequenceMatcher
-from urllib.parse import urlsplit
 
 from agents.retrieval.source_quality import source_claim_admission
 from domain import (
@@ -14,29 +12,20 @@ from domain import (
     EvidenceClaimAdmission,
     EvidenceDerivedFrom,
     Hypothesis,
-    HypothesisAuthorityPolicy,
     VerifiedEvidencePacket,
 )
-
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])|\n+")
 _FACT_RELATIONS = (
     "是", "为", "由", "包括", "达到", "要求", "规定", "应", "须", "不得",
     "可以", "负责", "开展", "建立", "支持", "适用", "发布", "实施", "合作",
 )
-_NAMED_SCOPE_MARKERS = (
-    "本科", "专科", "高职", "中职", "中等职业", "中小学", "幼儿园",
-    "职业本科", "普通本科", "研究生",
-    "北京", "上海", "天津", "重庆", "辽宁", "河北", "河南", "山东", "山西",
-    "江苏", "浙江", "安徽", "福建", "江西", "湖北", "湖南", "广东", "广西",
-    "四川", "贵州", "云南", "陕西", "甘肃", "青海", "宁夏", "新疆", "西藏",
-)
 _NAMED_PLACE_RE = re.compile(
     r"(?:^|[《（(、，,；;。\s])"
     r"([一-鿿]{2,8}(?:省|市|自治区|自治州|县|区))"
 )
-_MEASURE_RE = re.compile(
-    r"\d+(?:\.\d+)?\s*(?:%|学分|学时|课时|小时|周|个月|月|年|人|次|项|门)"
+_EDUCATION_SCOPE_RE = re.compile(
+    r"(?:普通|职业)?本科|(?:高等|中等)?职业教育|高职|中职|专科|研究生|中小学|幼儿园"
 )
 _EVIDENCE_BOUNDARY_RE = re.compile(
     r"(?:"
@@ -84,80 +73,28 @@ def _atoms(value: str) -> set[str]:
     return result
 
 
-_GENERIC_TARGET_ATOMS = set().union(
-    *(
-        _atoms(value)
-        for value in (
-            "现行权威资料原文主张相关要求事实",
-            "专业技术发展工作能力建设服务人员",
-            "规定方面实施管理应用国家企业行业",
-            "当前提供上下文内容核验检索来源",
-        )
-    )
-)
-
-
-def _distinct_atoms(value: str) -> set[str]:
-    return _atoms(value) - _GENERIC_TARGET_ATOMS
-
-
-_ROLE_ENTITY_RE = re.compile(
-    r"(?:[\u4e00-\u9fff]{2,10}(?:带头人|负责人)|"
-    r"(?:兼职|专任|专职|双师型)教师)"
-)
 _NAMED_ORGANIZATION_RE = re.compile(
     r"[\u4e00-\u9fffA-Za-z0-9·（）()_-]{2,48}?"
     r"(?:股份有限公司|有限责任公司|有限公司|集团公司|大学|学院|学校|研究院)"
 )
-_INSTITUTIONAL_ACHIEVEMENT_RE = re.compile(
-    r"(?:市级|省级|国家级|校级|精品|示范|获奖|立项|建成|建设成果|"
-    r"开课率|覆盖率|通过率|就业率|升学率|满意度)"
-)
 
 
-def _role_entity_aligned(claim: str, target: str) -> bool:
-    """Keep requirements for one named role from leaking onto another role."""
+def _claim_scope_metadata(value: str) -> dict[str, str]:
+    """Extract explicit scope/attribution text without deciding applicability.
 
-    anchors = set(_ROLE_ENTITY_RE.findall(target or ""))
-    return not anchors or any(anchor in (claim or "") for anchor in anchors)
-
-
-def _named_organization_aligned(claim: str, target: str) -> bool:
-    """Require evidence about a named organization to name that organization."""
-
-    anchors = set(_NAMED_ORGANIZATION_RE.findall(target or ""))
-    return not anchors or any(anchor in (claim or "") for anchor in anchors)
-
-
-def _nontransferable_institution_metric(claim: str, source_title: str) -> bool:
-    """Keep another institution's exact achievements out of current prose.
-
-    Cross-institution material can still contribute transferable methods. An
-    exact count/rate/grade published by a named school, however, describes that
-    institution's own achievement and cannot become a fact about the uploaded
-    program. This blocks another school's “7门市级精品资源课程” while retaining
-    its generic course-management methods as bounded reference material.
+    These observations are passed to Unified Judgment.  They are deliberately
+    generic (place and organisation suffixes), contain no school/region allow
+    list, and never change an admission state.
     """
 
-    return bool(
-        _NAMED_ORGANIZATION_RE.search(source_title or "")
-        and _MEASURE_RE.search(claim or "")
-        and _INSTITUTIONAL_ACHIEVEMENT_RE.search(claim or "")
-    )
-
-
-def _cross_institution_case(claim: str, target: str) -> bool:
-    """Treat another named institution's case as reference, not current fact."""
-
-    claim_organizations = set(_NAMED_ORGANIZATION_RE.findall(claim or ""))
-    if not claim_organizations:
-        return False
-    target_organizations = set(_NAMED_ORGANIZATION_RE.findall(target or ""))
-    return not any(
-        claim_org in target_org or target_org in claim_org
-        for claim_org in claim_organizations
-        for target_org in target_organizations
-    )
+    regions = list(dict.fromkeys(_NAMED_PLACE_RE.findall(value or "")))
+    organizations = list(dict.fromkeys(_NAMED_ORGANIZATION_RE.findall(value or "")))
+    education_levels = list(dict.fromkeys(_EDUCATION_SCOPE_RE.findall(value or "")))
+    return {
+        "region": "；".join(regions),
+        "entity_scope": "；".join(organizations),
+        "education_level": "；".join(education_levels),
+    }
 
 
 def _sentences(value: str, *, limit: int = 8) -> list[str]:
@@ -197,148 +134,6 @@ def _looks_factual(value: str) -> bool:
     )
 
 
-def _target_relevant(claim: str, task: Hypothesis, bundle: AISearchEvidenceBundle) -> bool:
-    contract = task.contract
-    # Relevance belongs to the atomized fact being verified, not to any generic
-    # word found somewhere in a long source paragraph.  The old union included
-    # the whole paragraph and accepted unrelated government material through a
-    # single token such as “规范”, “发展” or “要求”.
-    target_parts: list[str] = []
-    if contract is not None and contract.target_fact_atoms:
-        target_parts.extend(contract.target_fact_atoms)
-        target_parts.extend(contract.query_terms.core_terms)
-    else:
-        target_parts.extend(
-            [task.source_claim, bundle.target_text, task.verification_query]
-        )
-    target = " ".join(value for value in target_parts if value)
-    if not _role_entity_aligned(claim, target) or not _named_organization_aligned(
-        claim, target
-    ):
-        return False
-    claim_measures = {_normalized(value) for value in _MEASURE_RE.findall(claim)}
-    target_measures = {_normalized(value) for value in _MEASURE_RE.findall(target)}
-    if claim_measures & target_measures:
-        return True
-    claim_atoms = _distinct_atoms(claim)
-    target_atoms = _distinct_atoms(target)
-    if contract is not None:
-        required_scope = contract.required_scope
-        scope_text = " ".join(
-            value
-            for value in (
-                required_scope.education_level,
-                required_scope.institution_type,
-                required_scope.target_institution,
-                required_scope.professional_field,
-                required_scope.region,
-                required_scope.document_type,
-            )
-            if value and value.casefold() != "any"
-        )
-        # Topic overlap (for example only the profession or region) does not
-        # make a source sentence writable.  It must also overlap the relation,
-        # object, category or value that the hypothesis is actually verifying.
-        predicate_atoms = target_atoms - _distinct_atoms(scope_text)
-        if len(predicate_atoms) >= 4 and len(claim_atoms & predicate_atoms) < 2:
-            return False
-        # For a fact of the form ``local subject -> relation -> object``, a
-        # generic source about the same profession must not become writable
-        # merely because it also contains words such as 标准/规范/要求.  Prefer
-        # the subject clause nearest the relation; when that subject is not
-        # present, allow genuinely cross-domain evidence only if its object
-        # overlap is materially strong.  This keeps useful attributed
-        # extensions possible without turning an unrelated index/standard into
-        # direct support for a different document object.
-        relation = re.search(
-            r"(?:主要)?(?:包括|涵盖|配备|设置|要求|规定|应当|应|须|为|是)",
-            target,
-        )
-        if relation is not None:
-            local_subject = re.split(
-                r"[。！？；;\n]", target[: relation.start()]
-            )[-1]
-            relation_object = target[relation.end() :]
-            subject_atoms = _distinct_atoms(local_subject)
-            object_atoms = _distinct_atoms(relation_object)
-            subject_overlap = subject_atoms & claim_atoms
-            object_overlap = object_atoms & claim_atoms
-            subject_aligned = bool(
-                len(subject_overlap) >= 2
-                or len(subject_overlap) / max(1, len(subject_atoms)) >= 0.25
-            )
-            object_aligned = bool(
-                len(object_overlap) >= 3
-                and len(object_overlap) / max(1, len(object_atoms)) >= 0.18
-            )
-            if len(subject_atoms) >= 3 and not subject_aligned and not object_aligned:
-                return False
-    overlap = claim_atoms & target_atoms
-    if len(overlap) >= 3:
-        return True
-    return bool(
-        len(overlap) >= 2
-        and len(overlap) / max(1, min(len(claim_atoms), len(target_atoms))) >= 0.12
-    )
-
-
-def _specific_change_support_reason(
-    claim: str,
-    task: Hypothesis,
-    bundle: AISearchEvidenceBundle,
-) -> str:
-    """Require direct evidence for a narrow fact replacement.
-
-    Hypothesis may propose a corrected value in ``target_text`` while retaining
-    almost all of the original ``source_claim``.  In that case, topical overlap
-    is not enough to make a source sentence writable: the sentence must contain
-    the proposed value and enough unchanged context to identify the same fact.
-
-    This is intentionally derived from the two texts instead of a vocabulary of
-    document-specific entities.  It therefore covers names, regions, numbers,
-    levels and similar narrow replacements without hard-coding the current
-    talent-program sample.
-    """
-
-    original = _normalized(task.source_claim)
-    proposed = _normalized(bundle.target_text or task.text)
-    if not original or not proposed or original == proposed:
-        return ""
-    matcher = SequenceMatcher(a=original, b=proposed, autojunk=False)
-    if matcher.ratio() < 0.72:
-        # A broad evidence enhancement is not an exact-value correction.  Its
-        # admissibility continues to use the normal target relevance contract.
-        return ""
-
-    anchors: list[str] = []
-    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal" or j1 == j2:
-            continue
-        inserted = proposed[j1:j2]
-        if len(inserted) >= 2:
-            anchors.append(inserted)
-            continue
-        # Single-character replacements such as 国际级 -> 国家级 need a
-        # small local phrase; the changed character alone is not meaningful.
-        left = max(0, j1 - 1)
-        right = min(len(proposed), j2 + 2)
-        anchors.append(proposed[left:right])
-    anchors = list(dict.fromkeys(value for value in anchors if value))
-    if not anchors:
-        return ""
-
-    normalized_claim = _normalized(claim)
-    if not any(anchor in normalized_claim for anchor in anchors):
-        return "PROPOSED_VALUE_NOT_IN_CLAIM"
-
-    changed_atoms = set().union(*(_atoms(anchor) for anchor in anchors))
-    stable_target_atoms = _atoms(proposed) - changed_atoms
-    stable_overlap = stable_target_atoms & _atoms(normalized_claim)
-    if len(stable_target_atoms) >= 2 and len(stable_overlap) < 2:
-        return "PROPOSED_VALUE_CONTEXT_MISMATCH"
-    return ""
-
-
 def _answer_source_support(
     answer_sentence: str,
     *,
@@ -361,67 +156,24 @@ def _answer_source_support(
     overlap = len(answer_atoms & source_atoms)
     if overlap < 3 or overlap / max(1, len(answer_atoms)) < 0.20:
         return False, "ANSWER_SOURCE_ALIGNMENT_WEAK"
-    answer_scopes = {
-        marker for marker in _NAMED_SCOPE_MARKERS if marker in answer_sentence
-    }
-    if any(marker not in source_text for marker in answer_scopes):
+    answer_scope = _claim_scope_metadata(answer_sentence)
+    source_scope = _claim_scope_metadata(source_text)
+    for key in ("region", "entity_scope", "education_level"):
+        observed = {
+            value
+            for value in str(answer_scope.get(key) or "").split("；")
+            if value
+        }
+        supported = {
+            value
+            for value in str(source_scope.get(key) or "").split("；")
+            if value
+        }
+        if observed - supported:
+            return False, "ANSWER_SCOPE_NOT_IN_SOURCE"
+    if not source_text:
         return False, "ANSWER_SCOPE_NOT_IN_SOURCE"
     return True, ""
-
-
-def _scope_mismatch(claim: str, task: Hypothesis) -> list[str]:
-    contract = task.contract
-    if contract is None:
-        return []
-    required = contract.required_scope
-    dimensions: list[str] = []
-    for field in ("education_level", "region", "institution_type", "target_institution"):
-        expected = str(getattr(required, field, "ANY") or "ANY").strip()
-        if expected.casefold() == "any" or expected in claim:
-            continue
-        explicit_other = [marker for marker in _NAMED_SCOPE_MARKERS if marker in claim]
-        if explicit_other:
-            dimensions.append(field)
-    expected_region = str(required.region or "ANY").strip()
-    target = " ".join(
-        task.contract.target_fact_atoms
-        if task.contract is not None and task.contract.target_fact_atoms
-        else [task.source_claim]
-    )
-    region_sensitive_target = not (
-        task.contract is not None
-        and task.contract.authority_policy is HypothesisAuthorityPolicy.INDUSTRY_AUTHORITATIVE
-        and re.search(r"(?:OPC|模型|算法|服务器|数据集|工业数据|技术规范)", target, re.I)
-        and not re.search(r"(?:当地|本地|区域|产业需求|合作企业|实训基地)", target)
-    )
-    if (
-        region_sensitive_target
-        and expected_region.casefold() != "any"
-        and expected_region not in claim
-    ):
-        named_places = {
-            value
-            for value in _NAMED_PLACE_RE.findall(claim)
-            if value not in {"各地区", "本地区", "该地区"}
-        }
-        if named_places and "region" not in dimensions:
-            dimensions.append("region")
-    return dimensions
-
-
-def _authority_allowed(task: Hypothesis, authority_type: str) -> bool:
-    policy = task.contract.authority_policy if task.contract is not None else None
-    if policy is HypothesisAuthorityPolicy.HARD_OFFICIAL:
-        return authority_type in {"MINISTRY", "LOCAL_AUTHORITY", "STANDARD_BODY"}
-    if policy is HypothesisAuthorityPolicy.OFFICIAL_OR_TARGET_INSTITUTION:
-        return authority_type in {
-            "MINISTRY", "LOCAL_AUTHORITY", "STANDARD_BODY", "UNIVERSITY"
-        }
-    if policy is HypothesisAuthorityPolicy.EDUCATION_RESEARCH:
-        return authority_type in {
-            "MINISTRY", "LOCAL_AUTHORITY", "STANDARD_BODY", "UNIVERSITY"
-        }
-    return True
 
 
 def _claim_id(task_id: str, source_id: str, text: str) -> str:
@@ -436,7 +188,16 @@ def build_verified_evidence_packet(
     """Verify Answer against source summaries and retain summary-only Claims."""
 
     claims: list[EvidenceClaim] = []
-    source_claims: list[tuple[object, str, EvidenceClaimAdmission, str, str, list[str]]] = []
+    source_claims: list[
+        tuple[
+            object,
+            str,
+            EvidenceClaimAdmission,
+            str,
+            list[str],
+            dict[str, str],
+        ]
+    ] = []
     query_restatement_count = 0
     for source in bundle.sources:
         url = str(source.url or "").strip()
@@ -446,12 +207,7 @@ def build_verified_evidence_packet(
         for sentence in _sentences(source.summary or source.snippet):
             reasons: list[str] = []
             admission = base_admission
-            mismatch = _scope_mismatch(f"{sentence} {source.title}", task)
-            target_context = " ".join(
-                task.contract.target_fact_atoms
-                if task.contract is not None and task.contract.target_fact_atoms
-                else [task.source_claim, bundle.target_text]
-            )
+            scope_metadata = _claim_scope_metadata(f"{sentence} {source.title}")
             if _is_query_restatement(sentence, bundle):
                 admission = EvidenceClaimAdmission.REJECTED
                 reasons.append("QUERY_RESTATEMENT")
@@ -459,55 +215,30 @@ def build_verified_evidence_packet(
             elif not url:
                 admission = EvidenceClaimAdmission.REJECTED
                 reasons.append("MISSING_SOURCE_URL")
-            elif not _looks_factual(sentence):
-                admission = EvidenceClaimAdmission.REFERENCE_ONLY
-                reasons.append("NO_DIRECT_FACTUAL_RELATION")
-            elif _DOCUMENT_EXISTENCE_ONLY_RE.fullmatch(sentence.strip()):
-                admission = EvidenceClaimAdmission.REFERENCE_ONLY
-                reasons.append("DOCUMENT_EXISTENCE_ONLY")
-            elif _DOCUMENT_PURPOSE_ONLY_RE.search(sentence) and not re.search(
-                r"(?:应当|应|须|必须|优先|选用|程序|比例|条件|要求)",
-                sentence,
-            ):
-                admission = EvidenceClaimAdmission.REFERENCE_ONLY
-                reasons.append("DOCUMENT_PURPOSE_ONLY")
-            elif _SCORING_RUBRIC_METRIC_RE.match(sentence):
-                admission = EvidenceClaimAdmission.REFERENCE_ONLY
-                reasons.append("SCORING_RUBRIC_METRIC")
-            elif not _target_relevant(sentence, task, bundle):
-                admission = EvidenceClaimAdmission.REFERENCE_ONLY
-                reasons.append("TASK_TARGET_MISMATCH")
-            elif _nontransferable_institution_metric(sentence, source.title):
-                admission = EvidenceClaimAdmission.REFERENCE_ONLY
-                reasons.append("CROSS_INSTITUTION_METRIC")
-            elif _cross_institution_case(sentence, target_context):
-                admission = EvidenceClaimAdmission.REFERENCE_ONLY
-                reasons.append("CROSS_INSTITUTION_CASE")
-            elif change_reason := _specific_change_support_reason(
-                sentence,
-                task,
-                bundle,
-            ):
-                admission = EvidenceClaimAdmission.REFERENCE_ONLY
-                reasons.append(change_reason)
-            elif mismatch:
-                admission = EvidenceClaimAdmission.SUPPORT_ONLY
-                reasons.append("SCOPE_MISMATCH")
-            elif not _authority_allowed(task, authority_type):
-                admission = EvidenceClaimAdmission.SUPPORT_ONLY
-                reasons.append("AUTHORITY_POLICY_MISMATCH")
             elif admission is not EvidenceClaimAdmission.WRITABLE:
                 reasons.append(authority_reason)
             else:
-                reasons.append("VERIFIED_SOURCE_SUMMARY")
+                # These are observations, not Python verdicts.  Unified
+                # Judgment sees the full claim, attribution and explicit scope
+                # metadata and decides relevance, transferability, information
+                # gain and document action exactly once.
+                if not _looks_factual(sentence):
+                    reasons.append("JUDGMENT_REVIEW:NO_EXPLICIT_FACT_RELATION")
+                if _DOCUMENT_EXISTENCE_ONLY_RE.fullmatch(sentence.strip()):
+                    reasons.append("JUDGMENT_REVIEW:DOCUMENT_EXISTENCE_ONLY")
+                if _DOCUMENT_PURPOSE_ONLY_RE.search(sentence):
+                    reasons.append("JUDGMENT_REVIEW:DOCUMENT_PURPOSE_STATEMENT")
+                if _SCORING_RUBRIC_METRIC_RE.match(sentence):
+                    reasons.append("JUDGMENT_REVIEW:SCORING_RUBRIC_CONTEXT")
+                reasons.append("SOURCE_CANDIDATE_FOR_JUDGMENT")
             source_claims.append(
                 (
                     source,
                     sentence,
                     admission,
                     authority_type,
-                    reasons[-1] if reasons else authority_reason,
-                    mismatch,
+                    list(dict.fromkeys(reasons)),
+                    scope_metadata,
                 )
             )
 
@@ -577,7 +308,14 @@ def build_verified_evidence_packet(
                 )
             )
             continue
-        index, (source, summary, admission, authority, admission_reason, mismatch) = best
+        index, (
+            source,
+            summary,
+            admission,
+            authority,
+            admission_reasons,
+            scope_metadata,
+        ) = best
         supported, support_reason = _answer_source_support(
             answer_sentence,
             source_summary=summary,
@@ -595,6 +333,9 @@ def build_verified_evidence_packet(
                     claim_text=answer_sentence,
                     atomic_claim_text=answer_sentence,
                     authority_type=authority,
+                    education_level=scope_metadata["education_level"],
+                    region=scope_metadata["region"],
+                    entity_scope=scope_metadata["entity_scope"],
                     derived_from=EvidenceDerivedFrom.ANSWER_AND_SOURCE_SUMMARY,
                     admission=EvidenceClaimAdmission.REFERENCE_ONLY,
                     target_subject=(
@@ -619,28 +360,40 @@ def build_verified_evidence_packet(
                 claim_text=answer_sentence,
                 atomic_claim_text=answer_sentence,
                 authority_type=authority,
+                education_level=scope_metadata["education_level"],
+                region=scope_metadata["region"],
+                entity_scope=scope_metadata["entity_scope"],
                 derived_from=EvidenceDerivedFrom.ANSWER_AND_SOURCE_SUMMARY,
                 admission=admission,
                 target_subject=(task.contract.target_fact_atoms[0] if task.contract and task.contract.target_fact_atoms else ""),
                 admission_reasons=[
                     "ANSWER_SUPPORTED_BY_SOURCE_SUMMARY",
-                    *(
-                        [admission_reason]
-                        if admission is not EvidenceClaimAdmission.WRITABLE
-                        else []
-                    ),
+                    *admission_reasons,
                 ],
-                scope_mismatch_dimensions=mismatch,
-                rejection_reason=("SCOPE_MISMATCH" if mismatch else ""),
+                rejection_reason=(
+                    admission_reasons[-1]
+                    if admission is not EvidenceClaimAdmission.WRITABLE
+                    and admission_reasons
+                    else ""
+                ),
             )
         )
 
-    for index, (source, sentence, admission, authority, admission_reason, mismatch) in enumerate(source_claims):
+    for index, (
+        source,
+        sentence,
+        admission,
+        authority,
+        admission_reasons,
+        scope_metadata,
+    ) in enumerate(source_claims):
         if index in matched_answer_indices:
             continue
         reason = (
-            "SCOPE_MISMATCH" if mismatch else admission_reason
-            if admission is not EvidenceClaimAdmission.WRITABLE else ""
+            admission_reasons[-1]
+            if admission is not EvidenceClaimAdmission.WRITABLE
+            and admission_reasons
+            else ""
         )
         claims.append(
             EvidenceClaim(
@@ -653,18 +406,29 @@ def build_verified_evidence_packet(
                 claim_text=sentence,
                 atomic_claim_text=sentence,
                 authority_type=authority,
+                education_level=scope_metadata["education_level"],
+                region=scope_metadata["region"],
+                entity_scope=scope_metadata["entity_scope"],
                 derived_from=EvidenceDerivedFrom.SOURCE_SUMMARY_ONLY,
                 admission=admission,
-                admission_reasons=[reason] if reason else ["VERIFIED_SOURCE_SUMMARY"],
-                scope_mismatch_dimensions=mismatch,
+                admission_reasons=(
+                    admission_reasons
+                    if admission_reasons
+                    else ["SOURCE_CANDIDATE_FOR_JUDGMENT"]
+                ),
                 rejection_reason=reason,
             )
         )
 
+    # Keep every admissible, source-grounded Claim (主张) available to
+    # Judgment (裁决).  The previous ``[:24]`` projection silently removed
+    # later sources before the model could evaluate them; this made PASS
+    # (无需修改) indistinguishable from "evidence was never shown" and
+    # directly reduced downstream Rewrite (重写) volume.
     deduped: dict[tuple[str, str], EvidenceClaim] = {}
     for claim in claims:
         deduped.setdefault((claim.source_id, _normalized(claim.claim_text)), claim)
-    claim_rows = list(deduped.values())[:24]
+    claim_rows = list(deduped.values())
     answer_status = (
         "VERIFIED"
         if any(claim.derived_from is EvidenceDerivedFrom.ANSWER_AND_SOURCE_SUMMARY for claim in claim_rows)
@@ -683,7 +447,12 @@ def build_verified_evidence_packet(
         answer=str(bundle.answer or ""),
         answer_status=answer_status,
         claims=claim_rows,
-        verification_notes=[f"query_restatement_rejected={query_restatement_count}"],
+        verification_notes=[
+            f"query_restatement_rejected={query_restatement_count}",
+            f"candidate_claim_count_before_dedup={len(claims)}",
+            f"deduped_claim_count={len(claim_rows)}",
+            f"source_count={len({claim.source_id for claim in claim_rows if claim.source_id})}",
+        ],
     )
 
 

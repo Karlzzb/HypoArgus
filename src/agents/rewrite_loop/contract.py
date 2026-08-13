@@ -600,6 +600,17 @@ class RewriteLlmClient(Protocol):
         session_context: SessionContext,
     ) -> RewriteWriteEnvelope | None: ...
 
+    def review_rewrite(
+        self,
+        *,
+        paragraph: object,
+        decision: object,
+        rewrite_plan: RewritePlanEnvelope,
+        draft: RewriteWriteEnvelope,
+        sources: list[Source],
+        session_context: SessionContext,
+    ) -> RewriteWriteEnvelope | None: ...
+
     def propose_rewrite(
         self,
         paragraph_id: str,

@@ -255,6 +255,10 @@ class QueryItem(StrictModel):
     query_id: str
     query: str = Field(min_length=1)
     purpose: str = "fact verification"
+    original_query: str = ""
+    provider_limit: int | None = Field(default=None, ge=1)
+    truncation_applied: bool = False
+    truncation_reason: str = ""
 
 
 class EvidenceCandidate(StrictModel):

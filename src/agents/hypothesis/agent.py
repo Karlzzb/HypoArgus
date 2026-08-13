@@ -22,19 +22,19 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 
+from agents.hypothesis.admission import (
+    _self_evident_internal_atoms,
+    admit_hypothesis_contract,
+    deterministic_duplicate_target,
+    normalize_and_atomize_proposal,
+    summarize_step1_contracts,
+)
 from agents.hypothesis.contract import (
     AtomicCandidate,
     CandidateIssue,
     HypothesisGenerationOutcome,
     HypothesisLlmClient,
     HypothesisProposal,
-)
-from agents.hypothesis.admission import (
-    _self_evident_internal_atoms,
-    admit_hypothesis_contract,
-    external_source_claim_is_substantive,
-    normalize_and_atomize_proposal,
-    summarize_step1_contracts,
 )
 from agents.hypothesis.external import (
     claim_anchors,
@@ -43,9 +43,21 @@ from agents.hypothesis.external import (
     paragraph_verifiability_score,
     target_bounds,
 )
+from agents.hypothesis.table_checks import (
+    TABLE_DIAGNOSTIC_GENERATION_METHOD,
+    TableCheckDisposition,
+    TableInternalCheck,
+    evaluate_table_internal_checks,
+    table_cell_coverage,
+)
+from agents.hypothesis.table_context import (
+    contract_targets_unit,
+    coverage_units,
+    enrich_contract_table_targets,
+    table_context_json,
+)
 from agents.judgment.claim_type import (
     classify_claim_type,
-    select_verification_route,
 )
 from agents.judgment.rewrite_policy import (
     inconclusive_action_for_policy,
@@ -54,20 +66,26 @@ from agents.judgment.rewrite_policy import (
 from domain import (
     Argument,
     ArgumentType,
-    ClaimType,
     ClaimProvenance,
+    ClaimType,
     EvidenceVerdict,
     Hypothesis,
     HypothesisAdmissionStatus,
+    HypothesisAuthorityPolicy,
     HypothesisContract,
+    HypothesisCoverageEntry,
+    HypothesisCoverageStatus,
     HypothesisOrigin,
     HypothesisProblemAtom,
     HypothesisRelation,
     HypothesisScope,
     HypothesisStatus,
+    HypothesisTargetSpan,
     HypothesisType,
     HypothesisVerificationRoute,
     ParagraphRecord,
+    RewriteActionType,
+    RewritePolicy,
     SessionContext,
     VerificationRoute,
 )
@@ -106,11 +124,6 @@ _GENERIC_QUERY_TERMS = (
     "核验", "原文", "主张", "准确性", "适用范围", "时效性", "外部证据",
     "是否", "建议", "增加", "改写", "培养方案",
 )
-_EXTERNAL_SOFT_MIN_PERCENT = 50
-_EXTERNAL_SOFT_MAX_PERCENT = 70
-_PRIMARY_COVERAGE_FLOOR_PERCENT = 50
-_EXTERNAL_SHARE_OF_COVERAGE_FLOOR_PERCENT = 50
-_COVERAGE_FLOOR_MIN_CONTENT_PARAGRAPHS = 8
 _NUMBER_ATOM_RE = re.compile(
     r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?\s*(?:%|学分|学时|课时|小时|周|月|年|人|次|项|门)?",
     re.I,
@@ -133,11 +146,6 @@ _PROTECTED_FORM_FIELD_RE = re.compile(
     re.I | re.M,
 )
 _MARKDOWN_HEADING_ONLY_RE = re.compile(r"^\s*#{1,6}\s+[^\n]{1,80}\s*$")
-_FACTUAL_LEVEL_CHANGE_RE = re.compile(
-    r"(?:改为|更正为|替换为|修正为).{0,16}"
-    r"(?:国家级|省级|市级|国际级|校级|院级|部级|行业级)",
-    re.I,
-)
 _PERSONAL_ROSTER_OR_APPROVAL_TABLE_RE = re.compile(
     r"(?:姓名|人员姓名).{0,160}(?:工作单位|所在单位|职称|职务)"
     r".{0,240}(?:签名|签字|审批|审核)",
@@ -148,7 +156,7 @@ _PROGRAM_MAJOR_RE = re.compile(
 )
 _PROGRAM_REGION_RE = re.compile(
     r"(?:立足|服务于|面向|具有|适配)([\u4e00-\u9fff]{2,12}?)"
-    r"(?:产业|实际|特色|区域|地区|智能制造|工业机器视觉)"
+    r"(?:产业|实际|特色|区域|地区)"
 )
 _PROGRAM_YEAR_RE = re.compile(r"(20\d{2})\s*年.{0,24}(?:培养方案|方案)")
 _HTML_ROW_CAPTURE_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr\s*>", re.I | re.S)
@@ -172,21 +180,14 @@ def _should_hypothesize(argument: Argument) -> bool:
     )
 
 
-def _external_soft_bounds(eligible_content_count: int) -> tuple[int, int]:
-    """Return dynamic external-search guidance from eligible content only."""
-
-    minimum = (
-        eligible_content_count * _EXTERNAL_SOFT_MIN_PERCENT + 99
-    ) // 100
-    maximum = max(
-        minimum,
-        eligible_content_count * _EXTERNAL_SOFT_MAX_PERCENT // 100,
-    )
-    return minimum, maximum
-
-
 def _norm(value: str) -> str:
     return _SPACE_RE.sub("", value or "").casefold()
+
+
+def _source_identity(value: str) -> str:
+    """Canonicalize punctuation-only anchor differences for task deduplication."""
+
+    return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", value or "").casefold()
 
 
 def _normalize_hypothesis_statement(
@@ -258,6 +259,54 @@ def _hypothesis_id(owner_id: str, relation: HypothesisRelation, text: str) -> st
         f"{owner_id}|{relation.value}|{text}".encode(), digest_size=6
     ).hexdigest()
     return f"h-{digest}"
+
+
+def _deduplicate_contracts(
+    contracts: list[HypothesisContract],
+) -> list[HypothesisContract]:
+    """Deduplicate executable task identity while preserving distinct queries."""
+
+    seen: set[str] = set()
+    retained: list[HypothesisContract] = []
+    for contract in contracts:
+        if contract.admission_status in {
+            HypothesisAdmissionStatus.ADMITTED,
+            HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+        }:
+            task_identity = {
+                "paragraph_id": contract.paragraph_id,
+                "verification_route": contract.verification_route.value,
+                "anchors": [
+                    _source_identity(span.anchor_text)
+                    for span in contract.target_spans
+                ],
+                "problem_atoms": sorted(atom.value for atom in contract.problem_atoms),
+                "target_fact_atoms": sorted(
+                    _source_identity(value) for value in contract.target_fact_atoms
+                ),
+                # This is the authoritative differentiator for External tasks.
+                # Two checks of one target remain separate when their complete
+                # model verification questions differ.
+                "search_query": _norm(contract.search_query),
+            }
+            key = json.dumps(
+                task_identity,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        else:
+            key = json.dumps(
+                contract.model_dump(mode="json"),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        if key in seen:
+            continue
+        seen.add(key)
+        retained.append(contract)
+    return retained
 
 
 def _number_atoms(value: str) -> set[str]:
@@ -465,10 +514,11 @@ def _table_cell_source_claim(original: str, *, hint: str) -> str:
         if row_overlap <= 0:
             continue
         for cell in cells:
-            if not (8 <= len(_norm(cell)) <= 300) or original.count(cell) < 1:
+            if not (2 <= len(_norm(cell)) <= 300) or original.count(cell) < 1:
                 continue
             if re.fullmatch(
-                r"(?:序号|名称|合作企业名称|合作内容|课程名称/?实训教学)",
+                r"(?:序号|名称|姓名|职称/?职务|工作单位|从事专业|签名|"
+                r"合作企业名称|合作内容|课程名称/?实训教学)",
                 cell,
             ):
                 continue
@@ -532,52 +582,15 @@ def _table_row_organization_for_claim(original: str, claim: str) -> str:
 
 
 def _atomic_external_source_claim(source_claim: str, *, hint: str) -> str:
-    """Reduce a long prose target to one exact, relation-bearing clause.
+    """Keep the exact source anchor selected before proposal admission.
 
-    The provider sometimes returns an entire paragraph as ``source_claim``.
-    That makes the verification question and the Search query multi-intent even
-    though the proposal envelope contains only one item.  This normalization
-    changes no wording: it selects one verbatim clause from the already located
-    claim and leaves short atomic claims untouched.
+    Atomic target selection belongs to the structured proposal/atomization
+    step.  A second keyword/overlap ranking here previously changed ownership
+    after the model had already supplied its verification question.
     """
 
-    claim = (source_claim or "").strip()
-    if len(_norm(claim)) <= 140 and sum(claim.count(mark) for mark in "；;。\n") <= 2:
-        return claim
-    clauses = [
-        value.strip(" \t\r\n，,；;。")
-        for value in re.split(r"[；;。\n]+", claim)
-        if value.strip(" \t\r\n，,；;。")
-    ]
-    candidates: list[tuple[float, int, int, str]] = []
-    for clause in clauses:
-        normalized_length = len(_norm(clause))
-        if not (10 <= normalized_length <= 180):
-            continue
-        if _MARKDOWN_HEADING_ONLY_RE.fullmatch(clause):
-            continue
-        relation_signal = int(
-            bool(
-                re.search(
-                    r"(?:应当|必须|不得|不少于|不低于|至少|每年|每\d+年|"
-                    r"包括|配备|要求|达到|开展|提供|适配|面向|负责|参与)",
-                    clause,
-                )
-            )
-        )
-        quantitative_signal = int(bool(_NUMBER_ATOM_RE.search(clause)))
-        candidates.append(
-            (
-                _claim_query_overlap(clause, hint),
-                relation_signal + quantitative_signal,
-                -abs(normalized_length - 72),
-                clause,
-            )
-        )
-    if not candidates:
-        return claim
-    selected = max(candidates, key=lambda row: row[:3])[3]
-    return selected if selected in claim else claim
+    del hint
+    return (source_claim or "").strip()
 
 
 def _exact_source_claim(
@@ -610,15 +623,13 @@ def _exact_source_claim(
         )
         if table_claim:
             return table_claim
-    invalid_external_exact = ""
     for value in (proposed, fallback):
         candidate = (value or "").strip().strip("“”\"' ")
-        if candidate and len(candidate) <= 300 and original.count(candidate) >= 1:
-            if external and not external_source_claim_is_substantive(
-                candidate,
-                original_content=original,
+        if candidate and original.count(candidate) >= 1:
+            if external and (
+                _MARKDOWN_HEADING_ONLY_RE.fullmatch(candidate)
+                or re.search(r"<table\b|<tr\b|<td\b", candidate, re.I)
             ):
-                invalid_external_exact = invalid_external_exact or candidate
                 continue
             return candidate
     anchors = [
@@ -630,13 +641,11 @@ def _exact_source_claim(
         anchors = [
             anchor
             for anchor in anchors
-            if external_source_claim_is_substantive(
-                anchor,
-                original_content=original,
-            )
+            if not _MARKDOWN_HEADING_ONLY_RE.fullmatch(anchor)
+            and not re.search(r"<table\b|<tr\b|<td\b", anchor, re.I)
         ]
     if not anchors:
-        return invalid_external_exact if external else original[:300].strip()
+        return "" if external else original.strip()
     hint = verification_intent or proposed or fallback
     anchors.sort(
         key=lambda anchor: (
@@ -645,8 +654,6 @@ def _exact_source_claim(
         ),
         reverse=True,
     )
-    if external and hint and _claim_query_overlap(anchors[0], hint) < 0.05:
-        return invalid_external_exact
     return anchors[0]
 
 
@@ -700,6 +707,7 @@ def _coerce_proposal(
         and not _self_evident_internal_atoms(
             set(proposal.problem_atoms),
             source_claim,
+            original_content,
         )
     ):
         source_claim = _atomic_external_source_claim(
@@ -719,55 +727,33 @@ def _coerce_proposal(
         raw_text,
         source_claim=source_claim,
     )
-    query = (proposal.verification_query or fallback_query or raw_text or text).strip()
-    table_organization = _table_row_organization_for_claim(
-        original_content,
-        source_claim,
-    )
-    if (
-        proposal.verification_route
-        is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
-        and table_organization
-    ):
-        question = f"核验{table_organization}是否实际开展以下合作：{source_claim}？"
-        query = question
-        proposal = proposal.model_copy(
-            update={
-                "verification_question": question,
-                "verification_query": question,
-                "target_fact_atoms": [f"{table_organization}开展{source_claim}"],
-            }
-        )
+    query = (
+        proposal.verification_question
+        or proposal.verification_query
+        or fallback_query
+        or raw_text
+        or text
+    ).strip()
     if (
         proposal.verification_route
         is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
         and not _self_evident_internal_atoms(
             set(proposal.problem_atoms),
             source_claim,
+            original_content,
         )
     ):
         aligned_targets = [
             value
             for value in proposal.target_fact_atoms
-            if len(_norm(value)) <= 180
-            and _claim_query_overlap(source_claim, value) >= 0.05
+            if value.strip()
+            and not re.search(r"<table\b|<tr\b|<td\b", value, re.I)
         ]
-        supported_action = (proposal.supported_action or "").strip()
-        supported_aligned = (
-            not supported_action
-            or _claim_query_overlap(source_claim, supported_action) >= 0.05
-        )
         updates: dict[str, object] = {}
         reasons = list(proposal.normalization_reasons)
         if not aligned_targets:
             updates["target_fact_atoms"] = [source_claim]
             reasons.append("TARGET_FACT_REALIGNED_TO_ATOMIC_SOURCE")
-        if not supported_aligned:
-            updates["supported_action"] = (
-                f"若准入证据提供可写增量，则仅补充或纠正“{source_claim}”及其必要限定，"
-                "不得改写同段其他主体或关系。"
-            )
-            reasons.append("SUPPORTED_ACTION_REALIGNED_TO_ATOMIC_SOURCE")
         if updates:
             updates["normalization_reasons"] = list(dict.fromkeys(reasons))
             proposal = proposal.model_copy(update=updates)
@@ -775,25 +761,6 @@ def _coerce_proposal(
         return None, None
     if original_content.count(source_claim) < 1:
         return None, None
-    # A retrieval question about Docker/semester 8 must not be attached to an
-    # unrelated source sentence merely because both occur in one paragraph.
-    if (
-        len(_norm(original_content)) >= 30
-        and not set(proposal.problem_atoms)
-        & {
-            HypothesisProblemAtom.EXACT_TYPO,
-            HypothesisProblemAtom.EXACT_DUPLICATION,
-            HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT,
-            HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT,
-            HypothesisProblemAtom.INCONSISTENT_TERM,
-            HypothesisProblemAtom.STRUCTURE_DEFECT,
-        }
-        and "MULTI_INTENT_ATOMIZED" not in proposal.normalization_reasons
-        and "BROAD_TARGET_REDUCED" not in proposal.normalization_reasons
-        and _claim_query_overlap(source_claim, f"{text} {query}") < 0.05
-    ):
-        return None, None
-
     supported = (proposal.supported_action or "").strip() or (
         "仅在准入证据直接支持的范围内采用该假说，并保留原文中未被证据触及的内容。"
     )
@@ -803,112 +770,6 @@ def _coerce_proposal(
     conflict = (proposal.conflict_action or "").strip() or (
         "按不同口径、适用条件或证据分歧进行并列和平衡表述，不作唯一结论。"
     )
-    # A request to add operational facts that do not already exist in the
-    # paragraph is not a closed-world editorial repair.  Route it to the same
-    # External Verification capability used by every other factual addition;
-    # Rewrite may materialize details only after Search supplies a Claim.
-    factual_level_change = bool(
-        proposal.verification_route
-        is HypothesisVerificationRoute.DOCUMENT_INTERNAL
-        and HypothesisProblemAtom.EXACT_TYPO in proposal.problem_atoms
-        and _FACTUAL_LEVEL_CHANGE_RE.search(" ".join([raw_text, supported]))
-    )
-    structural_only_source = bool(
-        _MARKDOWN_HEADING_ONLY_RE.fullmatch(source_claim)
-        or re.search(r"<table\b|<tr\b|<td\b", source_claim, re.I)
-    )
-    proposal_adds_content = bool(
-        not structural_only_source
-        and
-        "LOCAL_CONFIGURATION_IS_DOCUMENT_AUTHORITATIVE"
-        not in proposal.normalization_reasons
-        and
-        _norm(text) != _norm(source_claim)
-        and (
-            _norm(source_claim) in _norm(text)
-            or len(_norm(text)) >= len(_norm(source_claim)) + 8
-        )
-    )
-    external_dependency_stated = bool(
-        re.search(
-            r"(?:需(?:要)?提供|需要查找|查询结果|检索结果|外部证据|官方(?:文件|证明)|"
-            r"权威(?:文件|报告|资料)|政策|标准|目标地区|武汉市|当地产业|岗位需求)",
-            " ".join(
-                [
-                    proposal.evidence_requirement,
-                    proposal.verification_question,
-                    proposal.verification_query,
-                    supported,
-                    raw_text,
-                ]
-            ),
-            re.I,
-        )
-    )
-    internal_fact_expansion = bool(
-        proposal.verification_route
-        is HypothesisVerificationRoute.DOCUMENT_INTERNAL
-        and (
-            bool(
-                set(proposal.problem_atoms)
-                & {
-                    HypothesisProblemAtom.UNSUPPORTED_EXTERNAL_ASSERTION,
-                    HypothesisProblemAtom.POSSIBLY_OUTDATED_NORMATIVE_REQUIREMENT,
-                    HypothesisProblemAtom.POSSIBLE_SCOPE_MISMATCH,
-                    HypothesisProblemAtom.MISSING_APPLICABLE_AUTHORITY,
-                }
-            )
-            or _UNSUPPORTED_INTERNAL_ADDITION_RE.search(
-                " ".join(
-                    [
-                        raw_text,
-                        supported,
-                        proposal.verification_question,
-                        proposal.verification_query,
-                        *proposal.target_fact_atoms,
-                    ]
-                )
-            )
-            or factual_level_change
-            or proposal_adds_content
-            or (
-                external_dependency_stated
-                and "LOCAL_CONFIGURATION_IS_DOCUMENT_AUTHORITATIVE"
-                not in proposal.normalization_reasons
-                and _norm(text) != _norm(source_claim)
-            )
-        )
-    )
-    if internal_fact_expansion:
-        text, query, supported = _neutral_external_verification(source_claim)
-        proposal = proposal.model_copy(
-            update={
-                "text": text,
-                "verification_route": (
-                    HypothesisVerificationRoute.EXTERNAL_VERIFICATION
-                ),
-                "verification_question": query,
-                "verification_query": query,
-                "target_fact_atoms": [source_claim],
-                "problem_atoms": list(
-                    dict.fromkeys(
-                        [
-                            *proposal.problem_atoms,
-                            HypothesisProblemAtom.UNSUPPORTED_EXTERNAL_ASSERTION,
-                        ]
-                    )
-                ),
-                "supported_action": supported,
-                "normalization_reasons": list(
-                    dict.fromkeys(
-                        [
-                            *proposal.normalization_reasons,
-                            "INTERNAL_FACT_EXPANSION_REROUTED_TO_EXTERNAL",
-                        ]
-                    )
-                ),
-            }
-        )
     claim_type_decision = classify_claim_type(
         source_claim,
         paragraph_text=original_content,
@@ -931,6 +792,8 @@ def _coerce_proposal(
                 proposal.verification_route.value
                 if proposal.verification_route is not None
                 else "AUTO",
+                proposal.verification_question,
+                proposal.verification_query,
                 *[atom.value for atom in proposal.problem_atoms],
                 *proposal.target_fact_atoms,
             ]
@@ -963,7 +826,6 @@ def _coerce_proposal(
         value
         for value in (
             raw_text,
-            query,
             supported,
             proposal.refuted_action,
             proposal.conflict_action,
@@ -976,7 +838,11 @@ def _coerce_proposal(
         if (
             HypothesisProblemAtom.EXACT_DUPLICATION in internal_atoms
             and HypothesisProblemAtom.EXACT_DUPLICATION
-            not in _self_evident_internal_atoms(internal_atoms, source_claim)
+            not in _self_evident_internal_atoms(
+                internal_atoms,
+                source_claim,
+                original_content,
+            )
         ):
             invalid_internal_reason = "INTERNAL_DUPLICATION_NOT_OBSERVED"
         elif (
@@ -1074,6 +940,7 @@ def _coerce_proposal(
         origin=origin,
         verification_route=verification_route,
         source_claim=source_claim,
+        selected_angle=contract.selected_angle,
         verification_query=(
             contract.search_query
             if verification_route is VerificationRoute.EXTERNAL_SEARCH
@@ -1081,6 +948,8 @@ def _coerce_proposal(
         ),
         evidence_requirement=(proposal.evidence_requirement or "").strip()
         or _default_requirement(),
+        expected_revision_effect=contract.expected_revision_effect,
+        routing_reason=contract.routing_reason,
         supported_action=supported,
         refuted_action=refuted,
         conflict_action=conflict,
@@ -1125,7 +994,9 @@ def _best_proposal(
     atomic_candidates: list[AtomicCandidate] = []
     accepted: list[Hypothesis] = []
     contracts: list[HypothesisContract] = []
-    seen: set[tuple[str, str, str, tuple[str, ...], tuple[str, ...]]] = set()
+    seen: set[
+        tuple[str, str, str, str, tuple[str, ...], tuple[str, ...]]
+    ] = set()
     for proposal_index, proposal in enumerate(proposals or [], start=1):
         candidate_source = _exact_source_claim(
             proposal.source_claim,
@@ -1189,7 +1060,8 @@ def _best_proposal(
             key = (
                 _norm(row.text),
                 row.verification_route.value,
-                _norm(row.source_claim),
+                _source_identity(row.source_claim),
+                _norm(row.verification_query),
                 tuple(
                     atom.value
                     for atom in (row.contract.problem_atoms if row.contract else [])
@@ -1251,13 +1123,12 @@ def propose_hypotheses(
             "argument not owned by any paragraph: " + ",".join(missing_owner_ids)
         )
     target_min, target_max, paragraph_target = target_bounds(paragraph_list)
-    external_soft_min, external_soft_max = _external_soft_bounds(len(content_rows))
-    enable_coverage_closure = os.getenv(
-        "HYPOARGUS_HYPOTHESIS_COVERAGE_CLOSURE", "0"
-    ).strip().casefold() in {"1", "true", "yes", "on"}
-    enable_no_action_challenge = os.getenv(
-        "HYPOARGUS_HYPOTHESIS_NO_ACTION_CHALLENGE", "0"
-    ).strip().casefold() in {"1", "true", "yes", "on"}
+    # Coverage is a complete classification ledger, never a percentage quota.
+    # The former 50% closure and no-action challenge manufactured hypotheses
+    # and created additional semantic repair loops, so both switches are
+    # intentionally retired.  Unresolved owners receive exactly one recovery.
+    enable_coverage_closure = False
+    enable_no_action_challenge = False
     # One selected content paragraph owns exactly one primary hypothesis.
     # Claim Type chooses external or document-internal verification later.
 
@@ -1276,17 +1147,13 @@ def propose_hypotheses(
         "paragraph_proposal_attempted_count": 0,
         "paragraph_proposal_llm_accepted_count": 0,
         "paragraph_resolution_repair_attempted_count": 0,
+        "paragraph_resolution_repair_attempted_ids": [],
         "paragraph_resolution_repair_resolved_count": 0,
         "paragraph_resolution_repair_unresolved_ids": [],
         "no_action_challenge_candidate_count": 0,
         "no_action_challenge_call_count": 0,
         "no_action_challenge_changed_count": 0,
-        "coverage_floor_count": (
-            (len(content_rows) * _PRIMARY_COVERAGE_FLOOR_PERCENT + 99) // 100
-            if enable_coverage_closure
-            and len(content_rows) >= _COVERAGE_FLOOR_MIN_CONTENT_PARAGRAPHS
-            else 0
-        ),
+        "coverage_floor_count": 0,
         "coverage_closure_enabled": enable_coverage_closure,
         "coverage_floor_challenge_candidate_count": 0,
         "coverage_floor_challenge_call_count": 0,
@@ -1308,9 +1175,10 @@ def propose_hypotheses(
         "target_max_count": target_max,
         "target_count": paragraph_target,
         "target_external_hypothesis_count": 0,
-        "target_primary_hypothesis_count": paragraph_target,
-        "external_soft_target_min_count": external_soft_min,
-        "external_soft_target_max_count": external_soft_max,
+        "target_primary_hypothesis_count": 0,
+        "coverage_ledger_target_count": len(content_rows),
+        "external_soft_target_min_count": 0,
+        "external_soft_target_max_count": 0,
         "external_candidate_promotion_count": 0,
         "external_soft_target_unmet_count": 0,
         "primary_hypothesis_count": 0,
@@ -1335,6 +1203,46 @@ def propose_hypotheses(
     normalization_metrics: Counter[str] = Counter()
     candidate_issues: list[CandidateIssue] = []
     atomic_candidates: list[AtomicCandidate] = []
+
+    # Parser-owned grids are evaluated once.  These checks neither call the
+    # model nor infer an unknown business value: only ISSUE rows may become a
+    # deterministic Internal contract; ambiguous course-attribute/support
+    # mappings remain explicit UNSUPPORTED diagnostics.
+    table_checks_by_paragraph: dict[str, list[TableInternalCheck]] = {
+        record.paragraph_id: evaluate_table_internal_checks(record)
+        for record in content_rows
+        if record.tables
+    }
+    all_table_checks = [
+        check
+        for checks in table_checks_by_paragraph.values()
+        for check in checks
+    ]
+    table_cell_coverage_by_paragraph = {
+        paragraph_id: table_cell_coverage(checks)
+        for paragraph_id, checks in table_checks_by_paragraph.items()
+    }
+    diagnostics.update(
+        {
+            "table_internal_check_count": len(all_table_checks),
+            "table_internal_check_issue_count": sum(
+                check.disposition is TableCheckDisposition.ISSUE
+                for check in all_table_checks
+            ),
+            "table_internal_check_pass_count": sum(
+                check.disposition is TableCheckDisposition.PASS
+                for check in all_table_checks
+            ),
+            "table_internal_check_unsupported_count": sum(
+                check.disposition is TableCheckDisposition.UNSUPPORTED
+                for check in all_table_checks
+            ),
+            "table_internal_check_cell_coverage_count": sum(
+                len(rows) for rows in table_cell_coverage_by_paragraph.values()
+            ),
+            "table_internal_checks": [check.as_dict() for check in all_table_checks],
+        }
+    )
 
     admitted_contracts: list[HypothesisContract] = []
 
@@ -1558,43 +1466,25 @@ def propose_hypotheses(
             reverse=True,
         )
 
-    argument_paragraphs = sorted(
-        grouped_argument_candidates,
-        key=lambda paragraph_id: (
-            grouped_argument_candidates[paragraph_id][0][1].confidence,
-            grouped_argument_candidates[paragraph_id][0][0].argument_weight,
-            paragraph_verifiability_score(
-                paragraph_by_id[paragraph_id].original_content
-            ),
-            paragraph_id,
-        ),
-        reverse=True,
-    )
-    if len(argument_paragraphs) > paragraph_target:
-        retained = set(argument_paragraphs[:paragraph_target])
-        diagnostics["argument_candidate_trimmed_count"] = sum(
-            len(values)
-            for paragraph_id, values in grouped_argument_candidates.items()
-            if paragraph_id not in retained
-        )
-        grouped_argument_candidates = {
-            paragraph_id: values
-            for paragraph_id, values in grouped_argument_candidates.items()
-            if paragraph_id in retained
-        }
+    # Do not trim valid paragraph candidates to a document-size quota.  The
+    # former ``paragraph_target`` projection silently removed later owners and
+    # made Search/Rewrite volume depend on a fixed sample cap.  Keep the target
+    # only as a diagnostic planning value; every admitted paragraph remains
+    # available to downstream routing.
 
     # Candidate registry: paragraph -> [(owner_key, hypothesis)].
     candidates_by_paragraph: dict[str, list[tuple[str, Hypothesis]]] = {}
     for paragraph_id, values in grouped_argument_candidates.items():
         seen_atomic_targets: set[
-            tuple[str, str, tuple[str, ...], tuple[str, ...]]
+            tuple[str, str, str, tuple[str, ...], tuple[str, ...]]
         ] = set()
         retained: list[tuple[str, Hypothesis]] = []
         for argument, hypothesis in values:
             contract = hypothesis.contract
             atomic_key = (
                 hypothesis.verification_route.value,
-                _norm(hypothesis.source_claim),
+                _source_identity(hypothesis.source_claim),
+                _norm(hypothesis.verification_query),
                 tuple(
                     atom.value
                     for atom in (contract.problem_atoms if contract else [])
@@ -1728,6 +1618,294 @@ def propose_hypotheses(
             atomics,
         )
 
+    def deterministic_table_internal_candidates(
+        record: ParagraphRecord,
+    ) -> list[tuple[Hypothesis, HypothesisContract]]:
+        """Materialize one Internal contract per closed table defect.
+
+        This deliberately bypasses the general proposal normalizer.  The
+        target was already proven against parser-owned row/cell coordinates,
+        while the generic normalizer expects a prose sentence and rejects a
+        one-character numeric cell as too short.  No UNSUPPORTED table check is
+        promoted into a hypothesis.
+        """
+
+        table_by_id = {table.table_id: table for table in record.tables}
+        admitted: list[tuple[Hypothesis, HypothesisContract]] = []
+        for check in table_checks_by_paragraph.get(record.paragraph_id, []):
+            if (
+                check.disposition is not TableCheckDisposition.ISSUE
+                or check.action_type is None
+                or not check.problem_atoms
+            ):
+                continue
+            table = table_by_id.get(check.table_id)
+            if table is None:
+                continue
+            # Mutation contracts use an exact parser-owned row as their
+            # executable anchor.  A short cell value (for example ``9``) is
+            # not unique enough, while an empty cell must never fall back to
+            # the entire table.  ``cell_id`` below retains the precise cell
+            # that may change inside this immutable row anchor.
+            source_claim = check.action_anchor
+            if not source_claim or source_claim not in record.original_content:
+                # A mutation must always retain an exact source anchor.  Keep
+                # the check in diagnostics but never manufacture a contract.
+                continue
+            hypothesis_id = _hypothesis_id(
+                paragraph_owner_key(record.paragraph_id),
+                HypothesisRelation.ADVANCE,
+                f"table-internal:{check.check_id}",
+            )
+            target_atom = check.expected_text or check.expected_change
+            span = HypothesisTargetSpan(
+                span_id=f"{hypothesis_id}:span:1",
+                anchor_text=source_claim,
+                surrounding_context=(
+                    f"table={check.table_id};row={check.row_id};cell={check.cell_id};"
+                    f"reason={check.reason_code}"
+                ),
+                occurrence=max(1, check.target_occurrence),
+                target_fact_atoms=[target_atom] if target_atom else [],
+                table_id=check.table_id,
+                row_id=check.row_id,
+                cell_id=check.cell_id,
+            )
+            contract = HypothesisContract(
+                hypothesis_id=hypothesis_id,
+                paragraph_id=record.paragraph_id,
+                origin=HypothesisOrigin.PARAGRAPH,
+                verification_route=HypothesisVerificationRoute.DOCUMENT_INTERNAL,
+                problem_atoms=list(check.problem_atoms),
+                target_spans=[span],
+                selected_angle=f"TABLE_{check.relation_type.value}",
+                verification_question=(
+                    "依据同一源表的封闭行列关系复核该缺陷，不调用外部事实。"
+                ),
+                expected_revision_effect=check.expected_change,
+                routing_reason=check.explanation,
+                target_fact_atoms=[target_atom] if target_atom else [],
+                authority_policy=(
+                    HypothesisAuthorityPolicy.NO_EXTERNAL_AUTHORITY_REQUIRED
+                ),
+                admission_status=HypothesisAdmissionStatus.ADMITTED,
+                admission_reasons=[
+                    "DETERMINISTIC_INTERNAL_CONTRACT",
+                    "DETERMINISTIC_TABLE_INTERNAL_CHECK",
+                    check.reason_code,
+                ],
+            )
+            arithmetic = (
+                check.action_type is RewriteActionType.RESOLVE_INTERNAL_CONFLICT
+            )
+            claim_type = (
+                ClaimType.INTERNAL_ARITHMETIC
+                if arithmetic
+                else ClaimType.INTERNAL_CONSISTENCY
+            )
+            policy = (
+                RewritePolicy.INTERNAL_CALCULATION_CORRECTION
+                if arithmetic
+                else RewritePolicy.INTERNAL_CONSISTENCY_CORRECTION
+            )
+            hypothesis = Hypothesis(
+                hypothesis_id=hypothesis_id,
+                argument_id="",
+                paragraph_id=record.paragraph_id,
+                text=check.explanation,
+                relation=HypothesisRelation.ADVANCE,
+                status=HypothesisStatus.PENDING,
+                confidence=1.0,
+                hypothesis_type=HypothesisType.PARAGRAPH_EVIDENCE_REVISION,
+                origin=HypothesisOrigin.PARAGRAPH,
+                verification_route=VerificationRoute.DOCUMENT_INTERNAL,
+                source_claim=source_claim,
+                selected_angle=contract.selected_angle,
+                evidence_requirement=(
+                    "仅使用当前源表中已定位的行、列、单元格与可复算关系。"
+                ),
+                expected_revision_effect=check.expected_change,
+                routing_reason=check.explanation,
+                supported_action=check.expected_change,
+                refuted_action="若源表行列或分组边界变化，则撤回该动作并保留原文。",
+                conflict_action="保留原文并输出表内口径无法封闭的诊断。",
+                inconclusive_action="保留原文，不填入或替换未知值。",
+                internal_diagnostics=[
+                    "DETERMINISTIC_TABLE_INTERNAL_CHECK",
+                    f"TABLE_CHECK_ID={check.check_id}",
+                    f"TABLE_ID={check.table_id}",
+                    f"ROW_ID={check.row_id}",
+                    f"CELL_ID={check.cell_id}",
+                    f"ACTION_TYPE={check.action_type.value}",
+                ],
+                generation_method="DETERMINISTIC_TABLE_INTERNAL",
+                claim_type_hint=claim_type,
+                rewrite_risk=(
+                    "只允许执行检查记录给出的单元格或完整冗余行动作；"
+                    "表格标签序列、其他数值、课程属性和支撑等级均须保持不变。"
+                ),
+                expected_policy_if_inconclusive=policy,
+                contract=contract,
+            )
+            admitted.append((hypothesis, contract))
+        return admitted
+
+    def deterministic_table_diagnostic_candidate(
+        record: ParagraphRecord,
+    ) -> Hypothesis | None:
+        """Aggregate non-executable table findings for user-facing Judgment.
+
+        ``UNSUPPORTED`` means the parser located a real cell/row concern but
+        the source does not prove the replacement value.  It must therefore be
+        visible to the user without becoming paragraph coverage, an external
+        Search task, or an executable Action.  Raw per-cell checks remain in
+        diagnostics; this compact item groups them by reason so Judgment input
+        does not grow linearly with a large matrix.
+        """
+
+        unsupported = [
+            check
+            for check in table_checks_by_paragraph.get(record.paragraph_id, [])
+            if check.disposition is TableCheckDisposition.UNSUPPORTED
+        ]
+        if not unsupported:
+            return None
+        grouped: dict[str, list[TableInternalCheck]] = {}
+        for check in unsupported:
+            grouped.setdefault(check.reason_code, []).append(check)
+        reason_labels = {
+            "AMBIGUOUS_MULTIPLE_TOTAL_SCOPES": "多个小计/合计的范围不明确",
+            "TOTAL_RELATION_CROSSES_ROWS": "合计关系跨行且目标不唯一",
+            "NON_TERMINAL_TOTAL_SCOPE": "合计行后仍有数据，可能是分组小计",
+            "INSUFFICIENT_TOTAL_COMPONENTS": "合计分项不足，无法封闭复算",
+            "SPANNED_TOTAL_CELL": "合计单元格跨列",
+            "MISSING_OR_SPANNED_TOTAL_COMPONENT": "合计分项缺失或跨列",
+            "NON_NUMERIC_TOTAL_COMPONENT": "合计列含非数值分项",
+            "INCOMPATIBLE_TOTAL_UNITS": "合计列单位不兼容",
+            "NON_NUMERIC_TOTAL_TARGET": "合计目标不是纯数值",
+            "TOTAL_ACTION_ANCHOR_UNLOCATABLE": "合计行无法安全定位",
+            "NO_CLOSED_NUMERIC_TOTAL_COLUMN": "没有可封闭复算的数值列",
+            "RATIO_WITHOUT_CLOSED_PARTITION": "比例缺少封闭分组或分母口径",
+            "DUPLICATE_ROW_SOURCE_UNLOCATABLE": "疑似重复行无法安全定位",
+            "REPEATED_CELL_NOT_EXACT_ROW_DUPLICATION": "单元格重复但整行并不重复",
+            "COURSE_ATTRIBUTE_VALUE_MISSING": "课程属性为空或缺失",
+            "COURSE_ATTRIBUTE_CONFLICT_NO_CLOSED_CORRECTION": "同一课程属性值冲突",
+            "SUPPORT_MATRIX_ROW_WITHOUT_LEVEL": "支撑矩阵行缺少H/M/L等级",
+            "SUPPORT_MATRIX_LEVEL_NOT_INTERPRETABLE": "支撑矩阵含未知等级符号",
+            "SUPPORT_MATRIX_LABEL_CONFLICT_NO_CLOSED_CORRECTION": "同一标签的支撑映射冲突",
+        }
+
+        def coordinate(check: TableInternalCheck) -> str:
+            table_match = re.search(r":table:(\d+)$", check.table_id)
+            row_match = re.search(r":row:(\d+)$", check.row_id)
+            cell_match = re.search(r":r(\d+):c(\d+)$", check.cell_id)
+            parts = [
+                f"表{table_match.group(1)}" if table_match else "",
+                (
+                    f"行{int(row_match.group(1)) + 1}"
+                    if row_match
+                    else f"行{int(cell_match.group(1)) + 1}"
+                    if cell_match
+                    else ""
+                ),
+                f"列{int(cell_match.group(2)) + 1}" if cell_match else "",
+            ]
+            return "".join(value for value in parts if value)
+
+        diagnostic_rows: list[str] = []
+        for reason_code, checks in grouped.items():
+            coordinates = [
+                coordinate(check)
+                for check in checks
+            ]
+            coordinates = list(dict.fromkeys(value for value in coordinates if value))
+            coordinate_text = "、".join(coordinates[:3])
+            if len(coordinates) > 3:
+                coordinate_text = f"{coordinate_text}等{len(coordinates)}处"
+            explanation = checks[0].explanation
+            diagnostic_rows.append(
+                f"{reason_labels.get(reason_code, reason_code)}（{len(checks)}处"
+                f"{f'；定位={coordinate_text}' if coordinate_text else ''}）："
+                f"{explanation}"
+            )
+        compact_rows: list[str] = []
+        for reason_code, checks in grouped.items():
+            locations = list(
+                dict.fromkeys(filter(None, map(coordinate, checks)))
+            )
+            location_text = "、".join(locations[:3])
+            if len(locations) > 3:
+                location_text = f"{location_text}等{len(locations)}处"
+            compact_rows.append(
+                f"{reason_labels.get(reason_code, reason_code)}{len(checks)}处"
+                f"{f'（{location_text}）' if location_text else ''}"
+            )
+        summary = (
+            "表格需人工核对且不能自动改写："
+            + "；".join(compact_rows)
+            + "。源表未提供唯一正确值或安全删除目标。"
+        )
+        owner_id = paragraph_owner_key(record.paragraph_id)
+        hypothesis_id = _hypothesis_id(
+            owner_id,
+            HypothesisRelation.ADVANCE,
+            f"table-diagnostic:{record.paragraph_id}:{'|'.join(grouped)}",
+        )
+        contract = HypothesisContract(
+            hypothesis_id=hypothesis_id,
+            paragraph_id=record.paragraph_id,
+            origin=HypothesisOrigin.PARAGRAPH,
+            verification_route=HypothesisVerificationRoute.DOCUMENT_INTERNAL,
+            problem_atoms=[],
+            target_spans=[],
+            selected_angle="TABLE_DIAGNOSTIC_ONLY",
+            verification_question=(
+                "源表是否提供足以确定唯一修订值或删除目标的封闭信息？"
+            ),
+            expected_revision_effect=(
+                "不生成自动改写；在段落诊断中显示需人工核对的表格项目。"
+            ),
+            routing_reason=summary,
+            authority_policy=(
+                HypothesisAuthorityPolicy.NO_EXTERNAL_AUTHORITY_REQUIRED
+            ),
+            admission_status=HypothesisAdmissionStatus.ADMITTED,
+            admission_reasons=[
+                "DETERMINISTIC_TABLE_DIAGNOSTIC_ONLY",
+                "NON_EXECUTABLE_DIAGNOSTIC",
+            ],
+        )
+        return Hypothesis(
+            hypothesis_id=hypothesis_id,
+            argument_id="",
+            paragraph_id=record.paragraph_id,
+            text=summary,
+            relation=HypothesisRelation.ADVANCE,
+            status=HypothesisStatus.PENDING,
+            confidence=1.0,
+            hypothesis_type=HypothesisType.PARAGRAPH_EVIDENCE_REVISION,
+            origin=HypothesisOrigin.PARAGRAPH,
+            verification_route=VerificationRoute.DOCUMENT_INTERNAL,
+            source_claim="",
+            selected_angle=contract.selected_angle,
+            evidence_requirement=(
+                "仅保留源表定位与不确定性；禁止外部检索补猜表内值。"
+            ),
+            expected_revision_effect=contract.expected_revision_effect,
+            routing_reason=summary,
+            supported_action="",
+            refuted_action="保留原文。",
+            conflict_action="保留原文并提示人工核对。",
+            inconclusive_action="保留原文并显示非执行型表格诊断。",
+            internal_diagnostics=diagnostic_rows,
+            generation_method=TABLE_DIAGNOSTIC_GENERATION_METHOD,
+            is_primary=False,
+            claim_type_hint=ClaimType.INTERNAL_CONSISTENCY,
+            rewrite_risk="禁止从该诊断生成、替换或删除任何正文内容。",
+            expected_policy_if_inconclusive=RewritePolicy.NO_OP,
+            contract=contract,
+        )
+
     def deterministic_internal_candidate(
         record: ParagraphRecord,
     ) -> list[tuple[Hypothesis, HypothesisContract]]:
@@ -1740,12 +1918,7 @@ def propose_hypotheses(
         """
 
         original = record.original_content
-        units = [
-            unit.strip(" \t\r\n。；;，,、")
-            for unit in re.split(r"[\n；;，,、]", original)
-            if len(unit.strip(" \t\r\n。；;，,、")) >= 2
-        ]
-        duplicate = next((unit for unit in units if units.count(unit) > 1), "")
+        duplicate = deterministic_duplicate_target(original)
         credit_matches = list(
             re.finditer(r"共\s*(\d+(?:\.\d+)?)\s*学分", original)
         )
@@ -1791,11 +1964,12 @@ def propose_hypotheses(
             )
         admitted: list[tuple[Hypothesis, HypothesisContract]] = []
         for atom, action, target_atom in candidates:
+            source_claim = duplicate if atom is HypothesisProblemAtom.EXACT_DUPLICATION else original
             proposal = HypothesisProposal(
                 text=f"{action}。",
                 relation=HypothesisRelation.ADVANCE,
                 confidence=1.0,
-                source_claim=original,
+                source_claim=source_claim,
                 supported_action=action,
                 refuted_action="保留原文并记录内部核验未通过。",
                 conflict_action="按原文可复算结果解决冲突。",
@@ -1850,12 +2024,10 @@ def propose_hypotheses(
         expected = detail["expected"]
         observed = detail["observed"]
         excerpt = detail["source_excerpt"]
-        capability_target = (
-            "工业智能数据对接、OPC设备对接、AI平台运维、工业机器视觉产业岗位需求"
-        )
+        capability_target = f"{expected}{major}的产业场景、岗位任务与能力要求"
         question = (
-            f"{expected}现行人工智能政策明确支持哪些工业应用场景和技术方向，特别是"
-            "工业质检、电子信息制造、算力网络、模型部署与数据利用？"
+            f"{expected}面向{major}的现行产业政策、规划或权威岗位资料，明确提出哪些"
+            "可写入人才培养方案的产业场景、岗位任务和能力要求？"
         )
         action = (
             f"仅依据准入证据，将“{excerpt}”改写为适用于{expected}{major}的具体能力或"
@@ -1885,7 +2057,7 @@ def propose_hypotheses(
             required_scope=HypothesisScope(
                 professional_field=major,
                 region=expected,
-                document_type="人工智能产业政策、规划或权威岗位资料",
+                document_type="目标专业相关产业政策、规划或权威岗位资料",
             ),
             normalization_reasons=["PROGRAM_CONTEXT_MISMATCH_TO_EXTERNAL_SEARCH"],
         )
@@ -2045,7 +2217,10 @@ def propose_hypotheses(
 
     deterministic_internal_ids: set[str] = set()
     for record in content_rows:
-        deterministic_candidates = deterministic_internal_candidate(record)
+        deterministic_candidates = [
+            *deterministic_internal_candidate(record),
+            *deterministic_table_internal_candidates(record),
+        ]
         if not deterministic_candidates:
             continue
         admitted_contracts.extend(
@@ -2059,40 +2234,56 @@ def propose_hypotheses(
     diagnostics["deterministic_internal_contract_count"] = len(
         deterministic_internal_ids
     )
+    diagnostics["deterministic_table_internal_contract_count"] = sum(
+        hypothesis.generation_method == "DETERMINISTIC_TABLE_INTERNAL"
+        for rows in candidates_by_paragraph.values()
+        for _owner_id, hypothesis in rows
+    )
 
     deterministic_context_ids: set[str] = set()
-    for record in content_rows:
-        if record.paragraph_id in deterministic_internal_ids:
-            continue
-        context_candidate = deterministic_program_context_candidate(record)
-        if context_candidate is None or context_candidate[0] is None:
-            continue
-        hypothesis, contract = context_candidate
-        admitted_contracts.append(contract)
-        candidates_by_paragraph[record.paragraph_id] = [
-            (paragraph_owner_key(record.paragraph_id), hypothesis)
-        ]
-        deterministic_context_ids.add(record.paragraph_id)
+    if os.environ.get(
+        "HYPOARGUS_DETERMINISTIC_PROGRAM_CONTEXT_PREFILL", "0"
+    ).strip().casefold() in {"1", "true", "yes", "on"}:
+        for record in content_rows:
+            if record.paragraph_id in deterministic_internal_ids:
+                continue
+            context_candidate = deterministic_program_context_candidate(record)
+            if context_candidate is None or context_candidate[0] is None:
+                continue
+            hypothesis, contract = context_candidate
+            admitted_contracts.append(contract)
+            candidates_by_paragraph[record.paragraph_id] = [
+                (paragraph_owner_key(record.paragraph_id), hypothesis)
+            ]
+            deterministic_context_ids.add(record.paragraph_id)
+    # Legacy deterministic external prefill used keyword branches for teacher,
+    # enterprise and teaching-resource paragraphs.  It pre-empted the model's
+    # semantic reasoning and could turn "教材选用" into a "图书配备" query.
+    # Keep it only as an explicit rollback switch; the production default lets
+    # the six-angle Hypothesis model understand the paragraph first.
     deterministic_explicit_external_ids: set[str] = set()
-    for record in content_rows:
-        if (
-            record.paragraph_id in deterministic_internal_ids
-            or record.paragraph_id in deterministic_context_ids
-        ):
-            continue
-        explicit_candidate = deterministic_explicit_external_candidate(record)
-        if (
-            explicit_candidate is None
-            or explicit_candidate[0] is None
-            or explicit_candidate[1] is None
-        ):
-            continue
-        hypothesis, contract = explicit_candidate
-        candidates_by_paragraph[record.paragraph_id] = [
-            (paragraph_owner_key(record.paragraph_id), hypothesis)
-        ]
-        admitted_contracts.append(contract)
-        deterministic_explicit_external_ids.add(record.paragraph_id)
+    if os.environ.get(
+        "HYPOARGUS_DETERMINISTIC_EXTERNAL_PREFILL", "0"
+    ).strip().casefold() in {"1", "true", "yes", "on"}:
+        for record in content_rows:
+            if (
+                record.paragraph_id in deterministic_internal_ids
+                or record.paragraph_id in deterministic_context_ids
+            ):
+                continue
+            explicit_candidate = deterministic_explicit_external_candidate(record)
+            if (
+                explicit_candidate is None
+                or explicit_candidate[0] is None
+                or explicit_candidate[1] is None
+            ):
+                continue
+            hypothesis, contract = explicit_candidate
+            candidates_by_paragraph[record.paragraph_id] = [
+                (paragraph_owner_key(record.paragraph_id), hypothesis)
+            ]
+            admitted_contracts.append(contract)
+            deterministic_explicit_external_ids.add(record.paragraph_id)
     diagnostics["deterministic_program_context_contract_count"] = len(
         deterministic_context_ids
     )
@@ -2101,13 +2292,14 @@ def propose_hypotheses(
     )
 
     # Paragraph proposals run once for each remaining content paragraph even
-    # when an Argument proposal exists. Closed internal contracts above are
-    # already complete and therefore skip the model call entirely.
+    # when a closed internal contract exists.  A table/paragraph can contain a
+    # source-proved internal defect and a separate externally verifiable fact;
+    # skipping it here made the MIXED ledger state unreachable and silently
+    # dropped Search work.
     uncovered = [
         record
         for record in content_rows
-        if record.paragraph_id not in deterministic_internal_ids
-        and record.paragraph_id not in deterministic_context_ids
+        if record.paragraph_id not in deterministic_context_ids
         and record.paragraph_id not in deterministic_explicit_external_ids
     ]
     if uncovered:
@@ -2138,6 +2330,7 @@ def propose_hypotheses(
                         "paragraph_summary": record.summary,
                         "source_anchor": "",
                         "original_content": record.original_content,
+                        "table_context": table_context_json(record),
                         "user_prompt": user_prompt,
                         "program_context_conflicts": ",".join(
                             _program_context_conflict_fields(record, session_context)
@@ -2261,7 +2454,8 @@ def propose_hypotheses(
                 existing_keys = {
                     (
                         row.verification_route.value,
-                        _norm(row.source_claim),
+                        _source_identity(row.source_claim),
+                        _norm(row.verification_query),
                         tuple(
                             atom.value
                             for atom in (
@@ -2275,7 +2469,8 @@ def propose_hypotheses(
                 for hypothesis in hypotheses:
                     atomic_key = (
                         hypothesis.verification_route.value,
-                        _norm(hypothesis.source_claim),
+                        _source_identity(hypothesis.source_claim),
+                        _norm(hypothesis.verification_query),
                         tuple(
                             atom.value
                             for atom in (
@@ -2315,12 +2510,6 @@ def propose_hypotheses(
                 if contract.admission_status is HypothesisAdmissionStatus.ADMITTED
                 and contract.verification_route
                 is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
-            }
-            explicit_no_action_ids = {
-                contract.paragraph_id
-                for contract in admitted_contracts
-                if contract.admission_status
-                is HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT
             }
             context_conflicts = {
                 record.paragraph_id: _program_context_conflict_fields(
@@ -2411,18 +2600,16 @@ def propose_hypotheses(
                 for record in content_rows
                 if record.paragraph_id not in resolved_paragraph_ids
             ]
-            # Large-document coverage is closed below by the bounded primary and
-            # External coverage passes.  The legacy all-unresolved repair has
-            # repeatedly resolved zero owners in real traces while adding one
-            # large, slow model call and a noisy JSON fallback.  Keep it only for
-            # small documents, where the coverage-closure contract is disabled.
-            run_resolution_repair = (
-                enable_coverage_closure
-                and int(diagnostics["coverage_floor_count"]) == 0
-            )
+            # Every unresolved owner gets one and only one explicit recovery,
+            # irrespective of document size.  This closes omissions and
+            # post-admission rejection without reviving percentage quotas.
+            run_resolution_repair = bool(semantic_unresolved)
             diagnostics["paragraph_resolution_repair_attempted_count"] = (
                 len(semantic_unresolved) if run_resolution_repair else 0
             )
+            diagnostics["paragraph_resolution_repair_attempted_ids"] = [
+                record.paragraph_id for record in semantic_unresolved
+            ] if run_resolution_repair else []
             if semantic_unresolved and run_resolution_repair:
                 repair_chunks = [
                     semantic_unresolved[index : index + _HYPOTHESIS_BATCH_SIZE]
@@ -2483,150 +2670,32 @@ def propose_hypotheses(
                     record.paragraph_id for record in semantic_unresolved
                 ]
 
-            def admitted_actionable_paragraph_ids() -> set[str]:
-                return {
-                    contract.paragraph_id
-                    for contract in admitted_contracts
-                    if contract.admission_status
-                    in {
-                        HypothesisAdmissionStatus.ADMITTED,
-                        HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
-                    }
-                }
+            # Legacy percentage-closure diagnostics remain as zero-valued
+            # compatibility fields.  They no longer control generation.
+            diagnostics["external_search_floor_count"] = 0
+            diagnostics["coverage_target_met"] = False
+            diagnostics["coverage_target_shortfall_count"] = 0
+            diagnostics["external_coverage_target_shortfall_count"] = 0
+            diagnostics["coverage_floor_contract_met"] = True
 
-            def admitted_external_paragraph_ids() -> set[str]:
-                return {
-                    contract.paragraph_id
-                    for contract in admitted_contracts
-                    if contract.admission_status is HypothesisAdmissionStatus.ADMITTED
-                    and contract.verification_route
-                    is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
-                }
+    # Attach parser-owned table coordinates after all primary/recovery
+    # Exact duplicate model proposals may enter through more than one owner
+    # seam.  Collapse only fully identical contracts; different authoritative
+    # verification questions/search queries must remain independent tasks.
+    admitted_contracts = _deduplicate_contracts(admitted_contracts)
 
-            def run_coverage_closure(
-                rows: list[ParagraphRecord],
-                *,
-                external_only: bool,
-            ) -> tuple[int, int]:
-                if not rows:
-                    return 0, 0
-                chunks = [
-                    rows[index : index + _HYPOTHESIS_BATCH_SIZE]
-                    for index in range(0, len(rows), _HYPOTHESIS_BATCH_SIZE)
-                ]
-                closure_results = []
-                workers = min(max(1, max_concurrency), len(chunks))
-                with ThreadPoolExecutor(max_workers=workers) as executor:
-                    futures = [
-                        executor.submit(
-                            copy_context().run,
-                            propose_paragraph_batch,
-                            chunk,
-                            no_action_challenge=not external_only,
-                            external_coverage_closure=external_only,
-                        )
-                        for chunk in chunks
-                    ]
-                    for future in futures:
-                        chunk, values, error = future.result()
-                        closure_results.extend(
-                            propose_paragraph_record(
-                                record,
-                                values.get(
-                                    paragraph_owner_key(record.paragraph_id),
-                                    [],
-                                ),
-                                error,
-                            )
-                            for record in chunk
-                        )
-                consume_paragraph_results(
-                    closure_results,
-                    count_primary_attempt=False,
-                )
-                changed = sum(
-                    bool(candidates_by_paragraph.get(record.paragraph_id))
-                    for record in rows
-                )
-                return len(chunks), changed
-
-            coverage_floor = int(diagnostics["coverage_floor_count"])
-            external_floor = (
-                coverage_floor * _EXTERNAL_SHARE_OF_COVERAGE_FLOOR_PERCENT + 99
-            ) // 100
-            diagnostics["external_search_floor_count"] = external_floor
-
-            actionable_ids = admitted_actionable_paragraph_ids()
-            primary_needed = max(0, coverage_floor - len(actionable_ids))
-            if primary_needed:
-                primary_candidates = sorted(
-                    (
-                        record
-                        for record in content_rows
-                        if record.paragraph_id not in actionable_ids
-                        and paragraph_verifiability_score(record.original_content) > 0
-                    ),
-                    key=lambda record: (
-                        -paragraph_verifiability_score(record.original_content),
-                        record.paragraph_id,
-                    ),
-                )[: primary_needed + 2]
-                diagnostics["coverage_floor_challenge_candidate_count"] = len(
-                    primary_candidates
-                )
-                call_count, changed_count = run_coverage_closure(
-                    primary_candidates,
-                    external_only=False,
-                )
-                diagnostics["coverage_floor_challenge_call_count"] = call_count
-                diagnostics["coverage_floor_challenge_changed_count"] = changed_count
-
-            actionable_ids = admitted_actionable_paragraph_ids()
-            external_ids = admitted_external_paragraph_ids()
-            external_needed = max(0, external_floor - len(external_ids))
-            if external_needed:
-                external_candidates = sorted(
-                    (
-                        record
-                        for record in content_rows
-                        if record.paragraph_id not in actionable_ids
-                        and paragraph_verifiability_score(record.original_content) > 0
-                    ),
-                    key=lambda record: (
-                        -paragraph_verifiability_score(record.original_content),
-                        record.paragraph_id,
-                    ),
-                )[: external_needed + 2]
-                diagnostics["external_coverage_closure_candidate_count"] = len(
-                    external_candidates
-                )
-                call_count, changed_count = run_coverage_closure(
-                    external_candidates,
-                    external_only=True,
-                )
-                diagnostics["external_coverage_closure_call_count"] = call_count
-                diagnostics["external_coverage_closure_changed_count"] = changed_count
-
-            actionable_ids = admitted_actionable_paragraph_ids()
-            external_ids = admitted_external_paragraph_ids()
-            coverage_met = (
-                len(actionable_ids) >= coverage_floor
-                and len(external_ids) >= external_floor
-            )
-            diagnostics["coverage_target_met"] = coverage_met
-            diagnostics["coverage_target_shortfall_count"] = max(
-                0,
-                coverage_floor - len(actionable_ids),
-            )
-            diagnostics["external_coverage_target_shortfall_count"] = max(
-                0,
-                external_floor - len(external_ids),
-            )
-            # Compatibility alias for existing trace consumers.  The percentage
-            # is a planning/observability target, not a universal semantic
-            # contract: documents differ, and admitted hypotheses must continue
-            # to Search even when a bounded LLM closure lands slightly below it.
-            diagnostics["coverage_floor_contract_met"] = coverage_met
+    # proposals have been admitted.  The same contract object is also held by
+    # each Hypothesis, but enrich both collections explicitly so that callers
+    # using either view observe identical provenance.
+    for contract in admitted_contracts:
+        record = paragraph_by_id.get(contract.paragraph_id)
+        if record is not None:
+            enrich_contract_table_targets(contract, record)
+    for rows in candidates_by_paragraph.values():
+        for _owner_key, hypothesis in rows:
+            record = paragraph_by_id.get(hypothesis.paragraph_id)
+            if record is not None and hypothesis.contract is not None:
+                enrich_contract_table_targets(hypothesis.contract, record)
 
     updates: dict[str, list[Hypothesis]] = {
         row.argument_id: [] for row in eligible
@@ -2663,10 +2732,7 @@ def propose_hypotheses(
         len(external_rows) / len(content_rows) if content_rows else 0.0
     )
     diagnostics["external_contract_count"] = len(external_rows)
-    diagnostics["external_soft_target_unmet_count"] = max(
-        0,
-        external_soft_min - len(external_rows),
-    )
+    diagnostics["external_soft_target_unmet_count"] = 0
     diagnostics["generated_external_hypothesis_paragraph_count"] = len(
         {row.paragraph_id for row in external_rows}
     )
@@ -2722,9 +2788,13 @@ def propose_hypotheses(
     for contract in admitted_contracts:
         contracts_by_paragraph.setdefault(contract.paragraph_id, []).append(contract)
     proposal_paragraph_ids = {issue.paragraph_id for issue in candidate_issues}
-    executable_paragraph_ids = {row.paragraph_id for row in all_rows}
-    admitted_actionable_paragraph_ids = {
-        contract.paragraph_id
+    executable_contract_ids = {
+        row.contract.hypothesis_id
+        for row in all_rows
+        if row.contract is not None
+    }
+    admitted_actionable_contract_ids = {
+        contract.hypothesis_id
         for contract in admitted_contracts
         if contract.admission_status
         in {
@@ -2733,7 +2803,7 @@ def propose_hypotheses(
         }
     }
     admitted_without_executable_ids = sorted(
-        admitted_actionable_paragraph_ids - executable_paragraph_ids
+        admitted_actionable_contract_ids - executable_contract_ids
     )
     diagnostics["admitted_without_executable_hypothesis_count"] = len(
         admitted_without_executable_ids
@@ -2785,7 +2855,7 @@ def propose_hypotheses(
             status = "NO_ACTIONABLE_DEFECT"
             paragraph_metric_counts["paragraph_no_actionable_count"] += 1
         elif has_invalid or paragraph_id in proposal_paragraph_ids:
-            status = "INVALID_UNRECOVERABLE"
+            status = "INVALID_UNRECOVERABLE_PROPOSAL"
             paragraph_metric_counts["paragraph_invalid_count"] += 1
             unresolved_ids.append(paragraph_id)
         else:
@@ -2819,6 +2889,162 @@ def propose_hypotheses(
         paragraph_id: paragraph_resolution[paragraph_id]
         for paragraph_id in uncovered_ids
     }
+
+    repair_attempted_ids = set(
+        diagnostics.get("paragraph_resolution_repair_attempted_ids") or []
+    )
+    coverage_ledger: list[HypothesisCoverageEntry] = []
+
+    def classify_ledger_contracts(
+        rows: list[HypothesisContract],
+    ) -> tuple[HypothesisCoverageStatus, str, list[str]] | None:
+        internal_ids = [
+            row.hypothesis_id
+            for row in rows
+            if row.verification_route
+            is HypothesisVerificationRoute.DOCUMENT_INTERNAL
+            and row.admission_status
+            in {
+                HypothesisAdmissionStatus.ADMITTED,
+                HypothesisAdmissionStatus.REROUTED_TO_INTERNAL,
+            }
+        ]
+        external_ids = [
+            row.hypothesis_id
+            for row in rows
+            if row.verification_route
+            is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
+            and row.admission_status is HypothesisAdmissionStatus.ADMITTED
+        ]
+        pass_rows = [
+            row
+            for row in rows
+            if row.admission_status
+            is HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT
+        ]
+        if internal_ids and external_ids:
+            ledger_status = HypothesisCoverageStatus.MIXED
+            ledger_reason = "已建立文内核验与外部核验合同。"
+            contract_ids = [*internal_ids, *external_ids]
+        elif external_ids:
+            ledger_status = HypothesisCoverageStatus.EXTERNAL
+            ledger_reason = "已建立外部证据核验合同。"
+            contract_ids = external_ids
+        elif internal_ids:
+            ledger_status = HypothesisCoverageStatus.INTERNAL
+            ledger_reason = "已建立文档内部核验合同。"
+            contract_ids = internal_ids
+        elif pass_rows:
+            ledger_status = HypothesisCoverageStatus.PASS
+            ledger_reason = next(
+                (
+                    row.routing_reason.strip()
+                    for row in pass_rows
+                    if row.routing_reason.strip()
+                ),
+                "",
+            )
+            contract_ids = [row.hypothesis_id for row in pass_rows]
+        else:
+            return None
+        if not ledger_reason:
+            # Defensive only: admission rejects reasonless PASS, so production
+            # should never enter this branch.
+            return None
+        return ledger_status, ledger_reason, list(dict.fromkeys(contract_ids))
+
+    coverage_target_count = 0
+    inherited_coverage_count = 0
+    directly_located_coverage_count = 0
+    for paragraph_id in sorted(content_ids):
+        record = paragraph_by_id[paragraph_id]
+        units = coverage_units(record)
+        coverage_target_count += len(units)
+        rows = contracts_by_paragraph.get(paragraph_id, [])
+        paragraph_classification = classify_ledger_contracts(rows)
+        if paragraph_classification is None:
+            # An unresolved paragraph is deliberately not converted into PASS,
+            # nor are its table descendants.  The missing-unit metric therefore
+            # exposes the full blast radius of the unresolved owner.
+            continue
+        for unit in units:
+            targeted_rows = (
+                rows
+                if unit.unit_kind == "PARAGRAPH"
+                else [
+                    row for row in rows if contract_targets_unit(row, unit)
+                ]
+            )
+            direct = bool(targeted_rows)
+            classification_source = "DIRECT" if direct else "INHERITED"
+            classification = classify_ledger_contracts(targeted_rows)
+            local_table_coverage = (
+                table_cell_coverage_by_paragraph
+                .get(paragraph_id, {})
+                .get(unit.cell_id)
+                if unit.unit_kind == "CELL" and unit.cell_id
+                else None
+            )
+            if classification is None and local_table_coverage is not None:
+                classification = (
+                    HypothesisCoverageStatus.PASS,
+                    (
+                        "表格确定性核验已完成："
+                        f"{local_table_coverage.reason}"
+                    ),
+                    [],
+                )
+                direct = True
+                classification_source = "TABLE_CHECK"
+            if classification is None:
+                classification = paragraph_classification
+                direct = False
+                classification_source = "INHERITED"
+            ledger_status, ledger_reason, contract_ids = classification
+            if direct:
+                directly_located_coverage_count += 1
+            else:
+                inherited_coverage_count += 1
+                ledger_reason = (
+                    f"继承所属段落的已准入分类：{ledger_reason}"
+                    " 当前合同未提供更细的表格目标定位。"
+                )
+            attempted = paragraph_id in repair_attempted_ids
+            coverage_ledger.append(
+                HypothesisCoverageEntry(
+                    content_unit_id=unit.content_unit_id,
+                    paragraph_id=paragraph_id,
+                    unit_kind=unit.unit_kind,
+                    status=ledger_status,
+                    reason=ledger_reason,
+                    contract_ids=contract_ids,
+                    recovery_attempted=attempted,
+                    recovery_outcome="RESOLVED" if attempted else "NOT_REQUIRED",
+                    parent_content_unit_id=unit.parent_unit_id,
+                    classification_source=classification_source,
+                    table_id=unit.table_id,
+                    row_id=unit.row_id,
+                    cell_id=unit.cell_id,
+                )
+            )
+    diagnostics["coverage_ledger"] = [
+        row.model_dump(mode="json") for row in coverage_ledger
+    ]
+    diagnostics["coverage_ledger_target_count"] = coverage_target_count
+    diagnostics["coverage_ledger_count"] = len(coverage_ledger)
+    diagnostics["coverage_ledger_direct_count"] = directly_located_coverage_count
+    diagnostics["coverage_ledger_inherited_count"] = inherited_coverage_count
+    diagnostics["coverage_ledger_missing_count"] = (
+        coverage_target_count - len(coverage_ledger)
+    )
+    diagnostics["coverage_ledger_complete"] = (
+        len(coverage_ledger) == coverage_target_count and not unresolved_ids
+    )
+    diagnostics["coverage_target_met"] = diagnostics[
+        "coverage_ledger_complete"
+    ]
+    diagnostics["coverage_floor_contract_met"] = False
+    diagnostics["coverage_floor_retired"] = True
 
     # Coverage gaps are paragraph-local after the single bounded recovery.
     # Preserve every valid hypothesis and the rejected/unresolved contracts so
@@ -2871,10 +3097,32 @@ def propose_hypotheses(
             },
         ]
 
+    # Diagnostic-only table findings join the Judgment input only after Step 1
+    # coverage/admission metrics are frozen.  They do not resolve an otherwise
+    # uncovered paragraph and are intentionally absent from ``contracts``:
+    # their embedded contract is a transport guard, not rewrite authority.
+    table_diagnostic_hypotheses = [
+        diagnostic
+        for record in content_rows
+        if (diagnostic := deterministic_table_diagnostic_candidate(record))
+        is not None
+    ]
+    for diagnostic in table_diagnostic_hypotheses:
+        updates.setdefault(
+            paragraph_owner_key(diagnostic.paragraph_id), []
+        ).append(diagnostic)
+    diagnostics["table_non_executable_diagnostic_count"] = len(
+        table_diagnostic_hypotheses
+    )
+    diagnostics["table_non_executable_diagnostic_paragraph_count"] = len(
+        {row.paragraph_id for row in table_diagnostic_hypotheses}
+    )
+
     return HypothesisGenerationOutcome(
         hypotheses=updates,
         contracts=admitted_contracts,
         candidate_issues=candidate_issues,
         atomic_candidates=atomic_candidates,
+        coverage_ledger=coverage_ledger,
         diagnostics=diagnostics,
     )

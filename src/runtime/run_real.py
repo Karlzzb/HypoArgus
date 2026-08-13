@@ -532,39 +532,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"searched={searched_hypotheses}, generated={external_generated}.",
                 file=sys.stderr,
             )
-        if internal_generated or deterministic:
-            print(
-                "❌ Deprecated internal/deterministic substantive path was used; "
-                "this run is invalid.",
-                file=sys.stderr,
-            )
         if generation_errors:
             print(
                 f"⚠️ Hypothesis generation reported {len(generation_errors)} errors; "
                 "see rewrite_diagnostics.hypothesis_generation_errors.",
                 file=sys.stderr,
             )
-        if total and not 0.60 <= coverage <= 0.80:
-            print(
-                "⚠️ Full-document substantive rewrite coverage is outside the 60%–80% acceptance range.",
-                file=sys.stderr,
-            )
-        if generated_hypotheses and action_rate < 0.60:
-            print(
-                "⚠️ Hypothesis-driven text application rate is below the 60% acceptance floor.",
-                file=sys.stderr,
-            )
-        if external_generated and external_rate < 0.60:
-            print(
-                "⚠️ External Search/Judgment Hypothesis application rate is below 60%; do not use internal hypotheses to hide this metric.",
-                file=sys.stderr,
-            )
-        if without_hypothesis:
-            print(
-                "❌ Substantive rewrites without Hypothesis were detected.",
-                file=sys.stderr,
-            )
-
     for err in report.errors:
         print(err, file=sys.stderr)
     return 0

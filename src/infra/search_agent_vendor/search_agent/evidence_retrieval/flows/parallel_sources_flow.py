@@ -23,8 +23,8 @@ from ..metrics import RequestMetricsCollector, TaskMetricsCollector
 from ..numeric_relation import NumericRelationVerifier
 from ..observation_pool import ObservationPool, ObservationStatus
 from ..pair_consistency import check_pair_consistency
-from ..providers.web_content_fetcher import FetchResult
 from ..providers.bocha_web import AI_SEARCH_ALLOWED_INCLUDE
+from ..providers.web_content_fetcher import FetchResult
 from ..query_normalization import extract_numeric_expressions, normalize_query_preserving_numbers
 from ..react_planner import PlannerDecision, PlannerToolCall, ReActPlanner
 from ..retrieval_queries import build_kb_query_variants
@@ -409,8 +409,8 @@ def _atomic_claim_verdicts(task: RetrievalTask, evidence: list[EvidenceItem]) ->
     return output
 
 
-def validate_web_query(query: str, *, source_text: str = "", max_length: int = 120) -> bool:
-    """Validate a bounded Web query without destroying factual expressions.
+def validate_web_query(query: str, *, source_text: str = "", max_length: int = 500) -> bool:
+    """Validate a provider-sized AI Search (AI检索) query without destroying factual expressions.
 
     Rejects: empty/overlong strings, concatenated years (20252024), concatenated
     percentages (508%74%), repeated paragraph-sized text, and truncated years.
@@ -448,11 +448,49 @@ def validate_web_query(query: str, *, source_text: str = "", max_length: int = 1
     return True
 
 
+def bound_provider_query(value: str, *, max_length: int = 500) -> tuple[str, bool]:
+    """Apply only the provider's explicit hard limit at a safe boundary.
+
+    The complete Hypothesis query remains in ``RetrievalTask.retrieval_query``.
+    This function is used only immediately before a provider request and its
+    result is recorded on ``QueryItem`` together with the original query,
+    limit, and truncation reason.  It never selects new keywords or rewrites
+    the semantic intent.
+    """
+
+    compact = " ".join(str(value or "").split())
+    if len(compact) <= max_length:
+        return compact, False
+    prefix = compact[:max_length]
+    boundaries = [
+        match.end()
+        for match in re.finditer(r"[\s。！？；;，,]", prefix)
+        if match.end() >= max(2, max_length // 2)
+    ]
+    shortened = prefix[: boundaries[-1]].rstrip() if boundaries else prefix.rstrip()
+    # Never leave a partial ASCII word, year, decimal, or labelled value at
+    # the boundary. Chinese text without punctuation has no token boundary the
+    # provider can expose, so the hard cap itself remains the deterministic
+    # last resort.
+    if shortened == prefix.rstrip() and max_length < len(compact):
+        next_char = compact[max_length]
+        if re.match(r"[A-Za-z0-9.]", shortened[-1:]) and re.match(
+            r"[A-Za-z0-9.]", next_char
+        ):
+            ascii_boundary = re.search(r"\s+\S*$", shortened)
+            if ascii_boundary is not None and ascii_boundary.start() >= max_length // 2:
+                shortened = shortened[: ascii_boundary.start()].rstrip()
+    shortened = re.sub(r"(?:19|20)\d{0,2}$", "", shortened).rstrip()
+    shortened = re.sub(r"\d+\.$", "", shortened).rstrip()
+    return (shortened or prefix.rstrip()), True
+
+
 def build_web_query_variants(
     task: RetrievalTask,
     primary: QueryItem | None = None,
     *,
     max_variants: int = 4,
+    max_query_length: int = 500,
 ) -> list[QueryItem]:
     """Build bounded Web query variants from structured claim fields.
 
@@ -486,18 +524,6 @@ def build_web_query_variants(
                     seen.add(key)
                     tokens.append(token)
         return " ".join(tokens).strip()
-
-    def bounded_query(value: str, max_length: int = 120) -> str:
-        """Bound a query before validation while retaining its leading intent."""
-
-        compact = " ".join(str(value or "").split())
-        if len(compact) <= max_length:
-            return compact
-        shortened = compact[:max_length].rstrip()
-        # Avoid leaving a truncated year or decimal at the boundary.
-        shortened = re.sub(r"(?:19|20)\d{0,2}$", "", shortened).rstrip()
-        shortened = re.sub(r"\d+\.$", "", shortened).rstrip()
-        return shortened
 
     # Variant 1: time + subject + metric (neutral fact)
     v1 = join_unique(times, subject, metrics)
@@ -540,6 +566,33 @@ def build_web_query_variants(
         and any(marker in authority_source for marker in education_markers)
         else ""
     )
+    occupation_task = any(
+        marker in authority_source
+        for marker in (
+            "职业编码",
+            "职业代码",
+            "职业名称",
+            "职业分类",
+            "职业面向",
+            "国标职业",
+            "ESCO",
+        )
+    )
+    # OSTA is an optional authority variant for an occupation-verification
+    # objective.  It supplements the untouched Hypothesis query and never
+    # replaces it.  This is driven by the semantic task wording, not by a
+    # hard-coded occupation-code shape or a sample profession.
+    osta_query = (
+        join_unique(
+            "site:osta.mohrss.gov.cn",
+            subject,
+            numbers,
+            "职业名称",
+            "职业编码",
+        )
+        if occupation_task
+        else ""
+    )
     authority_query = join_unique(
         authority_site,
         subject,
@@ -555,10 +608,14 @@ def build_web_query_variants(
     # previous implementation ignored ``primary`` and silently replaced the
     # Planner output with a deterministic task query, which made the Planner's
     # authority/source choice ineffective.
+    # Hypothesis-generated verification_query is the first-class handoff.  A
+    # Planner (规划器) may add a provider-specific variant, but must not
+    # replace the semantic verification target with paragraph text.
     raw = [
-        (planner_query, "planner selected"),
+        (retrieval_query, "hypothesis verification query"),
+        (osta_query, "OSTA supplemental authority"),
         (authority_query, "authoritative source"),
-        (retrieval_query, "retrieval seed"),
+        (planner_query, "planner supplemental variant"),
         (v1, "neutral fact"),
         (v2, "numeric fact"),
         (v3, "authoritative report"),
@@ -571,7 +628,11 @@ def build_web_query_variants(
         value = normalize_query_preserving_numbers(value)
         value = re.sub(r"(?<=\d)(?=[A-Za-z\u3400-\u9fff])", " ", value)
         value = re.sub(r"(?<=[A-Za-z\u3400-\u9fff])(?=\d)", " ", value)
-        value = bounded_query(value)
+        original_query = value
+        value, truncated = bound_provider_query(
+            value,
+            max_length=max_query_length,
+        )
         validation_source = (
             planner_query
             if planner_query and value == normalize_query_preserving_numbers(planner_query)
@@ -591,19 +652,35 @@ def build_web_query_variants(
                 query_id=query_id,
                 query=value,
                 purpose=purpose,
+                original_query=(original_query if truncated else ""),
+                provider_limit=(max_query_length if truncated else None),
+                truncation_applied=truncated,
+                truncation_reason=("PROVIDER_QUERY_MAX_LENGTH" if truncated else ""),
             )
         )
         if len(output) >= max(1, max_variants):
             break
     if not output:
         # Fallback: use a short structured query, never the full target_text
-        fallback_query = (
+        original_fallback = (
             retrieval_query
             or join_unique(times, subject, metrics)
             or task.target_text[:80]
         )
+        fallback_query, truncated = bound_provider_query(
+            original_fallback,
+            max_length=max_query_length,
+        )
         output = [
-            QueryItem(query_id=f"{task.task_id}:web:1", query=fallback_query, purpose="fallback")
+            QueryItem(
+                query_id=f"{task.task_id}:web:1",
+                query=fallback_query,
+                purpose="fallback",
+                original_query=(original_fallback if truncated else ""),
+                provider_limit=(max_query_length if truncated else None),
+                truncation_applied=truncated,
+                truncation_reason=("PROVIDER_QUERY_MAX_LENGTH" if truncated else ""),
+            )
         ]
     return output
 
@@ -1477,6 +1554,7 @@ def _execution_web_query(
     planner_query: str | None,
     *,
     ai_search_direct: bool,
+    max_query_length: int = 500,
 ) -> tuple[QueryItem, list[str]]:
     """Select the real provider query without losing Hypothesis intent.
 
@@ -1488,21 +1566,37 @@ def _execution_web_query(
 
     retrieval_query = re.sub(r"\s+", " ", str(task.retrieval_query or "")).strip()
     if ai_search_direct and retrieval_query:
+        provider_query, truncated = bound_provider_query(
+            retrieval_query,
+            max_length=max_query_length,
+        )
         return (
             QueryItem(
                 query_id=f"{task.task_id}:web:1",
-                query=retrieval_query[:500],
+                query=provider_query,
                 purpose="External Hypothesis verification query",
+                original_query=(retrieval_query if truncated else ""),
+                provider_limit=(max_query_length if truncated else None),
+                truncation_applied=truncated,
+                truncation_reason=("PROVIDER_QUERY_MAX_LENGTH" if truncated else ""),
             ),
             retrieval_query.split(),
         )
     planner_value = re.sub(r"\s+", " ", str(planner_query or "")).strip()
     if planner_value:
+        provider_query, truncated = bound_provider_query(
+            planner_value,
+            max_length=max_query_length,
+        )
         return (
             QueryItem(
                 query_id=f"{task.task_id}:planner:1",
-                query=planner_value[:500],
+                query=provider_query,
                 purpose="Planner LLM selected Web query",
+                original_query=(planner_value if truncated else ""),
+                provider_limit=(max_query_length if truncated else None),
+                truncation_applied=truncated,
+                truncation_reason=("PROVIDER_QUERY_MAX_LENGTH" if truncated else ""),
             ),
             planner_value.split(),
         )
@@ -2921,6 +3015,7 @@ class ParallelSourcesFlow:
                 task,
                 query,
                 max_variants=self.config.initial_query_count,
+                max_query_length=self.config.web_query_max_length,
             )
         )
         metadata = {
@@ -2928,7 +3023,8 @@ class ParallelSourcesFlow:
             "task_id": task.task_id,
             "item_id": task.item_id,
             "line_type": task.line_type.value,
-            "query_preview": (query.query or "")[:120],
+            "query": query.query or "",
+            "query_length": len(query.query or ""),
             "target_preview": (task.target_text or "")[:120],
         }
         try:
@@ -2958,7 +3054,8 @@ class ParallelSourcesFlow:
                         {
                             **metadata,
                             "query_id": variant.query_id,
-                            "query_preview": variant.query[:120],
+                            "query": variant.query,
+                            "query_length": len(variant.query),
                         },
                     ) as span:
                         found, search_diagnostic = await self._cached_search(task, variant)
@@ -3110,7 +3207,18 @@ class ParallelSourcesFlow:
                     diagnostics_by_variant.get(variant.query_id, {}),
                     found,
                 ) is not None:
-                    break
+                    # For occupation verification, execute the OSTA authority
+                    # supplement even when the primary Hypothesis query already
+                    # returned a bundle.  Other tasks retain the one-success
+                    # short circuit.
+                    has_pending_osta = any(
+                        row.purpose == "OSTA supplemental authority"
+                        and row.query_id not in diagnostics_by_variant
+                        and row.query_id not in query_errors
+                        for row in queries
+                    )
+                    if not has_pending_osta:
+                        break
                 if len(query_rows) >= len(queries):
                     break
             self.metrics["stage_timings_ms"]["web_search"] += int(
@@ -3167,10 +3275,10 @@ class ParallelSourcesFlow:
                 )
                 if bundle is not None:
                     ai_search_bundles.append(bundle)
-                    # One successful answer/source bundle is sufficient for a
-                    # task-level Unified Judgment.  Do not create duplicate
-                    # decisions from authority variants.
-                    break
+                    # Bundles share the same item_id and are merged before the
+                    # sole Unified Judgment.  Retaining the OSTA supplement
+                    # enriches candidate provenance without creating another
+                    # decision or overriding the original query.
             ai_success_variants = [
                 variant.query_id
                 for variant in queries
@@ -4101,6 +4209,7 @@ class ParallelSourcesFlow:
                 task,
                 planner_query,
                 ai_search_direct=self.config.ai_search_direct_rewrite_enabled,
+                max_query_length=self.config.web_query_max_length,
             )
             task_metrics.stage("query_build", query_started)
             self.metrics.setdefault("query_observations", []).append(

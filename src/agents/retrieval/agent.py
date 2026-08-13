@@ -28,7 +28,6 @@ import threading
 from functools import partial
 from time import perf_counter
 from typing import Any, cast
-from urllib.parse import urlparse
 
 from search_agent.evidence_retrieval.public_contracts import SearchAgentOutputState
 
@@ -45,7 +44,11 @@ from agents.retrieval.evidence_packet import (
     build_verified_evidence_packet,
     packet_metrics,
 )
-from agents.retrieval.source_quality import SourceFilterMetrics, filter_web_bundle_sources
+from agents.retrieval.source_quality import (
+    SourceFilterMetrics,
+    filter_web_bundle_sources,
+    web_source_blacklist_reason,
+)
 from domain import (
     AISearchEvidenceBundle,
     AISearchEvidenceType,
@@ -458,248 +461,347 @@ def _merge_ai_search_bundles(rows: list[dict[str, Any]]) -> dict[str, AISearchEv
     return merged
 
 
-
-_LOW_QUALITY_SOURCE_PATTERNS = (
-    "彩票", "博彩", "下载", "八字", "算命", "网赚", "破解", "资源下载",
-    "培训广告", "招生广告", "营销软文", "娱乐资讯",
-)
-_LOW_QUALITY_HOST_PARTS = (
-    "bazi", "lottery", "caipiao", "download", "down.", "xz.", "wenku",
-    "docin", "360doc", "baijiahao",
-)
-_TRUSTED_TECHNICAL_HOSTS = (
-    "docs.oracle.com", "openjdk.org", "spring.io", "docs.spring.io",
-    "developer.android.com", "developer.huawei.com", "harmonyos.com",
-    "vuejs.org", "mysql.com", "dev.mysql.com", "docker.com",
-    "docs.docker.com", "kubernetes.io", "python.org", "docs.python.org",
-    "w3.org", "ietf.org", "iso.org", "github.com",
-)
-_OFFICIAL_SOURCE_MARKERS = (
-    "教育部", "教育厅", "教育局", "人民政府", "政府网", "国家职业教育",
-    "职业教育专业教学标准", "职业教育专业目录", "行业标准", "国家标准",
-)
-_EDUCATION_LEVEL_MARKERS = (
-    "高等职业", "高职", "职业教育", "专科", "职业技术学院", "职业学院",
-)
-
-
-def _source_text(source: Any) -> str:
-    return " ".join(
-        str(value or "")
-        for value in (
-            getattr(source, "title", ""),
-            getattr(source, "site_name", ""),
-            getattr(source, "summary", ""),
-            getattr(source, "snippet", ""),
-            getattr(source, "url", ""),
-        )
-    )
-
-
-def _source_quality_score(
-    source: Any,
-    *,
-    bundle: AISearchEvidenceBundle,
-    paragraph: ParagraphRecord,
-    session_context: SessionContext,
-) -> tuple[float, list[str], bool]:
-    """Score source authority and business relevance before Unified Judgment.
-
-    This is intentionally conservative.  Keyword overlap alone is insufficient:
-    a lottery/download page or another major's curriculum must not drive a
-    factual rewrite merely because it contains a shared term such as “实训”.
-    """
-
-    text = _source_text(source)
-    host = (urlparse(str(getattr(source, "url", "") or "")).hostname or "").casefold()
-    reasons: list[str] = []
-    blocked = False
-    score = 0.0
-
-    if any(pattern in text for pattern in _LOW_QUALITY_SOURCE_PATTERNS) or any(
-        part in host for part in _LOW_QUALITY_HOST_PARTS
-    ):
-        blocked = True
-        reasons.append("LOW_QUALITY_OR_UNSAFE_SOURCE")
-        score -= 20.0
-
-    if host.endswith(".gov.cn") or host == "gov.cn":
-        score += 8.0
-        reasons.append("GOVERNMENT_DOMAIN")
-    elif host.endswith(".edu.cn") or host == "edu.cn":
-        score += 6.0
-        reasons.append("EDUCATION_DOMAIN")
-    elif any(marker in text for marker in _OFFICIAL_SOURCE_MARKERS):
-        score += 3.0
-        reasons.append("OFFICIAL_MARKER")
-    if any(host == trusted or host.endswith(f".{trusted}") for trusted in _TRUSTED_TECHNICAL_HOSTS):
-        score += 5.0
-        reasons.append("TRUSTED_TECHNICAL_DOMAIN")
-
-    program = session_context.program_context
-    major_name = (program.major_name if program is not None else "").strip()
-    region = (program.employment_region if program is not None else "").strip()
-    if major_name and major_name in text:
-        score += 5.0
-        reasons.append("SAME_MAJOR")
-    if region and region not in {"unknown", "未知"} and region in text:
-        score += 1.5
-        reasons.append("SAME_REGION")
-    regional_marker = re.search(
-        r"(?:北京市|天津市|上海市|重庆市|[\u4e00-\u9fff]{2,10}(?:省|市|自治区))",
-        str(getattr(source, "title", "") or ""),
-    )
-    is_national_source = any(
-        marker in text for marker in ("教育部", "国务院", "国家标准", "全国")
-    )
-    if (
-        regional_marker
-        and region
-        and region not in {"unknown", "未知"}
-        and region not in text
-        and not is_national_source
-    ):
-        score -= 10.0
-        reasons.append("CROSS_REGION_POLICY")
-        if re.search(r"(?:政策|办法|通知|规定|标准|方案|招生|考试)", text):
-            blocked = True
-    paragraph_text = paragraph.original_content or ""
-    if (
-        any(marker in paragraph_text for marker in ("高等职业", "高职", "专科"))
-        and any(marker in text for marker in ("普通本科", "本科人才培养", "学士学位"))
-        and not any(marker in text for marker in _EDUCATION_LEVEL_MARKERS)
-    ):
-        score -= 8.0
-        reasons.append("EDUCATION_LEVEL_MISMATCH")
-        if re.search(r"(?:培养方案|教学标准|招生|毕业|课程设置|学位)", text):
-            blocked = True
-    if any(marker in text for marker in _EDUCATION_LEVEL_MARKERS):
-        score += 2.0
-        reasons.append("MATCHED_EDUCATION_LEVEL")
-
-    target = " ".join(
-        value
-        for value in (bundle.query, bundle.target_text, paragraph.summary)
-        if value
-    )
-    significant_terms = {
-        token
-        for token in re.findall(r"[\u4e00-\u9fffA-Za-z0-9+#.]{2,16}", target)
-        if token not in {"原文", "专业", "课程", "要求", "进行", "相关", "是否"}
+def _execution_task_to_item_id(
+    outputs: list[SearchAgentOutputState],
+) -> dict[str, str]:
+    return {
+        str(result.task_id): str(result.item_id)
+        for output in outputs
+        for result in output.results
+        if result.task_id and result.item_id
     }
-    overlap = [term for term in significant_terms if term in text]
-    score += min(3.0, 0.45 * len(overlap))
-    if overlap:
-        reasons.append("QUERY_TARGET_OVERLAP")
-
-    # Another major's curriculum is background at best, not direct evidence for
-    # the current major.  Apply a strong penalty unless the source is an official
-    # cross-major policy/standard.
-    title = str(getattr(source, "title", "") or "")
-    curriculum_match = re.search(
-        r"([\u4e00-\u9fffA-Za-z0-9+.#（）()·-]{2,24})专业.{0,12}(?:人才培养方案|教学标准)",
-        title,
-    )
-    if curriculum_match and major_name and major_name not in title:
-        # Another major's curriculum is never direct evidence for the current
-        # major.  Only a national government catalogue/standard may compare
-        # multiple majors without being rejected.
-        if not (
-            host.endswith(".gov.cn")
-            and any(marker in text for marker in ("教育部", "国家", "全国"))
-        ):
-            score -= 12.0
-            reasons.append("CROSS_MAJOR_CURRICULUM")
-            blocked = True
-
-    # Generic pages that do not match the target, major, level, or an official
-    # authority should not be promoted merely because Bocha returned them.
-    if not overlap and not any(
-        reason in reasons
-        for reason in (
-            "GOVERNMENT_DOMAIN", "EDUCATION_DOMAIN", "OFFICIAL_MARKER",
-            "SAME_MAJOR", "TRUSTED_TECHNICAL_DOMAIN"
-        )
-    ):
-        score -= 3.0
-        reasons.append("WEAK_BUSINESS_RELEVANCE")
-
-    return score, reasons, blocked
 
 
-def _curate_ai_search_bundle(
-    bundle: AISearchEvidenceBundle,
+def _normalized_query_for_audit(value: object) -> str:
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(value or "").casefold())
+
+
+def _query_handoff_ledger(
+    payloads: list[Any],
     *,
-    paragraph: ParagraphRecord,
-    session_context: SessionContext,
-    max_sources: int = 3,
-) -> AISearchEvidenceBundle:
-    ranked: list[tuple[float, int, Any, list[str]]] = []
-    for index, source in enumerate(bundle.sources):
-        score, reasons, blocked = _source_quality_score(
-            source,
-            bundle=bundle,
-            paragraph=paragraph,
-            session_context=session_context,
-        )
-        if blocked:
+    outputs: list[SearchAgentOutputState],
+    diagnostic: dict[str, Any],
+    task_by_id: dict[str, Hypothesis],
+) -> list[dict[str, Any]]:
+    """Record the exact Hypothesis query and every provider query attempted."""
+
+    rows: dict[str, dict[str, Any]] = {}
+    for payload in payloads:
+        paragraph = payload.paragraph
+        for item in paragraph.reverse_items:
+            task_id = str(item.item_id)
+            task = task_by_id.get(task_id)
+            final_query = str(item.retrieval_query or "").strip()
+            rows[task_id] = {
+                "task_id": task_id,
+                "item_id": task_id,
+                "paragraph_id": str(paragraph.paragraph_id),
+                "hypothesis_query": str(
+                    (task.verification_query if task is not None else "") or ""
+                ).strip(),
+                "query": final_query,
+                "final_query": final_query,
+                "query_preserved": bool(final_query),
+                "provider_queries": [],
+                "provider_query_ids": [],
+                "provider_query_records": [],
+                "provider_query_truncation_applied": False,
+                "provider_query_truncations": [],
+                "dispatch_status": "DISPATCHED",
+            }
+
+    execution_to_item = _execution_task_to_item_id(outputs)
+    web_task = dict(dict(diagnostic.get("flow_metrics") or {}).get("web_task") or {})
+    for execution_task_id, raw_metrics in web_task.items():
+        item_id = execution_to_item.get(str(execution_task_id), "")
+        if not item_id or item_id not in rows or not isinstance(raw_metrics, dict):
             continue
-        ranked.append((score, -index, source, reasons))
-    ranked.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        query_rows = [
+            row
+            for row in list(raw_metrics.get("query_variant_list") or [])
+            if isinstance(row, dict)
+        ]
+        for round_row in list(raw_metrics.get("rounds") or []):
+            if isinstance(round_row, dict):
+                query_rows.extend(
+                    row
+                    for row in list(round_row.get("query_variant_list") or [])
+                    if isinstance(row, dict)
+                )
+        provider_queries = list(
+            dict.fromkeys(
+                str(row.get("query") or "").strip()
+                for row in query_rows
+                if str(row.get("query") or "").strip()
+            )
+        )
+        provider_query_ids = list(
+            dict.fromkeys(
+                str(row.get("query_id") or "").strip()
+                for row in query_rows
+                if str(row.get("query_id") or "").strip()
+            )
+        )
+        rows[item_id]["execution_task_id"] = str(execution_task_id)
+        rows[item_id]["provider_queries"] = provider_queries
+        rows[item_id]["provider_query_ids"] = provider_query_ids
+        provider_query_records = [
+            {
+                "query_id": str(row.get("query_id") or ""),
+                "query": str(row.get("query") or ""),
+                "purpose": str(row.get("purpose") or ""),
+                "original_query": str(row.get("original_query") or ""),
+                "provider_limit": row.get("provider_limit"),
+                "truncation_applied": bool(row.get("truncation_applied")),
+                "truncation_reason": str(row.get("truncation_reason") or ""),
+            }
+            for row in query_rows
+        ]
+        rows[item_id]["provider_query_records"] = provider_query_records
+        expected = _normalized_query_for_audit(rows[item_id]["final_query"])
+        matched = next(
+            (
+                value
+                for value in provider_queries
+                if expected and _normalized_query_for_audit(value) == expected
+            ),
+            "",
+        )
+        safe_truncations = [
+            record
+            for record in provider_query_records
+            if record["truncation_applied"]
+            and record["truncation_reason"] == "PROVIDER_QUERY_MAX_LENGTH"
+            and isinstance(record["provider_limit"], int)
+            and int(record["provider_limit"]) > 0
+            and len(record["query"]) <= int(record["provider_limit"])
+            and _normalized_query_for_audit(record["original_query"]) == expected
+            and _normalized_query_for_audit(record["original_query"]).startswith(
+                _normalized_query_for_audit(record["query"])
+            )
+        ]
+        rows[item_id]["normalized_provider_query_match"] = matched
+        rows[item_id]["provider_query_truncation_applied"] = bool(safe_truncations)
+        rows[item_id]["provider_query_truncations"] = safe_truncations
+        rows[item_id]["query_preserved"] = bool(matched or safe_truncations)
+    return list(rows.values())
 
-    # Require positive authority/relevance.  If no source qualifies, preserve
-    # the AI answer as answer-only evidence; do not force weak URLs into an
-    # EVIDENCE_BACKED rewrite.
-    # A generic page can gain at most three overlap points.  Requiring four
-    # points prevents keyword-only matches from becoming evidence while still
-    # admitting government/education pages, same-major official material and
-    # first-party technical documentation.
-    selected_rows = [row for row in ranked if row[0] >= 4.0][:max_sources]
-    selected_sources = [row[2] for row in selected_rows]
-    source_ids = [row.source_id for row in selected_sources]
-    source_urls = [str(row.url) for row in selected_sources if row.url]
-    answer = (bundle.answer or "").strip() or None
-    evidence_type = (
-        AISearchEvidenceType.MULTI_SOURCE_SYNTHESIS
-        if selected_sources
-        else AISearchEvidenceType.AI_SYNTHESIS_ANSWER_ONLY
-        if answer
-        else bundle.evidence_type
-    )
-    source_confidence = (
-        AISearchSourceConfidence.MULTI_SOURCE
-        if selected_sources
-        else AISearchSourceConfidence.ANSWER_ONLY
-        if answer
-        else AISearchSourceConfidence.UNKNOWN
-    )
-    metadata = {
-        **bundle.metadata,
-        "source_curation": {
-            "original_source_count": len(bundle.sources),
-            "selected_source_count": len(selected_sources),
-            "dropped_source_count": max(0, len(bundle.sources) - len(selected_sources)),
-            "selected": [
-                {
-                    "source_id": source.source_id,
-                    "score": score,
-                    "reasons": reasons,
-                }
-                for score, _, source, reasons in selected_rows
-            ],
-        },
-    }
-    return bundle.model_copy(
-        update={
-            "answer": answer,
-            "sources": selected_sources,
-            "source_ids": list(dict.fromkeys(source_ids)),
-            "source_urls": list(dict.fromkeys(source_urls)),
-            "evidence_type": evidence_type,
-            "source_confidence": source_confidence,
-            "metadata": metadata,
+
+def _candidate_url_ledger(
+    *,
+    raw_bundles: dict[str, AISearchEvidenceBundle],
+    admitted_bundles: dict[str, AISearchEvidenceBundle],
+    legacy_citations: dict[str, list[Source]],
+    external_task_ids: list[str],
+) -> list[dict[str, Any]]:
+    """Audit every returned URL, including deterministic exclusions and misses."""
+
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for task_id, bundle in raw_bundles.items():
+        admitted = admitted_bundles.get(task_id)
+        admitted_ids = {
+            str(source.source_id) for source in (admitted.sources if admitted else [])
         }
-    )
+        admitted_urls = {
+            str(source.url or "").strip()
+            for source in (admitted.sources if admitted else [])
+            if str(source.url or "").strip()
+        }
+        for source in bundle.sources:
+            source_id = str(source.source_id or "")
+            url = str(source.url or "").strip()
+            key = (task_id, url, source_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            blacklist_reason = web_source_blacklist_reason(source)
+            loaded = bool(
+                url
+                and blacklist_reason is None
+                and (source_id in admitted_ids or url in admitted_urls)
+            )
+            rows.append(
+                {
+                    "task_id": task_id,
+                    "item_id": task_id,
+                    "paragraph_id": bundle.paragraph_id,
+                    "query_id": bundle.query_id,
+                    "query": bundle.query,
+                    "candidate_id": source_id,
+                    "candidate_kind": "WEB_URL",
+                    "source_id": source_id,
+                    "url": url,
+                    "title": source.title,
+                    "provider": str(
+                        source.metadata.get("provider")
+                        or bundle.metadata.get("provider")
+                        or "web"
+                    ),
+                    "loaded_to_judgment": loaded,
+                    "not_loaded_reason": (
+                        ""
+                        if loaded
+                        else blacklist_reason
+                        or ("MISSING_SOURCE_URL" if not url else "DETERMINISTIC_SOURCE_FILTER")
+                    ),
+                }
+            )
+
+    for task_id, sources in legacy_citations.items():
+        for source in sources:
+            url = str(source.locator or "").strip()
+            source_id = str(source.source_id or "")
+            key = (task_id, url, source_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append(
+                {
+                    "task_id": task_id,
+                    "item_id": task_id,
+                    "candidate_id": source_id,
+                    "candidate_kind": "LEGACY_CITATION",
+                    "source_id": source_id,
+                    "url": url,
+                    "title": source.title,
+                    "provider": source.origin,
+                    "loaded_to_judgment": False,
+                    "not_loaded_reason": "LEGACY_CITATION_NOT_LOADED_TO_UNIFIED_JUDGMENT",
+                }
+            )
+
+    observed = {str(row["task_id"]) for row in rows}
+    for task_id in external_task_ids:
+        if task_id in observed:
+            continue
+        rows.append(
+            {
+                "task_id": task_id,
+                "item_id": task_id,
+                "candidate_kind": "NO_CANDIDATE",
+                "source_id": "",
+                "url": "",
+                "title": "",
+                "provider": "",
+                "loaded_to_judgment": False,
+                "not_loaded_reason": "NO_CANDIDATE_RETURNED",
+            }
+        )
+    return rows
+
+
+def _structured_task_ids(rows: list[dict[str, Any]]) -> set[str]:
+    return {
+        str(task_id)
+        for row in rows
+        for key in ("origin_task_ids", "task_ids", "target_task_ids")
+        for task_id in list(row.get(key) or [])
+        if str(task_id)
+    }
+
+
+def _external_task_retrieval_outcomes(
+    *,
+    external_tasks: list[Hypothesis],
+    bundles: dict[str, AISearchEvidenceBundle],
+    structured_snapshots: list[dict[str, Any]],
+    candidate_ledger: list[dict[str, Any]],
+    query_handoff_ledger: list[dict[str, Any]],
+    diagnostic: dict[str, Any],
+    execution_task_to_item_id: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    structured_ids = _structured_task_ids(structured_snapshots)
+    handoff_by_id = {
+        str(row.get("task_id") or ""): row for row in query_handoff_ledger
+    }
+    flow_metrics = dict(diagnostic.get("flow_metrics") or {})
+    execution_to_item = dict(execution_task_to_item_id or {})
+    raw_errors = [
+        *list(diagnostic.get("errors") or []),
+        *list(flow_metrics.get("errors") or []),
+        *list(flow_metrics.get("ai_search_provider_errors") or []),
+    ]
+    known_item_ids = {task.hypothesis_id for task in external_tasks}
+    errors_by_item: dict[str, list[str]] = {}
+
+    def add_error(raw_task_id: object, message: str) -> None:
+        execution_id = str(raw_task_id or "").strip()
+        item_id = execution_to_item.get(execution_id, execution_id)
+        if item_id not in known_item_ids or not message.strip():
+            return
+        errors_by_item.setdefault(item_id, []).append(message.strip())
+
+    for raw in raw_errors:
+        if isinstance(raw, dict):
+            add_error(
+                raw.get("task_id") or raw.get("item_id"),
+                str(raw.get("reason") or raw.get("code") or raw),
+            )
+            continue
+        message = str(raw).strip()
+        for execution_id, item_id in execution_to_item.items():
+            if execution_id and execution_id in message:
+                add_error(item_id, message)
+
+    web_task = dict(flow_metrics.get("web_task") or {})
+    for execution_id, raw_metrics in web_task.items():
+        if not isinstance(raw_metrics, dict):
+            continue
+        search_errors = dict(raw_metrics.get("search_errors_by_query") or {})
+        for query_id, code in search_errors.items():
+            add_error(execution_id, f"{query_id}:{code}")
+    outcomes: list[dict[str, Any]] = []
+    for task in external_tasks:
+        task_id = task.hypothesis_id
+        bundle = bundles.get(task_id)
+        candidate_rows = [
+            row for row in candidate_ledger if str(row.get("task_id") or "") == task_id
+        ]
+        candidate_url_count = len(
+            {
+                str(row.get("url") or "")
+                for row in candidate_rows
+                if str(row.get("url") or "")
+            }
+        )
+        answer_present = bool(bundle and str(bundle.answer or "").strip())
+        task_errors = list(dict.fromkeys(errors_by_item.get(task_id, [])))
+        handoff = handoff_by_id.get(task_id, {})
+        if handoff and not bool(handoff.get("query_preserved")):
+            task_errors.append("QUERY_HANDOFF_NOT_PRESERVED")
+        if task_id in structured_ids:
+            status = "STRUCTURED_RESULT"
+        elif bundle is not None and bundle.sources:
+            status = "SOURCE_CANDIDATES"
+        elif answer_present:
+            status = "ANSWER_ONLY"
+        elif task_errors:
+            status = "PROVIDER_ERROR"
+        else:
+            status = "NO_CANDIDATE"
+        outcomes.append(
+            {
+                "task_id": task_id,
+                "item_id": task_id,
+                "paragraph_id": task.paragraph_id,
+                "query": str(handoff.get("final_query") or task.verification_query),
+                "status": status,
+                "candidate_url_count": candidate_url_count,
+                "loaded_candidate_url_count": sum(
+                    bool(row.get("loaded_to_judgment")) and bool(row.get("url"))
+                    for row in candidate_rows
+                ),
+                "answer_present": answer_present,
+                "structured_result_count": sum(
+                    task_id in _structured_task_ids([row])
+                    for row in structured_snapshots
+                ),
+                "provider_query_count": len(handoff.get("provider_queries") or []),
+                "provider_errors": list(dict.fromkeys(task_errors)),
+            }
+        )
+    return outcomes
 
 
 # --------------------------------------------------------------------------- #
@@ -761,6 +863,7 @@ def real_retrieval(
         for item_id, sources in map_citations(output).items():
             citations.setdefault(item_id, []).extend(sources)
         decisions.update(map_decisions(output))
+    legacy_citations = citations
     diagnostics = map_retrieval_diagnostics(
         diagnostic,
         outputs,
@@ -770,7 +873,7 @@ def real_retrieval(
         (perf_counter() - citation_projection_started) * 1000
     )
     web_task_metrics = dict(diagnostic.get("flow_metrics") or {}).get("web_task") or {}
-    ai_search_bundles = _merge_ai_search_bundles(
+    raw_ai_search_bundles = _merge_ai_search_bundles(
         [
             bundle
             for task_metrics in web_task_metrics.values()
@@ -778,32 +881,61 @@ def real_retrieval(
             for bundle in list(task_metrics.get("ai_search_bundles") or [])
         ]
     )
-    paragraph_by_id = {paragraph.paragraph_id: paragraph for paragraph in paragraph_list}
+    ai_search_bundles = raw_ai_search_bundles
     source_filter_metrics = SourceFilterMetrics()
     curated_bundles: dict[str, AISearchEvidenceBundle] = {}
     for item_id, bundle in ai_search_bundles.items():
         filtered, bundle_metrics = filter_web_bundle_sources(
             bundle,
-            paragraph=paragraph_by_id.get(bundle.paragraph_id),
+            paragraph=next(
+                (
+                    row
+                    for row in paragraph_list
+                    if row.paragraph_id == bundle.paragraph_id
+                ),
+                None,
+            ),
             session_context=session_context,
         )
         source_filter_metrics.add(bundle_metrics)
-        paragraph = paragraph_by_id.get(filtered.paragraph_id)
-        curated_bundles[item_id] = (
-            _curate_ai_search_bundle(
-                filtered,
-                paragraph=paragraph,
-                session_context=session_context,
-            )
-            if paragraph is not None
-            else filtered
-        )
+        # Python owns only deterministic source safety at this boundary.  Keep
+        # every non-blacklisted candidate; semantic relevance, cross-region or
+        # cross-major transferability, authority sufficiency and information
+        # gain are decided once by Unified Judgment.
+        curated_bundles[item_id] = filtered
     ai_search_bundles = curated_bundles
     task_by_id = {
         task.hypothesis_id: task
         for rows in external_tasks.values()
         for task in rows
     }
+    query_handoff_ledger = _query_handoff_ledger(
+        payloads,
+        outputs=outputs,
+        diagnostic=diagnostic,
+        task_by_id=task_by_id,
+    )
+    for row in query_handoff_ledger:
+        bundle = raw_ai_search_bundles.get(str(row.get("task_id") or ""))
+        if bundle is None or not bundle.query:
+            continue
+        provider_queries = list(row.get("provider_queries") or [])
+        if bundle.query not in provider_queries:
+            provider_queries.append(bundle.query)
+        row["provider_queries"] = provider_queries
+        expected = _normalized_query_for_audit(row.get("final_query"))
+        matched = next(
+            (
+                value
+                for value in provider_queries
+                if expected and _normalized_query_for_audit(value) == expected
+            ),
+            "",
+        )
+        row["normalized_provider_query_match"] = matched
+        row["query_preserved"] = bool(
+            matched or row.get("provider_query_truncation_applied")
+        )
     verified_bundles: dict[str, AISearchEvidenceBundle] = {}
     packets = []
     for item_id, bundle in ai_search_bundles.items():
@@ -866,6 +998,28 @@ def real_retrieval(
     for field, value in packet_metrics(packets).items():
         setattr(diagnostics, field, value)
     diagnostics.ai_search_native_include_task_count = len(packets)
+    external_task_rows = list(task_by_id.values())
+    candidate_url_ledger = _candidate_url_ledger(
+        raw_bundles=raw_ai_search_bundles,
+        admitted_bundles=ai_search_bundles,
+        legacy_citations=legacy_citations,
+        external_task_ids=list(task_by_id),
+    )
+    retrieval_outcomes = _external_task_retrieval_outcomes(
+        external_tasks=external_task_rows,
+        bundles=ai_search_bundles,
+        structured_snapshots=list(diagnostics.structured_snapshots),
+        candidate_ledger=candidate_url_ledger,
+        query_handoff_ledger=query_handoff_ledger,
+        diagnostic=diagnostic,
+        execution_task_to_item_id=_execution_task_to_item_id(outputs),
+    )
+    diagnostics.external_search_task_count = len(external_task_rows)
+    diagnostics.external_search_dispatched_count = len(query_handoff_ledger)
+    diagnostics.external_task_retrieval_outcome_count = len(retrieval_outcomes)
+    diagnostics.query_handoff_ledger = query_handoff_ledger
+    diagnostics.candidate_url_ledger = candidate_url_ledger
+    diagnostics.external_task_retrieval_outcomes = retrieval_outcomes
     return RetrievalOutcome(
         citations=citations,
         decisions=decisions,

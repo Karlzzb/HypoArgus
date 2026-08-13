@@ -39,6 +39,21 @@ def test_scenario_binding_applies_defaults_and_like_wildcards() -> None:
         )
 
 
+def test_occupation_mapping_scenario_accepts_code_or_name_as_one_intent_value() -> None:
+    from search_agent.evidence_retrieval.structured.scenario_loader import (
+        load_scenario_templates,
+    )
+
+    scenario = load_scenario_templates()["scenario_19"]
+
+    assert scenario.bind_params({"occupation_query": "4-02-01"}) == {
+        "occupation_query": "%4-02-01%"
+    }
+    assert "gb_occupation_code LIKE :occupation_query" in scenario.sql
+    assert "gb_occupation_name LIKE :occupation_query" in scenario.sql
+    assert "match_reason" in scenario.return_columns
+
+
 class _FakeMappings:
     def all(self) -> list[dict[str, Any]]:
         return [{"ent_name": "测试企业", "red_flag": 0}]

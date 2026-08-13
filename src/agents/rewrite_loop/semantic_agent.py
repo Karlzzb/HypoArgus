@@ -2626,6 +2626,16 @@ def propose_rewrites(
         for row in paragraph_list
         if _content_paragraph(row.original_content)
     }
+    # A missing upstream hypothesis must remain visible as a coverage failure.
+    # Do not manufacture an editorial rewrite merely to fill the gap, and do
+    # not let an empty eligibility set look like a clean rewrite run.
+    missing_candidate_content_ids = (
+        content_paragraph_ids - generated_hypothesis_paragraphs
+    )
+    if missing_candidate_content_ids:
+        blocked[RewriteBlockReason.NO_CANDIDATE_HYPOTHESIS.value] += len(
+            missing_candidate_content_ids
+        )
     primary_covered_paragraph_ids = {
         row.paragraph_id
         for row in hypothesis_rows
@@ -2679,10 +2689,6 @@ def propose_rewrites(
                 RewriteBlockReason.HYPOTHESIS_NOT_SUPPORTED.value
             )
 
-    full_coverage = (
-        len(proposed_ids) / len(paragraph_list) if paragraph_list else 0.0
-    )
-    content_coverage = len(proposed_ids) / content_count if content_count else 0.0
     hypothesis_row_by_id = {
         row.hypothesis_id: row for row in hypothesis_rows if row.hypothesis_id
     }
@@ -2756,43 +2762,22 @@ def propose_rewrites(
         for value in metadata.values()
     )
     acceptance_failures: list[str] = []
-    if len(paragraph_list) >= 10:
-        if not 0.50 <= full_coverage <= 0.80:
-            acceptance_failures.append(
-                f"FULL_REWRITE_COVERAGE={full_coverage:.4f}"
-            )
-        if not 0.50 <= content_coverage <= 0.80:
-            acceptance_failures.append(
-                f"CONTENT_REWRITE_COVERAGE={content_coverage:.4f}"
-            )
-        if substantive_without_hypothesis:
-            acceptance_failures.append(
-                f"SUBSTANTIVE_WITHOUT_HYPOTHESIS={substantive_without_hypothesis}"
-            )
-        if len(searched_primary_ids) != len(primary_external_ids):
-            acceptance_failures.append(
-                "PRIMARY_SEARCH_COMPLETION="
-                f"{len(searched_primary_ids)}/{len(primary_external_ids)}"
-            )
-        if (
-            web_citation_grounded_hypothesis_ids
-            and len(web_citation_grounded_rewrite_ids)
-            / len(web_citation_grounded_hypothesis_ids)
-            < 0.50
-        ):
-            acceptance_failures.append(
-                "WEB_CITATION_TO_REWRITE="
-                f"{len(web_citation_grounded_rewrite_ids)}/"
-                f"{len(web_citation_grounded_hypothesis_ids)}"
-            )
-    # No rewrite cap is applied here.  Falling short of a launch KPI is an
-    # acceptance failure, not evidence that a safety limit was reached.
+    # Coverage and evidence-to-rewrite percentages are observations, not
+    # acceptance quotas: a valid document may need few or many revisions, and
+    # evidence that only confirms the original must not be forced into prose.
+    # External dispatch, however, is a lossless pipeline invariant.
+    if searched_ids != external_ids:
+        missing_search_ids = sorted(external_ids - searched_ids)
+        acceptance_failures.append(
+            "EXTERNAL_SEARCH_COMPLETION="
+            f"{len(searched_ids)}/{len(external_ids)};"
+            f"missing={missing_search_ids}"
+        )
     safe_rewrite_limit_reached = False
 
-    # Coverage/application percentages are launch KPIs, not integrity
-    # invariants.  Always return the real result and diagnostics by default so
-    # a low-conversion run can be inspected instead of losing its trace.  Teams
-    # that need CI-style hard enforcement can opt in explicitly.
+    # Always return the real result and diagnostics by default so a failed
+    # dispatch can be inspected instead of losing its trace.  CI may opt into
+    # hard enforcement of this structural invariant.
     strict_acceptance = str(
         os.environ.get("HYPOARGUS_STRICT_REWRITE_ACCEPTANCE", "0")
     ).strip().casefold() in {"1", "true", "yes", "on"}

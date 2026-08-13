@@ -189,8 +189,8 @@ def test_audit_threads_callbacks_via_invoke_config():
     assert cfg is not None and cfg.get("callbacks") == [marker]
 
 
-def test_callbacks_default_empty_threads_empty_list_via_invoke_config():
-    """不传 callbacks 时：invoke 仍收到含空 callbacks 列表的 config（非 ``None``）。"""
+def test_callbacks_default_empty_preserves_parent_callback_inheritance():
+    """不传 callbacks 时不覆盖 LangGraph 当前节点继承的 CallbackManager。"""
     good = RewriteDraftEnvelope(rewritten_text="重写段含社会主义核心价值观。[[s1]]")
     chat = _ScriptedChatModel(draft_script=[good])
     client = QwenRewriteLlmClient(chat, max_attempts=1)  # 无 callbacks
@@ -199,7 +199,7 @@ def test_callbacks_default_empty_threads_empty_list_via_invoke_config():
 
     cfg = chat._draft_chain.configs[0]
     assert cfg is not None
-    assert cfg.get("callbacks") == []
+    assert "callbacks" not in cfg
 
 
 def test_callbacks_never_bound_via_chat_bind():

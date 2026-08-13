@@ -27,6 +27,7 @@ from domain import (
 
 __all__ = [
     "admit_hypothesis_contract",
+    "deterministic_duplicate_target",
     "external_source_claim_is_substantive",
     "normalize_and_atomize_proposal",
     "summarize_step1_contracts",
@@ -45,8 +46,14 @@ _VAGUE_ONLY_RE = re.compile(
     re.I,
 )
 _PREDECIDED_RE = re.compile(
-    r"(?:降低|提高|上调|下调|改为|调整为|证明.{0,12}(?:错误|不符合)|"
-    r"find\s+evidence\s+(?:to|that)|change\s+to)\s*\d*",
+    r"(?:(?:寻找|查找|提供|搜集).{0,16}(?:证明|证实).{0,20}(?:错误|不符合)|"
+    r"(?:必须|务必)证明.{0,20}(?:错误|不符合)|find\s+evidence\s+(?:to|that))",
+    re.I,
+)
+_USER_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:请(?:您|用户)?|烦请|需要(?:您|用户)|能否(?:请)?(?:您|用户)?|"
+    r"请问(?:您|用户)?)\s*(?:先|进一步|再)?\s*"
+    r"(?:提供|补充|上传|告知|说明|确认|选择|明确)",
     re.I,
 )
 _QUESTION_RE = re.compile(r"(?:什么|哪些|是否|如何|何种|关系|要求|规定|标准|\?|？)")
@@ -138,6 +145,98 @@ def _unique(values: list[str]) -> list[str]:
     return result
 
 
+def deterministic_duplicate_target(value: str) -> str:
+    """Return one source-proved duplicate semantic unit, or ``""``.
+
+    A repeated word is not a duplicated statement.  Talent-program prose often
+    repeats the same domain term in different grammatical roles (for example a
+    facility, a teaching activity and a management requirement).  Treating
+    comma- or enumeration-delimited tokens as deletable units loses meaning.
+
+    This verifier therefore recognizes only two document-agnostic shapes:
+
+    * a complete sentence/list row repeated at a structural boundary; or
+    * an identical parenthesized list item repeated inside one logical row.
+
+    It deliberately does not make a semantic judgment.  Anything outside
+    these closed shapes remains an ordinary model-reviewed Internal Issue.
+    """
+
+    text = str(value or "")
+    if not text or _HTML_RE.search(text) or _TABLE_ROW_RE.search(text):
+        return ""
+
+    def strip_list_prefix(unit: str) -> str:
+        return re.sub(
+            r"^\s*(?:[-*+]\s+|\d{1,3}[.、）)]\s*|"
+            r"[（(]?[一二三四五六七八九十]+[）)、.．]\s*)",
+            "",
+            unit,
+        ).strip(" \t\r\n。；;，,")
+
+    structural_units: list[tuple[str, str]] = []
+    for raw in re.split(r"(?:</p>|[。；;\n])", text, flags=re.I):
+        original = raw.strip(" \t\r\n。；;，,")
+        comparable = strip_list_prefix(original)
+        if len(_norm(comparable)) >= 4:
+            structural_units.append((original, _norm(comparable)))
+    counts = Counter(key for _, key in structural_units)
+    repeated_row = next(
+        (original for original, key in structural_units if counts[key] > 1),
+        "",
+    )
+    if repeated_row:
+        return repeated_row
+
+    for logical_unit in re.split(r"(?:</p>|[。；;\n])", text, flags=re.I):
+        parenthesized_items = re.findall(
+            r"[\u4e00-\u9fffA-Za-z0-9]+(?:（[^）\n]{1,48}）|\([^\)\n]{1,48}\))",
+            logical_unit,
+        )
+        item_counts = Counter(_norm(item) for item in parenthesized_items)
+        repeated_item = next(
+            (
+                item
+                for item in parenthesized_items
+                if item_counts[_norm(item)] > 1 and len(_norm(item)) >= 4
+            ),
+            "",
+        )
+        if repeated_item:
+            return repeated_item
+    return ""
+
+
+def _explicit_total_is_consistent(value: str) -> bool:
+    """Recompute one closed ``total (including components)`` statement."""
+
+    text = _plain_text(value)
+    marker = re.search(r"(?:其中|包括|由)", text)
+    if marker is None:
+        return False
+    prefix, detail = text[: marker.start()], text[marker.end() :]
+    total_matches = list(
+        re.finditer(
+            r"(?:总计|合计|共|总(?:学分|学时|课时|人数|数量)?|修满规定的)\s*"
+            r"(\d+(?:\.\d+)?)\s*(学分|学时|课时|小时|人|项|门)",
+            prefix,
+        )
+    )
+    if not total_matches:
+        return False
+    total_match = total_matches[-1]
+    unit = total_match.group(2)
+    components = [
+        float(number)
+        for number, component_unit in re.findall(
+            r"(\d+(?:\.\d+)?)\s*(学分|学时|课时|小时|人|项|门)",
+            detail,
+        )
+        if component_unit == unit
+    ]
+    return bool(components) and abs(sum(components) - float(total_match.group(1))) < 1e-9
+
+
 def _alignment_score(left: str, right: str) -> float:
     """Return bounded character-bigram overlap for compact query fields."""
 
@@ -218,61 +317,19 @@ def _detected_problem_atoms(
     source_claim: str,
     original_content: str,
 ) -> list[HypothesisProblemAtom]:
-    atoms = list(dict.fromkeys(proposal.problem_atoms))
-    combined = " ".join(
-        value
-        for value in (
-            proposal.text,
-            proposal.verification_question,
-            proposal.verification_query,
-            source_claim,
-        )
-        if value
-    )
-    if _INTERNAL_DEFECT_RE.search(combined):
-        if re.search(r"(?:错字|错别字|截断)", combined):
-            atoms.append(HypothesisProblemAtom.EXACT_TYPO)
-        if "重复" in combined:
-            atoms.append(HypothesisProblemAtom.EXACT_DUPLICATION)
-        if re.search(r"(?:合计|算术|加总).{0,12}(?:错误|冲突|不一致)", combined):
-            atoms.append(HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT)
-        if re.search(r"(?:名称|术语).{0,8}不一致", combined):
-            atoms.append(HypothesisProblemAtom.INCONSISTENT_TERM)
-    if (
-        _LOCAL_CONFIGURATION_RE.search(source_claim)
-        and (
-            not (_HTML_RE.search(original_content) or _TABLE_ROW_RE.search(original_content))
-            or bool(set(atoms) & _INTERNAL_ATOMS)
-        )
-    ):
-        atoms.append(HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT)
-    external_target = " ".join(
-        [
-            proposal.verification_question,
-            proposal.verification_query,
-            *proposal.target_fact_atoms,
-        ]
-    )
-    if (
-        not (
-            (_HTML_RE.search(source_claim) or _TABLE_ROW_RE.search(source_claim))
-            and not proposal.target_fact_atoms
-        )
-        and (
-            _EXTERNAL_SIGNAL_RE.search(external_target)
-            or (
-                _NORMATIVE_QUANTIFIED_RE.search(source_claim)
-                and _TEACHING_RESOURCE_RE.search(source_claim)
-            )
-        )
-    ):
-        atoms.append(HypothesisProblemAtom.POSSIBLY_OUTDATED_NORMATIVE_REQUIREMENT)
-    return list(dict.fromkeys(atoms))
+    # Problem classification is structured model output.  Domain-word regexes
+    # used here previously changed explicit External tasks into Internal/Pass
+    # based on a small vocabulary.  Closed duplicate/arithmetic verification is
+    # still performed by ``_self_evident_internal_atoms`` once the model emits
+    # the corresponding atom; Python does not invent semantic atoms.
+    del source_claim, original_content
+    return list(dict.fromkeys(proposal.problem_atoms))
 
 
 def _self_evident_internal_atoms(
     atoms: set[HypothesisProblemAtom],
     source_claim: str,
+    original_content: str = "",
 ) -> set[HypothesisProblemAtom]:
     """Return internal defects that the source text itself conclusively proves.
 
@@ -285,12 +342,14 @@ def _self_evident_internal_atoms(
 
     proven: set[HypothesisProblemAtom] = set()
     if HypothesisProblemAtom.EXACT_DUPLICATION in atoms:
-        units = [
-            unit.strip(" \t\r\n。；;，,、")
-            for unit in re.split(r"[\n；;，,、]", source_claim or "")
-            if len(unit.strip(" \t\r\n。；;，,、")) >= 2
-        ]
-        if any(units.count(unit) > 1 for unit in units):
+        if (
+            deterministic_duplicate_target(source_claim)
+            or (
+                source_claim
+                and source_claim != original_content
+                and original_content.count(source_claim) >= 2
+            )
+        ):
             proven.add(HypothesisProblemAtom.EXACT_DUPLICATION)
 
     if HypothesisProblemAtom.INTERNAL_ARITHMETIC_CONFLICT in atoms:
@@ -316,9 +375,6 @@ def _route(
 ) -> tuple[HypothesisVerificationRoute, list[str]]:
     reasons: list[str] = []
     atom_set = set(atoms)
-    combined = " ".join(
-        value for value in (proposal.text, proposal.verification_query) if value
-    ).strip()
     if proposal.verification_route in {
         HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT,
         HypothesisVerificationRoute.INVALID_HYPOTHESIS,
@@ -329,20 +385,32 @@ def _route(
         and not proposal.target_fact_atoms
         and not atom_set & _INTERNAL_ATOMS
     ):
-        return HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT, [
+        return HypothesisVerificationRoute.INVALID_HYPOTHESIS, [
             "NO_ATOMIC_TARGET_EXTRACTED_FROM_STRUCTURED_BLOCK"
         ]
     if (
         _VAGUE_ONLY_RE.fullmatch((proposal.text or "").strip())
         or _VAGUE_ONLY_RE.fullmatch((proposal.verification_query or "").strip())
     ) and not atom_set:
-        return HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT, [
+        return HypothesisVerificationRoute.INVALID_HYPOTHESIS, [
             "NO_MACHINE_VERIFIABLE_DEFECT"
         ]
     internal_atoms = atom_set & _INTERNAL_ATOMS
     external_atoms = atom_set & _EXTERNAL_ATOMS
-    self_evident_internal = _self_evident_internal_atoms(atom_set, source_claim)
-    if self_evident_internal:
+    self_evident_internal = _self_evident_internal_atoms(
+        atom_set,
+        source_claim,
+        original_content,
+    )
+    if (
+        internal_atoms == {HypothesisProblemAtom.INTERNAL_CONFIGURATION_CONFLICT}
+        and not external_atoms
+        and _explicit_total_is_consistent(source_claim)
+    ):
+        return HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT, [
+            "INTERNAL_CONFIGURATION_RECOMPUTED_CONSISTENT"
+        ]
+    if self_evident_internal and not external_atoms:
         if proposal.verification_route is HypothesisVerificationRoute.EXTERNAL_VERIFICATION:
             reasons.append("SELF_EVIDENT_INTERNAL_DEFECT_REROUTED")
         return HypothesisVerificationRoute.DOCUMENT_INTERNAL, reasons
@@ -350,31 +418,17 @@ def _route(
         if proposal.verification_route is HypothesisVerificationRoute.EXTERNAL_VERIFICATION:
             reasons.append("INTERNAL_ISSUE_REROUTED")
         return HypothesisVerificationRoute.DOCUMENT_INTERNAL, reasons
-    if _LOCAL_CONFIGURATION_RE.search(source_claim) and not (
-        _EXTERNAL_SIGNAL_RE.search(proposal.verification_question)
-        and proposal.required_scope.authority_type != "ANY"
-    ):
-        return HypothesisVerificationRoute.DOCUMENT_INTERNAL, [
-            *reasons,
-            "LOCAL_CONFIGURATION_IS_DOCUMENT_AUTHORITATIVE",
-        ]
     if external_atoms:
         return HypothesisVerificationRoute.EXTERNAL_VERIFICATION, reasons
     if proposal.verification_route is HypothesisVerificationRoute.EXTERNAL_VERIFICATION:
-        if _EXTERNAL_SIGNAL_RE.search(
-            f"{source_claim} {proposal.verification_question} {proposal.verification_query}"
-        ):
-            return HypothesisVerificationRoute.EXTERNAL_VERIFICATION, reasons
-        return HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT, [
-            "NO_ATOMIC_EXTERNALLY_VERIFIABLE_TARGET"
-        ]
+        return HypothesisVerificationRoute.EXTERNAL_VERIFICATION, reasons
     if internal_atoms:
         return HypothesisVerificationRoute.DOCUMENT_INTERNAL, reasons
     if _HTML_RE.search(original_content) or _TABLE_ROW_RE.search(original_content):
         return HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT, [
             "NO_ATOMIC_TARGET_EXTRACTED_FROM_STRUCTURED_BLOCK"
         ]
-    return HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT, [
+    return HypothesisVerificationRoute.INVALID_HYPOTHESIS, [
         "NO_MACHINE_VERIFIABLE_DEFECT"
     ]
 
@@ -576,7 +630,7 @@ def normalize_and_atomize_proposal(
         _HTML_RE.search(supplied_query) or _TABLE_ROW_RE.search(supplied_query)
     ):
         metrics["html_query_rejection_count"] += 1
-    if supplied_query and _WRITING_RE.search(supplied_query):
+    if supplied_query and _VAGUE_ONLY_RE.fullmatch(supplied_query.strip()):
         metrics["writing_instruction_query_rejection_count"] += 1
     if proposal.verification_question and _PREDECIDED_RE.search(
         proposal.verification_question
@@ -614,14 +668,10 @@ def normalize_and_atomize_proposal(
     facts = [
         value
         for value in _unique(proposal.target_fact_atoms)
-        if 3 <= len(_norm(value)) <= 80
+        if len(_norm(value)) >= 2
         and not _WRITING_RE.search(value)
         and not _HTML_RE.search(value)
         and not _TABLE_ROW_RE.search(value)
-        and (
-            route is not HypothesisVerificationRoute.EXTERNAL_VERIFICATION
-            or _meaningful_external_fact(value, source_claim=source_claim)
-        )
     ]
     external = route is HypothesisVerificationRoute.EXTERNAL_VERIFICATION
     if external and any(
@@ -646,24 +696,13 @@ def normalize_and_atomize_proposal(
         metrics["multi_intent_candidate_count"] += 1
 
     normalized: list[tuple[AtomicCandidate | None, HypothesisProposal]] = []
-    facts_to_consider = facts[:8] if multi_intent else facts[:1]
-    if external and not facts_to_consider:
-        facts_to_consider = [
-            value
-            for value in _unique(
-                [
-                    *proposal.query_terms.core_terms[:1],
-                    *_DOCUMENT_TITLE_RE.findall(source_claim)[:1],
-                ]
-            )
-            if _meaningful_external_fact(value, source_claim=source_claim)
-        ]
+    facts_to_consider = list(facts)
     if (
         not external
         and route is HypothesisVerificationRoute.DOCUMENT_INTERNAL
         and not facts_to_consider
     ):
-        facts_to_consider = [(source_claim or proposal.text)[:80]]
+        facts_to_consider = [source_claim or proposal.text]
 
     relation_groups: dict[str, dict[str, object]] = {}
     lost_keyword_facts: list[str] = []
@@ -706,23 +745,17 @@ def normalize_and_atomize_proposal(
             continue
         frame = shared_frame if group_shared_relation else relation_frames.get(fact, "")
         if not frame:
-            if _is_bare_keyword(fact):
-                lost_keyword_facts.append(fact)
-                continue
-            # Broad factual targets remain admissible when they already carry
-            # a relation/value even if the relation vocabulary is unfamiliar.
+            # The model owns semantic target selection.  An unfamiliar domain
+            # relation is not a deterministic reason to drop an External task.
             frame = fact
         subject, relation, object_value = _relation_parts(
             frame,
             fallback_subject=fact,
         )
-        preserved = bool(relation and (subject or object_value)) or not _is_bare_keyword(
-            fact
+        preserved = bool(fact)
+        group_key = (
+            f"fact:{_norm(fact)}" if multi_intent else f"relation:{_norm(frame)}"
         )
-        if not preserved and _is_bare_keyword(fact):
-            lost_keyword_facts.append(fact)
-            continue
-        group_key = f"relation:{_norm(frame)}"
         group = relation_groups.setdefault(
             group_key,
             {
@@ -773,6 +806,8 @@ def normalize_and_atomize_proposal(
             original_content=original_content,
         )
         if not target:
+            target = source_claim if source_claim in original_content else ""
+        if not target:
             continue
         atomic_id = f"{candidate_id}:atomic:{index}"
         occurrence = max(1, original_content[: original_content.find(target)].count(target) + 1)
@@ -796,11 +831,19 @@ def normalize_and_atomize_proposal(
         query_terms = proposal.query_terms.model_copy(
             update={
                 "core_terms": semantic_core,
-                "final_query": "",
             }
         )
+        normalized_text = proposal.text
+        if _alignment_score(normalized_text, target) < 0.08:
+            normalized_text = (
+                f"核验“{_plain_text(target)[:120]}”的当前适用性及可写修订增量。"
+                if external
+                else f"复核“{_plain_text(target)[:120]}”中可由原文直接确认的内部问题。"
+            )
+            reasons.append("HYPOTHESIS_TEXT_REALIGNED_TO_SOURCE_CLAIM")
         normalized_proposal = proposal.model_copy(
             update={
+                "text": normalized_text,
                 "source_claim": target,
                 "verification_route": route,
                 "problem_atoms": (
@@ -812,7 +855,7 @@ def normalize_and_atomize_proposal(
                     )
                 ),
                 "verification_question": (
-                    "" if multi_intent else proposal.verification_question
+                    proposal.verification_question
                 ),
                 # Query construction remains deterministic; retaining the raw
                 # value here lets the protection layer audit why it was rebuilt.
@@ -848,7 +891,19 @@ def normalize_and_atomize_proposal(
             relation_preserved=relation_preserved,
             keyword_only=False,
             verification_route=route,
+            selected_angle=(proposal.selected_angle or "").strip(),
             verification_question=normalized_proposal.verification_question,
+            expected_revision_effect=(
+                proposal.expected_revision_effect or proposal.supported_action or ""
+            ).strip(),
+            routing_reason=(
+                proposal.routing_reason
+                or (
+                    proposal.text
+                    if proposal.text != "NO_ACTIONABLE_DEFECT"
+                    else ""
+                )
+            ).strip(),
             required_scope=proposal.required_scope,
             authority_policy=(
                 proposal.authority_policy
@@ -927,21 +982,15 @@ def _scope(
             time_scope="CURRENT_DOCUMENT",
             document_type="CURRENT_DOCUMENT",
         )
-    level = _EDUCATION_LEVEL_RE.search(source_claim)
-    if scope.education_level == "ANY" and level:
-        scope.education_level = level.group(0)
     if scope.authority_type == "ANY":
         scope.authority_type = "DIRECTLY_APPLICABLE_OFFICIAL_AUTHORITY"
     if scope.document_type == "ANY":
         scope.document_type = "CURRENT_OFFICIAL_RULE_OR_STANDARD"
     program = session_context.program_context if session_context else None
-    if (
-        scope.professional_field == "ANY"
-        and program is not None
-        and program.major_name
-        and program.major_name in source_claim
-    ):
+    if program is not None and program.major_name:
         scope.professional_field = program.major_name
+    if program is not None and program.employment_region:
+        scope.region = program.employment_region
     return scope
 
 
@@ -955,8 +1004,6 @@ def _authority_policy(
         return HypothesisAuthorityPolicy.NO_EXTERNAL_AUTHORITY_REQUIRED
     if proposal.authority_policy is not None:
         return proposal.authority_policy
-    if re.search(r"(?:法律|法规|政策|标准|规范|办法|教育部|国家|应当|必须|不得|不低于|不少于)", source_claim):
-        return HypothesisAuthorityPolicy.HARD_OFFICIAL
     return HypothesisAuthorityPolicy.OFFICIAL_OR_TARGET_INSTITUTION
 
 
@@ -964,62 +1011,89 @@ def _neutral_question(
     proposal: HypothesisProposal,
     *,
     source_claim: str,
+    original_content: str,
     target_fact_atoms: list[str],
 ) -> tuple[str, list[str]]:
-    supplied = (proposal.verification_question or "").strip()
+    """Select the complete model verification intent without semantic rewriting."""
+
     reasons: list[str] = []
-    source_atoms = {
-        value[index : index + 2]
-        for value in re.findall(r"[\u4e00-\u9fff]{2,}", _plain_text(source_claim))
-        for index in range(len(value) - 1)
-    }
-    supplied_atoms = {
-        value[index : index + 2]
-        for value in re.findall(r"[\u4e00-\u9fff]{2,}", supplied)
-        for index in range(len(value) - 1)
-    }
-    aligned = bool(source_atoms) and (
-        len(source_atoms & supplied_atoms) / max(1, min(len(source_atoms), 24))
-        >= 0.25
-    )
-    supplied_is_atomic = (
-        len(supplied) <= 180
-        and sum(supplied.count(mark) for mark in ("；", ";", "？", "?")) <= 2
-    )
-    if (
-        supplied
-        and aligned
-        and supplied_is_atomic
-        and _QUESTION_RE.search(supplied)
-        and not _PREDECIDED_RE.search(supplied)
-    ):
-        return supplied.rstrip("。") + ("" if supplied.endswith(("?", "？")) else "？"), reasons
-    if supplied:
-        reasons.append(
-            "VERIFICATION_QUESTION_REBUILT_FOR_TARGET_ALIGNMENT"
-            if not aligned
-            else "VERIFICATION_QUESTION_REBUILT_AS_NEUTRAL"
-        )
-    subject = _SPACE_RE.sub(" ", _plain_text(source_claim)).strip(" ，,；;。")
-    if len(subject) > 180:
-        clauses = [
-            value.strip()
-            for value in re.split(r"[。；;]", subject)
-            if value.strip()
+
+    def rejection_reason(value: str) -> str:
+        candidate = value.strip()
+        if len(_norm(candidate)) < 2:
+            return "EMPTY"
+        if _HTML_RE.search(candidate) or _TABLE_ROW_RE.search(candidate):
+            return "HTML_OR_TABLE"
+        if _norm(candidate) in {_norm(source_claim), _norm(original_content)}:
+            return "RAW_SOURCE_COPY"
+        if _VAGUE_ONLY_RE.fullmatch(candidate):
+            return "WRITING_ONLY"
+        if _USER_FOLLOWUP_RE.search(candidate):
+            return "USER_FOLLOWUP"
+        if _PREDECIDED_RE.search(candidate):
+            return "PREDECIDED_OUTCOME"
+        list_parts = [
+            part.strip()
+            for part in re.split(r"[，,；;]", candidate)
+            if part.strip()
         ]
-        subject = min(clauses, key=lambda value: abs(len(value) - 100)) if clauses else subject[:180]
-    if re.search(r"\d|不少于|不低于|至少|每年|每\d+年", subject):
-        question = f"现行权威标准对“{subject[:130]}”规定的具体周期、数量或条件是什么？"
-    elif re.search(r"(?:图书|文献|教材).{0,20}(?:包括|配备|选用)", subject):
-        question = f"现行专业标准对“{subject[:130]}”要求配备或覆盖哪些具体类别与内容？"
-    elif re.search(r"(?:共建|合作|驻校|培训|实训)", subject):
-        question = f"权威公开资料能确认“{subject[:130]}”中的哪些具体合作事项已经实际开展？"
-    else:
-        question = (
-            f"现行权威资料可为“{subject[:130]}”提供哪些可直接写入正文的具体要求、"
-            "方法、条件或适用边界？"
-        )
-    return question, reasons
+        if (
+            len(list_parts) >= 5
+            and not re.search(r"[。.!！？?]", candidate)
+            and all(len(_norm(part)) <= 24 for part in list_parts)
+        ):
+            return "RAW_CONTENT_LIST"
+        return ""
+
+    for field_name, raw_value in (
+        ("VERIFICATION_QUESTION", proposal.verification_question),
+        ("VERIFICATION_QUERY", proposal.verification_query),
+        ("QUERY_PLAN", proposal.query_terms.final_query),
+    ):
+        supplied = (raw_value or "").strip()
+        if not supplied:
+            continue
+        rejected = rejection_reason(supplied)
+        if rejected:
+            reasons.append(f"{field_name}_REJECTED_{rejected}")
+            continue
+        if field_name != "VERIFICATION_QUESTION":
+            reasons.append(f"{field_name}_USED_AS_QUERY_HANDOFF")
+        return supplied, reasons
+
+    subject = next(
+        (
+            _plain_text(value)
+            for value in [*target_fact_atoms, source_claim]
+            if value
+            and not _HTML_RE.search(value)
+            and not _TABLE_ROW_RE.search(value)
+            and _plain_text(value)
+        ),
+        "该目标事实",
+    )
+    reasons.append("VERIFICATION_QUESTION_DETERMINISTIC_FALLBACK")
+    return (
+        f"现行权威来源对“{subject}”提供了哪些可直接核验的事实、要求、"
+        "适用条件或边界？",
+        reasons,
+    )
+
+
+def _safe_query_context_values(values: list[str], *, source_claim: str) -> list[str]:
+    """Keep context fields unless they are structurally unsafe query input."""
+
+    safe: list[str] = []
+    for value in values:
+        candidate = _SPACE_RE.sub(" ", str(value or "")).strip()
+        if not candidate:
+            continue
+        if _HTML_RE.search(candidate) or _TABLE_ROW_RE.search(candidate):
+            continue
+        if _norm(candidate) == _norm(source_claim):
+            continue
+        safe.append(candidate)
+    return _unique(safe)
 
 
 def _query_plan(
@@ -1029,81 +1103,107 @@ def _query_plan(
     question: str,
     scope: HypothesisScope,
     authority_policy: HypothesisAuthorityPolicy,
+    session_context: SessionContext | None,
 ) -> tuple[HypothesisQueryPlan, list[str]]:
-    reasons: list[str] = []
-    supplied_query = proposal.verification_query or proposal.query_terms.final_query
-    if supplied_query and _norm(supplied_query) in {
-        _norm(source_claim),
-        _norm(source_claim.rstrip("。；;")),
-    }:
-        reasons.append("RAW_TEXT_QUERY_REBUILT_FROM_ATOMS")
-    if supplied_query and (_HTML_RE.search(supplied_query) or _TABLE_ROW_RE.search(supplied_query)):
-        reasons.append("HTML_OR_TABLE_QUERY_REBUILT_FROM_ATOMS")
-    if supplied_query and _WRITING_RE.search(supplied_query):
-        reasons.append("WRITING_INSTRUCTION_REMOVED_FROM_QUERY")
+    """Append dynamic scope to the lossless model-query handoff."""
 
-    raw_core = [
-        proposal.semantic_subject,
-        proposal.semantic_relation,
-        proposal.semantic_object,
-        *proposal.query_terms.core_terms,
-        *_DOCUMENT_TITLE_RE.findall(source_claim),
-    ]
-    core = _unique(
-        value
-        for value in raw_core
-        if 2 <= len(_norm(value)) <= 48
-        and not _HTML_RE.search(value)
-        and _alignment_score(value, f"{source_claim} {question}") >= 0.05
-    )
-    if not core:
-        # Extract a bounded subject, never the complete paragraph or table row.
-        candidates = [
-            value
-            for value in _TERM_RE.findall(source_claim)
-            if not _WRITING_RE.search(value)
-            and len(_norm(value)) >= 3
-            and _norm(value) != _norm(source_claim)
-        ]
-        core = _unique(candidates[:2])
-    scope_terms = _unique(
+    reasons: list[str] = []
+    core = _safe_query_context_values(
         [
-            *proposal.query_terms.scope_terms,
-            *[
-                value
-                for value in (
-                    scope.education_level,
-                    scope.institution_type,
-                    scope.target_institution,
-                    scope.professional_field,
-                    scope.region,
-                    scope.document_type,
-                )
-                if value not in {"", "ANY", "CURRENT_DOCUMENT"}
-            ],
-        ]
+            proposal.semantic_subject,
+            proposal.semantic_relation,
+            proposal.semantic_object,
+            *proposal.query_terms.core_terms,
+            *proposal.target_fact_atoms,
+        ],
+        source_claim=source_claim,
     )
-    authority_terms = _unique(
+
+    program = session_context.program_context if session_context else None
+    program_terms = (
         [
-            *proposal.query_terms.authority_terms,
+            f"方案名称={program.scheme_name}" if program.scheme_name else "",
+            f"专业={program.major_name}" if program.major_name else "",
             (
-                "官方 现行 标准"
-                if authority_policy is HypothesisAuthorityPolicy.HARD_OFFICIAL
-                else "官方 目标机构"
+                f"入学年份={program.enrollment_year}"
+                if program.enrollment_year is not None
+                else ""
+            ),
+            (
+                f"就业地区={program.employment_region}"
+                if program.employment_region
+                else ""
             ),
         ]
+        if program is not None
+        else []
     )
-    compact_question = _SPACE_RE.sub(" ", _plain_text(question)).strip()[:160]
-    final = " ".join(
-        _unique([compact_question, *scope_terms[:2], *authority_terms[:1]])
+    labelled_scope = [
+        f"{label}={value}"
+        for label, value in (
+            ("教育层次", scope.education_level),
+            ("院校类型", scope.institution_type),
+            ("目标院校", scope.target_institution),
+            ("专业领域", scope.professional_field),
+            ("地区", scope.region),
+            ("时间范围", scope.time_scope),
+            ("文件类型", scope.document_type),
+        )
+        if value not in {"", "ANY", "CURRENT_DOCUMENT"}
+    ]
+    scope_terms = _safe_query_context_values(
+        [*proposal.query_terms.scope_terms, *program_terms, *labelled_scope],
+        source_claim=source_claim,
     )
-    final = _SPACE_RE.sub(" ", final).strip()[:220]
+
+    policy_preference = {
+        HypothesisAuthorityPolicy.HARD_OFFICIAL: "直接适用的现行官方一手来源",
+        HypothesisAuthorityPolicy.OFFICIAL_OR_TARGET_INSTITUTION: (
+            "现行官方来源或目标机构一手公开资料"
+        ),
+        HypothesisAuthorityPolicy.EDUCATION_RESEARCH: "权威教育研究与可追溯一手资料",
+        HypothesisAuthorityPolicy.INDUSTRY_AUTHORITATIVE: "权威行业机构与可追溯一手资料",
+        HypothesisAuthorityPolicy.NO_EXTERNAL_AUTHORITY_REQUIRED: "可追溯来源",
+    }[authority_policy]
+    authority_terms = _safe_query_context_values(
+        [
+            *proposal.query_terms.authority_terms,
+            proposal.evidence_requirement,
+            scope.authority_type if scope.authority_type not in {"", "ANY"} else "",
+            scope.document_type if scope.document_type not in {"", "ANY"} else "",
+            policy_preference,
+        ],
+        source_claim=source_claim,
+    )
+    exclusions = _safe_query_context_values(
+        [*proposal.query_terms.exclusions, *proposal.forbidden_scope],
+        source_claim=source_claim,
+    )
+    purposes = _safe_query_context_values(
+        [proposal.expected_revision_effect],
+        source_claim=source_claim,
+    )
+    revision_purpose = (
+        purposes[0]
+        if purposes
+        else "判断目标表述应当保留、纠正、收窄还是补充可写信息"
+    )
+
+    final_parts = [question.strip()]
+    if scope_terms:
+        final_parts.append(f"核验范围：{'；'.join(scope_terms)}")
+    final_parts.append(f"修订用途：{revision_purpose}")
+    if authority_terms:
+        final_parts.append(f"来源偏好：{'；'.join(authority_terms)}")
+    if exclusions:
+        final_parts.append(f"排除范围：{'；'.join(exclusions)}")
+    final = "\n".join(part for part in final_parts if part)
     return (
         HypothesisQueryPlan(
-            core_terms=core[:4],
-            scope_terms=scope_terms[:6],
-            authority_terms=authority_terms[:3],
-            exclusions=_unique(proposal.query_terms.exclusions),
+            core_terms=core,
+            scope_terms=scope_terms,
+            authority_terms=authority_terms,
+            exclusions=exclusions,
             final_query=final,
         ),
         reasons,
@@ -1149,9 +1249,23 @@ def _external_conflicts(
 ) -> list[HypothesisAdmissionConflict]:
     conflicts: list[HypothesisAdmissionConflict] = []
     query = query_plan.final_query
-    if not question or not _QUESTION_RE.search(question):
+    if not question.strip():
         conflicts.append(HypothesisAdmissionConflict.MISSING_VERIFICATION_QUESTION)
     if not source_claim or source_claim not in original_content:
+        conflicts.append(HypothesisAdmissionConflict.MISSING_TARGET_SPAN)
+    source_is_heading = any(
+        re.match(r"^\s*#{1,6}\s+", line)
+        and _norm(_plain_text(line)) == _norm(source_claim)
+        for line in (original_content or "").splitlines()
+    )
+    source_is_table_header = bool(
+        re.search(
+            r"<th\b[^>]*>\s*" + re.escape(source_claim) + r"\s*</th\s*>",
+            original_content,
+            re.I,
+        )
+    )
+    if source_is_heading or source_is_table_header:
         conflicts.append(HypothesisAdmissionConflict.MISSING_TARGET_SPAN)
     scoped_values = {
         scope.education_level,
@@ -1170,21 +1284,18 @@ def _external_conflicts(
         conflicts.append(HypothesisAdmissionConflict.MISSING_OUTCOME_ACTION)
     if _HTML_RE.search(query) or _TABLE_ROW_RE.search(query):
         conflicts.append(HypothesisAdmissionConflict.HTML_OR_TABLE_QUERY)
-    if _WRITING_RE.search(query):
+    if _VAGUE_ONLY_RE.fullmatch(question.strip()):
         conflicts.append(HypothesisAdmissionConflict.WRITING_INSTRUCTION_IN_QUERY)
-    if _norm(query) in {_norm(source_claim), _norm(original_content)}:
+    if _norm(question) in {_norm(source_claim), _norm(original_content)}:
         conflicts.append(HypothesisAdmissionConflict.RAW_TEXT_QUERY_COPY)
-    if query.count("？") + query.count("?") > 1 or len(target_fact_atoms) > 1:
+    if len(target_fact_atoms) > 1:
         conflicts.append(HypothesisAdmissionConflict.MULTI_INTENT_QUERY)
     if _PREDECIDED_RE.search(question):
         conflicts.append(HypothesisAdmissionConflict.PREDECIDED_EVIDENCE_OUTCOME)
-    if not external_source_claim_is_substantive(
-        source_claim,
-        original_content=original_content,
-    ):
-        conflicts.append(HypothesisAdmissionConflict.MISSING_TARGET_SPAN)
     if not target_fact_atoms or not all(
-        _meaningful_external_fact(value, source_claim=source_claim)
+        value.strip()
+        and not _HTML_RE.search(value)
+        and not _TABLE_ROW_RE.search(value)
         for value in target_fact_atoms
     ):
         conflicts.append(HypothesisAdmissionConflict.NO_MEANINGFUL_DOCUMENT_ACTION)
@@ -1192,7 +1303,7 @@ def _external_conflicts(
         bool(re.search(r"(?:适当|视情况|根据证据优化|酌情)", action))
         for action in outcome_actions.values()
     )
-    if vague_actions or not query_plan.core_terms:
+    if vague_actions:
         conflicts.append(HypothesisAdmissionConflict.NO_MEANINGFUL_DOCUMENT_ACTION)
     return list(dict.fromkeys(conflicts))
 
@@ -1265,6 +1376,7 @@ def admit_hypothesis_contract(
         question, question_reasons = _neutral_question(
             proposal,
             source_claim=source_claim,
+            original_content=original_content,
             target_fact_atoms=target_fact_atoms,
         )
         reasons.extend(question_reasons)
@@ -1274,6 +1386,7 @@ def admit_hypothesis_contract(
             question=question,
             scope=scope,
             authority_policy=authority_policy,
+            session_context=session_context,
         )
         reasons.extend(query_reasons)
         outcome_actions = _external_actions(source_claim)
@@ -1294,7 +1407,16 @@ def admit_hypothesis_contract(
             else HypothesisAdmissionStatus.ADMITTED
         )
     elif route is HypothesisVerificationRoute.NO_ACTIONABLE_DEFECT:
-        status = HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT
+        # PASS must be an explicit, auditable classification.  The sentinel by
+        # itself says nothing about what was checked, so an owner with no
+        # concrete reason remains unresolved and receives the single bounded
+        # recovery owned by the Hypothesis stage.
+        if not (proposal.routing_reason or "").strip():
+            route = HypothesisVerificationRoute.INVALID_HYPOTHESIS
+            status = HypothesisAdmissionStatus.REJECTED
+            reasons.append("MISSING_PASS_REASON")
+        else:
+            status = HypothesisAdmissionStatus.NO_ACTIONABLE_DEFECT
     elif route is HypothesisVerificationRoute.INVALID_HYPOTHESIS or conflicts:
         route = HypothesisVerificationRoute.INVALID_HYPOTHESIS
         status = HypothesisAdmissionStatus.REJECTED
@@ -1309,7 +1431,24 @@ def admit_hypothesis_contract(
         verification_route=route,
         problem_atoms=atoms,
         target_spans=target_spans,
+        selected_angle=(
+            (proposal.selected_angle or "").strip()
+            or (atoms[0].value if atoms else route.value)
+        ),
         verification_question=question,
+        expected_revision_effect=(
+            (proposal.expected_revision_effect or "").strip()
+            or (proposal.supported_action or proposal.inconclusive_action or "").strip()
+            or "保持原文，不生成未经证据支持的修改。"
+        ),
+        routing_reason=(
+            (proposal.routing_reason or "").strip()
+            or (
+                (proposal.text or "").strip()
+                if proposal.text != "NO_ACTIONABLE_DEFECT"
+                else ""
+            )
+        ),
         target_fact_atoms=target_fact_atoms,
         required_scope=scope,
         forbidden_scope=forbidden_scope,

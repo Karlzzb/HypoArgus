@@ -317,15 +317,15 @@ def test_all_skipped_paragraphs_have_auditable_block_reasons() -> None:
     )
 
     assert outcome.paragraph_count == 48
-    assert outcome.planned_paragraph_count == 48
-    assert outcome.rewrite_candidate_paragraph_count == 38
-    assert outcome.substantive_rewrite_count == 38
-    assert outcome.skipped_paragraph_count == 0
+    assert outcome.planned_paragraph_count == 0
+    assert outcome.rewrite_candidate_paragraph_count == 0
+    assert outcome.substantive_rewrite_count == 0
+    assert outcome.skipped_paragraph_count == 48
     assert outcome.blocked_reason_counts == {
-        RewriteBlockReason.REWRITE_COVERAGE_CAP.value: 10
+        RewriteBlockReason.NO_CANDIDATE_HYPOTHESIS.value: 48
     }
-    assert outcome.llm_call_count == 76
-    assert len(outcome.proposed_rewrites) == 38
+    assert outcome.llm_call_count == 0
+    assert outcome.proposed_rewrites == {}
 
 
 def test_rewrite_contract_exposes_evidence_decisions_without_prev_state_channel() -> None:

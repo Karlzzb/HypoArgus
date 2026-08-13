@@ -30,6 +30,7 @@ tables:
   dwd_feature_atlas: gxy_dw
   dim_job_position: gxy_dw
   dim_industry: gxy_dw
+  ods_esco_occ_gb: gxy_dw
 
   # ===== 智联类别（gxy_streaming） =====
   mogu_zl_position: gxy_streaming
@@ -37,4 +38,3 @@ tables:
   # ===== 企业基础数据（core_db） =====
   enterprise: core_db
   enterprise_label: core_db
-

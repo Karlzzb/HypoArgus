@@ -36,6 +36,7 @@ import re
 import tempfile
 
 from agents.parser.contract import LlmClient, ParseOutput
+from agents.parser.table_structure import extract_table_records
 from domain import (
     DEFAULT_QUERY_TIME_RANGE,
     AlignmentStatus,
@@ -56,9 +57,13 @@ from tree_invariants import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["ArgumentLocationError", "parse"]
+__all__ = ["ArgumentLocationError", "build_deterministic_paragraph_list", "parse"]
 
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?\s*%")
+_HTML_TABLE_BLOCK_RE = re.compile(
+    r"<table\b[^>]*>.*?</table\s*>", re.IGNORECASE | re.DOTALL
+)
+_TABLE_CAPTION_RE = re.compile(r"^(?:附?表\s*\d+|table\s*\d+)\b", re.IGNORECASE)
 
 
 def _fuzzy_locate_pid(
@@ -147,10 +152,30 @@ def _classify_paragraph_role(text: str) -> ParagraphRole:
         return ParagraphRole.UNKNOWN
     if re.fullmatch(r"#{1,6}\s+[^\n]+", stripped):
         return ParagraphRole.HEADING
-    if stripped.startswith("|") or "\n|" in stripped:
+    has_html_table = bool(re.search(r"<table\b", stripped, flags=re.IGNORECASE))
+    has_markdown_table = stripped.startswith("|") or "\n|" in stripped
+    if has_html_table or has_markdown_table:
         if any(token in stripped for token in ("毕业", "证书", "学分要求")):
             return ParagraphRole.GRADUATION_REQUIREMENT
-        return ParagraphRole.TABLE
+        # A section frequently contains an introductory narrative followed by
+        # one or more HTML tables.  Table structure is retained independently
+        # on ``ParagraphRecord.tables``; it must not erase the paragraph's
+        # narrative role.  Only a table whose remaining shell is headings,
+        # captions, or whitespace is classified as a pure TABLE paragraph.
+        residual = _HTML_TABLE_BLOCK_RE.sub("", stripped) if has_html_table else stripped
+        residual_lines = []
+        for line in residual.splitlines():
+            body = line.strip()
+            if not body or re.fullmatch(r"#{1,6}\s+.*", body):
+                continue
+            if _TABLE_CAPTION_RE.match(re.sub(r"^#{1,6}\s*", "", body)):
+                continue
+            if has_markdown_table and (body.startswith("|") or body.endswith("|")):
+                continue
+            residual_lines.append(body)
+        if not residual_lines:
+            return ParagraphRole.TABLE
+        stripped = "\n".join(residual_lines)
     if re.match(r"^#?\s*软件工程技术专业", stripped) or any(
         label in stripped[:160]
         for label in ("专业负责人：", "审 核：", "审核：", "专业代码：", "适用年级")
@@ -163,6 +188,31 @@ def _classify_paragraph_role(text: str) -> ParagraphRole:
     if any(token in stripped for token in ("附录", "附件")):
         return ParagraphRole.APPENDIX
     return ParagraphRole.NARRATIVE
+
+
+def build_deterministic_paragraph_list(
+    original_paragraphs: OriginalParagraphs,
+) -> list[ParagraphRecord]:
+    """Build the source-owned paragraph/table skeleton without any model call.
+
+    The skeleton is created immediately after byte-preserving partitioning, so
+    an unavailable Parse LLM cannot erase source text or visible table
+    structure.  Later Parse output may fill only summaries and argument ids;
+    source content, roles and table grids remain deterministic.
+    """
+
+    records: list[ParagraphRecord] = []
+    for paragraph_id in original_paragraphs.paragraph_ids():
+        original_content = _decode(original_paragraphs.get(paragraph_id))
+        records.append(
+            ParagraphRecord(
+                paragraph_id=paragraph_id,
+                original_content=original_content,
+                role=_classify_paragraph_role(original_content),
+                tables=extract_table_records(paragraph_id, original_content),
+            )
+        )
+    return records
 
 
 class ArgumentLocationError(ValueError):
@@ -421,6 +471,7 @@ def _build_paragraph_list(
                 original_content=para_texts[pid],
                 role=_classify_paragraph_role(para_texts[pid]),
                 argument_tree_ids=nodes_by_pid[pid],
+                tables=extract_table_records(pid, para_texts[pid]),
             )
             for pid in pids
         ],

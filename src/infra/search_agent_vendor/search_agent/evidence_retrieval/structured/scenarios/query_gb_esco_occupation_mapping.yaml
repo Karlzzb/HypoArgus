@@ -1,0 +1,48 @@
+name: 国标职业与ESCO职业映射查询
+description: 根据国标职业代码片段或职业名称查询职业定义及其ESCO映射关系，供职业面向、岗位能力和课程适配分析使用
+
+sql: |
+  SELECT
+    gb_occupation_code,
+    gb_occupation_name,
+    gb_occupation_desc,
+    esco_concept_uri,
+    esco_occupation_name,
+    esco_occupation_desc,
+    source_direction,
+    definition_accuracy,
+    match_degree,
+    confidence,
+    match_reason
+  FROM gxy_dw.ods_esco_occ_gb
+  WHERE
+    gb_occupation_code LIKE :occupation_query
+    OR gb_occupation_name LIKE :occupation_query
+  ORDER BY
+    confidence DESC,
+    definition_accuracy ASC,
+    match_degree ASC,
+    gb_occupation_code ASC
+
+params:
+  occupation_query:
+    type: string
+    required: true
+    wildcard: like
+    description: 人才培养方案原文中的国标职业代码、代码片段或职业名称；只传最小查询值
+
+return:
+  columns:
+    - {name: gb_occupation_code, description: 中国国标职业代码}
+    - {name: gb_occupation_name, description: 中国国标职业名称}
+    - {name: gb_occupation_desc, description: 中国国标职业说明}
+    - {name: esco_concept_uri, description: ESCO职业概念URI}
+    - {name: esco_occupation_name, description: ESCO职业名称}
+    - {name: esco_occupation_desc, description: ESCO职业说明}
+    - {name: source_direction, description: 映射方向}
+    - {name: definition_accuracy, description: 定义准确度}
+    - {name: match_degree, description: 映射匹配程度}
+    - {name: confidence, description: 映射置信度}
+    - {name: match_reason, description: 映射理由}
+
+limit: 30

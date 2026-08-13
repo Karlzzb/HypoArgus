@@ -365,6 +365,37 @@ class HypothesisAdmissionStatus(StrEnum):
     REJECTED = "REJECTED"
 
 
+class HypothesisCoverageStatus(StrEnum):
+    """Final, mutually exclusive classification of one content unit.
+
+    Coverage is an accounting invariant, not a quota for manufacturing
+    hypotheses.  Every unit must end in exactly one of these four states.
+    """
+
+    INTERNAL = "INTERNAL"
+    EXTERNAL = "EXTERNAL"
+    MIXED = "MIXED"
+    PASS = "PASS"
+
+
+class HypothesisCoverageEntry(BaseModel):
+    """Auditable Coverage Ledger row emitted by Hypothesis generation."""
+
+    content_unit_id: str
+    paragraph_id: str
+    unit_kind: str = "PARAGRAPH"
+    status: HypothesisCoverageStatus
+    reason: str = Field(min_length=1)
+    contract_ids: list[str] = Field(default_factory=list)
+    recovery_attempted: bool = False
+    recovery_outcome: str = "NOT_REQUIRED"
+    parent_content_unit_id: str = ""
+    classification_source: str = "DIRECT"
+    table_id: str = ""
+    row_id: str = ""
+    cell_id: str = ""
+
+
 class HypothesisAdmissionConflict(StrEnum):
     RAW_TEXT_QUERY_COPY = "RAW_TEXT_QUERY_COPY"
     HTML_OR_TABLE_QUERY = "HTML_OR_TABLE_QUERY"
@@ -416,6 +447,9 @@ class HypothesisTargetSpan(BaseModel):
     surrounding_context: str = ""
     occurrence: int = Field(default=1, ge=1)
     target_fact_atoms: list[str] = Field(default_factory=list)
+    table_id: str = ""
+    row_id: str = ""
+    cell_id: str = ""
 
 
 class HypothesisContract(BaseModel):
@@ -427,7 +461,10 @@ class HypothesisContract(BaseModel):
     verification_route: HypothesisVerificationRoute
     problem_atoms: list[HypothesisProblemAtom] = Field(default_factory=list)
     target_spans: list[HypothesisTargetSpan] = Field(default_factory=list)
+    selected_angle: str = ""
     verification_question: str = ""
+    expected_revision_effect: str = ""
+    routing_reason: str = ""
     target_fact_atoms: list[str] = Field(default_factory=list)
     required_scope: HypothesisScope = Field(default_factory=HypothesisScope)
     forbidden_scope: list[str] = Field(default_factory=list)
@@ -551,6 +588,35 @@ class EvidenceClaim(BaseModel):
     scope_mismatch_dimensions: list[str] = Field(default_factory=list)
     rejection_reason: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_conflicting_terminal_classification(cls, value: object) -> object:
+        """Reject two different terminal states instead of silently picking one.
+
+        ``claim_class`` is retained for persisted Trace compatibility, while
+        ``admission`` is the canonical field used by the current pipeline.  A
+        payload that explicitly supplies both must make the same decision; a
+        disagreement is evidence corruption, not a value to normalize away.
+        """
+
+        if not isinstance(value, dict):
+            return value
+        admission = value.get("admission")
+        claim_class = value.get("claim_class")
+        if admission is None or claim_class is None:
+            return value
+        admission_value = (
+            admission.value if isinstance(admission, EvidenceClaimAdmission) else str(admission)
+        )
+        class_value = (
+            claim_class.value
+            if isinstance(claim_class, EvidenceClaimAdmission)
+            else str(claim_class)
+        )
+        if admission_value != class_value:
+            raise ValueError("EvidenceClaim admission and claim_class must be identical")
+        return value
+
     @model_validator(mode="after")
     def normalize_atomic_contract(self) -> EvidenceClaim:
         self.atomic_claim_text = self.atomic_claim_text or self.claim_text
@@ -560,6 +626,24 @@ class EvidenceClaim(BaseModel):
         self.object = self.object or self.atomic_claim_text
         self.entity_scope = self.entity_scope or self.institution_type
         self.claim_class = self.admission
+        fact_materializing_operations = {
+            RewriteActionType.FACT_CORRECTION,
+            RewriteActionType.INSERT_EVIDENCE,
+            RewriteActionType.STRENGTHEN_WITH_EVIDENCE,
+        }
+        if (
+            self.admission is not EvidenceClaimAdmission.WRITABLE
+            and fact_materializing_operations.intersection(self.allowed_operations)
+        ):
+            raise ValueError(
+                "only WRITABLE EvidenceClaim may authorize factual materialization"
+            )
+        if self.admission is EvidenceClaimAdmission.WRITABLE and (
+            self.rejection_reason.strip() or self.scope_mismatch_dimensions
+        ):
+            raise ValueError(
+                "WRITABLE EvidenceClaim cannot carry rejection or scope-mismatch terminal state"
+            )
         # SUPPORT_ONLY may preserve context, but it never authorises new body
         # facts.  In particular a scope-mismatched Claim must not create a
         # citation obligation merely because it remains useful for audit.
@@ -1380,8 +1464,11 @@ class Hypothesis(BaseModel):
     origin: HypothesisOrigin = HypothesisOrigin.ARGUMENT
     verification_route: VerificationRoute = VerificationRoute.EXTERNAL_SEARCH
     source_claim: str = ""
+    selected_angle: str = ""
     verification_query: str = ""
     evidence_requirement: str = ""
+    expected_revision_effect: str = ""
+    routing_reason: str = ""
     supported_action: str = ""
     refuted_action: str = ""
     conflict_action: str = ""
@@ -1436,6 +1523,90 @@ class Argument(BaseModel):
     adopted_hypothesis_id: str | None = None
 
 
+class TableRelationType(StrEnum):
+    """Deterministic relationships recovered from a source table.
+
+    These values describe visible structure only.  They do not decide whether
+    a policy, course, occupation, or number is semantically applicable.
+    """
+
+    HEADER = "HEADER"
+    TOTAL = "TOTAL"
+    RATIO = "RATIO"
+    CODE_MAPPING = "CODE_MAPPING"
+    SUPPORT_MATRIX = "SUPPORT_MATRIX"
+    COURSE_ATTRIBUTE = "COURSE_ATTRIBUTE"
+    EXACT_DUPLICATE = "EXACT_DUPLICATE"
+
+
+class DocumentBoundingBox(BaseModel):
+    """Optional page-relative coordinates supplied by a layout-aware parser."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+
+class TableCellRecord(BaseModel):
+    """One source table cell with stable grid coordinates and span metadata."""
+
+    cell_id: str
+    table_id: str
+    row_index: int = Field(ge=0)
+    column_index: int = Field(ge=0)
+    text: str = ""
+    rowspan: int = Field(default=1, ge=1)
+    colspan: int = Field(default=1, ge=1)
+    is_header: bool = False
+    header_ids: list[str] = Field(default_factory=list)
+    page_number: int | None = Field(default=None, ge=1)
+    bbox: DocumentBoundingBox | None = None
+
+
+class TableRowRecord(BaseModel):
+    """One logical row in source order."""
+
+    row_id: str
+    table_id: str
+    row_index: int = Field(ge=0)
+    cell_ids: list[str] = Field(default_factory=list)
+    is_header: bool = False
+
+
+class TableRelationRecord(BaseModel):
+    """Auditable deterministic relation between source cells."""
+
+    relation_id: str
+    table_id: str
+    relation_type: TableRelationType
+    source_cell_ids: list[str] = Field(default_factory=list)
+    target_cell_ids: list[str] = Field(default_factory=list)
+    label: str = ""
+
+
+class TableRecord(BaseModel):
+    """Table-aware representation retained beside the immutable source text.
+
+    ``source_start``/``source_end`` are character offsets in the owning
+    paragraph. Page/bounding-box values remain null unless an upstream layout
+    parser actually supplied them; the system never fabricates coordinates.
+    """
+
+    table_id: str
+    paragraph_id: str
+    ordinal: int = Field(ge=1)
+    caption: str = ""
+    source_start: int = Field(default=0, ge=0)
+    source_end: int = Field(default=0, ge=0)
+    page_number: int | None = Field(default=None, ge=1)
+    bbox: DocumentBoundingBox | None = None
+    header_row_indices: list[int] = Field(default_factory=list)
+    rows: list[TableRowRecord] = Field(default_factory=list)
+    cells: list[TableCellRecord] = Field(default_factory=list)
+    relations: list[TableRelationRecord] = Field(default_factory=list)
+
+
 class ParagraphRecord(BaseModel):
     """段落聚合根：一条对应一个段落（按 ``OriginalParagraphs`` 规范段序），正向拥有其
     论证节点引用、并承载该段原文（每段唯一一份）与摘要。
@@ -1457,6 +1628,8 @@ class ParagraphRecord(BaseModel):
     original_content: str = ""
     role: ParagraphRole = ParagraphRole.UNKNOWN
     argument_tree_ids: list[str] = Field(default_factory=list)
+    page_number: int | None = Field(default=None, ge=1)
+    tables: list[TableRecord] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #

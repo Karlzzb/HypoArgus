@@ -224,6 +224,8 @@ class EvidenceRetrievalConfig(BaseModel):
         default_factory=lambda: [
             "gov.cn",
             "moe.gov.cn",
+            "mohrss.gov.cn",
+            "osta.mohrss.gov.cn",
             "edu.cn",
             "news.cn",
             "xhsz.news.cn",
